@@ -97,6 +97,7 @@ class OlmoEarthSample(NamedTuple):
     # naip_10 is currently 4x the height/width of sentinel2_l2a.
     naip_10: ArrayTensor | None = None  # [B, H, W, T, len(NAIP_bands)]
     gse: ArrayTensor | None = None  # [B, H, W, 1, len(GSE_bands)]
+    tessera_v2: ArrayTensor | None = None  # [B, H, W, 1, len(TESSERA_bands)]
     cdl: ArrayTensor | None = None  # [B, H, W, 1, len(CDL_bands)]
     worldpop: ArrayTensor | None = None  # [B, H, W, 1, len(WORLDPOP_bands)]
     worldcereal: ArrayTensor | None = None  # [B, H, W, 1, len(CDL_bands)]
@@ -381,6 +382,8 @@ class MaskedOlmoEarthSample(NamedTuple):
     naip_10_mask: Tensor | None = None
     gse: Tensor | None = None
     gse_mask: Tensor | None = None
+    tessera_v2: Tensor | None = None
+    tessera_v2_mask: Tensor | None = None
     cdl: Tensor | None = None
     cdl_mask: Tensor | None = None
     worldpop: Tensor | None = None
@@ -437,6 +440,18 @@ class MaskedOlmoEarthSample(NamedTuple):
                 if val is not None and hasattr(val, "to")
             }
         )
+
+    def crop(self, rows: slice, cols: slice) -> MaskedOlmoEarthSample:
+        """The ``[rows, cols]`` pixel window of every spatial modality and its mask.
+
+        Timestamps and non-spatial modalities are kept whole.
+        """
+        updates = {}
+        for key, val in self.as_dict(include_nones=False).items():
+            modality = _get_unmasked_modality_name(key)
+            if key != "timestamps" and Modality.get(modality).is_spatial:
+                updates[key] = val[:, rows, cols]
+        return self._replace(**updates)
 
     def unmask(self) -> MaskedOlmoEarthSample:
         """Return an unmasked MaskedOlmoEarthSample.
@@ -524,6 +539,8 @@ class TokensAndMasks(NamedTuple):
     naip_10_mask: Tensor | None = None
     gse: Tensor | None = None
     gse_mask: Tensor | None = None
+    tessera_v2: Tensor | None = None
+    tessera_v2_mask: Tensor | None = None
     cdl: Tensor | None = None
     cdl_mask: Tensor | None = None
     worldpop: Tensor | None = None

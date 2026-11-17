@@ -31,7 +31,10 @@ include = ["olmoearth_pretrain*", "helios*"]
 "olmoearth_pretrain" = ["py.typed"]
 "olmoearth_pretrain.data.norm_configs" = ["*.json"]
 "olmoearth_pretrain.evals.datasets.config" = ["*.json"]
-"olmoearth_pretrain.evals.studio_ingest" = ["registry.json"]
+"olmoearth_pretrain.evals.studio_ingest" = [
+    "registry.json",
+    "dataset_configs/*/model.yaml",
+]
 
 [tool.ruff]
 fix = true
@@ -41,6 +44,19 @@ extend-select = ["D", "I", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D102", "D103"]
+# Vendored verbatim from github.com/ucam-eo/tessera (branch v2); do not
+# restyle so re-vendoring stays a clean diff.
+"olmoearth_pretrain/evals/models/tessera/tessera_v2_model.py" = ["D", "E702"]
+"olmoearth_pretrain/evals/models/tessera/tessera_v2_infer.py" = ["D", "E702", "F841"]
+
+[[tool.mypy.overrides]]
+# Vendored verbatim from github.com/ucam-eo/tessera (branch v2); not typed to
+# repo standards. Do not restyle so re-vendoring stays a clean diff.
+module = [
+    "olmoearth_pretrain.evals.models.tessera.tessera_v2_model",
+    "olmoearth_pretrain.evals.models.tessera.tessera_v2_infer",
+]
+ignore_errors = true
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

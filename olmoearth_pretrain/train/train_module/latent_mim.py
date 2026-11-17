@@ -16,11 +16,18 @@ from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
-from olmoearth_pretrain.nn.latent_mim import LatentMIM
+from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
+from olmoearth_pretrain.nn.pixel_targets import (
+    gather_pixels,
+    offsets_to_query_shift,
+    sample_pixel_offsets,
+    spatial_token_grid,
+)
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
+from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModule,
     OlmoEarthTrainModuleConfig,
@@ -38,6 +45,13 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         loss_config: The loss configuration for the model.
         masking_config: The masking configuration for the model.
         ema_decay: EMA decay rate for target encoder (default: 0.99).
+        pixel_targets: Score each masked token on one uniformly drawn pixel of its
+            cell instead of on the whole patch (see
+            ``olmoearth_pretrain.nn.pixel_targets``). Same number of decode
+            queries; requires the projection-only target.
+        subpatch_offset_loss_weight: Weight on the sub-patch offset loss (see
+            ``olmoearth_pretrain.train.subpatch_offset_loss``), applied when location
+            queries are finer than the patch size.
     """
 
     loss_config: LossConfig = field(
@@ -52,6 +66,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     )
     ema_decay: tuple[float, float] = (0.996, 1.0)
     max_grad_norm: float = 1.0
+    pixel_targets: bool = False
+    subpatch_offset_loss_weight: float = 0.0
 
     def build(
         self,
@@ -120,6 +136,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ema_decay: tuple[float, float] = (0.996, 1.0),
         regularizer_config: LossConfig | None = None,
         find_unused_parameters: bool = True,
+        pixel_targets: bool = False,
+        subpatch_offset_loss_weight: float = 0.0,
     ):
         """Initialize the training module.
 
@@ -145,6 +163,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             mae_loss_config: Optional loss config for masked auto-encoding.
             regularizer_config: An optional regularizer configuration for the model.
             find_unused_parameters: Whether to find unused parameters in the model, only used for DDP.
+            pixel_targets: Score each masked token on one uniformly drawn pixel of
+                its cell (decoder query at that pixel's center, target = the frozen
+                projection of that pixel). Requires the projection-only target: a
+                full target encoder would need a per-pixel forward.
+            subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
         """
         super().__init__(
             model=model,
@@ -185,8 +208,16 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
             self.total_loss_name = f"{self.total_loss_name}+supervision"
 
-        if self.model.register_distillation_head is not None:
+        if self.model.location_token_distillation_head is not None:
             self.total_loss_name = f"{self.total_loss_name}+student"
+        self.pixel_targets = pixel_targets
+        if pixel_targets and not isinstance(
+            self.model.target_encoder, FrozenTargetProjection
+        ):
+            raise ValueError("pixel_targets requires projection_only_target=True")
+        self.subpatch_offset_loss_weight = subpatch_offset_loss_weight
+        if subpatch_offset_loss_weight > 0:
+            self.total_loss_name = f"{self.total_loss_name}+subpatch_offset"
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
@@ -194,7 +225,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
     def train_batch(
         self,
-        batch: tuple[int, MaskedOlmoEarthSample],
+        batch: tuple[Any, ...],
         dry_run: bool = False,
     ) -> None:
         """Train a batch.
@@ -210,7 +241,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         NOTE: For non contrastive losses, the loss is invariant to the global batch size across GPUS as well
 
         Args:
-            batch: A (patch_size, MaskedOlmoEarthSample) tuple from the dataloader.
+            batch: A ``(patch_size, MaskedOlmoEarthSample, location_query_patch_size)`` tuple
+                from the dataloader (``location_query_patch_size`` None = one location query
+                per token; a 2-tuple is read the same way).
             dry_run: If True, skip metric recording and just run forward/backward.
         """
         if not dry_run:
@@ -223,6 +256,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         extra_metric_counts: dict[str, int] = {}
         patch_size = batch[0]
         batch_data = batch[1]
+        location_query_patch_size = batch[2] if len(batch) > 2 else None
 
         # Split batch into microbatches
         masked_microbatches = split_masked_batch(batch_data, self.rank_microbatch_size)
@@ -239,7 +273,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
                 # Run Encoder and decoder on the augmented input
                 loss, latent, decoded, target_output, extra_metrics = (
-                    self.model_forward(masked_batch, patch_size, self.token_exit_cfg)
+                    self.model_forward(
+                        masked_batch,
+                        patch_size,
+                        self.token_exit_cfg,
+                        location_query_patch_size=location_query_patch_size,
+                    )
                 )
                 if extra_metrics is not None:
                     self.accumulate_extra_metrics(
@@ -288,6 +327,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         batch: MaskedOlmoEarthSample,
         patch_size: int,
         token_exit_cfg: dict[str, int],
+        location_query_patch_size: int | None = None,
     ) -> tuple[
         torch.Tensor,
         TokensAndMasks,
@@ -295,7 +335,23 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         TokensAndMasks,
         dict[str, Any] | None,
     ]:
-        """Run a forward pass."""
+        """Run a forward pass.
+
+        ``location_query_patch_size``: pixels per location query along each side, drawn by
+        the dataloader (None = one location query per token).
+        """
+        # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
+        # the pixel, so the standard path is already pixel-resolution.
+        pixel_offsets = None
+        query_pixel_shift = None
+        if self.pixel_targets and patch_size > 1:
+            pixel_offsets = sample_pixel_offsets(
+                batch.batch_size,
+                spatial_token_grid(batch, patch_size),
+                patch_size,
+                device=self.device,
+            )
+            query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
         with self._model_forward_context():
             (
                 latent,
@@ -305,13 +361,27 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 extra_metrics,
                 supervision_preds,
                 student_outputs,
-            ) = self.model(batch, patch_size)
+            ) = self.model(
+                batch,
+                patch_size,
+                query_pixel_shift=query_pixel_shift,
+                location_query_patch_size=location_query_patch_size,
+            )
 
             with torch.no_grad():
                 logger.info("Target Encoder forward pass...")
+                target_input = batch.unmask()
+                target_patch_size = patch_size
+                if pixel_offsets is not None:
+                    # Keep only the drawn pixel of each cell and project it alone: one
+                    # target per cell, on the same grid as the patch-size targets.
+                    target_input = gather_pixels(
+                        target_input, pixel_offsets, patch_size
+                    )
+                    target_patch_size = 1
                 output_dict = self.model.target_encoder.forward(
-                    batch.unmask(),
-                    patch_size=patch_size,
+                    target_input,
+                    patch_size=target_patch_size,
                     token_exit_cfg=token_exit_cfg,
                 )
                 target_output, _, _ = unpack_encoder_output(output_dict)
@@ -341,22 +411,38 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         extra_metrics[f"supervision/{mod_name}"] = mod_loss
 
                 if (
-                    self.model.register_distillation_head is not None
+                    self.model.location_token_distillation_head is not None
                     and student_outputs is not None
-                    and student_outputs["student_registers"] is not None
+                    and student_outputs["student_location_tokens"] is not None
                 ):
-                    # Detached-student loss: the head detaches the teacher registers and
+                    # Detached-student loss: the head detaches the teacher location tokens and
                     # the student's inputs were detached inside the encoder, so none of
-                    # this reaches the encoder or the Perceiver.
+                    # this reaches the encoder or the AttentionPooler.
                     distill_loss, distill_metrics = (
-                        self.model.register_distillation_head(
-                            student_outputs["registers"],
-                            student_outputs["student_registers"],
+                        self.model.location_token_distillation_head(
+                            student_outputs["location_tokens"],
+                            student_outputs["student_location_tokens"],
                         )
                     )
                     loss = loss + distill_loss
                     if extra_metrics is None:
                         extra_metrics = {}
                     extra_metrics.update(distill_metrics)
+
+                if (
+                    self.subpatch_offset_loss_weight > 0
+                    and student_outputs is not None
+                    and location_query_patch_size is not None
+                    and location_query_patch_size < patch_size
+                ):
+                    offset_loss = subpatch_offset_loss(
+                        student_outputs["location_tokens"],
+                        spatial_token_grid(batch, patch_size),
+                        patch_size // location_query_patch_size,
+                    )
+                    loss = loss + self.subpatch_offset_loss_weight * offset_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
 
             return loss, latent, decoded, target_output, extra_metrics

@@ -22,6 +22,10 @@ RSLEARN_TO_OLMOEARTH: dict[str, ModalitySpec] = {
     "era5l_day_10": Modality.ERA5L_DAY_10,
     "era5_land_daily": Modality.ERA5L_DAY_10,
     "era5d_historical": Modality.ERA5L_DAY_10,
+    # Precomputed embedding products, baked into eval datasets as layers by
+    # the embedding materializer or a dataset export script.
+    "gse": Modality.GSE,
+    "tessera_v2": Modality.TESSERA_V2,
 }
 
 
