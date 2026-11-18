@@ -190,7 +190,9 @@ def load_pixel_samples(
     samples whose text is missing or whose category names no visual content are
     dropped. ``split`` indexes ``split_names``; a source without splits ("") is all
     ``train``. ``max_samples`` keeps a random subset of the usable samples, in file
-    order. Returns per-sample arrays and ``texts``, text id -> levels.
+    order. An optional ``weight`` scales each sample's draw weight (a subsample's
+    inverse inclusion probabilities); without ``context`` a sample is its own context.
+    Returns per-sample arrays and ``texts``, text id -> levels.
     """
     with np.load(npz_path) as stored:
         arrays = {key: stored[key] for key in stored.files}
@@ -233,7 +235,10 @@ def load_pixel_samples(
         "lat": arrays["lat"][keep] if "lat" in arrays else np.full(n, np.nan),
         "lon": arrays["lon"][keep] if "lon" in arrays else np.full(n, np.nan),
         "embedding": scaled("pixel"),
-        "context": scaled("context"),
+        "context": scaled("context" if "context" in arrays else "pixel"),
+        "weight": arrays["weight"][keep].astype(np.float64)
+        if "weight" in arrays
+        else np.ones(n),
         "split": split,
         "text_id": arrays["text_id"][keep],
         "texts": texts,
@@ -1086,7 +1091,7 @@ def main() -> None:
                     for s, d in zip(pixels["split"], pixels["dataset"])
                 ]
             source += ["pixel"] * n
-            weight += [pixel_weights[file_index]] * n
+            weight += list(pixel_weights[file_index] * pixels["weight"])
             origin += [file_index] * n
             pixel_names.append(os.path.basename(pixels_path).removesuffix(".npz"))
             logger.info(f"pixel samples: {n} from {pixels_path}")
