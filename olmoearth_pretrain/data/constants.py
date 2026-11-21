@@ -591,6 +591,17 @@ class Modality:
         skip_normalization=True,
     )
 
+    # Each labelled pixel's text embedding (see data/text_embedding.py), derived at load
+    # time from text_label: a modality the model can read and predict.
+    TEXT_EMB = ModalitySpec(
+        name="text_emb",
+        tile_resolution_factor=16,
+        band_sets=[BandSet([f"e{i:02d}" for i in range(64)], 16)],
+        is_multitemporal=False,
+        ignore_when_parsing=True,
+        skip_normalization=True,
+    )
+
     @classmethod
     def get(self, name: str) -> ModalitySpec:
         """Get the ModalitySpec with the specified name."""

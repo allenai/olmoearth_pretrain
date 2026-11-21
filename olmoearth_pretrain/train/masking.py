@@ -2086,6 +2086,78 @@ def propagate_tokenization_config(
     _set_config(masking_strategy)
 
 
+@MASKING_STRATEGY_REGISTRY.register("random_time_with_decode_text_input")
+class TextInputMaskingStrategy(RandomTimeWithDecodeMaskingStrategy):
+    """random_time_with_decode with text_emb as an encode-decode modality.
+
+    text_emb is derived from the label layers that are decode-only targets
+    (``label_layer_modalities``), so wherever text reaches the encoder those targets
+    would be copied: an instance with any visible text_emb token drops them from its
+    decode targets (MISSING). A further ``text_only_ratio`` of the instances that have
+    text see only text: all of it is encoded, and the tokens other modalities would
+    have encoded are hidden (TARGET_ENCODER_ONLY), so the text-only encoding a query
+    gets at inference is one the encoder has trained on.
+    """
+
+    def __init__(
+        self,
+        text_only_ratio: float = 0.1,
+        label_layer_modalities: list[str] = [
+            "worldcover",
+            "cdl",
+            "worldcereal",
+            "openstreetmap_raster",
+        ],
+        **kwargs: Any,
+    ):
+        """See the class docstring; kwargs go to RandomTimeWithDecodeMaskingStrategy."""
+        super().__init__(**kwargs)
+        if Modality.TEXT_EMB.name in self.only_decode_modalities:
+            raise ValueError("text_emb must not be decode-only here")
+        self.text_only_ratio = text_only_ratio
+        self.label_layer_modalities = label_layer_modalities
+
+    def apply_mask(
+        self, batch: OlmoEarthSample, patch_size: int | None = None, **kwargs: Any
+    ) -> MaskedOlmoEarthSample:
+        """Mask as the parent, then route text_emb as described in the class docstring."""
+        masked = super().apply_mask(batch, patch_size, **kwargs)
+        text_mask = masked.text_emb_mask
+        if text_mask is None:
+            return masked
+        names = [m for m in batch.modalities if m != "timestamps"]
+        masks = {
+            m: getattr(masked, MaskedOlmoEarthSample.get_masked_modality_name(m))
+            for m in names
+        }
+        masks = {m: v.clone() for m, v in masks.items() if v is not None}
+        text_mask = masks[Modality.TEXT_EMB.name]
+        for i in range(text_mask.shape[0]):
+            present = text_mask[i] != MaskValue.MISSING.value
+            if not present.any():
+                continue
+            if np.random.random() < self.text_only_ratio:
+                text_mask[i][present] = MaskValue.ONLINE_ENCODER.value
+                for m, mask in masks.items():
+                    if m != Modality.TEXT_EMB.name:
+                        mask[i][mask[i] == MaskValue.ONLINE_ENCODER.value] = (
+                            MaskValue.TARGET_ENCODER_ONLY.value
+                        )
+            if (text_mask[i] == MaskValue.ONLINE_ENCODER.value).any():
+                for m in self.label_layer_modalities:
+                    if m in masks:
+                        mask = masks[m]
+                        mask[i][mask[i] == MaskValue.DECODER.value] = (
+                            MaskValue.MISSING.value
+                        )
+        return masked._replace(
+            **{
+                MaskedOlmoEarthSample.get_masked_modality_name(m): v
+                for m, v in masks.items()
+            }
+        )
+
+
 @dataclass
 class MaskingConfig(Config):
     """Configuration for masking strategies.

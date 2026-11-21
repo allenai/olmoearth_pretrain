@@ -32,6 +32,7 @@ from olmoearth_pretrain.data.constants import (
     ModalitySpec,
 )
 from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.text_embedding import TextEmbeddingTable
 from olmoearth_pretrain.data.text_holdout import TextHoldout
 from olmoearth_pretrain.data.text_labels import LabelVocabulary
 from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
@@ -410,6 +411,7 @@ class OlmoEarthDataset(Dataset):
         caption_dir: str | None = None,
         label_vocab_dir: str | None = None,
         text_holdout_spec: str | None = None,
+        text_emb_dir: str | None = None,
     ):
         """Initialize the dataset.
 
@@ -443,6 +445,9 @@ class OlmoEarthDataset(Dataset):
             text_holdout_spec: Split spec (data/text_holdout.py). Text targets drop its
                 held-out classes, and windows in its held-out or buffer locations get no
                 caption_cell or text_label.
+            text_emb_dir: Text embedding table (data/text_embedding.py) for the
+                text_emb modality, derived from text_label after the holdout; required
+                when text_emb is a training modality (text_label must be one too).
 
         Returns:
             None
@@ -504,6 +509,12 @@ class OlmoEarthDataset(Dataset):
             if label_vocab_dir is None:
                 raise ValueError("text_label needs label_vocab_dir")
             self.labels = LabelVocabulary.load(label_vocab_dir)
+
+        self.text_emb: TextEmbeddingTable | None = None
+        if Modality.TEXT_EMB.name in training_modalities:
+            if self.labels is None or text_emb_dir is None:
+                raise ValueError("text_emb needs text_label and text_emb_dir")
+            self.text_emb = TextEmbeddingTable.load(text_emb_dir)
 
         # Per window index: whether text targets are withheld for its location.
         self.text_masked_windows: np.ndarray | None = None
@@ -1020,6 +1031,11 @@ class OlmoEarthDataset(Dataset):
             self._add_text_label(sample_dict)
         if self.text_masked_windows is not None:
             self._apply_text_holdout(sample_dict, index)
+        if self.text_emb is not None and Modality.TEXT_LABEL.name in sample_dict:
+            rng = np.random.default_rng(np.random.randint(2**32))
+            raster = self.text_emb.raster(sample_dict[Modality.TEXT_LABEL.name], rng)
+            if raster is not None:
+                sample_dict[Modality.TEXT_EMB.name] = raster.astype(self.dtype)
         sample_dict, current_length = self._pad_timestamps(sample_dict)
         # fill sample currently takes like .08 seconds which may bottleneck smaller models
         sample, missing_modalities = self.fill_sample_with_missing_values(
@@ -1104,6 +1120,7 @@ class OlmoEarthDatasetConfig(Config):
     caption_dir: str | None = None
     label_vocab_dir: str | None = None
     text_holdout_spec: str | None = None
+    text_emb_dir: str | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

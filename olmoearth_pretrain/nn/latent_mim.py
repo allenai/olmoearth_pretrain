@@ -1,6 +1,7 @@
 """Simple set up of latent predictor."""
 
 import logging
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -23,6 +24,7 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
 )
+from olmoearth_pretrain.nn.lora import LoRAConfig, apply_lora
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHead,
     SupervisionHeadConfig,
@@ -299,6 +301,11 @@ class LatentMIMConfig(Config):
     # Released weights to start from with everything training: fine-tuning a finished
     # model with the text head (new) alongside its own objectives.
     init_weights: str | None = None
+    # LoRA on the encoder blocks, added before init_weights load (its factors are new).
+    lora_config: LoRAConfig | None = None
+    # With init_weights: train only LoRA factors and parameters whose name matches one
+    # of these regexes (e.g. the new text_emb patch embedding, the decoder).
+    trainable_patterns: list[str] | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -418,8 +425,18 @@ class LatentMIMConfig(Config):
         )
         if self.frozen_backbone_weights is not None:
             freeze_all_but_text_head(model, self.frozen_backbone_weights)
+        if self.lora_config is not None:
+            n = apply_lora(
+                model.encoder.blocks,
+                self.lora_config.rank,
+                self.lora_config.alpha,
+                self.lora_config.targets,
+            )
+            logger.info("LoRA rank %d on %d encoder linears", self.lora_config.rank, n)
         if self.init_weights is not None:
             load_released_weights(model, self.init_weights)
+        if self.trainable_patterns is not None:
+            train_only(model, self.trainable_patterns)
         return model
 
 
@@ -431,13 +448,29 @@ def load_released_weights(model: LatentMIM, weights: str) -> None:
     with path.open("rb") as f:
         state_dict = torch.load(f, map_location="cpu")
     result = model.load_state_dict(state_dict, strict=False)
-    missing = [k for k in result.missing_keys if not k.startswith("text_head.")]
+    # New modules: the text head, LoRA factors and the text_emb modality's embeddings.
+    missing = [
+        k
+        for k in result.missing_keys
+        if not (k.startswith("text_head.") or ".lora_" in k or "text_emb" in k)
+    ]
     if missing or result.unexpected_keys:
         raise ValueError(
             f"{weights} does not match the model: missing {missing[:5]}, "
             f"unexpected {result.unexpected_keys[:5]}"
         )
     logger.info("loaded %s", weights)
+
+
+def train_only(model: LatentMIM, patterns: list[str]) -> None:
+    """Freeze every parameter but LoRA factors and names matching one of ``patterns``."""
+    compiled = [re.compile(p) for p in patterns]
+    trainable = 0
+    for name, param in model.named_parameters():
+        keep = ".lora_" in name or any(c.search(name) for c in compiled)
+        param.requires_grad_(keep)
+        trainable += param.numel() if keep else 0
+    logger.info("training %d parameters (LoRA and %s)", trainable, patterns)
 
 
 def freeze_all_but_text_head(model: LatentMIM, weights: str) -> None:
