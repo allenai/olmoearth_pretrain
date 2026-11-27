@@ -4768,6 +4768,131 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/us_trees_year_aligned",
       "window_size": 32
     },
+    "worldcover_200_per_class": {
+      "classes": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12"
+      ],
+      "config_json_sha256": "86380ddcc71dd27b14069fc71fceeffc4a422f9182764d0f0ac2207189a8ceb1",
+      "config_repo_dir": "data/rslearn_dataset_configs/worldcover_200_per_class",
+      "end_time": "2016-12-31",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "sentinel2_l2a",
+        "gse"
+      ],
+      "name": "worldcover_200_per_class",
+      "norm_stats": {
+        "sentinel2_l2a": {
+          "B01": {
+            "max": 30174.0,
+            "mean": 1784.383311380088,
+            "min": 0.0,
+            "std": 2973.822340132167
+          },
+          "B02": {
+            "max": 27376.0,
+            "mean": 1706.8692436513588,
+            "min": 0.0,
+            "std": 2773.0403900669585
+          },
+          "B03": {
+            "max": 24160.0,
+            "mean": 1868.0601282188204,
+            "min": 0.0,
+            "std": 2631.2611172372253
+          },
+          "B04": {
+            "max": 21792.0,
+            "mean": 1957.37813587279,
+            "min": 0.0,
+            "std": 2599.542688555526
+          },
+          "B05": {
+            "max": 20735.0,
+            "mean": 2270.6317887741784,
+            "min": 0.0,
+            "std": 2627.8453397032713
+          },
+          "B06": {
+            "max": 19269.0,
+            "mean": 2670.0055762430284,
+            "min": 0.0,
+            "std": 2484.7905416291223
+          },
+          "B07": {
+            "max": 17998.0,
+            "mean": 2801.995816423401,
+            "min": 0.0,
+            "std": 2429.9355071658724
+          },
+          "B08": {
+            "max": 18784.0,
+            "mean": 2834.0577504153316,
+            "min": 0.0,
+            "std": 2446.9253145659127
+          },
+          "B09": {
+            "max": 18436.0,
+            "mean": 3457.4150987599382,
+            "min": 0.0,
+            "std": 3487.1369900157943
+          },
+          "B11": {
+            "max": 15268.0,
+            "mean": 2239.439048623472,
+            "min": 0.0,
+            "std": 1704.377077018236
+          },
+          "B12": {
+            "max": 15161.0,
+            "mean": 1733.0560656817372,
+            "min": 0.0,
+            "std": 1470.8744551282316
+          },
+          "B8A": {
+            "max": 17576.0,
+            "mean": 2913.3409533641866,
+            "min": 0.0,
+            "std": 2386.050196019913
+          }
+        }
+      },
+      "num_classes": 13,
+      "num_timesteps": 12,
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/worldcover_200_per_class",
+      "split_stats": {
+        "test": {
+          "count": 10338
+        },
+        "train": {
+          "count": 2370
+        },
+        "val": {
+          "count": 10338
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2016-01-01",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/worldcover_200_per_class",
+      "window_size": 53
+    },
     "yemen_crop": {
       "classes": [
         "0",
@@ -4888,6 +5013,6 @@
       "window_size": 16
     }
   },
-  "updated_at": "2026-08-19T20:51:22.017287",
+  "updated_at": "2026-11-27T17:18:31.323058",
   "version": "1.0"
 }

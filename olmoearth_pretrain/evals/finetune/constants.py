@@ -17,3 +17,5 @@ SCHEDULER_MIN_LR = 0.0
 
 # Number of epochs to wait after a LR reduction before resuming normal operation.
 SCHEDULER_COOLDOWN = 10
+# Train batches read to estimate the regression target mean/std for FT target standardization.
+REG_STATS_MAX_BATCHES = 100

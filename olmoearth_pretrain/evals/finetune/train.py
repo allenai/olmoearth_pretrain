@@ -23,6 +23,7 @@ from olmoearth_pretrain.evals.finetune.checkpoint import (
 )
 from olmoearth_pretrain.evals.finetune.constants import (
     FREEZE_EPOCH_FRACTION,
+    REG_STATS_MAX_BATCHES,
     SCHEDULER_COOLDOWN,
     SCHEDULER_FACTOR,
     SCHEDULER_MIN_LR,
@@ -43,7 +44,11 @@ from olmoearth_pretrain.evals.finetune.model import (
     snapshot_state_dict,
     to_device,
 )
-from olmoearth_pretrain.evals.linear_probe import MaskedMSELoss, weighted_dice_loss
+from olmoearth_pretrain.evals.linear_probe import (
+    MaskedMSELoss,
+    _compute_regression_target_stats,
+    weighted_dice_loss,
+)
 from olmoearth_pretrain.evals.metrics import (
     EvalMetric,
     EvalResult,
@@ -224,6 +229,24 @@ def run_finetune_eval(
         sample_batch, label = next(iter(train_loader))
         _, _ = ft(to_device(sample_batch, device), label.to(device))
 
+    if task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+        # Standardize regression targets with train-label stats (as the linear probe
+        # does). Without this the head starts near 0 against labels of order 100 (LFMC)
+        # and AdamW cannot move it there in 50 epochs: constant predictions, R2 << 0.
+        seen = []
+        for j, (_, lab) in enumerate(train_loader):
+            seen.append(lab.float().flatten())
+            if j + 1 >= REG_STATS_MAX_BATCHES:
+                break
+        reg_mean, reg_std = _compute_regression_target_stats(torch.cat(seen))
+        if reg_mean is not None and reg_std is not None:
+            ft.reg_mean.fill_(reg_mean.item())
+            ft.reg_std.fill_(reg_std.item())
+            logger.info(
+                f"Normalizing FT regression targets with mean={reg_mean.item():.4f}, "
+                f"std={reg_std.item():.4f} (from {len(seen)} train batches)"
+            )
+
     # If best checkpoint exists, load it and evaluate directly
     if best_checkpoint_path and os.path.exists(best_checkpoint_path):
         logger.info(f"Loading existing best checkpoint from {best_checkpoint_path}")
@@ -364,7 +387,11 @@ def run_finetune_eval(
                     reg_logits = _reg_logits_to_pixel(
                         logits, label, ft.pixel_space_output
                     )
-                    raw_loss = loss_fn(reg_logits, label.float())
+                    # Loss on standardized values (head output units).
+                    raw_loss = loss_fn(
+                        (reg_logits - ft.reg_mean) / ft.reg_std,
+                        (label.float() - ft.reg_mean) / ft.reg_std,
+                    )
                 else:
                     raw_loss = loss_fn(logits, label)
                 loss = raw_loss / accum_steps

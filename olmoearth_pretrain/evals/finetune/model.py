@@ -62,6 +62,12 @@ class BackboneWithHead(nn.Module):
         # placeholder head; real in_dim discovered on first forward
         self._head: nn.Module = nn.Linear(1, 1, bias=True)
         self._inited = False
+        # Per-pixel regression: the head predicts standardized targets and forward maps
+        # them back to label units (pred = head * reg_std + reg_mean), so outputs and
+        # metrics stay in label units. run_finetune_eval sets these from the train labels
+        # (as the linear probe normalizes its targets); identity until then.
+        self.register_buffer("reg_mean", torch.zeros(()))
+        self.register_buffer("reg_std", torch.ones(()))
 
     def _init_head(self, emb_dim: int, device: torch.device) -> None:
         """Initialize the head based on the embedding dimension."""
@@ -93,7 +99,10 @@ class BackboneWithHead(nn.Module):
             self._init_head(emb_dim, dev)
         if emb.device != dev:
             emb = emb.to(dev, non_blocking=True)
-        return self._head(emb), labels
+        out = self._head(emb)
+        if self.task_type == TaskType.PER_PIXEL_REGRESSION:
+            out = out * self.reg_std.to(out.dtype) + self.reg_mean.to(out.dtype)
+        return out, labels
 
 
 def to_device(

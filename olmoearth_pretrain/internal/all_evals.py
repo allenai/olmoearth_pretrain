@@ -1901,6 +1901,25 @@ FT_EVAL_TASKS.update(
             ft_batch_size=8,
             location_query_patch_size=1,
         ),
+        # WorldCover 200 per class (favyen 2026-11-27; rslp
+        # data/olmoearth_evals/tasks/worldcover_200_per_class.yaml): 12 monthly S2 of 2016,
+        # center-cropped to 32 px around the labeled 10x10 Geo-Wiki block; best epoch by
+        # val pixel accuracy as in the rslp recipe (mIoU also logged). Ingest split the
+        # source val group into val + test.
+        "worldcover_200_per_class_ft": DownstreamTaskConfig(
+            dataset="worldcover_200_per_class",
+            ft_batch_size=16,
+            num_workers=STRATA_FT_NUM_WORKERS,
+            pooling_type=PoolingType.MEAN,
+            norm_stats_from_pretrained=True,
+            input_modalities=[Modality.SENTINEL2_L2A.name],
+            epochs=50,
+            eval_mode=EvalMode.FINETUNE,
+            primary_metric=EvalMetric.OVERALL_ACC,
+            window_size=32,
+            patch_size=4,
+            location_query_patch_size=1,
+        ),
     }
 )
 
