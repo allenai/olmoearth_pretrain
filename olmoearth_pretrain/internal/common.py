@@ -147,10 +147,17 @@ def build_launch_config(
         # A fresh directory: on 2026-09-28 ~08:00 UTC a `uv sync` wedged the shared
         # cache's builds-v0 directory (even `ls` on it hangs), and every job using the
         # old cache then hung at "Creating virtual environment" or in uv sync.
+        # Gantry flock-guards that cache, so concurrent launches from one ref queue on a
+        # single lock (20-54 min per job observed 2026-10-16, ~30+ min 2026-11-27). Set
+        # OE_UV_CACHE_DIR (e.g. /tmp/uv-cache) at launch to use a node-local cache instead
+        # (as favyen/20261019-uv-cache-optout bd1cd5c3f); the default is unchanged.
         env_vars.append(
             BeakerEnvVar(
                 name="UV_CACHE_DIR",
-                value=f"/weka/{DEFAULT_OLMOEARTH_PRETRAIN_WEKA_BUCKET.bucket}/{PROJECT_NAME}/uv-cache-20260928",
+                value=os.environ.get(
+                    "OE_UV_CACHE_DIR",
+                    f"/weka/{DEFAULT_OLMOEARTH_PRETRAIN_WEKA_BUCKET.bucket}/{PROJECT_NAME}/uv-cache-20260928",
+                ),
             )
         )
     nccl_debug_env_vars = set_nccl_debug_env_vars(nccl_debug=nccl_debug)
