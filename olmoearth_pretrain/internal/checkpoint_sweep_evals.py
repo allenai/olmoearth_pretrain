@@ -157,6 +157,16 @@ def evaluate_checkpoints(
         # Load model weights from the distributed checkpoint
         train_module_dir = os.path.join(step_path, "model_and_optim")
         load_model_and_optim_state(train_module_dir, model)
+        if os.environ.get("OLMOEARTH_EVAL_SLOW_EMA") == "1":
+            # Score the EMA-of-weights copy the Strata s2 arms keep
+            # (LatentMIM.slow_ema_encoder) instead of the raw encoder.
+            slow_ema = getattr(model, "slow_ema_encoder", None)
+            if slow_ema is None:
+                raise ValueError(
+                    "OLMOEARTH_EVAL_SLOW_EMA=1 but the model has no slow_ema_encoder"
+                )
+            model.encoder.load_state_dict(slow_ema.state_dict())
+            logger.info("  Evaluating the slow EMA encoder weights")
         model.to(device)
 
         for evaluator in eval_callback.evaluators:
