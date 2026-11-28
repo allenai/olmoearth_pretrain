@@ -1788,6 +1788,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         decode_ratio: float = 0.5,
         random_ratio: float = 0.5,
         only_decode_modalities: list[str] = [],
+        time_block: list[int] | None = None,
     ):
         """Random masking strategy except for decode modalities, which only get decoded.
 
@@ -1796,6 +1797,10 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         decode_ratio: how many encode-decode modalities get decode, **and** the random / time
                       decode ratio applied.
         random_ratio: how often to apply random masking vs time masking.
+        time_block: ``[min, max]``: time-masked instances decode ONE contiguous span of
+                    ``min..max`` present timesteps (capped at present - 1) and encode the
+                    rest, instead of a random ``decode_ratio`` share of timesteps
+                    (Strata's time-block view). None keeps the random split.
         """
         self._encode_ratio = encode_ratio
         self._decode_ratio = decode_ratio
@@ -1803,6 +1808,31 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         self.random_ratio = random_ratio
         if self.random_ratio > 1:
             raise ValueError(f"Random ratio must be <= 1, got {self.random_ratio}")
+        if time_block is not None:
+            if len(time_block) != 2 or not 1 <= time_block[0] <= time_block[1]:
+                raise ValueError(
+                    f"time_block must be [min, max] >= 1, got {time_block}"
+                )
+        self.time_block = time_block
+
+    def _split_timestamps(
+        self, not_missing_t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split the present timesteps (sorted) into (encode, decode) timesteps."""
+        if self.time_block is None:
+            not_missing_t = not_missing_t[
+                torch.randperm(len(not_missing_t), device=not_missing_t.device)
+            ]
+            num_encode = math.ceil(len(not_missing_t) * self.encode_ratio)
+            return not_missing_t[:num_encode], not_missing_t[num_encode:]
+        n = len(not_missing_t)
+        hi = min(self.time_block[1], n - 1)
+        lo = min(self.time_block[0], hi)
+        length = int(np.random.randint(lo, hi + 1))
+        start = int(np.random.randint(0, n - length + 1))
+        keep = torch.ones(n, dtype=torch.bool, device=not_missing_t.device)
+        keep[start : start + length] = False
+        return not_missing_t[keep], not_missing_t[~keep]
 
     @staticmethod
     def _bandset_has_data_at_timestamps(
@@ -1919,9 +1949,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                                 missing_per_time += not_missing_t
                             missing_per_time = torch.clamp(missing_per_time, max=1)
 
-            if missing_per_time is None:
-                use_random_masking = True
-            elif sum(missing_per_time) <= 1:
+            if missing_per_time is None or sum(missing_per_time) <= 1:
                 use_random_masking = True
             else:
                 if np.random.random() < self.random_ratio:
@@ -1929,12 +1957,9 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                 else:
                     use_random_masking = False
                     not_missing_t = torch.argwhere(missing_per_time)[:, 0]
-                    not_missing_t = not_missing_t[
-                        torch.randperm(len(not_missing_t), device=not_missing_t.device)
-                    ]
-                    num_encode = math.ceil(len(not_missing_t) * self.encode_ratio)
-                    encode_timestamps = not_missing_t[:num_encode]
-                    decode_timestamps = not_missing_t[num_encode:]
+                    encode_timestamps, decode_timestamps = self._split_timestamps(
+                        not_missing_t
+                    )
 
             if len(encode_decode_bandsets) == 1 and not has_decode_only_modalities:
                 # this branch should barely ever trigger

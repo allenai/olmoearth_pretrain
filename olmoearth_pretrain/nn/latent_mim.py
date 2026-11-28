@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.nn as nn
 from einops import rearrange
+from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.fsdp import (
     MixedPrecisionPolicy,
@@ -26,6 +26,13 @@ from olmoearth_pretrain.nn.strata_aux import (
     EmaInvarianceConfig,
     RecDiscHeadConfig,
     build_ema_teacher,
+)
+from olmoearth_pretrain.nn.strata_losses import (
+    MixupConfig,
+    ResidRecConfig,
+    ResidRecHead,
+    SplitInvarianceConfig,
+    resid_rec_head_widths,
 )
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHead,
@@ -98,6 +105,13 @@ class LatentMIM(nn.Module, DistributedMixins):
         recdisc_config: RecDiscHeadConfig | None = None,
         ema_invariance_predictor: nn.Module | None = None,
         ema_invariance_config: EmaInvarianceConfig | None = None,
+        split_predictor: nn.Module | None = None,
+        split_invariance_config: SplitInvarianceConfig | None = None,
+        mixup_predictor: nn.Module | None = None,
+        mixup_config: MixupConfig | None = None,
+        resid_rec_head: nn.Module | None = None,
+        resid_rec_config: ResidRecConfig | None = None,
+        slow_ema_decay: float | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -122,6 +136,17 @@ class LatentMIM(nn.Module, DistributedMixins):
                 invariance loss; training-only.
             ema_invariance_config: Its config. When set, a frozen EMA copy of the
                 encoder (``ema_encoder``) is built as the teacher.
+            split_predictor: Predictor for the split (time-block view) loss
+                (``nn.strata_losses``); training-only.
+            split_invariance_config: Its config. When set, a frozen EMA copy of the
+                encoder (``split_ema_encoder``) is the full-view teacher.
+            mixup_predictor: Predictor for the mixup loss; training-only.
+            mixup_config: Its config.
+            resid_rec_head: Residual pixel-regression head on decoded tokens.
+            resid_rec_config: Its config.
+            slow_ema_decay: When set, keep a frozen copy of the encoder
+                (``slow_ema_encoder``) updated as an EMA of the weights at this
+                momentum. Never used in training; saved for evaluation.
         """
         super().__init__()
         self.encoder = encoder
@@ -143,6 +168,20 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.ema_encoder: nn.Module | None = None
         if ema_invariance_config is not None:
             self.ema_encoder = build_ema_teacher(self.encoder)
+        # Strata losses, second batch (olmoearth_pretrain.nn.strata_losses).
+        self.split_predictor = split_predictor
+        self.split_invariance_config = split_invariance_config
+        self.split_ema_encoder: nn.Module | None = None
+        if split_invariance_config is not None:
+            self.split_ema_encoder = build_ema_teacher(self.encoder)
+        self.mixup_predictor = mixup_predictor
+        self.mixup_config = mixup_config
+        self.resid_rec_head = resid_rec_head
+        self.resid_rec_config = resid_rec_config
+        self.slow_ema_decay = slow_ema_decay
+        self.slow_ema_encoder: nn.Module | None = None
+        if slow_ema_decay is not None:
+            self.slow_ema_encoder = build_ema_teacher(self.encoder)
 
     def forward(
         self,
@@ -278,7 +317,14 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.supervision_head, **fsdp_config)
         if self.register_distillation_head is not None:
             fully_shard(self.register_distillation_head, **fsdp_config)
-        if self.recdisc_head is not None or self.ema_invariance_config is not None:
+        if (
+            self.recdisc_head is not None
+            or self.ema_invariance_config is not None
+            or self.split_invariance_config is not None
+            or self.mixup_config is not None
+            or self.resid_rec_head is not None
+            or self.slow_ema_decay is not None
+        ):
             raise NotImplementedError(
                 "the Strata auxiliary losses are only wired for replicated (ddp) training"
             )
@@ -316,6 +362,12 @@ class LatentMIMConfig(Config):
     # Strata auxiliary losses (olmoearth_pretrain.nn.strata_aux).
     recdisc_head_config: RecDiscHeadConfig | None = None
     ema_invariance_config: EmaInvarianceConfig | None = None
+    # Strata losses, second batch (olmoearth_pretrain.nn.strata_losses).
+    split_invariance_config: SplitInvarianceConfig | None = None
+    mixup_config: MixupConfig | None = None
+    resid_rec_config: ResidRecConfig | None = None
+    # EMA-of-weights copy of the encoder, for evaluation only.
+    slow_ema_decay: float | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -362,6 +414,8 @@ class LatentMIMConfig(Config):
         if (
             self.recdisc_head_config is not None
             or self.ema_invariance_config is not None
+            or self.split_invariance_config is not None
+            or self.mixup_config is not None
         ) and not encoder_uses_registers:
             raise ValueError("the Strata auxiliary losses need the encoder Perceiver")
         if self.register_distillation_head_config is not None:
@@ -421,6 +475,30 @@ class LatentMIMConfig(Config):
                 ema_invariance_predictor = self.ema_invariance_config.build_predictor(
                     register_dim
                 )
+        split_predictor = None
+        mixup_predictor = None
+        if self.split_invariance_config is not None or self.mixup_config is not None:
+            assert self.encoder_config.perceiver_config is not None
+            register_dim = self.encoder_config.perceiver_config.register_dim
+            if self.split_invariance_config is not None:
+                split_predictor = self.split_invariance_config.build_predictor(
+                    register_dim
+                )
+            if self.mixup_config is not None:
+                mixup_predictor = self.mixup_config.build_predictor(register_dim)
+        resid_rec_head = None
+        if self.resid_rec_config is not None:
+            token_dim = (
+                self.encoder_config.output_embedding_size
+                or self.encoder_config.embedding_size
+            )
+            resid_rec_head = ResidRecHead(
+                token_dim,
+                resid_rec_head_widths(
+                    self.resid_rec_config,
+                    getattr(self.encoder_config, "tokenization_config", None),
+                ),
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -432,4 +510,11 @@ class LatentMIMConfig(Config):
             recdisc_config=self.recdisc_head_config,
             ema_invariance_predictor=ema_invariance_predictor,
             ema_invariance_config=self.ema_invariance_config,
+            split_predictor=split_predictor,
+            split_invariance_config=self.split_invariance_config,
+            mixup_predictor=mixup_predictor,
+            mixup_config=self.mixup_config,
+            resid_rec_head=resid_rec_head,
+            resid_rec_config=self.resid_rec_config,
+            slow_ema_decay=self.slow_ema_decay,
         )

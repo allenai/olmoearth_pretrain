@@ -15,10 +15,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-from torch import Tensor
+from torch import Tensor, nn
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
@@ -60,7 +59,12 @@ class SupervisionModalityConfig(Config):
             F.mse_loss; "l1" uses F.l1_loss. L1 is more robust to long-tail
             targets like SRTM/canopy where MSE overweights extreme outliers.
             Matches AlphaEarth's choice (Table S2 of arXiv:2507.22291) of L1
-            across all continuous reconstruction targets.
+            across all continuous reconstruction targets. "cos" is ``1 - cos``
+            per pixel over channels, for embedding-product targets (AEF/GSE,
+            TESSERA): the target is ``raw_target - cos_target_offset`` (undoes the
+            normalizer's shift, e.g. 0.5 for GSE stored as ``(aef + 1) * 8192`` and
+            normalized by ``/ 16384``).
+        cos_target_offset: For ``regression_loss_type="cos"`` only; see above.
     """
 
     task_type: str  # stored as str for OmegaConf compat; coerced to SupervisionTaskType in __post_init__
@@ -70,6 +74,7 @@ class SupervisionModalityConfig(Config):
     norm_pix_loss: bool = False
     pos_weight: bool = False
     regression_loss_type: str = "mse"
+    cos_target_offset: float = 0.0
 
     def __post_init__(self) -> None:
         """Validate and coerce task_type."""
@@ -80,9 +85,9 @@ class SupervisionModalityConfig(Config):
             and self.class_values is None
         ):
             raise ValueError("class_values must be provided for classification tasks")
-        if self.regression_loss_type not in ("mse", "l1"):
+        if self.regression_loss_type not in ("mse", "l1", "cos"):
             raise ValueError(
-                f"regression_loss_type must be 'mse' or 'l1', got "
+                f"regression_loss_type must be 'mse', 'l1' or 'cos', got "
                 f"{self.regression_loss_type!r}"
             )
 
@@ -292,6 +297,7 @@ def _compute_per_modality_losses(
                 norm_pix_loss=cfg.norm_pix_loss,
                 max_patch_size=supervision_head.max_patch_size,
                 regression_loss_type=cfg.regression_loss_type,
+                cos_target_offset=cfg.cos_target_offset,
             )
         else:
             raise ValueError(f"Unknown task type: {cfg.task_type}")
@@ -428,6 +434,7 @@ def _regression_loss(
     norm_pix_loss: bool = False,
     max_patch_size: int = 1,
     regression_loss_type: str = "mse",
+    cos_target_offset: float = 0.0,
 ) -> Tensor:
     """Regression loss for continuous modalities.
 
@@ -441,6 +448,14 @@ def _regression_loss(
     patch, mean and variance are pooled over the (max_patch_size^2 * C) values
     (across valid pixels only) and used to normalize that patch's target.
     """
+    if regression_loss_type == "cos":
+        if norm_pix_loss:
+            raise ValueError("norm_pix_loss does not apply to the cos loss")
+        target = raw_target.float() - cos_target_offset
+        target = torch.where(valid_mask.unsqueeze(-1), target, torch.ones_like(target))
+        cos = F.cosine_similarity(pred.float(), target, dim=-1, eps=1e-6)
+        return _masked_mean(1.0 - cos, valid_mask).to(pred.dtype)
+
     if not norm_pix_loss:
         valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
         safe_target = torch.where(

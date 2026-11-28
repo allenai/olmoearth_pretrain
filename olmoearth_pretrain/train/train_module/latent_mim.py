@@ -33,6 +33,15 @@ from olmoearth_pretrain.nn.strata_aux import (
     recdisc_loss,
     unmask_encoder_modalities,
 )
+from olmoearth_pretrain.nn.strata_losses import (
+    head_of_batch,
+    mix_batch,
+    mixup_targets,
+    register_match_loss,
+    resid_rec_loss,
+    time_block_view,
+    zero_touch,
+)
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
 from olmoearth_pretrain.train.loss import LossConfig
@@ -265,6 +274,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         if not dry_run:
             self.update_target_encoder()
             self.update_ema_teacher()
+            self.update_split_teacher()
+            self.update_slow_ema()
         # Set the model to train mode
         self.model.train()
         total_batch_loss = torch.zeros([], device=self.device)
@@ -344,6 +355,150 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ) / max(self.trainer.max_steps, 1)
         ema_update(self.model.encoder, self.model.ema_encoder, momentum)
         self.trainer.record_metric("train/emainv_momentum", momentum, ReduceType.mean)
+
+    def update_split_teacher(self) -> None:
+        """EMA update of the split-view full-view teacher (linear momentum schedule)."""
+        config = getattr(self.model, "split_invariance_config", None)
+        if config is None:
+            return
+        momentum = config.ema_start + self.trainer.global_step * (
+            config.ema_end - config.ema_start
+        ) / max(self.trainer.max_steps, 1)
+        ema_update(self.model.encoder, self.model.split_ema_encoder, momentum)
+        self.trainer.record_metric("train/split_momentum", momentum, ReduceType.mean)
+
+    def update_slow_ema(self) -> None:
+        """EMA-of-weights copy of the encoder, kept for evaluation only."""
+        decay = getattr(self.model, "slow_ema_decay", None)
+        if decay is None:
+            return
+        ema_update(self.model.encoder, self.model.slow_ema_encoder, decay)
+
+    def _strata_losses(
+        self,
+        batch: MaskedOlmoEarthSample,
+        patch_size: int,
+        decoded: TokensAndMasks,
+        student_outputs: dict[str, Any] | None,
+        pixel_offsets: torch.Tensor | dict[str, torch.Tensor] | None,
+        main_stride: int | None,
+    ) -> tuple[torch.Tensor | None, dict[str, Any]]:
+        """Split, mixup and residual-rec losses (``olmoearth_pretrain.nn.strata_losses``)."""
+        model = self.model
+        split_config = getattr(model, "split_invariance_config", None)
+        mixup_config = getattr(model, "mixup_config", None)
+        resid_config = getattr(model, "resid_rec_config", None)
+        if split_config is None and mixup_config is None and resid_config is None:
+            return None, {}
+        only_decode = set(self.masking_strategy.only_decode_modalities)
+        total: torch.Tensor | None = None
+        metrics: dict[str, Any] = {}
+
+        def _add(loss: torch.Tensor) -> None:
+            nonlocal total
+            total = loss if total is None else total + loss
+
+        if resid_config is not None:
+            if isinstance(pixel_offsets, dict):
+                raise ValueError("resid_rec needs the shared pixel-target draw")
+            loss, extra = resid_rec_loss(
+                model.resid_rec_head,
+                resid_config,
+                decoded,
+                batch,
+                pixel_offsets,
+                patch_size,
+                model.encoder.patch_embeddings.tokenization_config,
+            )
+            assert loss is not None
+            _add(loss)
+            metrics["resid_rec/loss"] = loss.detach()
+            metrics.update(extra)
+
+        perceiver = model.encoder.perceiver
+        if split_config is not None:
+            n = max(1, round(batch.batch_size * split_config.view_fraction))
+            sub = head_of_batch(batch, n)
+            view, hidden = time_block_view(
+                sub, only_decode, split_config.block_min, split_config.block_max
+            )
+            _, _, view_kwargs = unpack_encoder_output(
+                model.encoder(view, patch_size=patch_size)
+            )
+            stride = perceiver.last_latent_stride
+            teacher_input = unmask_encoder_modalities(sub, only_decode)
+            teacher_perceiver = model.split_ema_encoder.perceiver
+            teacher_perceiver.latent_stride_override = stride
+            try:
+                with torch.no_grad():
+                    teacher_out = model.split_ema_encoder(
+                        teacher_input, patch_size=patch_size
+                    )
+            finally:
+                teacher_perceiver.latent_stride_override = None
+            _, _, teacher_kwargs = unpack_encoder_output(teacher_out)
+            student_grid = view_kwargs["registers"]
+            teacher_grid = teacher_kwargs["registers"]
+            loss, extra = register_match_loss(
+                model.split_predictor,
+                student_grid.flatten(1, 2),
+                teacher_grid.flatten(1, 2),
+                None,
+                split_config.loss,
+                split_config.num_cells,
+                split_config.tau,
+            )
+            _add(split_config.weight * loss)
+            metrics["split/loss"] = (split_config.weight * loss).detach()
+            metrics["split/hidden_timesteps"] = hidden.float().sum(1).mean()
+            for key, value in extra.items():
+                metrics[f"split/{key}"] = value
+
+        if mixup_config is not None:
+            assert student_outputs is not None and main_stride is not None
+            n = max(1, round(batch.batch_size * mixup_config.frac))
+            sub = head_of_batch(batch, n)
+            grid = spatial_token_grid(sub, patch_size)
+            if grid[0] < 2 and grid[1] < 2:
+                _add(zero_touch(model.mixup_predictor))
+            else:
+                mixed, share, has_visible, shift = mix_batch(
+                    sub, patch_size, grid, only_decode
+                )
+                perceiver.latent_stride_override = main_stride
+                try:
+                    _, _, mixed_kwargs = unpack_encoder_output(
+                        model.encoder(mixed, patch_size=patch_size)
+                    )
+                finally:
+                    perceiver.latent_stride_override = None
+                mixed_grid = mixed_kwargs["registers"]
+                targets, share_r = mixup_targets(
+                    student_outputs["register_grid"][:n],
+                    share,
+                    shift,
+                    patch_size,
+                    main_stride,
+                )
+                per_cell = patch_size // main_stride
+                valid = has_visible.repeat_interleave(per_cell, 1).repeat_interleave(
+                    per_cell, 2
+                )
+                loss, extra = register_match_loss(
+                    model.mixup_predictor,
+                    mixed_grid.flatten(1, 2),
+                    targets.flatten(1, 2),
+                    valid.flatten(1, 2),
+                    mixup_config.loss,
+                    mixup_config.num_cells,
+                    mixup_config.tau,
+                )
+                _add(mixup_config.weight * loss)
+                metrics["mixup/loss"] = (mixup_config.weight * loss).detach()
+                metrics["mixup/share"] = share_r.mean().detach()
+                for key, value in extra.items():
+                    metrics[f"mixup/{key}"] = value
+        return total, metrics
 
     def _strata_aux_losses(
         self,
@@ -551,6 +706,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         extra_metrics = {}
                     extra_metrics.update(distill_metrics)
 
+            main_stride = (
+                self.model.encoder.perceiver.last_latent_stride
+                if getattr(self.model.encoder, "perceiver", None) is not None
+                else None
+            )
             aux_loss, aux_metrics = self._strata_aux_losses(
                 batch,
                 patch_size,
@@ -564,5 +724,18 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 if extra_metrics is None:
                     extra_metrics = {}
                 extra_metrics.update(aux_metrics)
+            strata_loss, strata_metrics = self._strata_losses(
+                batch,
+                patch_size,
+                decoded,
+                student_outputs,
+                pixel_offsets,
+                main_stride,
+            )
+            if strata_loss is not None:
+                loss = loss + strata_loss
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics.update(strata_metrics)
 
             return loss, latent, decoded, target_output, extra_metrics

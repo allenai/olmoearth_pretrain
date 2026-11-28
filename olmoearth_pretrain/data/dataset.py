@@ -404,6 +404,10 @@ class OlmoEarthDataset(Dataset):
         seed: int = 0,
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
+        oversample_idx_file: str | None = None,
+        oversample_factor: int = 1,
+        tessera_cache_dir: str | None = None,
+        tessera_index_file: str | None = None,
     ):
         """Initialize the dataset.
 
@@ -429,6 +433,15 @@ class OlmoEarthDataset(Dataset):
             seed: For selecting the dataset percentage.
             apply_cutmix: Whether or not to apply CutMix augmentation during subsetting.
             filter_idx_file: If not None, filters indices by the values in this numpy array
+            oversample_idx_file: If not None, sample indices in this numpy array that
+                survive the filters appear ``oversample_factor`` times per epoch.
+            oversample_factor: See ``oversample_idx_file``.
+            tessera_cache_dir: Strata's TESSERA v2 Large cache
+                (``<dir>/<sid // 1000:03d>/<sid>_e128.npy``, ``[128, 128, 128]`` float16,
+                NaN = no observation), read as the ``tessera_v2`` modality when that is a
+                training modality. Same pixel grid as the osm_sampling samples.
+            tessera_index_file: ``[num_samples]`` int array mapping each sample index to
+                its cache id (-1 = none; those samples get the missing value).
 
         Returns:
             None
@@ -468,6 +481,14 @@ class OlmoEarthDataset(Dataset):
             )
         else:
             self.indices_to_filter = None
+        if oversample_factor < 1:
+            raise ValueError(f"oversample_factor must be >= 1, got {oversample_factor}")
+        self.oversample_idx_file = oversample_idx_file
+        self.oversample_factor = oversample_factor
+        self.tessera_cache_dir = tessera_cache_dir
+        self.tessera_index: np.ndarray | None = (
+            np.load(tessera_index_file) if tessera_index_file is not None else None
+        )
 
     @property
     def fingerprint_version(self) -> str:
@@ -508,6 +529,11 @@ class OlmoEarthDataset(Dataset):
             filter_file_string = f",filter_idx_file={self.filter_idx_file}"
         else:
             filter_file_string = ""
+        if self.oversample_idx_file is not None and self.oversample_factor > 1:
+            filter_file_string += (
+                f",oversample_idx_file={self.oversample_idx_file}"
+                f",oversample_factor={self.oversample_factor}"
+            )
 
         sha256_hash.update(
             f"tile_path={tile_path},"
@@ -620,7 +646,21 @@ class OlmoEarthDataset(Dataset):
         self.sample_indices = np.arange(num_samples)
         self._filter_sample_indices_for_training()
         self._filter_sample_indices_by_dataset_percentage()
+        self._oversample_sample_indices()
         self.latlon_distribution = self.latlon_distribution[self.sample_indices]
+
+    def _oversample_sample_indices(self) -> None:
+        """Repeat the ``oversample_idx_file`` indices ``oversample_factor`` times."""
+        if self.oversample_idx_file is None or self.oversample_factor <= 1:
+            return
+        assert self.sample_indices is not None
+        chosen = np.intersect1d(self.sample_indices, np.load(self.oversample_idx_file))
+        extra = np.tile(chosen, self.oversample_factor - 1)
+        logger.info(
+            f"Oversampling {len(chosen)} of {len(self.sample_indices)} samples "
+            f"x{self.oversample_factor} (+{len(extra)})"
+        )
+        self.sample_indices = np.concatenate([self.sample_indices, extra])
 
     def get_geographic_distribution(self) -> np.ndarray:
         """Get the geographic distribution of the dataset.
@@ -752,7 +792,7 @@ class OlmoEarthDataset(Dataset):
 
         for modality in self.training_modalities:
             # If one modality is completely missing, we need to fill it all with missing values
-            if modality not in sample_dict.keys():
+            if modality not in sample_dict:
                 logger.debug(f"Filling {modality} with missing values")
                 sample_dict[modality] = self._fill_missing_modality(
                     modality, height, width, time
@@ -870,6 +910,24 @@ class OlmoEarthDataset(Dataset):
                     missing_timesteps_masks = {}
         return sample_dict, missing_timesteps_masks
 
+    def _add_tessera(self, sample_dict: dict[str, Any], index: int) -> None:
+        """Memory-map this sample's TESSERA embedding into ``sample_dict`` if cached."""
+        if (
+            self.tessera_index is None
+            or Modality.TESSERA_V2.name not in self.training_modalities
+        ):
+            return
+        sid = int(self.tessera_index[index])
+        if sid < 0:
+            return
+        path = f"{self.tessera_cache_dir}/{sid // 1000:03d}/{sid}_e128.npy"
+        try:
+            arr = np.load(path, mmap_mode="r")
+        except FileNotFoundError:
+            return
+        h, w, c = arr.shape
+        sample_dict[Modality.TESSERA_V2.name] = arr.reshape(h, w, 1, c)
+
     def _get_h5_file_path(self, index: int) -> UPath:
         """Get the h5 file path."""
         return self.h5py_dir / ConvertToH5py.sample_file_pattern.format(index=index)
@@ -909,6 +967,7 @@ class OlmoEarthDataset(Dataset):
         h5_file_path = self._get_h5_file_path(index)
 
         sample_dict, missing_timesteps_masks = self.read_h5_file(h5_file_path)
+        self._add_tessera(sample_dict, int(index))
         timestamps, missing_timesteps_masks = self._crop_timestamps_and_masks(
             sample_dict["timestamps"], missing_timesteps_masks
         )
@@ -945,6 +1004,12 @@ class OlmoEarthDataset(Dataset):
             )
 
         sample_dict = subset_sample.as_dict()
+        if Modality.TESSERA_V2.name in sample_dict:
+            # Read only the crop from the memory map; NaN (no observation) -> missing.
+            tess = np.asarray(sample_dict[Modality.TESSERA_V2.name], dtype=self.dtype)
+            sample_dict[Modality.TESSERA_V2.name] = np.where(
+                np.isnan(tess), MISSING_VALUE, tess
+            ).astype(self.dtype)
 
         # Compute NDVI from raw (un-normalized) S2 L2A bands if requested
         if (
@@ -965,6 +1030,9 @@ class OlmoEarthDataset(Dataset):
                     logger.debug(
                         f"Skipping normalization for {modality_name} because it is in missing_modalities"
                     )
+                    continue
+                if modality_name == Modality.TESSERA_V2.name:
+                    # Embedding product, used as stored (unit-scale cosine target).
                     continue
                 logger.debug(f"Normalizing {modality_name}")
                 modality_data = sample_dict[modality_name]
@@ -994,6 +1062,10 @@ class OlmoEarthDatasetConfig(Config):
     seed: int = 0
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
+    oversample_idx_file: str | None = None
+    oversample_factor: int = 1
+    tessera_cache_dir: str | None = None
+    tessera_index_file: str | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
