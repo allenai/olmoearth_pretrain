@@ -26,13 +26,18 @@ import labels_bank_finetune_clean as data  # noqa: E402
 import labels_finetune as base  # noqa: E402
 from clean import TEXT_HOLDOUT_SPEC  # noqa: E402
 from finetune import WARMUP  # noqa: E402
+from olmo_core.launch.beaker import BeakerEnvVar  # noqa: E402
 from olmo_core.optim import AdamWConfig  # noqa: E402
 from olmo_core.optim.scheduler import CosWithWarmup  # noqa: E402
 
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig  # noqa: E402
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
-from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
+from olmoearth_pretrain.internal.experiment import (  # noqa: E402
+    CommonComponents,
+    SubCmd,
+    main,
+)
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 from olmoearth_pretrain.nn.lora import LoRAConfig  # noqa: E402
 from olmoearth_pretrain.train.masking import MaskingConfig  # noqa: E402
@@ -48,6 +53,16 @@ TEXT_EMB_DIR = (
 TEXT_EMB = Modality.TEXT_EMB.name
 LR = 2e-4
 TRAINABLE = [r"^encoder\.patch_embeddings\..*text_emb", r"^decoder\."]
+
+
+def build_common_components(
+    script: str, cmd: SubCmd, run_name: str, cluster: str, overrides: list[str]
+) -> CommonComponents:
+    """The fine-tune's components; the Beaker job gets TEXT_MODALITY_ARM, read at config time."""
+    common = base.build_common_components(script, cmd, run_name, cluster, overrides)
+    if common.launch is not None:
+        common.launch.env_vars.append(BeakerEnvVar(name="TEXT_MODALITY_ARM", value=ARM))
+    return common
 
 
 def build_model_config(common: CommonComponents) -> LatentMIMConfig:
@@ -111,7 +126,7 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
 
 if __name__ == "__main__":
     main(
-        common_components_builder=base.build_common_components,
+        common_components_builder=build_common_components,
         model_config_builder=build_model_config,
         train_module_config_builder=build_train_module_config,
         dataset_config_builder=build_dataset_config,
