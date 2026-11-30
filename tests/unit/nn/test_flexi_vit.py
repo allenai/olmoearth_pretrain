@@ -7,6 +7,7 @@ import torch
 from einops import repeat
 
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.encodings import (
     get_1d_sincos_pos_encoding,
     timestamps_to_days,
@@ -374,6 +375,51 @@ class TestEncoder:
         with pytest.raises(KeyError):
             incomplete_exit_cfg = {"rgb": 1}  # Missing the "nir" key
             encoder.create_token_exit_ids(x, incomplete_exit_cfg)
+
+    def test_eval_output_independent_of_batch_composition(self) -> None:
+        """Test that eval output does not depend on the rest of the batch."""
+        torch.manual_seed(0)
+        encoder = Encoder(
+            embedding_size=16,
+            max_patch_size=8,
+            min_patch_size=1,
+            num_heads=2,
+            mlp_ratio=4.0,
+            depth=2,
+            drop_path=0.0,
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            max_sequence_length=12,
+        )
+        encoder.eval()
+
+        H, W, T, patch_size = 8, 8, 2, 4
+        num_bands = Modality.SENTINEL2_L2A.num_bands
+        num_band_sets = Modality.SENTINEL2_L2A.num_band_sets
+        full_image = torch.randn(1, H, W, T, num_bands)
+        partial_image = torch.randn(1, H, W, T, num_bands)
+        full_mask = torch.full(
+            (1, H, W, T, num_band_sets), float(MaskValue.ONLINE_ENCODER.value)
+        )
+        partial_mask = full_mask.clone()
+        partial_mask[:, :, :, 1] = MaskValue.MISSING.value
+        timestamps = torch.tensor([[[15, 5, 2024], [15, 6, 2024]]])
+
+        def encode(images: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
+            sample = MaskedOlmoEarthSample(
+                sentinel2_l2a=images,
+                sentinel2_l2a_mask=masks,
+                timestamps=timestamps.repeat(images.shape[0], 1, 1),
+            )
+            with torch.no_grad():
+                output = encoder(sample, patch_size=patch_size, fast_pass=False)
+            return output["tokens_and_masks"].sentinel2_l2a
+
+        alone = encode(partial_image, partial_mask)[0]
+        mixed = encode(
+            torch.cat([full_image, partial_image]),
+            torch.cat([full_mask, partial_mask]),
+        )[1]
+        assert torch.allclose(alone[:, :, 0], mixed[:, :, 0], atol=1e-5)
 
     def test_remove_masked_tokens(self) -> None:
         """Test removing masked tokens and tracking indices."""
