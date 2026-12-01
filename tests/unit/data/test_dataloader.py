@@ -1,6 +1,9 @@
 """Unit tests for dataloader module."""
 
 import functools
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 from typing import cast
 
@@ -914,3 +917,170 @@ class TestCollateDoubleMaskedBatched:
         assert isinstance(collated_b, MaskedOlmoEarthSample)
         assert collated_a.sentinel2_l2a_mask is not None
         assert collated_b.sentinel2_l2a_mask is not None
+
+
+def _run_epochs(
+    work_dir: Path, h5py_dir: Path, *, persistent: bool, num_epochs: int
+) -> tuple[list[list[tuple]], list[list[int]]]:
+    """Iterate a 2-worker loader for several epochs the way the trainer does.
+
+    Returns the batches of every epoch and the worker PIDs seen in each epoch.
+    """
+    dataset = OlmoEarthDataset(
+        h5py_dir=h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name],
+        dtype=np.float32,
+    )
+    dataset.prepare()
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    collator = functools.partial(
+        collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
+    )
+    dl = OlmoEarthDataLoader(
+        dataset=dataset,
+        work_dir=work_dir,
+        global_batch_size=8,
+        dp_world_size=1,
+        dp_rank=0,
+        fs_local_rank=0,
+        seed=0,
+        shuffle=True,
+        num_workers=2,
+        persistent_workers=persistent,
+        collator=collator,
+        target_device_type="cpu",
+        token_budget=1500,
+        min_patch_size=1,
+        max_patch_size=4,
+        sampled_hw_p_list=[2, 4, 6],
+        masking_strategy=masking_strategy,
+        num_masked_views=1,
+    )
+    torch.manual_seed(1234)  # worker base seeds come from the main CPU generator
+    epochs: list[list[tuple]] = []
+    pids: list[list[int]] = []
+    for epoch in range(1, num_epochs + 1):
+        dl.reshuffle(epoch)
+        epochs.append(list(dl))
+        loader = dl._persistent_loader
+        iterator = getattr(loader, "_iterator", None) if loader is not None else None
+        pids.append(
+            sorted(w.pid for w in iterator._workers) if iterator is not None else []
+        )
+        dl.reset()
+    dl.shutdown_workers()
+    return epochs, pids
+
+
+def _assert_batches_equal(batch_a: tuple, batch_b: tuple) -> None:
+    assert len(batch_a) == len(batch_b)
+    for item_a, item_b in zip(batch_a, batch_b):
+        if isinstance(item_a, MaskedOlmoEarthSample):
+            for field_a, field_b in zip(item_a, item_b):
+                if field_a is None or field_b is None:
+                    assert field_a is None and field_b is None
+                else:
+                    assert torch.equal(
+                        torch.as_tensor(field_a), torch.as_tensor(field_b)
+                    )
+        else:
+            assert item_a == item_b
+
+
+def test_persistent_workers_reuse_processes_and_match_fresh_loaders(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """Reusing one torch DataLoader across epochs keeps the same worker processes.
+
+    Every batch -- order, shapes and masks -- must equal what a fresh loader per
+    epoch (the previous behaviour, still used when workers are not persistent)
+    produces, across several epochs.
+    """
+    num_epochs = 3
+    fresh, _ = _run_epochs(
+        tmp_path / "fresh",
+        setup_h5py_dir_100_samples,
+        persistent=False,
+        num_epochs=num_epochs,
+    )
+    reused, pids = _run_epochs(
+        tmp_path / "reused",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        num_epochs=num_epochs,
+    )
+
+    # Workers were started once and survived every epoch boundary.
+    assert len(pids[0]) == 2
+    assert all(epoch_pids == pids[0] for epoch_pids in pids)
+
+    assert [len(e) for e in reused] == [len(e) for e in fresh]
+    assert all(len(e) > 1 for e in fresh)
+    for fresh_epoch, reused_epoch in zip(fresh, reused):
+        for batch_fresh, batch_reused in zip(fresh_epoch, reused_epoch):
+            _assert_batches_equal(batch_fresh, batch_reused)
+    # Epochs differ from each other (new order and masks), so the check is not vacuous.
+    with pytest.raises(AssertionError):
+        _assert_batches_equal(fresh[0][0], fresh[1][0])
+
+
+def test_process_exits_with_persistent_workers_alive(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """A process that stops mid-epoch with the reused loader's workers alive exits.
+
+    The workers ignore SIGTERM, so multiprocessing's exit-time terminate+join used
+    to block forever; the loader's exit handler must stop them first.
+    """
+    script = textwrap.dedent(
+        f"""
+        import functools
+        from pathlib import Path
+
+        import numpy as np
+
+        from olmoearth_pretrain.data.collate import collate_single_masked_batched
+        from olmoearth_pretrain.data.constants import Modality
+        from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoader
+        from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+        from olmoearth_pretrain.train.masking import MaskingConfig
+
+        if __name__ == "__main__":
+            dataset = OlmoEarthDataset(
+                h5py_dir=Path({str(setup_h5py_dir_100_samples)!r}),
+                training_modalities=[Modality.SENTINEL2_L2A.name],
+                dtype=np.float32,
+            )
+            dataset.prepare()
+            masking = MaskingConfig(strategy_config={{"type": "random"}}).build()
+            dl = OlmoEarthDataLoader(
+                dataset=dataset,
+                work_dir=Path({str(tmp_path)!r}),
+                global_batch_size=8,
+                num_workers=2,
+                persistent_workers=True,
+                collator=functools.partial(
+                    collate_single_masked_batched,
+                    transform=None,
+                    masking_strategy=masking,
+                ),
+                target_device_type="cpu",
+                token_budget=1500,
+                min_patch_size=1,
+                max_patch_size=4,
+                sampled_hw_p_list=[2, 4],
+                masking_strategy=masking,
+            )
+            dl.reshuffle(1)
+            next(iter(dl))  # stop mid-epoch, like a run ending at max_duration
+            print("ITERATED", flush=True)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ITERATED" in result.stdout
