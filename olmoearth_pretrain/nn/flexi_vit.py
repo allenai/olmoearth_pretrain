@@ -386,11 +386,16 @@ class MultiModalPatchEmbeddings(nn.Module):
                 num_bands = inp_data.shape[-1]
                 # Only apply band dropout if there are more than 1 band
                 if num_bands > 1:
+                    rate: float | Tensor
                     if self.random_band_dropout:
+                        # Kept on device to avoid a host sync. Same draw and the
+                        # same rounding as the former Python-scalar version
+                        # (float64 product, compared in float32), so the keep
+                        # mask is bit-identical.
                         rate = (
-                            torch.rand(1, device=inp_data.device).item()
+                            torch.rand(1, device=inp_data.device).double()
                             * self.band_dropout_rate
-                        )
+                        ).float()
                     else:
                         rate = self.band_dropout_rate
                     inp_data = self._apply_band_dropout(inp_data, rate)
@@ -405,12 +410,13 @@ class MultiModalPatchEmbeddings(nn.Module):
         return torch.stack(modality_tokens, dim=-2), torch.stack(modality_masks, dim=-1)
 
     @staticmethod
-    def _apply_band_dropout(patchified_data: Tensor, rate: float) -> Tensor:
+    def _apply_band_dropout(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
         """Randomly zero out band channels to force cross-spectral learning.
 
         Args:
             patchified_data: Input tensor with bands in the last dimension.
-            rate: Probability of dropping each band (per sample).
+            rate: Probability of dropping each band (per sample): a float, or a
+                one-element float32 tensor on the data's device.
 
         Returns:
             Tensor with randomly zeroed bands, at least 1 band kept per sample.
