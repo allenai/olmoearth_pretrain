@@ -77,12 +77,18 @@ def _annotate(fn, name):  # noqa: ANN001, ANN202
 
 # attention.py and the LatentMIM train module import these functions by name,
 # so patch those bindings.
-attention_mod.apply_3d_mixed_rope = _annotate(
-    attention_mod.apply_3d_mixed_rope, "prof/rope_3d_mixed"
-)
-attention_mod.apply_2d_axial_rope = _annotate(
-    attention_mod.apply_2d_axial_rope, "prof/rope_2d_axial"
-)
+# Older Attention calls the per-tensor RoPE functions; newer Attention builds the
+# RoPE tables once per layer (shared by q and k in self-attention) and then
+# applies them. Label whichever this checkout's Attention uses.
+for _name, _label in (
+    ("apply_3d_mixed_rope", "prof/rope_3d_mixed"),
+    ("apply_2d_axial_rope", "prof/rope_2d_axial"),
+    ("mixed_3d_rope_cos_sin", "prof/rope_3d_mixed_tables"),
+    ("axial_2d_rope_cos_sin", "prof/rope_2d_axial_tables"),
+    ("apply_rope_cos_sin", "prof/rope_apply"),
+):
+    if hasattr(attention_mod, _name):
+        setattr(attention_mod, _name, _annotate(getattr(attention_mod, _name), _label))
 latent_mim_module_mod.compute_supervision_loss = _annotate(
     latent_mim_module_mod.compute_supervision_loss, "prof/loss_supervision"
 )
