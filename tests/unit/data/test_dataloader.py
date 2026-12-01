@@ -137,6 +137,10 @@ def _build_shape_sampling_dataloader(
     max_patch_size: int = 1,
     tile_size: int = 256,
     max_location_queries: int | None = None,
+    global_batch_size: int = 1,
+    dp_world_size: int = 1,
+    dp_rank: int = 0,
+    shared_batch_shapes: bool = False,
 ) -> OlmoEarthDataLoader:
     """Build a dataloader exercising the (patch_size, hw_p, t) shape sampler."""
     training_modalities = [
@@ -166,15 +170,16 @@ def _build_shape_sampling_dataloader(
     return OlmoEarthDataLoader(
         dataset=dataset,
         work_dir=tmp_path,
-        global_batch_size=1,
-        dp_world_size=1,
-        dp_rank=0,
+        global_batch_size=global_batch_size,
+        dp_world_size=dp_world_size,
+        dp_rank=dp_rank,
         fs_local_rank=0,
         seed=0,
         shuffle=True,
         num_workers=0,
         collator=collator,
         target_device_type="cpu",
+        shared_batch_shapes=shared_batch_shapes,
         token_budget=token_budget,
         min_patch_size=min_patch_size,
         max_patch_size=max_patch_size,
@@ -261,6 +266,47 @@ def test_location_query_patch_size_is_drawn_per_rank_batch_under_the_budget(
             np.arange(40), dl_off.patch_sizes, dl_off.sampled_hw_p_list, 4
         )
     )
+
+
+def test_shared_batch_shapes_synchronizes_ranks(
+    tmp_path: Path, setup_h5py_dir: Path
+) -> None:
+    """shared_batch_shapes gives every rank the same shape sequence.
+
+    Without it each rank draws its own shapes; rank 0's sequence is the same
+    either way, so turning the flag on does not change what rank 0 trains on.
+    """
+    world_size = 4
+    rank_batch_size = 4
+
+    def shapes(rank: int, shared: bool) -> list[tuple[int, int, int]]:
+        dl = _build_shape_sampling_dataloader(
+            tmp_path / f"rank{rank}_shared{shared}",
+            setup_h5py_dir,
+            token_budget=4096,
+            sampled_hw_p_list=[2, 4, 8, 16],
+            time_priority_prob=0.5,
+            temporal_bias=2.0,
+            max_patch_size=4,
+            global_batch_size=world_size * rank_batch_size,
+            dp_world_size=world_size,
+            dp_rank=rank,
+            shared_batch_shapes=shared,
+        )
+        dl.reshuffle()
+        items = _IterableDatasetWrapper(dl)._get_batch_item_params_iterator(
+            np.arange(200), dl.patch_sizes, dl.sampled_hw_p_list, rank_batch_size
+        )
+        return [(ps, hw, t) for _idx, ps, hw, t, _lps in items]
+
+    shared = [shapes(rank, shared=True) for rank in range(world_size)]
+    assert all(seq == shared[0] for seq in shared[1:])
+    # The sequence is not degenerate: shapes vary across batches.
+    assert len(set(shared[0])) > 1
+
+    independent = [shapes(rank, shared=False) for rank in range(world_size)]
+    assert independent[0] == shared[0]
+    assert any(seq != independent[0] for seq in independent[1:])
 
 
 def test_shape_sampler_emits_target_t_and_respects_budget(
