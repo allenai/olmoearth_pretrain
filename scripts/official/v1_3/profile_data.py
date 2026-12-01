@@ -5,7 +5,7 @@ Runs the v1.3 release training step (shared batch shapes on by default) for
 dataloader worker on every rank. For each batch a worker builds it appends one CSV
 row to ``<save_folder>/data_timing/rank{R}_worker{W}.csv``:
 
-    patch_size, height_px, width_px, timesteps, batch_s, read_s, fill_s, item_s
+    patch_size, height_px, width_px, timesteps, batch_s, read_s, fill_s, item_s, epoch
 
 * ``batch_s``: wall time to produce the batch (all samples + collate/masking)
 * ``read_s``: inside ``OlmoEarthDataset.read_h5_file`` (open + read + decompress)
@@ -106,7 +106,8 @@ def _timed_wrapper_iter(self):  # noqa: ANN001, ANN202
             )
             f.write(
                 f"{int(batch[0])},{h},{w},{t},{batch_s:.4f},{_TIMERS['read']:.4f},"
-                f"{_TIMERS['fill']:.4f},{_TIMERS['item']:.4f}\n"
+                f"{_TIMERS['fill']:.4f},{_TIMERS['item']:.4f},"
+                f"{self.data_loader.epoch}\n"
             )
             f.flush()
             yield batch
@@ -123,8 +124,8 @@ class DataProfileSummaryCallback(Callback):
     """Summarize every worker's CSV on rank 0 a few steps before the end."""
 
     def post_step(self) -> None:
-        """Log the summary once, at DATA_PROFILE_STEPS - 3."""
-        if self.step != DATA_PROFILE_STEPS - 3 or torch.distributed.get_rank() != 0:
+        """Log the summary once, 3 steps before the configured max duration."""
+        if self.step != self.trainer.max_steps - 3 or torch.distributed.get_rank() != 0:
             return
         import pandas as pd
 
@@ -135,7 +136,17 @@ class DataProfileSummaryCallback(Callback):
             df = pd.read_csv(
                 path,
                 header=None,
-                names=["ps", "h", "w", "t", "batch_s", "read_s", "fill_s", "item_s"],
+                names=[
+                    "ps",
+                    "h",
+                    "w",
+                    "t",
+                    "batch_s",
+                    "read_s",
+                    "fill_s",
+                    "item_s",
+                    "epoch",
+                ],
             )
             df["rank"] = rank
             frames.append(df)
@@ -155,6 +166,9 @@ class DataProfileSummaryCallback(Callback):
             by_hw = df.groupby("hw")[cols].mean()
             by_hw["batches"] = df.groupby("hw").size()
             by_rank = df.groupby("rank")["batch_s"].agg(["mean", "max", "count"])
+            by_epoch = df.groupby("epoch")[cols].mean()
+            by_epoch["batches"] = df.groupby("epoch").size()
+            by_epoch["batches_per_s_per_rank"] = workers / by_epoch["batch_s"]
             logger.info(
                 "DATA_PROFILE_SUMMARY\n"
                 f"workers per rank: {workers}; batches timed: {len(df)}\n"
@@ -164,6 +178,8 @@ class DataProfileSummaryCallback(Callback):
                 f"\n== by patch size (mean seconds per batch) ==\n{by_ps}\n"
                 f"\n== by grid size hw (mean seconds per batch) ==\n{by_hw}\n"
                 f"\n== by rank ==\n{by_rank}\n"
+                f"\n== by epoch (with cache_dir set, epoch 1 reads Weka and "
+                f"fills the cache; later epochs read local disk) ==\n{by_epoch}\n"
             )
 
 
