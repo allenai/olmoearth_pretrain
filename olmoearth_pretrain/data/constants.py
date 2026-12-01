@@ -561,8 +561,10 @@ class Modality:
         ignore_when_parsing=True,  # computed from S2 L2A, not loaded from file
     )
 
-    # NOAA BlueTopo survey bathymetry (US waters), precomputed per sample on its 10 m grid.
-    # Depth in metres, 0-40.
+    # NOAA BlueTopo survey bathymetry (US waters), depth in metres, 0-40. Not in the H5
+    # files: loaded as a precomputed modality. Labels for the osm_sampling 1138828 set
+    # (decimetres, -1 = no label) are in /weka/dfive-default/helios/dataset/bluetopo/train,
+    # built by scripts/piperw/bathymetry/eval/bluetopo/make_train_labels.py.
     BLUETOPO = ModalitySpec(
         name="bluetopo",
         tile_resolution_factor=16,

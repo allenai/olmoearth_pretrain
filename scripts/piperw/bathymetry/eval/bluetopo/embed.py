@@ -21,9 +21,7 @@ from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.model_loader import load_pretrain_checkpoint
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 
-HERE = Path(
-    "/weka/dfive-default/agent/piperbots/2026-10-29-piperw-bathymetry-direct-supervision/bluetopo_eval"
-)
+HERE = Path("/weka/dfive-default/helios/dataset/bluetopo/eval")
 H5 = (
     "/weka/dfive-default/helios/dataset/osm_sampling/h5py_data_w_missing_timesteps_zstd_3_128_x_4/"
     "cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/1138828"

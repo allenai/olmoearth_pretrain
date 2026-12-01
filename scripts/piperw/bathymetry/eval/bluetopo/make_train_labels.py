@@ -1,10 +1,10 @@
 """Split BlueTopo samples by 1-degree cell into training labels and a held-out eval set.
 
 30% of the cells containing a BlueTopo sample (seed 0) are held out: they never get a
-training label, and probe.py --holdout scores only on them. The rest become the dataset's
-bluetopo_dir: idx.npy (sorted sample indices) and depth_dm.npy (int16 [M, 128, 128], depth in
-decimetres, -1 = no label). A pixel is labelled if BlueTopo has it below 0 m and at most
-MAX_DEPTH deep; samples whose finest tile is coarser than 8 m are dropped.
+training label, and probe.py --holdout scores only on them. The rest become the bluetopo
+PrecomputedModalityConfig's arrays: idx.npy (sorted sample indices) and values.npy (int16
+[M, 128, 128], depth in decimetres, -1 = no label). A pixel is labelled if BlueTopo has it
+below 0 m and at most MAX_DEPTH deep; samples whose finest tile is coarser than 8 m are dropped.
 
   python make_train_labels.py [labels file] [out dir]
 """
@@ -16,9 +16,7 @@ from pathlib import Path
 import numpy as np
 from probe import H5, MAX_TILE_RES
 
-HERE = Path(
-    "/weka/dfive-default/agent/piperbots/2026-10-29-piperw-bathymetry-direct-supervision/bluetopo_eval"
-)
+HERE = Path("/weka/dfive-default/helios/dataset/bluetopo/eval")
 HOLDOUT_FRACTION = 0.3
 MAX_DEPTH = 40.0
 
@@ -50,7 +48,7 @@ def holdout_cells() -> set[int]:
 def main() -> None:
     """Write BlueTopo training labels, excluding held-out cells."""
     labels = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "labels_all.npz"
-    out = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE.parent / "bluetopo_train"
+    out = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE.parent / "train"
     held = holdout_cells()
     lab = np.load(labels)
     idx = lab["idx"]
@@ -62,7 +60,7 @@ def main() -> None:
     order = np.argsort(idx[train])
     out.mkdir(exist_ok=True)
     np.save(out / "idx.npy", idx[train][order].astype(np.int64))
-    np.save(out / "depth_dm.npy", depth_dm[order])
+    np.save(out / "values.npy", depth_dm[order])
     stats = {
         "labels": str(labels),
         "holdout_cells": len(held),

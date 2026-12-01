@@ -106,7 +106,7 @@ class OlmoEarthSample(NamedTuple):
     era5_10: ArrayTensor | None = None  # [B, T, len(ERA5_bands)]
     # ndvi is computed from S2 L2A bands B04 (Red) and B08 (NIR), not loaded from file.
     ndvi: ArrayTensor | None = None  # [B, H, W, T, 1]
-    # bluetopo is NOAA survey depth, precomputed per sample (bluetopo_dir).
+    # bluetopo is NOAA survey depth, loaded from precomputed_modalities.
     bluetopo: ArrayTensor | None = None  # [B, H, W, 1, 1]
     eurocrops: ArrayTensor | None = None  # [B, H, W, 1, 1]
     latlon: ArrayTensor | None = None  # [B, 2]

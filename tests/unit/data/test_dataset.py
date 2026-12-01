@@ -15,11 +15,13 @@ from olmoearth_pretrain.data.constants import (
     Modality,
 )
 from olmoearth_pretrain.data.dataset import (
+    GetItemArgs,
     OlmoEarthDataset,
     OlmoEarthSample,
     get_valid_start_ts,
     subset_sample_default,
 )
+from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
 
 logger = getLogger(__name__)
 
@@ -437,49 +439,84 @@ def test_helios_dataset_config_deprecation_warning(tmp_path: Path) -> None:
         )
 
 
-class TestBlueTopoDepth:
-    """Test lookup of precomputed BlueTopo depth in OlmoEarthDataset."""
+class TestPrecomputedModality:
+    """End-to-end __getitem__ with a precomputed modality."""
 
-    @pytest.fixture
-    def dataset(self, tmp_path: Path) -> OlmoEarthDataset:
-        """A dataset whose bluetopo_dir labels samples 3 and 7."""
+    def dataset(
+        self,
+        h5py_dir: UPath,
+        tmp_path: Path,
+        idx: list[int],
+        values: np.ndarray,
+        normalize: bool = False,
+        **config: float,
+    ) -> OlmoEarthDataset:
+        """A dataset with worldcover from the H5 files and bluetopo from values."""
         root = tmp_path / "bluetopo"
         root.mkdir()
-        depth_dm = np.full((2, 4, 4), -1, dtype=np.int16)
-        depth_dm[0, :2] = 25
-        np.save(root / "idx.npy", np.array([3, 7]))
-        np.save(root / "depth_dm.npy", depth_dm)
-        h5py_dir = tmp_path / "h5py_data"
-        h5py_dir.mkdir()
-        return OlmoEarthDataset(
-            h5py_dir=UPath(h5py_dir),
-            training_modalities=["sentinel2_l2a", "bluetopo"],
+        np.save(root / "idx.npy", np.array(idx))
+        np.save(root / "values.npy", values)
+        dataset = OlmoEarthDataset(
+            h5py_dir=h5py_dir,
+            training_modalities=[Modality.WORLDCOVER.name, Modality.BLUETOPO.name],
             dtype=np.float32,
-            normalize=False,
-            bluetopo_dir=str(root),
+            normalize=normalize,
+            precomputed_modalities={
+                Modality.BLUETOPO.name: PrecomputedModalityConfig(
+                    path=str(root), **config
+                )
+            },
         )
+        dataset.prepare()
+        return dataset
 
-    def test_labelled_sample(self, dataset: OlmoEarthDataset) -> None:
-        """Depth is in metres with MISSING_VALUE where unlabelled."""
-        depth = dataset._bluetopo_depth(3)
-        assert depth is not None
-        assert depth.shape == (4, 4, 1, 1)
-        assert np.all(depth[:2] == 2.5)
-        assert np.all(depth[2:] == MISSING_VALUE)
+    def test_cropped_with_sample(self, setup_h5py_dir: UPath, tmp_path: Path) -> None:
+        """Precomputed values are cropped to the same window as H5 modalities."""
+        # Each pixel's value is its flat position, so the crop offset is recoverable.
+        positions = np.arange(256 * 256, dtype=np.float32).reshape(1, 256, 256)
+        dataset = self.dataset(setup_h5py_dir, tmp_path, [0], positions)
+        full = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)][1]
+        args = GetItemArgs(idx=0, patch_size=1, sampled_hw_p=16, token_budget=1500)
+        _, item = dataset[args]
+        assert item.bluetopo.shape == (16, 16, 1, 1)  # type: ignore
+        r0, c0 = divmod(int(item.bluetopo[0, 0, 0, 0]), 256)  # type: ignore
+        window = (slice(r0, r0 + 16), slice(c0, c0 + 16))
+        assert np.array_equal(item.bluetopo, full.bluetopo[window])  # type: ignore
+        assert np.array_equal(item.worldcover, full.worldcover[window])  # type: ignore
 
-    def test_fill_value(self, dataset: OlmoEarthDataset) -> None:
-        """Unlabelled pixels take bluetopo_fill_value when it is set."""
-        dataset.bluetopo_fill_value = -5.0
-        depth = dataset._bluetopo_depth(3)
-        assert depth is not None
-        assert np.all(depth[:2] == 2.5)
-        assert np.all(depth[2:] == -5.0)
+    @pytest.mark.parametrize(
+        "fill_value, normalized_fill", [(-5.0, -0.125), (MISSING_VALUE, MISSING_VALUE)]
+    )
+    def test_fill_value_normalization(
+        self,
+        setup_h5py_dir: UPath,
+        tmp_path: Path,
+        fill_value: float,
+        normalized_fill: float,
+    ) -> None:
+        """A decode fill value is normalized with the depths; MISSING_VALUE is kept."""
+        values = np.full((1, 256, 256), -1, dtype=np.int16)
+        values[0, :128] = 100
+        dataset = self.dataset(
+            setup_h5py_dir,
+            tmp_path,
+            [0],
+            values,
+            normalize=True,
+            scale=0.1,
+            nodata=-1,
+            fill_value=fill_value,
+        )
+        _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
+        # 10 m on the predefined 0-40 m range.
+        assert np.allclose(item.bluetopo[:128], 0.25)  # type: ignore
+        assert np.allclose(item.bluetopo[128:], normalized_fill)  # type: ignore
 
-    def test_unlisted_sample_is_missing(self, dataset: OlmoEarthDataset) -> None:
-        """Samples not in idx.npy have no BlueTopo modality."""
-        assert dataset._bluetopo_depth(5) is None
-        assert dataset._bluetopo_depth(100) is None
-
-    def test_unlabelled_sample_is_missing(self, dataset: OlmoEarthDataset) -> None:
-        """A listed sample with no labelled pixels has no BlueTopo modality."""
-        assert dataset._bluetopo_depth(7) is None
+    def test_unlisted_sample_is_missing(
+        self, setup_h5py_dir: UPath, tmp_path: Path
+    ) -> None:
+        """A sample without precomputed values gets an all-MISSING_VALUE modality."""
+        values = np.ones((1, 256, 256), dtype=np.int16)
+        dataset = self.dataset(setup_h5py_dir, tmp_path, [5], values, normalize=True)
+        _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
+        assert np.all(item.bluetopo == MISSING_VALUE)  # type: ignore

@@ -35,9 +35,10 @@ from olmo_core.distributed.parallel import (  # noqa: E402
 from olmo_core.train.common import Duration  # noqa: E402
 from olmo_core.train.config import TrainerConfig  # noqa: E402
 
-from olmoearth_pretrain.data.constants import Modality  # noqa: E402
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
 from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
+from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
 from olmoearth_pretrain.nn.encodings import PositionEncoding  # noqa: E402
 from olmoearth_pretrain.nn.flexi_vit import AttentionPoolerConfig  # noqa: E402
@@ -58,7 +59,9 @@ DECODE = "decode"
 BOTH = "both"
 # Below the 0-40 m depth range, so unlabelled pixels are distinct from shallow water.
 BLUETOPO_DECODE_FILL = -5.0
-BLUETOPO_DIR = "/weka/dfive-default/agent/piperbots/2026-10-29-piperw-bathymetry-direct-supervision/bluetopo_train"
+BLUETOPO_DIR = "/weka/dfive-default/helios/dataset/bluetopo/train"
+# Under 1% labelled pixels gives too little depth signal for the sample to count.
+BLUETOPO_MIN_VALID_FRACTION = 0.01
 
 POOLER_DEPTH = 4
 DECODER_POSITION_ENCODING = PositionEncoding.AXIAL_2D_ROPE.value
@@ -279,9 +282,17 @@ def build_dataset_config(
     """Same H5 set, plus the BlueTopo labels if used."""
     config = base.build_dataset_config(common)
     if bluetopo is not None:
-        config.bluetopo_dir = BLUETOPO_DIR
-    if bluetopo in (DECODE, BOTH):
-        config.bluetopo_fill_value = BLUETOPO_DECODE_FILL
+        config.precomputed_modalities = {
+            Modality.BLUETOPO.name: PrecomputedModalityConfig(
+                path=BLUETOPO_DIR,
+                scale=0.1,
+                nodata=-1,
+                fill_value=BLUETOPO_DECODE_FILL
+                if bluetopo in (DECODE, BOTH)
+                else MISSING_VALUE,
+                min_valid_fraction=BLUETOPO_MIN_VALID_FRACTION,
+            )
+        }
     return config
 
 

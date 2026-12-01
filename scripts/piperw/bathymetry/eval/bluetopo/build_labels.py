@@ -28,15 +28,13 @@ from pyproj import CRS, Transformer
 from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject, transform_bounds
 
-HERE = Path(
-    "/weka/dfive-default/agent/piperbots/2026-10-29-piperw-bathymetry-direct-supervision/bluetopo_eval"
-)
+HERE = Path("/weka/dfive-default/helios/dataset/bluetopo/eval")
 NOAA = HERE.parent / "noaa"
 H5 = Path(
     "/weka/dfive-default/helios/dataset/osm_sampling/h5py_data_w_missing_timesteps_zstd_3_128_x_4/"
     "cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/1138828"
 )
-GEBCO = "/weka/dfive-default/agent/piperbots/2026-10-26-piperw-bathymetry-target/gebco_patches.npy"
+GEBCO = HERE.parent / "gebco_patches.npy"
 PIX, SUB = 10.0, 128
 GDAL_ENV = dict(
     AWS_NO_SIGN_REQUEST="YES",
