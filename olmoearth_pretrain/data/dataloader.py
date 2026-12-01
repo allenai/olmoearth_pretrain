@@ -82,6 +82,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         max_timesteps: int = 12,
         tile_size: int = 128,
         max_location_queries: int | None = None,
+        shared_batch_shapes: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -152,6 +153,14 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 ``(sampled_hw_p * patch_size / s) ** 2`` fits the budget (``s ==
                 patch_size``, one location query per token, is always allowed). None leaves
                 it None (one location query per token).
+            shared_batch_shapes: If True, every data-parallel rank draws the same
+                ``(patch_size, sampled_hw_p, target_t, location_query_patch_size)`` for
+                a given global batch, so ranks do equal work and none waits at the
+                gradient all-reduce for a rank that drew a much larger shape. Each
+                rank's marginal shape distribution is unchanged (rank 0 draws exactly
+                the shapes it drew before); only the cross-rank independence goes
+                away, which changes training. If False (default), each rank draws its
+                own shapes from a rank-seeded generator.
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -196,6 +205,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 f"max_location_queries must be positive, got {max_location_queries}"
             )
         self.max_location_queries = max_location_queries
+        self.shared_batch_shapes = shared_batch_shapes
         self.collator = collator
         self.seed = seed
         self.shuffle = shuffle
@@ -649,10 +659,13 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         """Initialize the IterableDatasetWrapper."""
         self.data_loader = data_loader
         workers = data_loader.num_workers or 1
+        # These generators drive only the per-rank-batch shape draws, which never
+        # depend on the sampled data. Worker i on every rank iterates the same global
+        # batches in the same order, so seeding without the rank keeps every rank's
+        # draws identical (shared_batch_shapes); the rank-0 seed is the same either way.
+        rank_offset = 0 if data_loader.shared_batch_shapes else data_loader.dp_rank
         self.rngs = [
-            get_rng(
-                data_loader.seed + data_loader.epoch + data_loader.dp_rank * workers + i
-            )
+            get_rng(data_loader.seed + data_loader.epoch + rank_offset * workers + i)
             for i in range(workers)
         ]
         # Dataloader-side masking configuration
@@ -903,6 +916,10 @@ class OlmoEarthDataLoaderConfig(Config):
     # Per-sample location-query budget: if set, each rank batch draws a
     # location_query_patch_size (pixels per location query along each side) that fits it.
     max_location_queries: int | None = None
+    # Draw the same batch shape on every data-parallel rank so no rank waits at the
+    # gradient all-reduce for one that drew a much larger shape. Changes training
+    # (cross-rank shape independence); see OlmoEarthDataLoader.
+    shared_batch_shapes: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -984,6 +1001,7 @@ class OlmoEarthDataLoaderConfig(Config):
             max_timesteps=self.max_timesteps,
             tile_size=self.tile_size,
             max_location_queries=self.max_location_queries,
+            shared_batch_shapes=self.shared_batch_shapes,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,

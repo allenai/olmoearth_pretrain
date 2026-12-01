@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 from torch import Tensor, nn
 from torch.distributed.fsdp import fully_shard
@@ -2250,24 +2251,26 @@ class Encoder(FlexiVitBase):
         assert x.shape[1] > 0, (
             "x must have at least one token we should not mask all tokens"
         )
-        masked_tokens = repeat(
-            torch.zeros_like(x[0, 0, :]), "d -> b t d", b=x.shape[0], t=indices.shape[1]
-        )
+        num_removed = indices.shape[1] - x.shape[1]
         full_mask = torch.cat(
             (
                 mask,
                 torch.zeros(
-                    (x.shape[0], indices.shape[1] - x.shape[1]),
+                    (x.shape[0], num_removed),
                     device=x.device,
                     dtype=mask.dtype,
                 ),
             ),
             dim=-1,
         )
-        # can't set value on leaf variable
-        out = masked_tokens.clone()
-        # put tokens in full masked tensor (at the first N positions in every row)
-        out[full_mask] = x[mask]
+        # Put the kept tokens at the first positions of every row, zeros elsewhere.
+        # Equivalent to ``out[full_mask] = x[mask]`` on a zero tensor, but with an
+        # elementwise select + pad instead of boolean indexing, which costs a
+        # nonzero() host sync per call and an expensive index_put backward.
+        out = F.pad(
+            torch.where(mask.bool().unsqueeze(-1), x, torch.zeros_like(x)),
+            (0, 0, 0, num_removed),
+        )
         # then move them to their original positions
         out = out.scatter(1, indices[:, :, None].expand_as(out), out)
         full_mask = full_mask.scatter(1, indices.expand_as(full_mask), full_mask)
