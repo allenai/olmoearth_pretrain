@@ -12,13 +12,15 @@ from torch.jit import Final
 
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
-    apply_2d_axial_rope,
     apply_2d_mixed_rope,
     apply_3d_axial_rope,
     apply_3d_mixed_rope,
+    apply_rope_cos_sin,
+    axial_2d_rope_cos_sin,
     axial_3d_dim_split,
     init_2d_mixed_rope_freqs,
     init_3d_mixed_rope_freqs,
+    mixed_3d_rope_cos_sin,
     resolve_position_encoding,
 )
 
@@ -370,9 +372,35 @@ class Attention(nn.Module):
                 raise ValueError(
                     "rope_positions_y must be provided for cross attention with RoPE"
                 )
+            # In self-attention q and k share positions, so the (cos, sin) tables
+            # are built once and applied to both: identical results, about half
+            # the RoPE kernels.
+            shares_tables = (
+                k_positions is rope_positions
+                and k.dtype == q.dtype
+                and k.ndim == q.ndim
+                and k.shape[:-2] == q.shape[:-2]
+            )
             if self.position_encoding == PositionEncoding.AXIAL_2D_ROPE:
-                q = apply_2d_axial_rope(q, rope_positions, base=self.rope_base)
-                k = apply_2d_axial_rope(k, k_positions, base=self.rope_base)
+                q_tables = axial_2d_rope_cos_sin(q, rope_positions, self.rope_base)
+                k_tables = (
+                    q_tables
+                    if shares_tables
+                    else axial_2d_rope_cos_sin(k, k_positions, self.rope_base)
+                )
+                q = apply_rope_cos_sin(q, *q_tables)
+                k = apply_rope_cos_sin(k, *k_tables)
+            elif self.position_encoding == PositionEncoding.MIXED_3D_ROPE:
+                q_tables = mixed_3d_rope_cos_sin(
+                    q, rope_positions, self.rope_mixed_freqs
+                )
+                k_tables = (
+                    q_tables
+                    if shares_tables
+                    else mixed_3d_rope_cos_sin(k, k_positions, self.rope_mixed_freqs)
+                )
+                q = apply_rope_cos_sin(q, *q_tables)
+                k = apply_rope_cos_sin(k, *k_tables)
             elif self.position_encoding == PositionEncoding.MIXED_2D_ROPE:
                 q = apply_2d_mixed_rope(q, rope_positions, self.rope_mixed_freqs)
                 k = apply_2d_mixed_rope(k, k_positions, self.rope_mixed_freqs)
