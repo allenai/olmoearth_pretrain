@@ -443,6 +443,59 @@ class TestEncoder:
         assert torch.equal(out, expected_out)
         assert torch.equal(full_mask, expected_mask)
 
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_add_removed_tokens_matches_boolean_index_reference(
+        self, seed: int
+    ) -> None:
+        """The select+pad implementation is exactly the old boolean-index one.
+
+        Checks outputs, masks and input gradients on random masks, including
+        padded positions holding nonzero values (as they do after the
+        transformer blocks run on a padded batch).
+        """
+
+        def reference(
+            x: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out = torch.zeros(x.shape[0], indices.shape[1], x.shape[2], dtype=x.dtype)
+            full_mask = torch.cat(
+                (
+                    mask,
+                    torch.zeros(
+                        (x.shape[0], indices.shape[1] - x.shape[1]),
+                        dtype=mask.dtype,
+                    ),
+                ),
+                dim=-1,
+            )
+            out[full_mask] = x[mask]
+            out = out.scatter(1, indices[:, :, None].expand_as(out), out)
+            full_mask = full_mask.scatter(1, indices.expand_as(full_mask), full_mask)
+            return out, full_mask
+
+        generator = torch.Generator().manual_seed(seed)
+        batch, num_tokens, dim = 4, 37, 8
+        keep = torch.rand(batch, num_tokens, generator=generator) < 0.4
+        keep[:, 0] = True  # at least one kept token per row
+        tokens = torch.randn(batch, num_tokens, dim, generator=generator)
+        compact, indices, new_mask, _, _ = Encoder.remove_masked_tokens(tokens, keep)
+        # Padded slots carry garbage after attention/MLP blocks.
+        garbage = torch.randn(compact.shape, generator=generator)
+        compact = torch.where(new_mask.unsqueeze(-1), compact, garbage)
+
+        x_new = compact.clone().requires_grad_(True)
+        x_ref = compact.clone().requires_grad_(True)
+        out_new, mask_new = Encoder.add_removed_tokens(x_new, indices, new_mask)
+        out_ref, mask_ref = reference(x_ref, indices, new_mask)
+        assert torch.equal(out_new, out_ref)
+        assert torch.equal(mask_new, mask_ref)
+
+        upstream = torch.randn(out_ref.shape, generator=generator)
+        (out_new * upstream).sum().backward()
+        (out_ref * upstream).sum().backward()
+        assert x_new.grad is not None and x_ref.grad is not None
+        assert torch.equal(x_new.grad, x_ref.grad)
+
     def test_encoder_config(self, supported_modalities: list[ModalitySpec]) -> None:
         """Tests we can build with default args."""
         supported_modality_names = [m.name for m in supported_modalities]
