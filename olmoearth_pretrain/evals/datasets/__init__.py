@@ -175,4 +175,5 @@ def get_eval_dataset(
             window_size=kwargs.get("window_size"),
             label_at_center_pixel=kwargs.get("label_at_center_pixel", False),
             tile_samples=kwargs.get("tile_samples", False),
+            dense_pack_dir=kwargs.get("dense_pack_dir"),
         )

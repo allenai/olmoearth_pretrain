@@ -48,6 +48,7 @@ from olmoearth_pretrain.evals.studio_ingest.provenance import (
 from olmoearth_pretrain.evals.task_types import TaskType
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, OlmoEarthSample
 
+from .dense_pack import DensePack, timestamps_from_unix
 from .normalize import normalize_bands
 
 logger = logging.getLogger(__name__)
@@ -179,6 +180,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         tile_samples: bool = False,
         sample_size: int | None = None,
         declared_bands: dict[str, list[str]] | None = None,
+        dense_pack_dir: str | None = None,
     ):
         """Initialize RslearnToOlmoEarthDataset.
 
@@ -225,6 +227,12 @@ class RslearnToOlmoEarthDataset(Dataset):
                 modality stores fewer than its canonical bands, read channels are
                 scattered to their canonical positions and the rest zeroed after
                 normalization (see _init_band_scatter). None assumes full bands.
+            dense_pack_dir: Strata packed every-capture shards for this dataset
+                (see dense_pack.py). When set, sentinel2_l2a / sentinel1 come from
+                there with every capture on a shared timeline (cloudy/invalid
+                pixels MISSING) instead of from the rslearn layers, which are
+                then not read at all. Requires norm_stats_from_pretrained and
+                input modalities within sentinel2_l2a / sentinel1.
         """
         if (
             not norm_stats_from_pretrained
@@ -314,6 +322,23 @@ class RslearnToOlmoEarthDataset(Dataset):
                 self.dataset_norm_stats = self._get_norm_stats(ds_norm_stats_json)  # type: ignore[arg-type]
             self.norm_method = norm_method
 
+        self.dense_pack: DensePack | None = None
+        if dense_pack_dir:
+            dense_ok = {Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name}
+            if not set(input_modalities) <= dense_ok:
+                raise ValueError(
+                    f"dense_pack_dir supports {sorted(dense_ok)} only, got {input_modalities}"
+                )
+            if not norm_stats_from_pretrained:
+                raise ValueError("dense_pack_dir requires norm_stats_from_pretrained")
+            self.dense_pack = DensePack(dense_pack_dir)
+            # Only the label is read from the rslearn windows; imagery comes from the pack.
+            inputs = getattr(self.dataset, "inputs", None)
+            if isinstance(inputs, dict):
+                self.dataset.inputs = {  # type: ignore[attr-defined]
+                    k: v for k, v in inputs.items() if getattr(v, "is_target", False)
+                }
+
     @classmethod
     def from_model_config(
         cls,
@@ -337,6 +362,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         label_at_center_pixel: bool = False,
         tile_samples: bool = False,
         sample_size: int | None = None,
+        dense_pack_dir: str | None = None,
     ) -> RslearnToOlmoEarthDataset:
         """Build from a parsed model.yaml config dict.
 
@@ -372,6 +398,8 @@ class RslearnToOlmoEarthDataset(Dataset):
                 windows instead of center-cropping (see
                 RslearnToOlmoEarthDataset).
             sample_size: Stored sample height/width, required with tile_samples.
+            dense_pack_dir: Every-capture S2/S1 from Strata's packed shards (see
+                RslearnToOlmoEarthDataset).
         """
         if not 0 < label_fraction <= 1:
             raise ValueError("label_fraction must be in (0, 1].")
@@ -444,6 +472,7 @@ class RslearnToOlmoEarthDataset(Dataset):
             label_at_center_pixel=label_at_center_pixel,
             tile_samples=tile_samples,
             sample_size=sample_size,
+            dense_pack_dir=dense_pack_dir,
         )
 
     @staticmethod
@@ -602,6 +631,9 @@ class RslearnToOlmoEarthDataset(Dataset):
         elif self.window_size is not None or self.label_at_center_pixel:
             crop_rows, crop_cols, label = self._label_crop_slices(label)
 
+        if self.dense_pack is not None:
+            return self._dense_sample(window_key, crop_rows, crop_cols), label
+
         # First pass: read every present modality (crop, dB-convert), keeping
         # the raw arrays so ragged imagery can be aligned onto a shared
         # temporal axis before normalization.
@@ -726,6 +758,60 @@ class RslearnToOlmoEarthDataset(Dataset):
             mask[:, :, slots, :] = MaskValue.MISSING.value
 
         return masked_sample, label
+
+    def _dense_sample(
+        self, window_key: str | None, crop_rows: slice | None, crop_cols: slice | None
+    ) -> MaskedOlmoEarthSample:
+        """S2/S1 of one window crop from the dense pack, every capture on one timeline.
+
+        Each capture gets its own slot (sorted by time); the other sensor is MISSING
+        there, as are invalid pixels (S2 cloud/shadow/nodata by SCL, S1 NaN). Values
+        are normalized with the pretraining stats like the rslearn path; data is
+        float16 and masks uint8 to keep the ~300-slot samples small.
+        """
+        assert self.dense_pack is not None
+        if window_key is None:
+            raise ValueError("dense_pack_dir needs window names in the sample metadata")
+        d = self.dense_pack.read(window_key.split("/")[-1], crop_rows, crop_cols)
+        t2, t1 = len(d["s2_time"]), len(d["s1_time"])
+        times = np.concatenate([d["s2_time"], d["s1_time"]])
+        order = np.argsort(times, kind="stable")
+        slot = np.empty_like(order)
+        # capture -> its slot on the shared timeline
+        slot[order] = np.arange(len(order))
+        n = t2 + t1
+        h, w = d["s2"].shape[1:3] if t2 else d["s1"].shape[1:3]
+        sample_dict: dict[str, Any] = {
+            "timestamps": timestamps_from_unix(times[order]),
+        }
+        masks: dict[str, np.ndarray] = {}
+        for modality, key, idx in (
+            (Modality.SENTINEL2_L2A.name, "s2", slice(0, t2)),
+            (Modality.SENTINEL1.name, "s1", slice(t2, n)),
+        ):
+            if modality not in self.input_modalities:
+                continue
+            spec = Modality.get(modality)
+            n_bands = len(spec.band_order)
+            raw = np.zeros((h, w, n, n_bands), np.float32)
+            valid = np.zeros((h, w, n), bool)
+            # [T, H, W, C]: S2 B02..B12 (the first 10 of band_order), S1 vv/vh
+            vals = d[key]
+            raw[:, :, slot[idx], : vals.shape[-1]] = np.moveaxis(vals, 0, 2)
+            valid[:, :, slot[idx]] = np.moveaxis(d[f"{key}_valid"], 0, 2)
+            x = self.normalizer_computed.normalize(spec, raw)
+            x[~valid] = 0.0
+            x[..., vals.shape[-1] :] = 0.0  # B01/B09 are not packed
+            sample_dict[modality] = torch.as_tensor(x, dtype=torch.float16)
+            m = np.where(valid, MaskValue.ONLINE_ENCODER.value, MaskValue.MISSING.value)
+            masks[modality] = np.broadcast_to(
+                m.astype(np.uint8)[..., None], (h, w, n, n_bands)
+            )
+        for mod, m in masks.items():
+            sample_dict[MaskedOlmoEarthSample.get_masked_modality_name(mod)] = (
+                torch.from_numpy(np.ascontiguousarray(m))
+            )
+        return MaskedOlmoEarthSample(**sample_dict)
 
     def _warn_ragged_once(self, reason: str) -> None:
         """Warn about ragged/absent optional imagery once per dataset instance."""
@@ -1034,6 +1120,7 @@ def from_registry_entry(
     window_size: int | None = None,
     label_at_center_pixel: bool = False,
     tile_samples: bool = False,
+    dense_pack_dir: str | None = None,
 ) -> RslearnToOlmoEarthDataset:
     """Build RslearnToOlmoEarthDataset from a registry EvalDatasetEntry.
 
@@ -1068,6 +1155,8 @@ def from_registry_entry(
         tile_samples: Tile every sample into window_size x window_size windows
             instead of center-cropping; the stored sample size is taken from
             the registry entry's window_size (see RslearnToOlmoEarthDataset).
+        dense_pack_dir: Every-capture S2/S1 from Strata's packed shards
+            (see RslearnToOlmoEarthDataset).
 
     Returns:
         Configured RslearnToOlmoEarthDataset instance.
@@ -1182,4 +1271,5 @@ def from_registry_entry(
         label_at_center_pixel=label_at_center_pixel,
         tile_samples=tile_samples,
         sample_size=entry.window_size if tile_samples else None,
+        dense_pack_dir=dense_pack_dir,
     )

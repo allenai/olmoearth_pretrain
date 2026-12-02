@@ -1923,6 +1923,19 @@ FT_EVAL_TASKS.update(
     }
 )
 
+# PASTIS with every 2019 S2/S1 capture instead of the monthly layers (favyen 2026-12-02,
+# Strata dense-dates FT): same windows, tiles and labels as pastis_year_aligned_ft, but
+# imagery is read from Strata's packed every-capture shards (~70-146 S2 + up to 200 S1
+# per window; S2 cloud/shadow pixels MISSING). Landsat is dropped (not packed). Models
+# must cope with ~300 timesteps per sample; Strata draws up to k per pixel per sensor
+# (strata_harness.py k_s2 / k_s1).
+STRATA_DENSE_PACK_ROOT = "/weka/dfive-default/favyen/strata/eval_pack"
+FT_EVAL_TASKS["pastis_year_aligned_dense_ft"] = replace(
+    FT_EVAL_TASKS["pastis_year_aligned_ft"],
+    input_modalities=[Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name],
+    dense_pack_dir=f"{STRATA_DENSE_PACK_ROOT}/pastis_year_aligned",
+)
+
 
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     """Build the trainer config for an experiment."""

@@ -170,6 +170,10 @@ class DownstreamTaskConfig:
     # windows (the pastis convention above) instead of center-cropping one
     # window per sample. Mutually exclusive with label_at_center_pixel.
     tile_samples: bool = False
+    # For registry datasets packed by Strata (olmoearth_strata data/eval_pack): read
+    # sentinel2_l2a / sentinel1 from these every-capture HDF5 shards instead of the
+    # rslearn layers, every capture on its own timestep (dense_pack.py). None = off.
+    dense_pack_dir: str | None = None
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -288,6 +292,9 @@ class DownstreamEvaluator:
         self.window_size = task.window_size
         self.label_at_center_pixel = task.label_at_center_pixel
         self.tile_samples = task.tile_samples
+        self.dense_pack_dir = task.dense_pack_dir
+        if self.dense_pack_dir and not self._is_registry_dataset:
+            raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
             if not self._is_registry_dataset:
                 raise ValueError(
@@ -548,6 +555,8 @@ class DownstreamEvaluator:
                 extra_kwargs["label_at_center_pixel"] = True
             if self.tile_samples:
                 extra_kwargs["tile_samples"] = True
+            if self.dense_pack_dir:
+                extra_kwargs["dense_pack_dir"] = self.dense_pack_dir
         if self.dataset.startswith("pretrain_subset") and self.h5py_dir is not None:
             extra_kwargs["h5py_dir"] = self.h5py_dir
             extra_kwargs["training_modalities"] = self.input_modalities
