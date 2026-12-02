@@ -129,7 +129,10 @@ def build_trainer_config(common: CommonComponents):
     trainer_config = _faster_build_trainer_config(common)
     trainer_config.max_duration = Duration.steps(PROFILE_STEPS)
     trainer_config.load_strategy = LoadStrategy.never
-    trainer_config.callbacks.pop("checkpointer", None)
+    # Disable rather than remove: olmo-core re-adds a default (async, every 250
+    # steps) checkpointer when none is configured, and an async save on the final
+    # step races with shutdown and hangs the job after training.
+    trainer_config.callbacks["checkpointer"].enabled = False
     trainer_config.callbacks.pop("downstream_evaluator", None)
     trainer_config.callbacks["wandb"].project = WANDB_PROJECT
     trainer_config.add_callback(
