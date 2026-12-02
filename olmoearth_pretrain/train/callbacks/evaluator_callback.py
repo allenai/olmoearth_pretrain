@@ -162,7 +162,8 @@ class DownstreamTaskConfig:
     label_at_center_pixel: bool = False
     # For registry (rslearn) segmentation datasets whose label raster marks two
     # query points with the sample's class (GeoPathfinder): run the task as
-    # classification on [token at point 0, token at point 1, pooled grid].
+    # POINT_PAIR_CLASSIFICATION, which the eval wrapper reduces to
+    # [token at point 0, token at point 1, pooled grid].
     label_at_point_pair: bool = False
     # Default to 2std no clip - this matches what our model sees in pretraining,
     # so when using dataset stats (e.g. for MADOS) consistency is important.
@@ -303,12 +304,10 @@ class DownstreamEvaluator:
                     "label_at_point_pair requires a segmentation dataset, "
                     f"got task type '{self.config.task_type.value}'"
                 )
-            if task.eval_mode == EvalMode.FINETUNE:
-                raise ValueError("label_at_point_pair does not support finetuning")
-            # get_embeddings reduces each sample to one point-pair feature
-            # vector and a scalar class, so downstream this is classification.
             self.config = dataclasses.replace(
-                self.config, task_type=TaskType.CLASSIFICATION, height_width=None
+                self.config,
+                task_type=TaskType.POINT_PAIR_CLASSIFICATION,
+                height_width=None,
             )
         self.trainer = trainer
         self.device = device
@@ -575,7 +574,6 @@ class DownstreamEvaluator:
             "eval_student_dim": self.eval_student_dim,
             "use_center_token": self.use_center_token,
             "location_query_patch_size": self.location_query_patch_size,
-            "point_pair": self.label_at_point_pair,
         }
         model = get_eval_wrapper(model, **wrapper_kwargs)
         return get_embeddings(

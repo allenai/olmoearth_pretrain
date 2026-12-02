@@ -50,6 +50,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.evals.task_types import CLASSIFICATION_TASK_TYPES
 
 
 def _primary_metric_higher_is_better(
@@ -108,7 +109,7 @@ def compute_eval_metrics(
     """Evaluate a finetuned model on val and test sets."""
     ft.eval()
 
-    if task_config.task_type == TaskType.CLASSIFICATION:
+    if task_config.task_type in CLASSIFICATION_TASK_TYPES:
         val_result = eval_cls(
             ft,
             val_loader,
@@ -137,7 +138,7 @@ def compute_eval_metrics(
 
     test_result: EvalResult | None = None
     if test_loader is not None:
-        if task_config.task_type == TaskType.CLASSIFICATION:
+        if task_config.task_type in CLASSIFICATION_TASK_TYPES:
             test_result = eval_cls(
                 ft,
                 test_loader,
@@ -262,7 +263,7 @@ def run_finetune_eval(
         min_lr=SCHEDULER_MIN_LR,
         cooldown=SCHEDULER_COOLDOWN,
     )
-    if task_config.task_type == TaskType.CLASSIFICATION:
+    if task_config.task_type in CLASSIFICATION_TASK_TYPES:
         loss_fn: Any = (
             nn.MultiLabelSoftMarginLoss()
             if task_config.is_multilabel
@@ -382,7 +383,7 @@ def run_finetune_eval(
                 opt.step()
                 opt.zero_grad()
 
-        if task_config.task_type == TaskType.CLASSIFICATION:
+        if task_config.task_type in CLASSIFICATION_TASK_TYPES:
             val_result = eval_cls(
                 ft,
                 val_loader,

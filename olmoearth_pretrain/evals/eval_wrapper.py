@@ -41,6 +41,10 @@ class EvalWrapper:
     This is the common interface to run our evals on any model
     """
 
+    # Whether the wrapper can reduce a grid to point-pair features
+    # (TaskType.POINT_PAIR_CLASSIFICATION).
+    supports_point_pair = False
+
     def __init__(
         self,
         model: nn.Module,
@@ -54,7 +58,6 @@ class EvalWrapper:
         eval_student_dim: int | None = None,
         use_center_token: bool = False,
         location_query_patch_size: int | None = None,
-        point_pair: bool = False,
     ):
         """Initialize the eval wrapper.
 
@@ -83,9 +86,6 @@ class EvalWrapper:
             location_query_patch_size: For OlmoEarth models with an AttentionPooler, pixels per location query
                 along each side (must divide ``patch_size``; 1 = per-pixel location queries).
                 None = one location query per token. Other models ignore it.
-            point_pair: Classification task whose labels carry two query points
-                (label_at_point_pair). The spatial grid is kept so
-                get_embeddings can gather the tokens under both points.
         """
         super().__init__()
         self.model = model
@@ -93,14 +93,22 @@ class EvalWrapper:
         self.patch_size = patch_size
         self.pooling_type = pooling_type
         self.concat_features = concat_features
+        if (
+            task_type == TaskType.POINT_PAIR_CLASSIFICATION
+            and not self.supports_point_pair
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support point-pair classification"
+            )
         # SEGMENTATION and (dense) REGRESSION keep the spatial grid for per-pixel
         # heads. CLASSIFICATION and WINDOW_REGRESSION are per-sample, so they pool
-        # over space to a single (B, D) embedding.
-        self.spatial_pool = point_pair or task_type in (
+        # over space to a single (B, D) embedding. POINT_PAIR_CLASSIFICATION keeps
+        # the grid so the wrapper can select the tokens under the query points.
+        self.spatial_pool = task_type in (
             TaskType.SEGMENTATION,
             TaskType.PER_PIXEL_REGRESSION,
+            TaskType.POINT_PAIR_CLASSIFICATION,
         )
-        self.point_pair = point_pair
         self.use_pooled_tokens = use_pooled_tokens
         self.eval_on_encoder_tokens = eval_on_encoder_tokens
         self.eval_on_student_location_tokens = eval_on_student_location_tokens
@@ -179,6 +187,8 @@ class EvalWrapper:
 class OlmoEarthEvalWrapper(EvalWrapper):
     """Wrapper for OlmoEarth Pretrain models."""
 
+    supports_point_pair = True
+
     @staticmethod
     def _has_missing_tokens(masked_olmoearth_sample: MaskedOlmoEarthSample) -> bool:
         for name, value in masked_olmoearth_sample.as_dict().items():
@@ -219,6 +229,29 @@ class OlmoEarthEvalWrapper(EvalWrapper):
         if self.use_center_token:
             return self._extract_center_token(grid)
         return reduce(grid, "b h w d -> b d", self.pooling_type)
+
+    def _point_pair_features(
+        self, grid: torch.Tensor, labels: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-sample features for point-pair classification.
+
+        Args:
+            grid: ``[B, h, w, D]`` embedding grid of the full window.
+            labels: ``[B, 5]`` rows of [class, row0, col0, row1, col1], the points
+                as fractions of the window height/width (label_at_point_pair).
+
+        Returns:
+            ``[B, 3D]`` features (the token under each point, then the pooled grid)
+            and the ``[B]`` class labels.
+        """
+        b, h, w, _ = grid.shape
+        batch = torch.arange(b, device=grid.device)
+        points = labels[:, 1:].to(grid.device)
+        rows = (points[:, 0::2] * h).long().clamp(0, h - 1)
+        cols = (points[:, 1::2] * w).long().clamp(0, w - 1)
+        features = [grid[batch, rows[:, i], cols[:, i]] for i in range(2)]
+        features.append(reduce(grid, "b h w d -> b d", self.pooling_type))
+        return torch.cat(features, dim=-1), labels[:, 0].long()
 
     def __call__(
         self,
@@ -310,6 +343,8 @@ class OlmoEarthEvalWrapper(EvalWrapper):
                     pooled_tokens, "b ... d -> b d", self.pooling_type
                 )
             batch_embeddings = pooled_tokens
+        if self.task_type == TaskType.POINT_PAIR_CLASSIFICATION:
+            return self._point_pair_features(batch_embeddings, labels)
         return batch_embeddings, labels
 
 

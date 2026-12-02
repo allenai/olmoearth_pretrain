@@ -350,8 +350,8 @@ class RslearnToOlmoEarthDataset(Dataset):
                 points of a point-pair task such as GeoPathfinder). The sample
                 is emitted with a float label [class, row0, col0, row1, col1],
                 the points in raster-scan order as fractions of the raster
-                height/width at pixel centers; the embedding step gathers the
-                tokens under both points (see point_pair_features). Mutually
+                height/width at pixel centers; the eval wrapper gathers the
+                tokens under both points (TaskType.POINT_PAIR_CLASSIFICATION). Mutually
                 exclusive with window_size, label_at_center_pixel and
                 tile_samples.
         """
