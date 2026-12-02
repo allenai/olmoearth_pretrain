@@ -52,8 +52,13 @@ def sentence_encoder(info: dict) -> Callable[[list[str]], np.ndarray]:
     """Embed texts as the head's training texts were: unit vectors, truncated.
 
     When ``info`` names a ``text_proj`` (a head that maps text into the token space),
-    the texts then go through it.
+    the texts then go through it. A ``text_modality`` entry (a model with text as a
+    modality, no head) hands off to ``evals.text_modality``.
     """
+    if "text_modality" in info:
+        from olmoearth_pretrain.evals.text_modality import query_encoder
+
+        return query_encoder(info)
     import torch
     from sentence_transformers import SentenceTransformer
 
