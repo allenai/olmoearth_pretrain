@@ -386,7 +386,10 @@ def build_commands(
     checkpoint_args = _get_checkpoint_args(args.checkpoint_path)
 
     # LR sweep
-    lrs = [FT_LRS[0]] if args.defaults_only else FT_LRS
+    if args.lrs:
+        lrs = [float(x) for x in args.lrs.split(",") if x.strip()]
+    else:
+        lrs = [FT_LRS[0]] if args.defaults_only else FT_LRS
 
     # Pretrained normalizer: default True for supported presets.
     normalizer_value: bool | None = None
@@ -516,6 +519,13 @@ def main() -> None:
         "--defaults_only",
         action="store_true",
         help="Only run with the default learning rate",
+    )
+    parser.add_argument(
+        "--lrs",
+        type=str,
+        default=None,
+        help="Comma-separated FT learning rates to sweep instead of FT_LRS "
+        "(e.g. 2e-3 to extend a sweep); overrides --defaults_only's lr.",
     )
     parser.add_argument(
         "--dry_run",
