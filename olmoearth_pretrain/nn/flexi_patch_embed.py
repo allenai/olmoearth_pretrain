@@ -82,8 +82,12 @@ class FlexiPatchEmbed(nn.Module):
         self.use_linear_patch_embed = use_linear_patch_embed
 
         self.modality_spec = modality_spec
+        # Fixed-input modalities (token_pixels) are resampled by the dataset, so their
+        # projection always sees token_pixels x token_pixels per token.
         self.base_patch_size = _to_2tuple(
-            base_patch_size_at_16 * modality_spec.image_tile_size_factor
+            modality_spec.token_pixels
+            if modality_spec.token_pixels is not None
+            else base_patch_size_at_16 * modality_spec.image_tile_size_factor
         )
 
         if patch_embed_hidden_sizes and not use_linear_patch_embed:
@@ -153,7 +157,7 @@ class FlexiPatchEmbed(nn.Module):
         self, patch_size: int | tuple[int, int] | None
     ) -> tuple[int, int]:
         """Resolve the effective patch size, applying the modality tile size factor."""
-        if not patch_size:
+        if not patch_size or self.modality_spec.token_pixels is not None:
             return self.base_patch_size
         if isinstance(patch_size, tuple):
             patch_size = (

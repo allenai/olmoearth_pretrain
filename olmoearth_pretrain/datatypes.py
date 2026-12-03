@@ -98,6 +98,10 @@ class OlmoEarthSample(NamedTuple):
     naip: ArrayTensor | None = None  # [B, H, W, T, len(NAIP_bands)]
     # naip_10 is currently 4x the height/width of sentinel2_l2a.
     naip_10: ArrayTensor | None = None  # [B, H, W, T, len(NAIP_bands)]
+    # highres/highres_nir hold Modality.HIGHRES.token_pixels pixels per token (the
+    # dataset resamples them for the batch's patch size), not a fixed multiple of H/W.
+    highres: ArrayTensor | None = None  # [B, H', W', T, 3]
+    highres_nir: ArrayTensor | None = None  # [B, H', W', T, 1]
     gse: ArrayTensor | None = None  # [B, H, W, 1, len(GSE_bands)]
     tessera_v2: ArrayTensor | None = None  # [B, H, W, 1, len(TESSERA_bands)]
     cdl: ArrayTensor | None = None  # [B, H, W, 1, len(CDL_bands)]
@@ -155,6 +159,15 @@ class OlmoEarthSample(NamedTuple):
                 return self.timestamps.shape
             else:
                 raise ValueError("Timestamps are not maskable")
+        elif Modality.get(attribute).token_pixels is not None:
+            # Fixed-input modalities are sized by the patch size, which the sample does
+            # not know; their data shape is authoritative.
+            data = getattr(self, attribute)
+            if data is None:
+                raise ValueError(f"{attribute} is not present in the sample")
+            if not mask:
+                return data.shape
+            return (*data.shape[:-1], Modality.get(attribute).num_band_sets)
         else:
             return self.get_expected_shape(attribute, mask)
 
@@ -192,7 +205,8 @@ class OlmoEarthSample(NamedTuple):
         """Get the height of the data at resolution_factor == 16."""
         for modality in self.modalities:
             modality_spec = Modality.get(modality)
-            if not modality_spec.is_spatial:
+            # Fixed-input modalities are not on a fixed multiple of the base grid.
+            if not modality_spec.is_spatial or modality_spec.token_pixels is not None:
                 continue
             x = getattr(self, modality)
             if x is not None:
@@ -209,7 +223,8 @@ class OlmoEarthSample(NamedTuple):
         """Get the width of the data at resolution_factor == 16."""
         for modality in self.modalities:
             modality_spec = Modality.get(modality)
-            if not modality_spec.is_spatial:
+            # Fixed-input modalities are not on a fixed multiple of the base grid.
+            if not modality_spec.is_spatial or modality_spec.token_pixels is not None:
                 continue
             x = getattr(self, modality)
             if x is not None:
@@ -382,6 +397,10 @@ class MaskedOlmoEarthSample(NamedTuple):
     naip_mask: Tensor | None = None
     naip_10: Tensor | None = None
     naip_10_mask: Tensor | None = None
+    highres: Tensor | None = None
+    highres_mask: Tensor | None = None
+    highres_nir: Tensor | None = None
+    highres_nir_mask: Tensor | None = None
     gse: Tensor | None = None
     gse_mask: Tensor | None = None
     tessera_v2: Tensor | None = None
@@ -540,6 +559,10 @@ class TokensAndMasks(NamedTuple):
     naip_mask: Tensor | None = None
     naip_10: Tensor | None = None
     naip_10_mask: Tensor | None = None
+    highres: Tensor | None = None
+    highres_mask: Tensor | None = None
+    highres_nir: Tensor | None = None
+    highres_nir_mask: Tensor | None = None
     gse: Tensor | None = None
     gse_mask: Tensor | None = None
     tessera_v2: Tensor | None = None

@@ -335,7 +335,14 @@ class MultiModalPatchEmbeddings(nn.Module):
                         base_patch_size_at_16=self.max_patch_size,
                         modality_spec=modality_spec,
                         use_linear_patch_embed=self.use_linear_patch_embed,
-                        patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
+                        # A per-pixel MLP before a 32x32 fixed-input projection would
+                        # cost h[-1] * 32 * 32 * D parameters (~50M at h=64, D=768), so
+                        # fixed-input modalities use the plain linear projection.
+                        patch_embed_hidden_sizes=(
+                            None
+                            if modality_spec.token_pixels is not None
+                            else self.patch_embed_hidden_sizes
+                        ),
                         post_proj_hidden_sizes=self.post_proj_hidden_sizes,
                     )
                     for idx, channel_set_idxs in enumerate(bandset_indices)
@@ -366,8 +373,8 @@ class MultiModalPatchEmbeddings(nn.Module):
             else:
                 token_mask = modality_mask[
                     :,
-                    0 :: patch_size * modality_spec.image_tile_size_factor,
-                    0 :: patch_size * modality_spec.image_tile_size_factor,
+                    0 :: modality_spec.patch_pixels(patch_size),
+                    0 :: modality_spec.patch_pixels(patch_size),
                     ...,
                     idx,
                 ]

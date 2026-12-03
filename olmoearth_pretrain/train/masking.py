@@ -120,7 +120,7 @@ class MaskingStrategy:
         mask_shape = list(shape)
         mask_shape[-1] = self._get_num_bandsets(modality.name)
         if modality.is_spatial:
-            patch_size = patch_size_at_16 * modality.image_tile_size_factor
+            patch_size = modality.patch_pixels(patch_size_at_16)
             mask_shape[1] //= patch_size
             mask_shape[2] //= patch_size
 
@@ -183,7 +183,7 @@ class MaskingStrategy:
         )
         device = mask.device
         if modality.is_spatial:
-            patch_size = patch_size_at_16 * modality.image_tile_size_factor
+            patch_size = modality.patch_pixels(patch_size_at_16)
             # the first two dimensions are spatial; lets turn them
             # from h, w to p_h, p_w
             mask = mask[:, 0::patch_size, 0::patch_size]
@@ -406,7 +406,7 @@ class SpaceMaskingStrategy(MaskingStrategy):
 
         b, h, w = shape[:3]
 
-        patch_size = patch_size_at_16 * modality.image_tile_size_factor
+        patch_size = modality.patch_pixels(patch_size_at_16)
         assert (h % patch_size == 0) and (w % patch_size == 0)
         h_p = h // patch_size
         w_p = w // patch_size
@@ -450,7 +450,7 @@ class SpaceMaskingStrategy(MaskingStrategy):
         if not modality.is_spatial:
             raise ValueError("Non-spatial modality {modality}")
 
-        patch_size = patch_size_at_16 * modality.image_tile_size_factor
+        patch_size = modality.patch_pixels(patch_size_at_16)
         mask = repeat(
             patch_mask, "b h w -> b (h hps) (w wps)", hps=patch_size, wps=patch_size
         )

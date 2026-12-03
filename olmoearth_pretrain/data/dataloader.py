@@ -97,6 +97,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         encoder_budget_half_t: bool = False,
         sync_shapes_across_ranks: bool = False,
         num_kept_modalities_choices: list[int] | None = None,
+        batch_per_sub_dataset: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -161,6 +162,13 @@ class OlmoEarthDataLoader(DataLoaderBase):
             max_timesteps: Maximum number of timesteps a sample can contribute.
             tile_size: Spatial extent (in base-resolution pixels) of a training tile.
                 Used to bound the sampled grid so ``sampled_hw_p * patch_size`` fits.
+                A sub-dataset's own ``tile_size`` overrides it for its batches.
+            batch_per_sub_dataset: Draw every global batch from a single sub-dataset of
+                an OlmoEarthConcatDataset (batches are shuffled across sub-datasets;
+                each sub-dataset's tail that does not fill a batch is dropped). Each
+                batch then uses its sub-dataset's tile_size and token accounting
+                (absent_modalities are left out of the budget). Required when the
+                sub-datasets differ in tile_size or absent_modalities.
             max_location_queries: Per-sample location-query budget. If set, every rank batch
                 also draws a ``location_query_patch_size`` next to its patch size: uniform
                 among the divisors ``s`` of the patch size whose query count
@@ -233,6 +241,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.min_tokens_per_instance = min_tokens_per_instance
         self.max_timesteps = max_timesteps
         self.tile_size = tile_size
+        self.batch_per_sub_dataset = batch_per_sub_dataset
         if max_location_queries is not None and max_location_queries < 1:
             raise ValueError(
                 f"max_location_queries must be positive, got {max_location_queries}"
@@ -329,10 +338,66 @@ class OlmoEarthDataLoader(DataLoaderBase):
                         f"num_kept_modalities_choices needs one band set per budgeted "
                         f"modality; {name} has {num_band_sets}"
                     )
+        self._training_modalities_for_groups = training_modalities
+        self._groups_ready = False
+
+    def _init_sub_dataset_groups(self) -> None:
+        """Set per-sub-dataset index ranges, tile sizes and token rates.
+
+        Without batch_per_sub_dataset there is one group spanning the whole dataset,
+        and its sub-datasets must agree on tile_size and absent_modalities. Done lazily
+        since the sub-dataset lengths are only known once the dataset is prepared.
+        """
+        if self._groups_ready:
+            return
+        training_modalities = self._training_modalities_for_groups
+        sub_datasets = (
+            list(self.dataset.datasets)
+            if isinstance(self.dataset, OlmoEarthConcatDataset)
+            else [self.dataset]
+        )
+        settings = [
+            (
+                getattr(d, "tile_size", None) or self.tile_size,
+                frozenset(getattr(d, "absent_modalities", []) or []),
+            )
+            for d in sub_datasets
+        ]
+        if not self.batch_per_sub_dataset:
+            if len(set(settings)) > 1:
+                raise ValueError(
+                    "sub-datasets differ in tile_size or absent_modalities "
+                    f"({settings}); set batch_per_sub_dataset=True"
+                )
+            sub_datasets, settings = [self.dataset], settings[:1]
+        self._group_ends = np.cumsum([len(d) for d in sub_datasets])
+        self._group_tile_sizes = [tile for tile, _ in settings]
+        self._group_rates = [
+            compute_bandset_rates(
+                training_modalities,
+                self.tokenization_config,
+                exclude_modalities=self.budget_exclude_modalities | absent,
+            )
+            if training_modalities is not None
+            else (0, 0, 0, 0)
+            for _, absent in settings
+        ]
+        self._groups_ready = True
+
+    def _group_of(self, idx: int) -> int:
+        """Index of the sub-dataset group holding dataset index idx."""
+        self._init_sub_dataset_groups()
+        if not self.batch_per_sub_dataset:
+            return 0
+        return int(np.searchsorted(self._group_ends, idx, side="right"))
 
     @property
     def total_unique_batches(self) -> int:
         """The total number of unique batches in an epoch."""
+        if self.batch_per_sub_dataset:
+            self._init_sub_dataset_groups()
+            sizes = np.diff(self._group_ends, prepend=0)
+            return int(sum(int(n) // self.global_batch_size for n in sizes))
         return len(self.dataset) // (self.global_batch_size)
 
     @property
@@ -374,6 +439,29 @@ class OlmoEarthDataLoader(DataLoaderBase):
             # Deterministically shuffle based on epoch and seed
             rng = get_rng(self.seed + self.epoch)  # type: ignore
         indices_list = []
+        if self.batch_per_sub_dataset:
+            self._init_sub_dataset_groups()
+            for _ in range(self.num_dataset_repeats_per_epoch):
+                batches = []
+                for start, end in zip(
+                    [0, *self._group_ends[:-1]], self._group_ends, strict=True
+                ):
+                    group = np.arange(start, end, dtype=np.uint32)
+                    if rng is not None:
+                        rng.shuffle(group)
+                    num_batches = len(group) // self.global_batch_size
+                    batches.extend(
+                        group[: num_batches * self.global_batch_size].reshape(
+                            num_batches, self.global_batch_size
+                        )
+                    )
+                order = (
+                    rng.permutation(len(batches))
+                    if rng is not None
+                    else np.arange(len(batches))
+                )
+                indices_list.append(np.concatenate([batches[i] for i in order]))
+            return np.concatenate(indices_list)
         for _ in range(self.num_dataset_repeats_per_epoch):
             indices = np.arange(len(self.dataset), dtype=np.uint32)
             if rng is not None:
@@ -677,6 +765,22 @@ class OlmoEarthDataLoader(DataLoaderBase):
             )
             for _ in range(batch_size)
         ]
+        # Fixed-input modalities are added after subsetting, at token_pixels per token.
+        for name in self.dataset.training_modalities:
+            spec = Modality.get(name)
+            if spec.token_pixels is None:
+                continue
+            size = 6 * spec.token_pixels
+            mock_samples = [
+                sample._replace(
+                    **{
+                        name: rng.random(
+                            (size, size, sample.time, spec.num_bands), dtype=np.float32
+                        )
+                    }
+                )
+                for sample in mock_samples
+            ]
 
         # Pass raw samples to the collator - the batched collators handle
         # transform + masking internally when num_masked_views > 0
@@ -785,10 +889,13 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
 
         budget = dl.token_budget
         max_t_data = dl.max_timesteps
-        space_time_bandsets = dl._space_time_bandsets
-        space_only_bandsets = dl._space_only_bandsets
-        static_bs = dl._static_bandsets
-        time_bs = dl._time_bandsets
+        # Token rates and tile size of the current batch's sub-dataset group (the
+        # closures below read these when called).
+        dl._init_sub_dataset_groups()
+        space_time_bandsets, space_only_bandsets, static_bs, time_bs = dl._group_rates[
+            0
+        ]
+        tile_size = dl._group_tile_sizes[0]
         time_priority_prob = dl.time_priority_prob
         temporal_bias = dl.temporal_bias
         min_tokens = dl.min_tokens_per_instance
@@ -890,6 +997,11 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         num_visible: int | None = None
         for idx in indices:
             if instances_processed % rank_batch_size == 0:
+                group = dl._group_of(int(idx))
+                space_time_bandsets, space_only_bandsets, static_bs, time_bs = (
+                    dl._group_rates[group]
+                )
+                tile_size = dl._group_tile_sizes[group]
                 patch_size = int(rng.choice(patch_size_array))
                 if encoder_budget is not None:
                     assert max_num_visible is not None
@@ -897,7 +1009,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 if num_kept_choices is not None:
                     num_kept = int(rng.choice(num_kept_choices))
                 # Bound the grid so sampled_hw_p * patch_size fits the tile extent.
-                grid_cap = dl.tile_size // patch_size
+                grid_cap = tile_size // patch_size
                 grids = hw_p_to_sample_array[
                     (hw_p_to_sample_array > 0) & (hw_p_to_sample_array <= grid_cap)
                 ]
@@ -919,7 +1031,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                     raise ValueError(
                         f"No feasible sampled_hw_p for patch_size={patch_size}, "
                         f"token_budget={budget}, min_tokens={min_tokens}, "
-                        f"tile_size={dl.tile_size}. Check sampled_hw_p_list, "
+                        f"tile_size={tile_size}. Check sampled_hw_p_list, "
                         f"token_budget and min_tokens_per_instance."
                     )
 
@@ -1080,6 +1192,8 @@ class OlmoEarthDataLoaderConfig(Config):
     sync_shapes_across_ranks: bool = False
     # Keep at most k ~ choices modalities per sample, crops sized for k (see __init__).
     num_kept_modalities_choices: list[int] | None = None
+    # Draw each global batch from one sub-dataset (see OlmoEarthDataLoader).
+    batch_per_sub_dataset: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1167,6 +1281,7 @@ class OlmoEarthDataLoaderConfig(Config):
             encoder_budget_half_t=self.encoder_budget_half_t,
             sync_shapes_across_ranks=self.sync_shapes_across_ranks,
             num_kept_modalities_choices=self.num_kept_modalities_choices,
+            batch_per_sub_dataset=self.batch_per_sub_dataset,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
