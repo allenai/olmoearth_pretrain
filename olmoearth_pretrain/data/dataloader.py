@@ -98,6 +98,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         sync_shapes_across_ranks: bool = False,
         num_kept_modalities_choices: list[int] | None = None,
         batch_per_sub_dataset: bool = False,
+        sampling_group_fractions: dict[str, float] | None = None,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -168,7 +169,16 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 each sub-dataset's tail that does not fill a batch is dropped). Each
                 batch then uses its sub-dataset's tile_size and token accounting
                 (absent_modalities are left out of the budget). Required when the
-                sub-datasets differ in tile_size or absent_modalities.
+                sub-datasets differ in tile_size or absent_modalities. A
+                sub-dataset's ``patch_sizes`` replace the loader's patch sizes for its
+                batches.
+            sampling_group_fractions: With batch_per_sub_dataset, the share of each
+                epoch's batches drawn from each sampling group (sub-datasets name their
+                group with ``sampling_group``; within a group, batches are split by
+                sub-dataset size). The epoch keeps the unweighted number of batches; a
+                group drawn more often than its size allows repeats samples (fresh
+                permutations), one drawn less often uses a random subset. None draws
+                every sub-dataset in proportion to its size.
             max_location_queries: Per-sample location-query budget. If set, every rank batch
                 also draws a ``location_query_patch_size`` next to its patch size: uniform
                 among the divisors ``s`` of the patch size whose query count
@@ -242,6 +252,17 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.max_timesteps = max_timesteps
         self.tile_size = tile_size
         self.batch_per_sub_dataset = batch_per_sub_dataset
+        if sampling_group_fractions is not None:
+            if not batch_per_sub_dataset:
+                raise ValueError("sampling_group_fractions needs batch_per_sub_dataset")
+            if any(f < 0 for f in sampling_group_fractions.values()) or not any(
+                f > 0 for f in sampling_group_fractions.values()
+            ):
+                raise ValueError(
+                    f"sampling_group_fractions must be >= 0 with a positive one, got "
+                    f"{sampling_group_fractions}"
+                )
+        self.sampling_group_fractions = sampling_group_fractions
         if max_location_queries is not None and max_location_queries < 1:
             raise ValueError(
                 f"max_location_queries must be positive, got {max_location_queries}"
@@ -360,18 +381,29 @@ class OlmoEarthDataLoader(DataLoaderBase):
             (
                 getattr(d, "tile_size", None) or self.tile_size,
                 frozenset(getattr(d, "absent_modalities", []) or []),
+                tuple(getattr(d, "patch_sizes", None) or self.patch_sizes),
             )
             for d in sub_datasets
         ]
+        sampling_groups = [getattr(d, "sampling_group", None) for d in sub_datasets]
         if not self.batch_per_sub_dataset:
             if len(set(settings)) > 1:
                 raise ValueError(
-                    "sub-datasets differ in tile_size or absent_modalities "
-                    f"({settings}); set batch_per_sub_dataset=True"
+                    "sub-datasets differ in tile_size, absent_modalities or "
+                    f"patch_sizes ({settings}); set batch_per_sub_dataset=True"
                 )
             sub_datasets, settings = [self.dataset], settings[:1]
         self._group_ends = np.cumsum([len(d) for d in sub_datasets])
-        self._group_tile_sizes = [tile for tile, _ in settings]
+        self._group_tile_sizes = [tile for tile, _, _ in settings]
+        self._group_patch_sizes = [np.array(ps) for _, _, ps in settings]
+        sizes = np.diff(self._group_ends, prepend=0)
+        unweighted = [int(n) // self.global_batch_size for n in sizes]
+        if self.sampling_group_fractions is None:
+            self._group_num_batches = unweighted
+        else:
+            self._group_num_batches = self._weighted_num_batches(
+                sizes, sampling_groups, sum(unweighted)
+            )
         self._group_rates = [
             compute_bandset_rates(
                 training_modalities,
@@ -380,9 +412,38 @@ class OlmoEarthDataLoader(DataLoaderBase):
             )
             if training_modalities is not None
             else (0, 0, 0, 0)
-            for _, absent in settings
+            for _, absent, _ in settings
         ]
         self._groups_ready = True
+
+    def _weighted_num_batches(
+        self, sizes: np.ndarray, sampling_groups: list[str | None], total: int
+    ) -> list[int]:
+        """Batches per sub-dataset under sampling_group_fractions (largest remainder)."""
+        fractions = self.sampling_group_fractions
+        assert fractions is not None
+        unknown = {g for g in sampling_groups if g not in fractions}
+        if unknown:
+            raise ValueError(
+                f"sub-datasets in sampling groups {unknown} have no entry in "
+                f"sampling_group_fractions {fractions}"
+            )
+        names = [str(g) for g in sampling_groups]
+        group_size: dict[str, int] = {}
+        for g, n in zip(names, sizes, strict=True):
+            group_size[g] = group_size.get(g, 0) + int(n)
+        norm = float(sum(fractions[g] for g in group_size))
+        shares = np.array(
+            [
+                fractions[g] / norm * int(n) / group_size[g]
+                for g, n in zip(names, sizes, strict=True)
+            ]
+        )
+        exact = shares * total
+        counts = np.floor(exact).astype(int)
+        order = np.argsort(-(exact - counts), kind="stable")
+        counts[order[: total - int(counts.sum())]] += 1
+        return [int(c) for c in counts]
 
     def _group_of(self, idx: int) -> int:
         """Index of the sub-dataset group holding dataset index idx."""
@@ -396,8 +457,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         """The total number of unique batches in an epoch."""
         if self.batch_per_sub_dataset:
             self._init_sub_dataset_groups()
-            sizes = np.diff(self._group_ends, prepend=0)
-            return int(sum(int(n) // self.global_batch_size for n in sizes))
+            return int(sum(self._group_num_batches))
         return len(self.dataset) // (self.global_batch_size)
 
     @property
@@ -423,6 +483,14 @@ class OlmoEarthDataLoader(DataLoaderBase):
             seed=self.seed if self.shuffle else None,
             epoch=self.epoch if self.shuffle else None,  # type: ignore
             size=self.total_size,
+            fractions=(
+                "-".join(
+                    f"{k}{v:g}"
+                    for k, v in sorted(self.sampling_group_fractions.items())
+                )
+                if self.sampling_group_fractions
+                else None
+            ),
         )
         return (
             Path(self.work_dir)
@@ -443,13 +511,20 @@ class OlmoEarthDataLoader(DataLoaderBase):
             self._init_sub_dataset_groups()
             for _ in range(self.num_dataset_repeats_per_epoch):
                 batches = []
-                for start, end in zip(
-                    [0, *self._group_ends[:-1]], self._group_ends, strict=True
+                for start, end, num_batches in zip(
+                    [0, *self._group_ends[:-1]],
+                    self._group_ends,
+                    self._group_num_batches,
+                    strict=True,
                 ):
-                    group = np.arange(start, end, dtype=np.uint32)
-                    if rng is not None:
-                        rng.shuffle(group)
-                    num_batches = len(group) // self.global_batch_size
+                    needed = num_batches * self.global_batch_size
+                    perms = []
+                    for _ in range(max(1, -(-needed // max(1, end - start)))):
+                        group = np.arange(start, end, dtype=np.uint32)
+                        if rng is not None:
+                            rng.shuffle(group)
+                        perms.append(group)
+                    group = np.concatenate(perms)
                     batches.extend(
                         group[: num_batches * self.global_batch_size].reshape(
                             num_batches, self.global_batch_size
@@ -1002,7 +1077,13 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                     dl._group_rates[group]
                 )
                 tile_size = dl._group_tile_sizes[group]
-                patch_size = int(rng.choice(patch_size_array))
+                patch_size = int(
+                    rng.choice(
+                        dl._group_patch_sizes[group]
+                        if dl.batch_per_sub_dataset
+                        else patch_size_array
+                    )
+                )
                 if encoder_budget is not None:
                     assert max_num_visible is not None
                     num_visible = int(rng.integers(1, max_num_visible + 1))
@@ -1194,6 +1275,8 @@ class OlmoEarthDataLoaderConfig(Config):
     num_kept_modalities_choices: list[int] | None = None
     # Draw each global batch from one sub-dataset (see OlmoEarthDataLoader).
     batch_per_sub_dataset: bool = False
+    # Batch share per sampling group (see OlmoEarthDataLoader).
+    sampling_group_fractions: dict[str, float] | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1282,6 +1365,7 @@ class OlmoEarthDataLoaderConfig(Config):
             sync_shapes_across_ranks=self.sync_shapes_across_ranks,
             num_kept_modalities_choices=self.num_kept_modalities_choices,
             batch_per_sub_dataset=self.batch_per_sub_dataset,
+            sampling_group_fractions=self.sampling_group_fractions,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,

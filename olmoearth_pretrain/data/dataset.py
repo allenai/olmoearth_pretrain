@@ -466,6 +466,8 @@ class OlmoEarthDataset(Dataset):
         filter_idx_file: str | None = None,
         tile_size: int | None = None,
         absent_modalities: list[str] | None = None,
+        patch_sizes: list[int] | None = None,
+        sampling_group: str | None = None,
     ):
         """Initialize the dataset.
 
@@ -498,6 +500,11 @@ class OlmoEarthDataset(Dataset):
                 left out of its samples (instead of being filled with missing values)
                 and out of its token budget, so batches mixing datasets with different
                 absent_modalities are not allowed.
+            patch_sizes: If set, batches drawn from this dataset sample their patch size
+                from this list instead of the data loader's (needs the loader's
+                batch_per_sub_dataset).
+            sampling_group: Name of this dataset's group for the data loader's
+                sampling_group_fractions (batch shares per group).
 
         Returns:
             None
@@ -539,6 +546,8 @@ class OlmoEarthDataset(Dataset):
             self.indices_to_filter = None
         self.tile_size = tile_size
         self.absent_modalities = list(absent_modalities or [])
+        self.patch_sizes = list(patch_sizes) if patch_sizes is not None else None
+        self.sampling_group = sampling_group
         unknown = set(self.absent_modalities) - set(training_modalities)
         if unknown:
             raise ValueError(f"absent_modalities {unknown} are not training modalities")
@@ -1212,6 +1221,8 @@ class OlmoEarthDatasetConfig(Config):
     filter_idx_file: str | None = None
     tile_size: int | None = None
     absent_modalities: list[str] | None = None
+    patch_sizes: list[int] | None = None
+    sampling_group: str | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

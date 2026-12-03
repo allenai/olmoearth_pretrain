@@ -185,10 +185,17 @@ def build_launch_config(
     # long task list can be split over jobs that each fit in the 8h minimum runtime.
     loop_eval_task_shard = os.environ.get("OE_LOOP_EVAL_TASK_SHARD")
     if loop_eval_task_shard is not None:
-        logger.info(f"Propagating OE_LOOP_EVAL_TASK_SHARD to experiment: {loop_eval_task_shard}")
+        logger.info(
+            f"Propagating OE_LOOP_EVAL_TASK_SHARD to experiment: {loop_eval_task_shard}"
+        )
         env_vars.append(
             BeakerEnvVar(name="OE_LOOP_EVAL_TASK_SHARD", value=loop_eval_task_shard)
         )
+    # Propagate the highres H5 root (scripts/official/v1_3/highres) if set
+    highres_h5_root = os.environ.get("HIGHRES_H5_ROOT")
+    if highres_h5_root is not None:
+        logger.info(f"Propagating HIGHRES_H5_ROOT to experiment: {highres_h5_root}")
+        env_vars.append(BeakerEnvVar(name="HIGHRES_H5_ROOT", value=highres_h5_root))
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
     if finetune is not None:

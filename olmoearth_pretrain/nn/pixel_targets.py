@@ -16,6 +16,7 @@ pixels: only which pixel each masked token is scored on changes.
 """
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from olmoearth_pretrain.data.constants import Modality
@@ -29,8 +30,9 @@ def spatial_token_grid(
 
     A modality stored on a finer pixel grid (``image_tile_size_factor = f > 1``, e.g.
     ``naip_10``) tokenizes ``p * f`` of its own pixels per token, so it shares the base
-    grid. Raises if a spatial modality is on a coarser grid (``f < 1``) or if the
-    spatial modalities disagree.
+    grid. A fixed-input modality (``token_pixels`` set, e.g. ``highres``) holds
+    ``token_pixels`` pixels per token at every patch size. Raises if a spatial modality
+    is on a coarser grid (``f < 1``) or if the spatial modalities disagree.
     """
     grid: tuple[int, int] | None = None
     for name in sample.modalities:
@@ -42,7 +44,7 @@ def spatial_token_grid(
             raise ValueError(
                 f"pixel targets need image_tile_size_factor >= 1; {name} has {factor}"
             )
-        token_px = patch_size * factor
+        token_px = spec.patch_pixels(patch_size)
         height, width = getattr(sample, name).shape[1:3]
         if height % token_px or width % token_px:
             raise ValueError(
@@ -117,6 +119,59 @@ def _gather_block(
     return out.reshape(batch_size, h_p * f, w_p * f, *out.shape[5:])
 
 
+def _gather_token_pixels(
+    field: Tensor, offsets: Tensor, patch_size: int, token_pixels: int, is_mask: bool
+) -> Tensor:
+    """The drawn base pixel of each cell of a fixed-input modality, resampled to a token.
+
+    A cell holds ``token_pixels`` pixels per side whatever the patch size, so the drawn
+    base pixel ``(r, c)`` is the ``b x b`` block at ``(r * b, c * b)`` with
+    ``b = token_pixels / patch_size``. It is resampled (bilinear) to ``token_pixels``,
+    which is how the dataset builds a patch-size-1 token (one base pixel per token), so
+    the result is one token per cell at ``patch_size=1``. Masks are constant within a
+    token and are repeated instead.
+    """
+    batch_size, h_p, w_p, _ = offsets.shape
+    tp = token_pixels
+    if is_mask:
+        token_level = field[:, ::tp, ::tp]
+        return token_level.repeat_interleave(tp, dim=1).repeat_interleave(tp, dim=2)
+    if tp % patch_size:
+        raise ValueError(
+            f"token_pixels {tp} is not a multiple of patch_size {patch_size}"
+        )
+    b = tp // patch_size
+    device = offsets.device
+    within = torch.arange(b, device=device)
+    rows = (
+        (torch.arange(h_p, device=device) * tp).view(1, h_p, 1, 1, 1)
+        + (offsets[..., 0] * b).view(batch_size, h_p, 1, w_p, 1)
+        + within.view(1, 1, b, 1, 1)
+    )
+    cols = (
+        (torch.arange(w_p, device=device) * tp).view(1, 1, 1, w_p, 1)
+        + (offsets[..., 1] * b).view(batch_size, h_p, 1, w_p, 1)
+        + within.view(1, 1, 1, 1, b)
+    )
+    batch_index = torch.arange(batch_size, device=device).view(batch_size, 1, 1, 1, 1)
+    block = field[batch_index, rows, cols]  # [B, h_p, b, w_p, b, ...]
+    if b == tp:
+        return block.reshape(batch_size, h_p * tp, w_p * tp, *block.shape[5:])
+    rest = block.shape[5:]
+    # [B, h_p, b, w_p, b, *rest] -> [(B h_p w_p prod(rest)), 1, b, b]
+    num_rest = len(rest)
+    perm = (0, 1, 3, *range(5, 5 + num_rest), 2, 4)
+    flat = block.permute(perm).reshape(-1, 1, b, b)
+    up = F.interpolate(
+        flat.float(), size=(tp, tp), mode="bilinear", align_corners=False
+    ).to(field.dtype)
+    up = up.reshape(batch_size, h_p, w_p, *rest, tp, tp)
+    # -> [B, h_p, tp, w_p, tp, *rest]
+    inv = (0, 1, 3 + num_rest, 2, 4 + num_rest, *range(3, 3 + num_rest))
+    up = up.permute(inv)
+    return up.reshape(batch_size, h_p * tp, w_p * tp, *rest)
+
+
 def gather_pixels(
     sample: MaskedOlmoEarthSample, offsets: Tensor, patch_size: int
 ) -> MaskedOlmoEarthSample:
@@ -130,7 +185,8 @@ def gather_pixels(
     a finer pixel grid (``image_tile_size_factor = f > 1``, e.g. ``naip_10``) keeps
     the ``f x f`` block under the drawn base pixel instead (see
     :func:`_gather_block`), which is again one token per cell at ``patch_size=1``.
-    Non-spatial modalities and the timestamps are passed through unchanged.
+    A fixed-input modality (``token_pixels``) gets the drawn base pixel's block
+    resampled to a full token (see :func:`_gather_token_pixels`). Non-spatial modalities and the timestamps are passed through unchanged.
     """
     batch_size, h_p, w_p, _ = offsets.shape
     device = offsets.device
@@ -146,12 +202,21 @@ def gather_pixels(
         if not Modality.get(name).is_spatial:
             continue
         mask_name = sample.get_masked_modality_name(name)
-        factor = Modality.get(name).image_tile_size_factor
+        spec = Modality.get(name)
+        factor = spec.image_tile_size_factor
         for field_name in (name, mask_name):
             value = getattr(sample, field_name)
             if value is None:
                 continue
-            if factor > 1:
+            if spec.token_pixels is not None:
+                updates[field_name] = _gather_token_pixels(
+                    value,
+                    offsets,
+                    patch_size,
+                    spec.token_pixels,
+                    is_mask=field_name == mask_name,
+                )
+            elif factor > 1:
                 updates[field_name] = _gather_block(value, offsets, patch_size, factor)
             else:
                 updates[field_name] = value[batch_index, rows, cols]

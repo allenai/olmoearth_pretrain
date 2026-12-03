@@ -1797,6 +1797,13 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
       rest become TARGET_ENCODER_ONLY. With ``decode_cap_skips_decode_only`` the cap
       counts and demotes only encode-decode band sets; every decode-only token stays
       DECODER.
+    * ``solo_visible_prob`` / ``solo_visible_modalities``: an instance with data in
+      ``solo_visible_modalities[0]`` and at least one other encode-decode band set
+      makes, with probability ``solo_visible_prob``, only the solo modalities visible
+      and hides every other band set (e.g. highres alone predicting S2/S1/Landsat and
+      the maps). The first solo modality is always visible; the others (e.g.
+      highres_nir) join it when the batch's ``num_visible`` allows more than one (or
+      there is no per-batch count), so the crop's encoder budget still holds.
     """
 
     def __init__(
@@ -1809,6 +1816,8 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         decode_visible_remainder: bool = False,
         max_decode_tokens: int | None = None,
         decode_cap_skips_decode_only: bool = False,
+        solo_visible_prob: float = 0.0,
+        solo_visible_modalities: list[str] | None = None,
     ):
         """Random masking strategy except for decode modalities, which only get decoded.
 
@@ -1822,6 +1831,9 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         decode_visible_remainder: decode the non-encoded tokens of visible band sets.
         max_decode_tokens: optional per-instance cap on DECODER tokens.
         decode_cap_skips_decode_only: the cap leaves only_decode_modalities alone.
+        solo_visible_prob: probability that an instance encodes only the
+                           solo_visible_modalities (see the class docstring).
+        solo_visible_modalities: modalities encoded alone, the first one required.
         """
         self._encode_ratio = encode_ratio
         self._decode_ratio = decode_ratio
@@ -1839,6 +1851,38 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
             raise ValueError(f"max_decode_tokens must be >= 1, got {max_decode_tokens}")
         self.max_decode_tokens = max_decode_tokens
         self.decode_cap_skips_decode_only = decode_cap_skips_decode_only
+        if not 0 <= solo_visible_prob <= 1:
+            raise ValueError(
+                f"solo_visible_prob must be in [0, 1], got {solo_visible_prob}"
+            )
+        if solo_visible_prob > 0 and not solo_visible_modalities:
+            raise ValueError("solo_visible_prob needs solo_visible_modalities")
+        self.solo_visible_prob = solo_visible_prob
+        self.solo_visible_modalities = list(solo_visible_modalities or [])
+
+    def _solo_split(
+        self,
+        encode_decode_bandsets: list[tuple[str, int]],
+        batch_num_visible: int | None,
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int]]] | None:
+        """(visible, hidden) band sets of a solo-visible instance, or None for the usual split."""
+        if self.solo_visible_prob <= 0:
+            return None
+        first = self.solo_visible_modalities[0]
+        if not any(m == first for m, _ in encode_decode_bandsets):
+            return None
+        allowed = (
+            set(self.solo_visible_modalities)
+            if batch_num_visible is None or batch_num_visible > 1
+            else {first}
+        )
+        visible = [b for b in encode_decode_bandsets if b[0] in allowed]
+        hidden = [b for b in encode_decode_bandsets if b[0] not in allowed]
+        if not hidden:
+            return None
+        if np.random.random() >= self.solo_visible_prob:
+            return None
+        return visible, hidden
 
     def _num_encode_bandsets(self, n: int, batch_num_visible: int | None) -> int:
         """How many of an instance's ``n`` encode-decode band sets are visible."""
@@ -1879,7 +1923,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
             assert isinstance(mask, torch.Tensor)
             inst = mask[instance_idx]
             if modality.is_spatial:
-                stride = patch_size * modality.image_tile_size_factor
+                stride = modality.patch_pixels(patch_size)
                 token_view = inst[::stride, ::stride]
             else:
                 stride = 1
@@ -2070,11 +2114,15 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                 )
             else:
                 np.random.shuffle(encode_decode_bandsets)
-                num_encode = self._num_encode_bandsets(
-                    len(encode_decode_bandsets), num_visible
-                )
-                encode_bandsets = encode_decode_bandsets[:num_encode]
-                decode_bandsets = encode_decode_bandsets[num_encode:]
+                solo = self._solo_split(encode_decode_bandsets, num_visible)
+                if solo is not None:
+                    encode_bandsets, decode_bandsets = solo
+                else:
+                    num_encode = self._num_encode_bandsets(
+                        len(encode_decode_bandsets), num_visible
+                    )
+                    encode_bandsets = encode_decode_bandsets[:num_encode]
+                    decode_bandsets = encode_decode_bandsets[num_encode:]
 
                 for modality_name, bandset_idx in encode_bandsets:
                     randomly_mask_bandset = (
