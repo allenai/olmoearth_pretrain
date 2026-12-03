@@ -60,8 +60,10 @@ _orig_train_batch = LatentMIMTrainModule.train_batch
 
 
 def _grads(module: LatentMIMTrainModule) -> dict[str, torch.Tensor]:
+    # Strip torch.compile's wrapper prefix: the supervision head is swapped between
+    # its compiled wrapper and the plain module, which renames its parameters.
     return {
-        n: p.grad.detach().clone()
+        n.replace("_orig_mod.", ""): p.grad.detach().clone()
         for n, p in module.model.named_parameters()
         if p.grad is not None
     }
