@@ -103,6 +103,12 @@ def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConf
     """base.py's dataloader with per-pixel location queries under a 512 budget."""
     config = _v1_3_build_dataloader_config(common)
     config.max_location_queries = MAX_LOCATION_QUERIES
+    # Speed only (same batches): keep each rank's dataloader workers off 3 physical
+    # cores and pin the training process's main thread there, so the workers do not
+    # slow the thread issuing GPU work (see olmoearth_pretrain/data/cpu_affinity.py);
+    # ~13% faster median step in a 1,200-step test.
+    config.reserved_cores_per_rank = 3
+    config.pin_main_thread = True
     return config
 
 
