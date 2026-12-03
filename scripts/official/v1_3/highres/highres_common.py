@@ -69,6 +69,8 @@ OSM_SAMPLING_FILTER = (
 HIGHRES_H5_ROOT = os.environ.get(
     "HIGHRES_H5_ROOT", "/weka/dfive-default/favyen/highres_pretrain/h5_full"
 )
+# Chip sizes used when present under HIGHRES_H5_ROOT (stage A has only 64; at least
+# one must exist). Use a fixed root per run so restarts see the same sets.
 HIGHRES_SIZES = [64, 32]
 SET_A_GROUP = "osm_sampling"
 HIGHRES_GROUP = "highres"
@@ -105,7 +107,7 @@ def build_common_components_fn(highres_modalities: list[str]):
 def build_dataset_config(
     common: CommonComponents, highres_patch_sizes: list[int] | None = None
 ) -> OlmoEarthConcatDatasetConfig:
-    """Set A (highres absent) + the 64 and 32 highres chip sets.
+    """Set A (highres absent) + the highres chip sets (64 and/or 32) under HIGHRES_H5_ROOT.
 
     ``highres_patch_sizes``: patch sizes of the highres-set batches (None = the
     loader's 1..8). Highres modalities that are not training modalities (ctrl_nohr,
@@ -124,7 +126,18 @@ def build_dataset_config(
             sampling_group=SET_A_GROUP,
         )
     ]
-    for size in HIGHRES_SIZES:
+    sizes = [
+        size
+        for size in HIGHRES_SIZES
+        if (
+            Path(HIGHRES_H5_ROOT) / f"h5py_data_w_missing_timesteps_zstd_3_{size}_x_1"
+        ).is_dir()
+    ]
+    if not sizes:
+        raise ValueError(
+            f"no highres H5 sets ({HIGHRES_SIZES}) under {HIGHRES_H5_ROOT}"
+        )
+    for size in sizes:
         configs.append(
             OlmoEarthDatasetConfig(
                 h5py_dir=highres_h5_dir(size),
