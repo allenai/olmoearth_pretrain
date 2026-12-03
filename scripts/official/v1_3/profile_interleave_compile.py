@@ -52,6 +52,8 @@ from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 BLOCK = 50
+#: False: compiled for every step (the checks still compare against eager).
+ALTERNATE = True
 WARMUP = 300
 CHECK_EVERY = 250
 CHECK_START = 250
@@ -131,6 +133,13 @@ def _check(
         random.setstate(py_state)
         np.random.set_state(np_state)
 
+    # Drop-path draws its masks differently in compiled code (Inductor RNG), which
+    # would swamp rounding differences; switch it off for the three check passes.
+    drop_paths = [
+        (m, m.drop_prob) for m in self.model.modules() if type(m).__name__ == "DropPath"
+    ]
+    for m, _ in drop_paths:
+        m.drop_prob = 0.0
     grads = []
     for compiled in (False, False, True):
         restore()
@@ -138,12 +147,15 @@ def _check(
         toggle.set(self.model, compiled)
         _orig_train_batch(self, batch, dry_run=True)
         grads.append(_grads(self))
+    for m, prob in drop_paths:
+        m.drop_prob = prob
     self.zero_grads()
     restore()
     floor = _compare(grads[0], grads[1])
     test = _compare(grads[0], grads[2])
     logger.info(
-        "COMPILE_CHECK step=%d n_tensors=%d floor=%s compiled=%s",
+        "COMPILE_CHECK drop_paths_off=%d step=%d n_tensors=%d floor=%s compiled=%s",
+        len(drop_paths),
         step,
         len(grads[0]),
         floor,
@@ -168,7 +180,7 @@ def _interleaved_train_batch(self, batch, dry_run: bool = False):  # noqa: ANN00
     step = self.trainer.global_step
     if not dry_run and step >= CHECK_START and step % CHECK_EVERY == 0:
         _check(self, toggle, batch, step)
-    compiled = step < WARMUP or (step // BLOCK) % 2 == 0
+    compiled = not ALTERNATE or step < WARMUP or (step // BLOCK) % 2 == 0
     toggle.set(self.model, compiled)
     return _orig_train_batch(self, batch, dry_run)
 
