@@ -2,6 +2,7 @@
 
 import logging
 
+import pytest
 import torch
 
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
@@ -1355,3 +1356,75 @@ def test_masked_neg_vec_large_batch() -> None:
     assert torch.isclose(loss_seq, loss_vec, rtol=RTOL, atol=ATOL), (
         f"large batch: seq={loss_seq.item()}, vec={loss_vec.item()}"
     )
+
+
+def _multi_modality_masked_neg_inputs(
+    seed: int,
+) -> tuple[TokensAndMasks, TokensAndMasks]:
+    """S2 plus three same-shaped decode-only maps, with skips and duplicate targets."""
+    g = torch.Generator().manual_seed(seed)
+    b, t_h, t_w, t, d = 5, 4, 4, 3, 8
+    fields: dict[str, torch.Tensor] = {}
+    target_fields: dict[str, torch.Tensor] = {}
+    s2_mask = torch.randint(0, 4, (b, t_h, t_w, t), generator=g)
+    fields["sentinel2_l2a"] = torch.randn((b, t_h, t_w, t, d), generator=g)
+    fields["sentinel2_l2a_mask"] = s2_mask
+    target_fields["sentinel2_l2a"] = torch.randn((b, t_h, t_w, t, d), generator=g)
+    target_fields["sentinel2_l2a_mask"] = s2_mask
+    for name in ("worldcover", "srtm", "cdl"):
+        mask = torch.randint(0, 4, (b, t_h, t_w, 1), generator=g)
+        mask[0] = MaskValue.ONLINE_ENCODER.value  # a sample with nothing to decode
+        target = torch.randn((b, t_h, t_w, 1, d), generator=g)
+        target[1, :2] = target[1, 0, 0]  # repeated targets: same-target masking
+        fields[name] = torch.randn((b, t_h, t_w, 1, d), generator=g)
+        fields[f"{name}_mask"] = mask
+        target_fields[name] = target
+        target_fields[f"{name}_mask"] = mask
+    return TokensAndMasks(**fields), TokensAndMasks(**target_fields)
+
+
+def _per_modality_reference(
+    loss: ModalityPatchDiscriminationMaskedNegativesVec,
+    preds: TokensAndMasks,
+    targets: TokensAndMasks,
+) -> torch.Tensor:
+    """The loss computed one modality at a time (the pre-grouping implementation)."""
+    modality_preds, modality_masks = preds.flatten_tokens_and_masks_per_modality()
+    modality_targets = targets.flatten_tokens_and_masks_per_modality()[0]
+    total = torch.zeros(())
+    for p, m, tg, modality in zip(
+        modality_preds, modality_masks, modality_targets, targets.modalities
+    ):
+        total = total + loss._compute_modality_loss_parallel(p, m, tg, modality)
+    return loss.weight * total
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_masked_neg_vec_grouped_modalities_match_per_modality(seed: int) -> None:
+    """Scoring same-shaped modalities in one pass gives each modality's own loss."""
+    maps = ["worldcover", "srtm", "cdl"]
+    loss = ModalityPatchDiscriminationMaskedNegativesVec(
+        mask_negatives_for_modalities=maps
+    )
+    preds, targets = _multi_modality_masked_neg_inputs(seed)
+    preds_ref, _ = _multi_modality_masked_neg_inputs(seed)
+    for name in ["sentinel2_l2a", *maps]:
+        getattr(preds, name).requires_grad_(True)
+        getattr(preds_ref, name).requires_grad_(True)
+
+    grouped = loss.compute(preds, targets)
+    reference = _per_modality_reference(loss, preds_ref, targets)
+    torch.testing.assert_close(grouped, reference, rtol=1e-6, atol=1e-7)
+
+    grouped.backward()
+    reference.backward()
+    for name in ["sentinel2_l2a", *maps]:
+        torch.testing.assert_close(
+            getattr(preds, name).grad,
+            getattr(preds_ref, name).grad,
+            rtol=1e-6,
+            atol=1e-8,
+        )
+
+    seq, _ = _make_masked_neg_pair(mask_modalities=maps)
+    assert torch.isclose(seq.compute(preds, targets), grouped, rtol=RTOL, atol=ATOL)
