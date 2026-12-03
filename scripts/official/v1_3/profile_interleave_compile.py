@@ -54,6 +54,11 @@ logger = logging.getLogger(__name__)
 BLOCK = 50
 #: False: compiled for every step (the checks still compare against eager).
 ALTERNATE = True
+#: False: skip the gradient checks (they add compiled variants, see profile_compile_all).
+CHECKS = True
+#: Step at which to run one eval-mode forward+backward (as an in-loop eval would
+#: switch the blocks to eval mode), or None.
+EVAL_PROBE_STEP: int | None = None
 WARMUP = 300
 CHECK_EVERY = 250
 CHECK_START = 250
@@ -172,13 +177,31 @@ def _check(
     del grads
 
 
+def _eval_probe(self: LatentMIMTrainModule, batch, step: int) -> None:  # noqa: ANN001
+    """One forward+backward with the model in eval mode, updating nothing."""
+    model = self.model
+    model.eval()
+    model.train = (
+        lambda mode=True: model
+    )  # keep train_batch from re-enabling train mode
+    try:
+        _orig_train_batch(self, batch, dry_run=True)
+    finally:
+        del model.train
+        self.zero_grads()
+        model.train()
+    logger.info("EVAL_PROBE step=%d done", step)
+
+
 @functools.wraps(_orig_train_batch)
 def _interleaved_train_batch(self, batch, dry_run: bool = False):  # noqa: ANN001, ANN202
     if not hasattr(self, "_compile_toggle"):
         self._compile_toggle = _CompileToggle(self)
     toggle = self._compile_toggle
     step = self.trainer.global_step
-    if not dry_run and step >= CHECK_START and step % CHECK_EVERY == 0:
+    if not dry_run and step == EVAL_PROBE_STEP:
+        _eval_probe(self, batch, step)
+    if CHECKS and not dry_run and step >= CHECK_START and step % CHECK_EVERY == 0:
         _check(self, toggle, batch, step)
     compiled = not ALTERNATE or step < WARMUP or (step // BLOCK) % 2 == 0
     toggle.set(self.model, compiled)
