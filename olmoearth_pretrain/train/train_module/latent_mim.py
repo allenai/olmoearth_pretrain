@@ -25,6 +25,7 @@ from olmoearth_pretrain.nn.pixel_targets import (
 )
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
+from olmoearth_pretrain.train.cast_once import LinearWeightCaster
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
@@ -52,6 +53,11 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         subpatch_offset_loss_weight: Weight on the sub-patch offset loss (see
             ``olmoearth_pretrain.train.subpatch_offset_loss``), applied when location
             queries are finer than the patch size.
+        cast_linear_weights_once: Under bf16 autocast, cast every ``nn.Linear``
+            weight to bf16 once per train step instead of once per use, and its
+            gradient back to fp32 in one kernel (see
+            ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
+            launches. Requires replicated (ddp) or no data parallelism.
     """
 
     loss_config: LossConfig = field(
@@ -68,6 +74,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     max_grad_norm: float = 1.0
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
+    cast_linear_weights_once: bool = False
 
     def build(
         self,
@@ -138,6 +145,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         find_unused_parameters: bool = True,
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
+        cast_linear_weights_once: bool = False,
     ):
         """Initialize the training module.
 
@@ -168,6 +176,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 projection of that pixel). Requires the projection-only target: a
                 full target encoder would need a per-pixel forward.
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
+            cast_linear_weights_once: Cast Linear weights to the autocast dtype once
+                per train step (see ``olmoearth_pretrain.train.cast_once``).
         """
         super().__init__(
             model=model,
@@ -219,6 +229,19 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         if subpatch_offset_loss_weight > 0:
             self.total_loss_name = f"{self.total_loss_name}+subpatch_offset"
 
+        self.weight_caster: LinearWeightCaster | None = None
+        if cast_linear_weights_once:
+            if self.autocast_precision is None:
+                raise ValueError("cast_linear_weights_once requires autocast_precision")
+            if self.is_fsdp:
+                raise ValueError(
+                    "cast_linear_weights_once is for replicated params; FSDP casts "
+                    "params itself (param_dtype)"
+                )
+            self.weight_caster = LinearWeightCaster(
+                self.model, dtype=self.autocast_precision
+            )
+
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
         return self.base_loss.compute(pred, targets)
@@ -248,6 +271,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         """
         if not dry_run:
             self.update_target_encoder()
+        if self.weight_caster is not None:
+            self.weight_caster.begin_step()
         # Set the model to train mode
         self.model.train()
         total_batch_loss = torch.zeros([], device=self.device)
@@ -304,6 +329,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     print(f"rank {get_local_rank()} has nan or inf")
 
                 loss.backward()
+                if self.weight_caster is not None:
+                    self.weight_caster.collect_grads()
+
+        if self.weight_caster is not None:
+            self.weight_caster.end_step()
 
         if dry_run:
             return
