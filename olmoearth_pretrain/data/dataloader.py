@@ -5,6 +5,7 @@ import functools
 import logging
 import math
 import multiprocessing as mp
+import os
 import random
 import signal
 import weakref
@@ -21,6 +22,8 @@ from olmo_core.data.utils import get_rng, memmap_to_write
 from olmo_core.distributed.utils import (
     barrier,
     get_fs_local_rank,
+    get_local_rank,
+    get_local_world_size,
     get_rank,
     get_world_size,
 )
@@ -36,6 +39,7 @@ from olmoearth_pretrain.data.collate import (
 )
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDataset
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.cpu_affinity import pin_main_thread, rank_cpu_split
 from olmoearth_pretrain.data.dataset import (
     GetItemArgs,
     OlmoEarthDataset,
@@ -61,6 +65,13 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     state). Workers must instead stay alive until the parent shuts them down.
     """
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
+def _init_worker(worker_id: int, cpus: tuple[int, ...] | None = None) -> None:
+    """Worker init: ignore SIGTERM, and pin to ``cpus`` if given (reserved cores)."""
+    _worker_ignore_sigterm(worker_id)
+    if cpus:
+        os.sched_setaffinity(0, cpus)
 
 
 def _shutdown_persistent_workers(
@@ -104,6 +115,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
         tile_size: int = 128,
         max_location_queries: int | None = None,
         shared_batch_shapes: bool = False,
+        reserved_cores_per_rank: int = 0,
+        pin_main_thread: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -174,6 +187,13 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 ``(sampled_hw_p * patch_size / s) ** 2`` fits the budget (``s ==
                 patch_size``, one location query per token, is always allowed). None leaves
                 it None (one location query per token).
+            reserved_cores_per_rank: Physical CPU cores per local rank that its
+                dataloader workers may not use (0 = no affinity changes). Each rank
+                gets a block of the node's cores; its workers are pinned to the rest
+                of the block. See :mod:`olmoearth_pretrain.data.cpu_affinity`.
+            pin_main_thread: With ``reserved_cores_per_rank``, also pin the training
+                process's main thread to the reserved cores (other threads stay
+                unpinned), from the first batch on.
             shared_batch_shapes: If True, every data-parallel rank draws the same
                 ``(patch_size, sampled_hw_p, target_t, location_query_patch_size)`` for
                 a given global batch, so ranks do equal work and none waits at the
@@ -227,6 +247,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
             )
         self.max_location_queries = max_location_queries
         self.shared_batch_shapes = shared_batch_shapes
+        if pin_main_thread and reserved_cores_per_rank <= 0:
+            raise ValueError("pin_main_thread requires reserved_cores_per_rank > 0")
+        self.reserved_cores_per_rank = reserved_cores_per_rank
+        self.pin_main_thread = pin_main_thread
+        self._cpu_split: tuple[set[int], set[int]] | None = None
+        self._main_thread_pinned = False
         self.collator = collator
         self.seed = seed
         self.shuffle = shuffle
@@ -446,7 +472,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
         and the workers reseed exactly as torch seeds new workers.
         """
         if not self._uses_persistent_loader():
-            return self._build_torch_loader(_IterableDatasetWrapper(self))
+            return self._maybe_pin_main_thread(
+                self._build_torch_loader(_IterableDatasetWrapper(self))
+            )
 
         if self._persistent_loader is None:
             ctx = torch.multiprocessing.get_context(self.multiprocessing_context)
@@ -468,7 +496,47 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self._epoch_state[0] = self.epoch
         self._epoch_state[1] = self.batches_processed
         self._epoch_state[2] = base_seed
-        return self._persistent_loader
+        return self._maybe_pin_main_thread(self._persistent_loader)
+
+    def _resolve_cpu_split(self) -> tuple[set[int], set[int]] | None:
+        """This rank's (reserved, worker) CPUs, computed once in the main process."""
+        if self.reserved_cores_per_rank <= 0 or self.num_workers == 0:
+            return None
+        if self._cpu_split is None:
+            self._cpu_split = rank_cpu_split(
+                get_local_rank(),
+                get_local_world_size(),
+                self.reserved_cores_per_rank,
+            )
+            if self._cpu_split is not None:
+                reserved, workers = self._cpu_split
+                logger.info(
+                    "Reserved CPUs %s for the training process; workers on %s",
+                    sorted(reserved),
+                    sorted(workers),
+                )
+        return self._cpu_split
+
+    def _maybe_pin_main_thread(
+        self, batches: Iterable[OlmoEarthSample]
+    ) -> Iterable[OlmoEarthSample]:
+        """Pin the main thread once the first batch arrives (helper threads exist)."""
+        if not self.pin_main_thread or self._main_thread_pinned:
+            return batches
+        split = self._resolve_cpu_split()
+        if split is None:
+            return batches
+
+        def pin_after_first() -> Iterator[OlmoEarthSample]:
+            iterator = iter(batches)
+            for batch in iterator:
+                if not self._main_thread_pinned:
+                    pin_main_thread(split[0])
+                    self._main_thread_pinned = True
+                    logger.info("Pinned the main thread to CPUs %s", sorted(split[0]))
+                yield batch
+
+        return pin_after_first()
 
     def _build_torch_loader(
         self, dataset: "_IterableDatasetWrapper"
@@ -486,9 +554,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
             multiprocessing_context=(
                 self.multiprocessing_context if self.num_workers > 0 else None
             ),
-            worker_init_fn=_worker_ignore_sigterm if self.num_workers > 0 else None,
+            worker_init_fn=self._worker_init_fn() if self.num_workers > 0 else None,
             timeout=0,
         )
+
+    def _worker_init_fn(self) -> Callable[[int], None]:
+        split = self._resolve_cpu_split()
+        if split is None:
+            return _init_worker
+        return functools.partial(_init_worker, cpus=tuple(sorted(split[1])))
 
     @property
     def worker_info(self):  # type: ignore
@@ -1065,6 +1139,12 @@ class OlmoEarthDataLoaderConfig(Config):
     # gradient all-reduce for one that drew a much larger shape. Changes training
     # (cross-rank shape independence); see OlmoEarthDataLoader.
     shared_batch_shapes: bool = False
+    # Physical CPU cores per local rank kept free of dataloader workers, so the
+    # training process does not compete with them (see data/cpu_affinity.py). Same
+    # batches either way; only where processes run changes.
+    reserved_cores_per_rank: int = 0
+    # Also pin the training process's main thread to its reserved cores.
+    pin_main_thread: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1147,6 +1227,8 @@ class OlmoEarthDataLoaderConfig(Config):
             tile_size=self.tile_size,
             max_location_queries=self.max_location_queries,
             shared_batch_shapes=self.shared_batch_shapes,
+            reserved_cores_per_rank=self.reserved_cores_per_rank,
+            pin_main_thread=self.pin_main_thread,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
