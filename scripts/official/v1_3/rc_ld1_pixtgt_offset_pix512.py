@@ -111,6 +111,9 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config = _v1_3_build_train_module_config(common)
     config.pixel_targets = True
     config.subpatch_offset_loss_weight = SUBPATCH_OFFSET_LOSS_WEIGHT
+    # Speed only: same loss and gradients as plain bf16 autocast (see
+    # olmoearth_pretrain/train/cast_once.py); ~3% faster step in a same-run A/B.
+    config.cast_linear_weights_once = True
     return config
 
 
