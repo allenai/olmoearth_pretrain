@@ -83,20 +83,33 @@ def _pin_process(cpus: set[int]) -> None:
 
 
 LOCAL_RANK = int(os.environ.get("LOCAL_RANK", "0"))
-CPU_SETS = _cpu_sets(LOCAL_RANK) if "LOCAL_RANK" in os.environ else None
+CPU_SETS = (
+    _cpu_sets(LOCAL_RANK)
+    if "LOCAL_RANK" in os.environ and __name__ == "__main__"
+    else None
+)
 
 _orig_worker_init = dl_mod._worker_ignore_sigterm
 
 
+#: Worker CPUs, computed once in the training process before it pins itself and passed
+#: to the spawned workers through the environment. A worker must not recompute them:
+#: it inherits the training process's (already pinned) affinity, so its own view of
+#: the allowed CPUs is only the training process's few cores.
+WORKER_CPUS_ENV = "OE_PROFILE_WORKER_CPUS"
+
+
 def _pinned_worker_init(worker_id: int) -> None:
     _orig_worker_init(worker_id)
-    if CPU_SETS is not None:
-        os.sched_setaffinity(0, CPU_SETS[1])
+    cpus = os.environ.get(WORKER_CPUS_ENV)
+    if cpus:
+        os.sched_setaffinity(0, {int(c) for c in cpus.split(",")})
 
 
 dl_mod._worker_ignore_sigterm = _pinned_worker_init
 
 if CPU_SETS is not None and __name__ == "__main__":
+    os.environ[WORKER_CPUS_ENV] = ",".join(str(c) for c in sorted(CPU_SETS[1]))
     _pin_process(CPU_SETS[0])
     torch.set_num_threads(len(CPU_SETS[0]))
     # Logging is not configured yet at import time.
