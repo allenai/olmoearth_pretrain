@@ -256,3 +256,37 @@ def test_pixel_targets_require_projection_target() -> None:
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
         with pytest.raises(ValueError, match="projection_only_target"):
             config.build(model, device=torch.device("cpu"))
+
+
+@pytest.mark.parametrize("patch_size", [1, 2, 3, 5, 6, 7, 8])
+def test_gather_token_pixels_any_patch_size(patch_size: int) -> None:
+    """Fixed-input tokens resample the drawn base pixel's sub-square at any patch size.
+
+    A field linear in the column coordinate is reproduced exactly inside the token
+    (bilinear sampling of a linear ramp), constant fields stay constant, and patch
+    size 1 is the identity.
+    """
+    from olmoearth_pretrain.nn.pixel_targets import _gather_token_pixels
+
+    tp, b, h_p, w_p = 32, 2, 2, 3
+    cols = torch.arange(w_p * tp, dtype=torch.float32)
+    field = cols.view(1, 1, -1, 1).expand(b, h_p * tp, -1, 2).clone()
+    g = torch.Generator().manual_seed(patch_size)
+    offsets = torch.randint(0, patch_size, (b, h_p, w_p, 2), generator=g)
+    out = _gather_token_pixels(field, offsets, patch_size, tp, is_mask=False)
+    assert out.shape == field.shape
+    if patch_size == 1:
+        assert torch.equal(out, field)
+        return
+    for bi in range(b):
+        for i in range(h_p):
+            for j in range(w_p):
+                c = offsets[bi, i, j, 1].item()
+                k = torch.arange(tp, dtype=torch.float32)
+                u = (c + (k + 0.5) / tp) / patch_size  # fraction of the token width
+                expected = (j * tp + (u * tp - 0.5)).clamp(j * tp, j * tp + tp - 1)
+                got = out[bi, i * tp, j * tp : (j + 1) * tp, 0]
+                torch.testing.assert_close(got, expected, atol=1e-4, rtol=0)
+    const = torch.full_like(field, 3.5)
+    out_c = _gather_token_pixels(const, offsets, patch_size, tp, is_mask=False)
+    torch.testing.assert_close(out_c, const)

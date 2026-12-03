@@ -125,46 +125,46 @@ def _gather_token_pixels(
     """The drawn base pixel of each cell of a fixed-input modality, resampled to a token.
 
     A cell holds ``token_pixels`` pixels per side whatever the patch size, so the drawn
-    base pixel ``(r, c)`` is the ``b x b`` block at ``(r * b, c * b)`` with
-    ``b = token_pixels / patch_size``. It is resampled (bilinear) to ``token_pixels``,
-    which is how the dataset builds a patch-size-1 token (one base pixel per token), so
-    the result is one token per cell at ``patch_size=1``. Masks are constant within a
-    token and are repeated instead.
+    base pixel ``(r, c)`` covers the sub-square ``[r / p, (r + 1) / p)`` of the token
+    (in token-width units; not pixel-aligned when ``p`` does not divide
+    ``token_pixels``). It is resampled (bilinear, ``grid_sample`` at ``token_pixels``
+    evenly spaced points across that sub-square), which is how the dataset builds a
+    patch-size-1 token (one base pixel per token), so the result is one token per cell
+    at ``patch_size=1``. Masks are constant within a token and are repeated instead.
     """
     batch_size, h_p, w_p, _ = offsets.shape
     tp = token_pixels
     if is_mask:
         token_level = field[:, ::tp, ::tp]
         return token_level.repeat_interleave(tp, dim=1).repeat_interleave(tp, dim=2)
-    if tp % patch_size:
-        raise ValueError(
-            f"token_pixels {tp} is not a multiple of patch_size {patch_size}"
-        )
-    b = tp // patch_size
-    device = offsets.device
-    within = torch.arange(b, device=device)
-    rows = (
-        (torch.arange(h_p, device=device) * tp).view(1, h_p, 1, 1, 1)
-        + (offsets[..., 0] * b).view(batch_size, h_p, 1, w_p, 1)
-        + within.view(1, 1, b, 1, 1)
-    )
-    cols = (
-        (torch.arange(w_p, device=device) * tp).view(1, 1, 1, w_p, 1)
-        + (offsets[..., 1] * b).view(batch_size, h_p, 1, w_p, 1)
-        + within.view(1, 1, 1, 1, b)
-    )
-    batch_index = torch.arange(batch_size, device=device).view(batch_size, 1, 1, 1, 1)
-    block = field[batch_index, rows, cols]  # [B, h_p, b, w_p, b, ...]
-    if b == tp:
-        return block.reshape(batch_size, h_p * tp, w_p * tp, *block.shape[5:])
-    rest = block.shape[5:]
-    # [B, h_p, b, w_p, b, *rest] -> [(B h_p w_p prod(rest)), 1, b, b]
+    if patch_size == 1:
+        return field
+    rest = field.shape[3:]
     num_rest = len(rest)
+    # [B, h_p*tp, w_p*tp, *rest] -> [B*h_p*w_p, C, tp, tp]
+    tokens = field.reshape(batch_size, h_p, tp, w_p, tp, *rest)
     perm = (0, 1, 3, *range(5, 5 + num_rest), 2, 4)
-    flat = block.permute(perm).reshape(-1, 1, b, b)
-    up = F.interpolate(
-        flat.float(), size=(tp, tp), mode="bilinear", align_corners=False
-    ).to(field.dtype)
+    tokens = tokens.permute(perm).reshape(batch_size * h_p * w_p, -1, tp, tp)
+    device = offsets.device
+    k = (torch.arange(tp, device=device, dtype=torch.float32) + 0.5) / tp  # [tp]
+    off = offsets.reshape(-1, 2).to(torch.float32)  # [N, 2] (row, col)
+    # Normalized coords in [-1, 1] (align_corners=False): 2 * u - 1, u = (r + k) / p.
+    ys = 2 * (off[:, 0:1] + k.view(1, tp)) / patch_size - 1  # [N, tp]
+    xs = 2 * (off[:, 1:2] + k.view(1, tp)) / patch_size - 1
+    grid = torch.stack(
+        [xs.view(-1, 1, tp).expand(-1, tp, tp), ys.view(-1, tp, 1).expand(-1, tp, tp)],
+        dim=-1,
+    )  # [N, tp, tp, 2] as (x, y)
+    up = F.grid_sample(
+        tokens.float(),
+        grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=False,
+    )
+    # A constant token (e.g. all MISSING) stays bit-exact.
+    lo, hi = tokens.amin(dim=(2, 3)), tokens.amax(dim=(2, 3))
+    up = torch.where((lo == hi)[..., None, None], tokens.float(), up).to(field.dtype)
     up = up.reshape(batch_size, h_p, w_p, *rest, tp, tp)
     # -> [B, h_p, tp, w_p, tp, *rest]
     inv = (0, 1, 3 + num_rest, 2, 4 + num_rest, *range(3, 3 + num_rest))

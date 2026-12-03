@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import torch.nn.functional as F
 from olmo_core.optim.adamw import AdamWConfig
 
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
@@ -53,6 +52,13 @@ SRTM = Modality.SRTM.name
 assert Modality.HIGHRES.token_pixels is not None
 TP: int = Modality.HIGHRES.token_pixels
 B, H, T = 4, 8, 3
+
+
+def _tile(patch_size: int) -> int:
+    """Tile side in base pixels: H, or 2 tokens when the patch size does not divide H."""
+    return H if H % patch_size == 0 else 2 * patch_size
+
+
 TOKENIZATION = TokenizationConfig(
     overrides={
         S2: ModalityTokenization(band_groups=[Modality.SENTINEL2_L2A.band_order]),
@@ -72,18 +78,19 @@ def _batch(patch_size: int, seed: int = 7) -> OlmoEarthSample:
     def rand(*shape: int) -> torch.Tensor:
         return torch.randn(*shape, generator=g)
 
-    size = H // patch_size * TP
+    h = _tile(patch_size)
+    size = h // patch_size * TP
     hr = torch.full((B, size, size, T, 3), float(MISSING_VALUE))
     hr[:, :, :, 1] = rand(B, size, size, 3)
     hr[2] = MISSING_VALUE
     nir = hr[..., :1].clone()
     nir[3] = MISSING_VALUE
     return OlmoEarthSample(
-        sentinel2_l2a=rand(B, H, H, T, Modality.SENTINEL2_L2A.num_bands),
-        sentinel1=rand(B, H, H, T, Modality.SENTINEL1.num_bands),
+        sentinel2_l2a=rand(B, h, h, T, Modality.SENTINEL2_L2A.num_bands),
+        sentinel1=rand(B, h, h, T, Modality.SENTINEL1.num_bands),
         highres=hr,
         highres_nir=nir,
-        srtm=rand(B, H, H, 1, Modality.SRTM.num_bands),
+        srtm=rand(B, h, h, 1, Modality.SRTM.num_bands),
         timestamps=torch.tensor(
             [[[1, 0, 2025], [15, 4, 2025], [1, 9, 2025]]], dtype=torch.long
         ).expand(B, -1, -1),
@@ -108,9 +115,9 @@ def _run_c_masking(solo_visible_prob: float = 0.0) -> MaskingConfig:
     return MaskingConfig(strategy_config=strategy, tokenization_config=TOKENIZATION)
 
 
-@pytest.mark.parametrize("patch_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("patch_size", [1, 2, 3, 4, 5, 6, 7, 8])
 def test_gather_resamples_the_drawn_pixel_to_a_token(patch_size: int) -> None:
-    """Cell (i, j) = the drawn base pixel's (TP/p)^2 block, bilinear-up to TP x TP."""
+    """Cell (i, j) = the drawn base pixel's sub-square of the token, bilinear-sampled to TP x TP."""
     batch = _batch(patch_size)
     assert batch.highres is not None and batch.sentinel2_l2a is not None
     mask = torch.full(batch.highres.shape[:-1] + (1,), MaskValue.DECODER.value)
@@ -124,28 +131,35 @@ def test_gather_resamples_the_drawn_pixel_to_a_token(patch_size: int) -> None:
         timestamps=batch.timestamps,
     )
     grid = spatial_token_grid(sample, patch_size)
-    assert grid == (H // patch_size, H // patch_size)
+    assert grid == (_tile(patch_size) // patch_size,) * 2
     offsets = sample_pixel_offsets(B, grid, patch_size, torch.device("cpu"))
     gathered = gather_pixels(sample, offsets, patch_size)
     hr, got = sample.highres, gathered.highres
     assert hr is not None and got is not None and gathered.highres_mask is not None
     assert got.shape == (B, grid[0] * TP, grid[1] * TP, T, 3)
     assert torch.equal(gathered.highres_mask, mask[:, : grid[0] * TP, : grid[1] * TP])
-    b_px = TP // patch_size
+
+    def ref_axis(off: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Bilinear (align_corners=False, border) source taps across the sub-square."""
+        k = torch.arange(TP, dtype=torch.float64)
+        x = ((off + (k + 0.5) / TP) / patch_size * TP - 0.5).clamp(0, TP - 1)
+        x0 = x.floor().long()
+        return x0, (x0 + 1).clamp(max=TP - 1), (x - x0).float()
+
     for b in (0, 2):
         for i in range(grid[0]):
             for j in range(grid[1]):
-                r = i * TP + int(offsets[b, i, j, 0]) * b_px
-                c = j * TP + int(offsets[b, i, j, 1]) * b_px
-                block = hr[b, r : r + b_px, c : c + b_px]  # [b, b, T, C]
-                want = F.interpolate(
-                    block.permute(2, 3, 0, 1),
-                    size=(TP, TP),
-                    mode="bilinear",
-                    align_corners=False,
-                ).permute(2, 3, 0, 1)
+                token = hr[b, i * TP : (i + 1) * TP, j * TP : (j + 1) * TP]
+                y0, y1, wy = ref_axis(int(offsets[b, i, j, 0]))
+                x0, x1, wx = ref_axis(int(offsets[b, i, j, 1]))
+                wy_, wx_ = wy.view(-1, 1, 1, 1), wx.view(1, -1, 1, 1)
+                top = token[y0][:, x0] * (1 - wx_) + token[y0][:, x1] * wx_
+                bot = token[y1][:, x0] * (1 - wx_) + token[y1][:, x1] * wx_
+                want = top * (1 - wy_) + bot * wy_
+                if (token == token.flatten()[0]).all():
+                    want = token
                 cell = got[b, i * TP : (i + 1) * TP, j * TP : (j + 1) * TP]
-                assert torch.allclose(cell, want, atol=1e-5)
+                assert torch.allclose(cell, want, atol=1e-4), (b, i, j)
     # Missing stays exactly missing.
     assert (got[2] == MISSING_VALUE).all()
 
@@ -197,7 +211,7 @@ def _small_train_module(model: LatentMIM) -> LatentMIMTrainModule:
         return config.build(model, device=torch.device("cpu"))
 
 
-@pytest.mark.parametrize("patch_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("patch_size", [1, 2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("solo", [0.0, 1.0])
 def test_run_c_step_with_highres(patch_size: int, solo: float) -> None:
     """Pixel targets + truncated patch-disc + student + supervision head: finite, highres trained."""
@@ -231,8 +245,8 @@ def test_run_c_step_with_highres(patch_size: int, solo: float) -> None:
         assert torch.isfinite(loss)
         for name in (HR, HR_NIR):
             assert getattr(decoded, name).shape[1:3] == (
-                H // patch_size,
-                H // patch_size,
+                _tile(patch_size) // patch_size,
+                _tile(patch_size) // patch_size,
             )
             assert (
                 getattr(target_output, name).shape[:-1]
