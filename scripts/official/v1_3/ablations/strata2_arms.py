@@ -10,6 +10,9 @@ in training) so the EMA-of-weights checkpoint can be scored afterwards:
 * ``aef_distill``: register head regresses AEF (the H5's ``gse``) with 1 - cos.
 * ``tess_distill``: same for TESSERA v2 Large from Strata's cache (30% of samples).
 * ``multi_distill``: both heads.
+* ``tess_map``: TESSERA as one more decode-only map modality instead of a head: it joins
+  the model's modalities, so the decoder predicts it and the patch-discrimination loss
+  scores it against the frozen random-projection target encoder, like worldcover.
 * ``resid_rec``: L1 head on decoded S2/S1/Landsat tokens -> temporal residual.
 * ``mixup``: slot mixup with the cell half a crop away (``MixupConfig``).
 * ``cropover``: cropland-heavy samples x3 per epoch, schedule pinned to 667,200 steps.
@@ -77,6 +80,8 @@ class ArmSpec:
     resid_rec: ResidRecConfig | None = None
     time_block: list[int] | None = None
     distill: tuple[str, ...] = ()
+    # Extra decode-only map modalities (model + dataset + masking; no supervision head).
+    map_modalities: tuple[str, ...] = ()
     oversample_factor: int = 1
     new_seeds: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
@@ -92,6 +97,7 @@ ARMS: dict[str, ArmSpec] = {
     "resid_rec": ArmSpec(resid_rec=ResidRecConfig()),
     "mixup": ArmSpec(mixup=MixupConfig()),
     "cropover": ArmSpec(oversample_factor=3),
+    "tess_map": ArmSpec(map_modalities=(Modality.TESSERA_V2.name,)),
 }
 
 # 1 - cos heads on the register grid; GSE is stored (aef + 1) * 8192 and normalized
@@ -145,17 +151,19 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
 
     def build_train_module_config(common: CommonComponents):
         config = build_release_train_module_config(common)
-        if spec.distill or spec.time_block is not None:
+        decode_only = spec.distill + spec.map_modalities
+        if decode_only or spec.time_block is not None:
             config.masking_config = _add_decode_only(
-                config.masking_config, spec.distill, spec.time_block
+                config.masking_config, decode_only, spec.time_block
             )
         return config
 
     def build_dataloader_config(common: CommonComponents):
         config = _base_build_dataloader_config(common)
-        if spec.distill or spec.time_block is not None:
+        decode_only = spec.distill + spec.map_modalities
+        if decode_only or spec.time_block is not None:
             config.masking_config = _add_decode_only(
-                config.masking_config, spec.distill, spec.time_block
+                config.masking_config, decode_only, spec.time_block
             )
         if spec.new_seeds:
             config.seed = CTRL_DATA_SEED
@@ -167,7 +175,7 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
             config.training_modalities = list(config.training_modalities) + list(
                 spec.distill
             )
-        if Modality.TESSERA_V2.name in spec.distill:
+        if Modality.TESSERA_V2.name in spec.distill + spec.map_modalities:
             config.tessera_cache_dir = TESSERA_CACHE_DIR
             config.tessera_index_file = TESSERA_INDEX_FILE
         if spec.oversample_factor > 1:
@@ -184,6 +192,11 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
 
     def build_common(script, cmd, run_name, cluster, overrides):
         common = build_common_components(script, cmd, run_name, cluster, overrides)
+        # Map modalities join the model's modality list (patch embeddings, decoder,
+        # target encoder); the dataset config and token exits derive from it.
+        for name in spec.map_modalities:
+            if name not in common.training_modalities:
+                common.training_modalities = list(common.training_modalities) + [name]
         return common
 
     def run() -> None:
