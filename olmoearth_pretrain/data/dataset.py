@@ -78,7 +78,10 @@ def compute_bandset_rates(
             if tokenization_config is not None
             else modality_spec.num_band_sets
         )
-        if modality_spec.is_spacetime_varying:
+        if modality_spec.max_present_timesteps is not None:
+            # Sparse in time: charged as a fixed number of timesteps.
+            so_bs += num_band_sets * modality_spec.max_present_timesteps
+        elif modality_spec.is_spacetime_varying:
             st_bs += num_band_sets
         elif modality_spec.is_space_only_varying:
             so_bs += num_band_sets
@@ -95,6 +98,7 @@ def _get_max_t_within_token_budget(
     max_tokens_per_instance: int,
     tokenization_config: TokenizationConfig | None = None,
     exclude_modalities: frozenset[str] = frozenset(),
+    extra_modalities: tuple[str, ...] = (),
 ) -> int:
     """Find max t possible when subsetting.
 
@@ -104,7 +108,8 @@ def _get_max_t_within_token_budget(
 
     ``exclude_modalities`` are not counted against the budget. This is used to
     keep decode-only map modalities (which are never encoded) from consuming the
-    encoder token budget.
+    encoder token budget. ``extra_modalities`` are counted although they are not in
+    the sample (fixed-input modalities, which are added after subsetting).
 
     This function assumes we apply (H, W, T=1 patchifying)
     """
@@ -112,7 +117,7 @@ def _get_max_t_within_token_budget(
 
     used_tokens = 0
     time_multiply_tokens = 0
-    for attribute in sample.as_dict().keys():
+    for attribute in [*sample.as_dict().keys(), *extra_modalities]:
         if attribute in ("timestamps", "latlon"):
             continue
         if attribute in exclude_modalities:
@@ -123,7 +128,12 @@ def _get_max_t_within_token_budget(
             if tokenization_config is not None
             else modality_spec.num_band_sets
         )
-        if modality_spec.is_spacetime_varying:
+        if modality_spec.max_present_timesteps is not None:
+            # Same accounting as compute_bandset_rates.
+            used_tokens += (
+                (h_w_p**2) * num_band_sets * modality_spec.max_present_timesteps
+            )
+        elif modality_spec.is_spacetime_varying:
             time_multiply_tokens += (h_w_p**2) * num_band_sets
         elif modality_spec.is_space_only_varying:
             used_tokens += (h_w_p**2) * num_band_sets
@@ -181,6 +191,9 @@ def subset_sample_default(
     tokenization_config: TokenizationConfig | None = None,
     target_t: int | None = None,
     budget_exclude_modalities: frozenset[str] = frozenset(),
+    extra_budget_modalities: tuple[str, ...] = (),
+    prefer_timesteps: np.ndarray | None = None,
+    crop_out: dict[str, int] | None = None,
 ) -> OlmoEarthSample:
     """Subset a OlmoEarthSample using default rectangular cropping.
 
@@ -200,11 +213,20 @@ def subset_sample_default(
             (the historical behaviour).
         budget_exclude_modalities: Modalities not counted against the token budget
             (e.g. decode-only maps that are never encoded).
+        extra_budget_modalities: Modalities not in the sample that still count
+            against the token budget (fixed-input modalities added after cropping).
+        prefer_timesteps: Optional boolean mask over the sample's timesteps. If any
+            valid time window contains one of these timesteps, the window is drawn
+            among those (used so sparse modalities such as highres stay in the crop).
+        crop_out: If given, filled with the crop (start_h, start_w, sampled_hw,
+            start_t, num_t) so callers can crop data kept outside the sample.
 
     Returns:
         A subsetted OlmoEarthSample with rectangular cropping applied.
     """
     if max_tokens_per_instance is None:
+        if extra_budget_modalities:
+            raise ValueError("fixed-input modalities need a token budget")
         return sample
     if missing_timesteps_masks is None:
         missing_timesteps_masks = {}
@@ -215,16 +237,29 @@ def subset_sample_default(
         max_tokens_per_instance,
         tokenization_config,
         exclude_modalities=budget_exclude_modalities,
+        extra_modalities=extra_budget_modalities,
     )
     if target_t is not None:
         max_t = min(max_t, target_t)
     valid_start_ts = get_valid_start_ts(missing_timesteps_masks, max_t, current_length)
+    if prefer_timesteps is not None and prefer_timesteps.any():
+        preferred = [t for t in valid_start_ts if prefer_timesteps[t : t + max_t].any()]
+        if preferred:
+            valid_start_ts = preferred
     start_t = np.random.choice(valid_start_ts)
     new_data_dict: dict[str, ArrayTensor] = {}
 
     sampled_hw = sampled_hw_p * patch_size
     start_h = np.random.choice(sample.height - sampled_hw + 1)
     start_w = np.random.choice(sample.width - sampled_hw + 1)
+    if crop_out is not None:
+        crop_out.update(
+            start_h=int(start_h),
+            start_w=int(start_w),
+            sampled_hw=int(sampled_hw),
+            start_t=int(start_t),
+            num_t=int(min(max_t, sample.time - start_t)),
+        )
 
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
@@ -351,6 +386,28 @@ def subset_sample_cutmix(
     return OlmoEarthSample(**new_data_dict)
 
 
+def resample_to_token_pixels(image: np.ndarray, out_size: int) -> np.ndarray:
+    """Resample an [H, W, C] image to [out_size, out_size, C] float32.
+
+    Area averaging when shrinking (patch sizes above 2 for highres), bilinear
+    interpolation when enlarging (patch size 1), a plain copy at equal size.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if image.shape[0] == out_size and image.shape[1] == out_size:
+        return image.astype(np.float32)
+    x = torch.from_numpy(np.ascontiguousarray(image, dtype=np.float32))
+    x = x.permute(2, 0, 1).unsqueeze(0)
+    if out_size < image.shape[0]:
+        x = F.interpolate(x, size=(out_size, out_size), mode="area")
+    else:
+        x = F.interpolate(
+            x, size=(out_size, out_size), mode="bilinear", align_corners=False
+        )
+    return x[0].permute(1, 2, 0).numpy()
+
+
 def one_hot_worldcover(raw: np.ndarray, dtype: np.dtype) -> np.ndarray:
     """One-hot encode raw ESA WorldCover class codes.
 
@@ -409,6 +466,8 @@ class OlmoEarthDataset(Dataset):
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
         precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None,
+        tile_size: int | None = None,
+        absent_modalities: list[str] | None = None,
     ):
         """Initialize the dataset.
 
@@ -436,6 +495,13 @@ class OlmoEarthDataset(Dataset):
             filter_idx_file: If not None, filters indices by the values in this numpy array
             precomputed_modalities: Static modalities read from arrays outside the H5
                 files, by modality name. Only used for training modalities.
+            tile_size: Spatial extent of this dataset's samples in base-resolution
+                pixels. When set it overrides the data loader's tile_size for batches
+                drawn from this dataset (see OlmoEarthDataLoader batch_per_sub_dataset).
+            absent_modalities: Training modalities this dataset never has. They are
+                left out of its samples (instead of being filled with missing values)
+                and out of its token budget, so batches mixing datasets with different
+                absent_modalities are not allowed.
 
         Returns:
             None
@@ -480,6 +546,19 @@ class OlmoEarthDataset(Dataset):
             for name, cfg in (precomputed_modalities or {}).items()
             if name in training_modalities
         }
+        self.tile_size = tile_size
+        self.absent_modalities = list(absent_modalities or [])
+        unknown = set(self.absent_modalities) - set(training_modalities)
+        if unknown:
+            raise ValueError(f"absent_modalities {unknown} are not training modalities")
+        # Fixed-input modalities (token_pixels) are cropped and resampled after the
+        # rest of the sample is subset, so they are never expanded at full resolution.
+        self.token_pixel_modalities = [
+            m
+            for m in training_modalities
+            if Modality.get(m).token_pixels is not None
+            and m not in self.absent_modalities
+        ]
 
     @property
     def fingerprint_version(self) -> str:
@@ -520,6 +599,9 @@ class OlmoEarthDataset(Dataset):
             filter_file_string = f",filter_idx_file={self.filter_idx_file}"
         else:
             filter_file_string = ""
+        # Only when set, so fingerprints of existing datasets do not change.
+        if self.tile_size is not None:
+            filter_file_string += f",tile_size={self.tile_size}"
 
         sha256_hash.update(
             f"tile_path={tile_path},"
@@ -573,7 +655,9 @@ class OlmoEarthDataset(Dataset):
             m for m in spacetime_varying_training_modalities if m not in metadata_df
         ]
         if absent:
-            logger.info(f"Modalities not in metadata CSV, not used for filter: {absent}")
+            logger.info(
+                f"Modalities not in metadata CSV, not used for filter: {absent}"
+            )
             spacetime_varying_training_modalities = [
                 m for m in spacetime_varying_training_modalities if m not in absent
             ]
@@ -774,6 +858,11 @@ class OlmoEarthDataset(Dataset):
         height, width, time = self.extract_hwt_from_sample_dict(sample_dict)
 
         for modality in self.training_modalities:
+            if (
+                modality in self.absent_modalities
+                or modality in self.token_pixel_modalities
+            ):
+                continue
             # If one modality is completely missing, we need to fill it all with missing values
             if modality not in sample_dict.keys():
                 logger.debug(f"Filling {modality} with missing values")
@@ -893,6 +982,57 @@ class OlmoEarthDataset(Dataset):
                     missing_timesteps_masks = {}
         return sample_dict, missing_timesteps_masks
 
+    def _crop_token_pixel_modalities(
+        self,
+        sample_dict: dict[str, Any],
+        token_pixel_data: dict[str, np.ndarray | None],
+        missing_timesteps_masks: dict[str, Any],
+        crop: dict[str, int],
+        sampled_hw_p: int,
+    ) -> list[str]:
+        """Add the fixed-input modalities, cropped like the rest of the sample.
+
+        The stored image (image_tile_size_factor pixels per base pixel, only its present
+        timesteps) is cropped to the sample's spatial window, resampled to
+        token_pixels per token and placed at its timesteps within the sample's time
+        window; everything else is MISSING_VALUE.
+
+        Returns:
+            the modalities with no data in the crop (to skip in normalization).
+        """
+        missing = []
+        for name, raw in token_pixel_data.items():
+            spec = Modality.get(name)
+            assert spec.token_pixels is not None
+            factor = spec.image_tile_size_factor
+            out_size = sampled_hw_p * spec.token_pixels
+            out = np.full(
+                (out_size, out_size, crop["num_t"], spec.num_bands),
+                MISSING_VALUE,
+                dtype=self.dtype,
+            )
+            num_present = 0
+            if raw is not None:
+                mask = missing_timesteps_masks.get(name)
+                present_idx = (
+                    np.flatnonzero(mask)[: raw.shape[2]]
+                    if mask is not None
+                    else np.arange(raw.shape[2])
+                )
+                h0, w0 = crop["start_h"] * factor, crop["start_w"] * factor
+                size = crop["sampled_hw"] * factor
+                for k, t in enumerate(present_idx):
+                    if not crop["start_t"] <= t < crop["start_t"] + crop["num_t"]:
+                        continue
+                    out[:, :, t - crop["start_t"]] = resample_to_token_pixels(
+                        raw[h0 : h0 + size, w0 : w0 + size, k], out_size
+                    )
+                    num_present += 1
+            if num_present == 0:
+                missing.append(name)
+            sample_dict[name] = out
+        return missing
+
     def _get_h5_file_path(self, index: int) -> UPath:
         """Get the h5 file path."""
         return self.h5py_dir / ConvertToH5py.sample_file_pattern.format(index=index)
@@ -937,6 +1077,20 @@ class OlmoEarthDataset(Dataset):
         )
         sample_dict["timestamps"] = timestamps
         sample_dict, current_length = self._pad_timestamps(sample_dict)
+        # Fixed-input modalities stay out of the sample until it has been subset; they
+        # are then cropped and resampled to token_pixels per token.
+        token_pixel_data = {
+            m: sample_dict.pop(m, None) for m in self.token_pixel_modalities
+        }
+        present_masks = [
+            missing_timesteps_masks[m]
+            for m, data in token_pixel_data.items()
+            if data is not None and m in missing_timesteps_masks
+        ]
+        prefer_timesteps = (
+            np.logical_or.reduce(present_masks) if present_masks else None
+        )
+        crop: dict[str, int] = {}
         # Samples without precomputed values leave the modality out, which marks it missing.
         if self.precomputed_modalities:
             height, width, _ = self.extract_hwt_from_sample_dict(sample_dict)
@@ -951,6 +1105,10 @@ class OlmoEarthDataset(Dataset):
         )
 
         if self.apply_cutmix:
+            if self.token_pixel_modalities:
+                raise NotImplementedError(
+                    "cutmix does not support fixed-input (token_pixels) modalities"
+                )
             subset_sample = subset_sample_cutmix(
                 sample,
                 patch_size=args.patch_size,
@@ -973,9 +1131,20 @@ class OlmoEarthDataset(Dataset):
                 tokenization_config=args.tokenization_config,
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
+                extra_budget_modalities=tuple(self.token_pixel_modalities),
+                prefer_timesteps=prefer_timesteps,
+                crop_out=crop,
             )
 
         sample_dict = subset_sample.as_dict()
+        if self.token_pixel_modalities:
+            missing_modalities += self._crop_token_pixel_modalities(
+                sample_dict,
+                token_pixel_data,
+                missing_timesteps_masks,
+                crop,
+                args.sampled_hw_p,
+            )
 
         # Compute NDVI from raw (un-normalized) S2 L2A bands if requested
         if (
@@ -1026,6 +1195,8 @@ class OlmoEarthDatasetConfig(Config):
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
     precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
+    tile_size: int | None = None
+    absent_modalities: list[str] | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

@@ -123,6 +123,16 @@ class ModalitySpec:
         image_tile_size_factor: the factor of how much bigger the dimensions of the image tile are compared with the base tile size.
         skip_normalization: whether to skip normalization for this modality. Used for
                         categorical modalities that are already one-hot encoded (e.g. worldcover_onehot).
+        token_pixels: if set, every token of this modality is embedded from a fixed
+                        token_pixels x token_pixels input regardless of the patch size. The
+                        dataset resamples the cropped image so that each token covers
+                        token_pixels pixels (patch_size * image_tile_size_factor stored pixels
+                        are averaged down or interpolated up), so the in-memory pixel grid is
+                        token_pixels per token instead of patch_size * image_tile_size_factor.
+        max_present_timesteps: for a sparse multitemporal modality (present at only a few
+                        timesteps of a sample), the most timesteps it can be present at. The
+                        token budget charges it as max_present_timesteps fixed timesteps
+                        instead of one per sampled timestep.
     """
 
     name: str
@@ -132,10 +142,22 @@ class ModalitySpec:
     ignore_when_parsing: bool  # If true this modality is not parsed from the csv file and not loaded form a file
     image_tile_size_factor: int = 1
     skip_normalization: bool = False
+    token_pixels: int | None = None
+    max_present_timesteps: int | None = None
 
     def __hash__(self) -> int:
         """Hash this Modality."""
         return hash(self.name)
+
+    def patch_pixels(self, patch_size: int) -> int:
+        """Pixels per token side of this modality's in-memory data at a patch size.
+
+        Args:
+            patch_size: the patch size in base (10 m/pixel) pixels.
+        """
+        if self.token_pixels is not None:
+            return self.token_pixels
+        return patch_size * self.image_tile_size_factor
 
     def get_tile_resolution(self) -> float:
         """Compute the tile resolution."""
@@ -226,6 +248,34 @@ class Modality:
         # train with NAIP_10. This way we end up with 512x512 NAIP images in the
         # 128x128 H5 files instead of 2048x2048, which slows down data loading.
         image_tile_size_factor=4,
+    )
+
+    # Very high resolution imagery from many sources (aerial orthophotos, commercial
+    # satellites, NAIP, ...) stored at 0.625 m/pixel (16x the 10 m grid) as 8-bit display
+    # RGB, at up to max_present_timesteps of the sample's monthly timesteps. NIR is a
+    # separate modality since only some sources have it. Each token is embedded from a
+    # fixed 32x32 input: native at patch size 2, averaged down for larger patch sizes and
+    # interpolated up at patch size 1 (see token_pixels).
+    HIGHRES = ModalitySpec(
+        name="highres",
+        tile_resolution_factor=16,
+        band_sets=[BandSet(["R", "G", "B"], 1)],
+        is_multitemporal=True,
+        ignore_when_parsing=True,
+        image_tile_size_factor=16,
+        token_pixels=32,
+        max_present_timesteps=3,
+    )
+
+    HIGHRES_NIR = ModalitySpec(
+        name="highres_nir",
+        tile_resolution_factor=16,
+        band_sets=[BandSet(["NIR"], 1)],
+        is_multitemporal=True,
+        ignore_when_parsing=True,
+        image_tile_size_factor=16,
+        token_pixels=32,
+        max_present_timesteps=3,
     )
 
     SENTINEL1 = ModalitySpec(
