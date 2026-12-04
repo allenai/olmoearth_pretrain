@@ -252,16 +252,7 @@ class MAETrainModule(OlmoEarthTrainModule):
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
 
-                # Still run backward on a bad loss: optim_step() skips the step
-                # on all ranks once the non-finite gradients are synced. Breaking
-                # here would leave the other ranks waiting in the gradient sync.
-                if torch.isnan(loss).any() or torch.isinf(loss).any():
-                    logger.warning(
-                        f"NaN or Inf detected in loss at microbatch {microbatch_idx}, "
-                        "this step will be skipped."
-                    )
-
-                loss.backward()
+                self._backward(loss, microbatch_idx)
 
         if dry_run:
             return

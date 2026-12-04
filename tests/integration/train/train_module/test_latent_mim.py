@@ -214,7 +214,7 @@ def test_non_finite_loss_skips_optimizer_step(
     train_module_config: LatentMIMTrainModuleConfig,
     set_random_seeds: None,
 ) -> None:
-    """A NaN loss must skip the optimizer step instead of reaching the weights."""
+    """A NaN loss must skip the optimizer step, even when its gradients are finite."""
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
     batch = collate_single_masked_batched(
         samples_without_missing_modalities,
@@ -231,7 +231,7 @@ def test_non_finite_loss_skips_optimizer_step(
 
         def nan_model_forward(*args: Any, **kwargs: Any) -> tuple:
             loss, *rest = model_forward(*args, **kwargs)
-            return (loss * float("nan"), *rest)
+            return (loss + float("nan"), *rest)
 
         train_module.model_forward = nan_model_forward  # type: ignore
         encoder = train_module.model.encoder

@@ -19,7 +19,11 @@ from olmo_core.distributed.parallel import (
     get_dp_mesh,
     get_dp_process_group,
 )
-from olmo_core.distributed.utils import get_local_tensor, get_world_size
+from olmo_core.distributed.utils import (
+    get_local_rank,
+    get_local_tensor,
+    get_world_size,
+)
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.optim import OptimConfig, SkipStepOptimizer
 from olmo_core.optim.scheduler import Scheduler
@@ -457,22 +461,21 @@ class OlmoEarthTrainModule(TrainModule):
         # write NaN into the weights. The norm is taken after the gradient sync,
         # so a bad loss on any rank makes every rank skip together.
         grad_norm = self._total_grad_norm()
-        step_is_finite = bool(torch.isfinite(grad_norm))
+        skip_step = not torch.isfinite(grad_norm)
         self.trainer.record_metric(
             "non-finite step skipped",
-            0.0 if step_is_finite else 1.0,
+            float(skip_step),
             reduce_type=None,
             namespace="optim",
         )
-        if not step_is_finite:
+        if skip_step:
             logger.warning("Non-finite gradient norm, skipping the optimizer step.")
-            self.zero_grads()
             return
 
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
-            torch.nn.utils.clip_grads_with_norm_(
-                list(self.model.parameters()), self.max_grad_norm, grad_norm
+            nn.utils.clip_grads_with_norm_(
+                self.model.parameters(), self.max_grad_norm, grad_norm
             )
             # NOTE: grad norm is already reduced over ranks, so we set `reduce_type` to `None`.
             self.trainer.record_metric(
@@ -495,6 +498,21 @@ class OlmoEarthTrainModule(TrainModule):
             self.trainer.record_metric(
                 "step skipped", self.optimizer.step_skipped, namespace="optim"
             )
+
+    def _backward(self, loss: torch.Tensor, microbatch_idx: int) -> None:
+        """Backpropagate a microbatch loss, forcing a skipped step if it is non-finite.
+
+        A non-finite loss becomes NaN gradients on this rank. After the gradient
+        sync optim_step() sees a non-finite norm and skips the step on every rank,
+        so no rank breaks out of the batch on its own.
+        """
+        if not torch.isfinite(loss).all():
+            logger.warning(
+                f"Non-finite loss at microbatch {microbatch_idx} on rank "
+                f"{get_local_rank()}, this step will be skipped."
+            )
+            loss = loss * float("nan")
+        loss.backward()
 
     def _broadcast_params(self) -> None:
         """Broadcast params and buffers from rank 0 so replicas start identical."""
