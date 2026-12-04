@@ -160,6 +160,11 @@ class DownstreamTaskConfig:
     # labeled pixel; pair with use_center_token=True (and patch_size=1) so the
     # probe reads exactly that token.
     label_at_center_pixel: bool = False
+    # For registry (rslearn) segmentation datasets whose label raster marks two
+    # query points with the sample's class (GeoPathfinder): run the task as
+    # POINT_PAIR_CLASSIFICATION, which the eval wrapper reduces to
+    # [token at point 0, token at point 1, pooled grid].
+    label_at_point_pair: bool = False
     # Default to 2std no clip - this matches what our model sees in pretraining,
     # so when using dataset stats (e.g. for MADOS) consistency is important.
     norm_method: NormMethod = field(
@@ -245,6 +250,7 @@ class DownstreamEvaluator:
         self._is_registry_dataset = task.dataset not in DATASET_TO_CONFIG
         self.window_size = task.window_size
         self.label_at_center_pixel = task.label_at_center_pixel
+        self.label_at_point_pair = task.label_at_point_pair
         self.tile_samples = task.tile_samples
         if self.tile_samples:
             if not self._is_registry_dataset:
@@ -286,6 +292,22 @@ class DownstreamEvaluator:
             # task is a classification task over per-sample embeddings.
             self.config = dataclasses.replace(
                 self.config, task_type=TaskType.CLASSIFICATION, height_width=None
+            )
+        if self.label_at_point_pair:
+            if not self._is_registry_dataset:
+                raise ValueError(
+                    f"label_at_point_pair is only supported for registry "
+                    f"datasets, got dataset '{task.dataset}'"
+                )
+            if self.config.task_type != TaskType.SEGMENTATION:
+                raise ValueError(
+                    "label_at_point_pair requires a segmentation dataset, "
+                    f"got task type '{self.config.task_type.value}'"
+                )
+            self.config = dataclasses.replace(
+                self.config,
+                task_type=TaskType.POINT_PAIR_CLASSIFICATION,
+                height_width=None,
             )
         self.trainer = trainer
         self.device = device
@@ -456,6 +478,8 @@ class DownstreamEvaluator:
                 extra_kwargs["window_size"] = self.window_size
             if self.label_at_center_pixel:
                 extra_kwargs["label_at_center_pixel"] = True
+            if self.label_at_point_pair:
+                extra_kwargs["label_at_point_pair"] = True
             if self.tile_samples:
                 extra_kwargs["tile_samples"] = True
         if self.dataset.startswith("pretrain_subset") and self.h5py_dir is not None:
