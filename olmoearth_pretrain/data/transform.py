@@ -120,8 +120,8 @@ class Mixup(Transform):
     https://arxiv.org/abs/1710.09412
 
     To run this, use the following kwargs when launching a training job:
-    --train_module.transform_config.transform_type=mixup
-    --train_module.transform_config.transform_kwargs={"alpha": 1.3}
+    --data_loader.transform_config.transform_type=mixup
+    --data_loader.transform_config.transform_kwargs={"alpha": 1.3}
     """
 
     def __init__(self, alpha: float) -> None:

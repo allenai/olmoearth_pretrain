@@ -234,7 +234,6 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config = LatentMIMTrainModuleConfig(
         optim_config=t.optim_config,
         rank_microbatch_size=RANK_MICROBATCH_SIZE,
-        transform_config=t.transform_config,
         masking_config=t.masking_config,
         loss_config=t.loss_config,
         mae_loss_config=t.mae_loss_config,
