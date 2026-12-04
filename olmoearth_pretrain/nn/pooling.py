@@ -60,6 +60,7 @@ def pool_spatially(
         Pooled spatial features.
     """
     spatial_average = []
+    modality_present = []
     for attr_name in tokens_and_masks.modalities:
         if Modality.get(attr_name).is_spatial:
             mask_attr_name = tokens_and_masks.get_masked_modality_name(attr_name)
@@ -80,8 +81,11 @@ def pool_spatially(
                 token_mask = token_mask.unsqueeze(-1)
             masked_tokens = attr * token_mask.float()
             if pooling_type == PoolingType.MEAN:
-                count = token_mask.float().sum(dim=(-2, -3)).clamp(min=1)
-                spatial_average.append(masked_tokens.sum(dim=(-2, -3)) / count)
+                count = token_mask.float().sum(dim=(-2, -3))
+                spatial_average.append(
+                    masked_tokens.sum(dim=(-2, -3)) / count.clamp(min=1)
+                )
+                modality_present.append((count > 0).float())
             else:
                 masked_tokens = masked_tokens.masked_fill(~token_mask, float("-inf"))
                 spatial_average.append(
@@ -94,7 +98,10 @@ def pool_spatially(
         )
     spatial_average_t = torch.stack(spatial_average, dim=-1)
     if pooling_type == PoolingType.MEAN:
-        return spatial_average_t.mean(dim=-1)
+        # Average over the modalities each sample has at each position, so a
+        # modality that is missing for one sample does not count as zeros.
+        num_present = torch.stack(modality_present, dim=-1).sum(dim=-1)
+        return spatial_average_t.sum(dim=-1) / num_present.clamp(min=1)
     else:
         return spatial_average_t.max(dim=-1).values
 
