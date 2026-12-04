@@ -453,9 +453,27 @@ class OlmoEarthTrainModule(TrainModule):
         if self._replicate_grad_sync:
             self._all_reduce_grads()
 
+        # Skip the step when the gradients are non-finite, so one bad loss cannot
+        # write NaN into the weights. The norm is taken after the gradient sync,
+        # so a bad loss on any rank makes every rank skip together.
+        grad_norm = self._total_grad_norm()
+        step_is_finite = bool(torch.isfinite(grad_norm))
+        self.trainer.record_metric(
+            "non-finite step skipped",
+            0.0 if step_is_finite else 1.0,
+            reduce_type=None,
+            namespace="optim",
+        )
+        if not step_is_finite:
+            logger.warning("Non-finite gradient norm, skipping the optimizer step.")
+            self.zero_grads()
+            return
+
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
-            grad_norm = self._clip_grad_norm(self.max_grad_norm)
+            torch.nn.utils.clip_grads_with_norm_(
+                list(self.model.parameters()), self.max_grad_norm, grad_norm
+            )
             # NOTE: grad norm is already reduced over ranks, so we set `reduce_type` to `None`.
             self.trainer.record_metric(
                 "total grad norm", grad_norm, reduce_type=None, namespace="optim"
@@ -576,22 +594,10 @@ class OlmoEarthTrainModule(TrainModule):
             "optim": optim_state_dict,
         }
 
-    def _clip_grad_norm(
-        self,
-        max_grad_norm: float,
-        norm_type: float = 2.0,
-        foreach: bool | None = None,
-    ) -> torch.Tensor:
-        """Clip the gradients."""
-        # Pipeline parallel grad clipping required nightly torch
-        # return torch.nn.utils.clip_grad_norm_(
-        #     self.model.parameters(), max_grad_norm, norm_type=norm_type, foreach=foreach
-        # )
-        parameters = [p for p in self.model.parameters()]
-        grads = [p.grad for p in parameters if p.grad is not None]
-        total_norm = nn.utils.get_total_norm(
-            grads, norm_type=norm_type, error_if_nonfinite=False, foreach=foreach
-        )
+    def _total_grad_norm(self) -> torch.Tensor:
+        """Get the norm of all gradients, reduced over ranks."""
+        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        total_norm = nn.utils.get_total_norm(grads, error_if_nonfinite=False)
 
         # If total_norm is a DTensor, the placements must be `torch.distributed._tensor.ops.math_ops._NormPartial`.
         # We can simply reduce the DTensor to get the total norm in this tensor's process group
@@ -603,10 +609,6 @@ class OlmoEarthTrainModule(TrainModule):
             # Will reach here if any non-PP parallelism is used.
             # If only using PP, total_norm will be a local tensor.
             total_norm = total_norm.full_tensor()
-
-        torch.nn.utils.clip_grads_with_norm_(
-            parameters, max_grad_norm, total_norm, foreach=foreach
-        )
         return total_norm
 
     def update_target_encoder(self) -> None:

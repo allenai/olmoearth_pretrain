@@ -296,12 +296,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
 
-                # Skip bad batches
+                # Still run backward on a bad loss: optim_step() skips the step
+                # on all ranks once the non-finite gradients are synced.
                 if torch.isnan(loss).any() or torch.isinf(loss).any():
                     logger.warning(
-                        f"NaN or Inf detected in loss at microbatch {microbatch_idx}, stopping training for this batch."
+                        f"NaN or Inf detected in loss at microbatch {microbatch_idx} "
+                        f"on rank {get_local_rank()}, this step will be skipped."
                     )
-                    print(f"rank {get_local_rank()} has nan or inf")
 
                 loss.backward()
 
