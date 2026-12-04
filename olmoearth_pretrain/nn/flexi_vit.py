@@ -2302,10 +2302,13 @@ class Encoder(FlexiVitBase):
         fast_pass: bool,
     ) -> Tensor | None:
         """Get the attention mask or None if we should pass None to the transformer."""
-        if fast_pass or not self.training:
+        if fast_pass:
             return None
-        else:
+        if self.training:
             return new_mask
+        if self.use_flash_attn or bool(new_mask.all()):
+            return None
+        return new_mask
 
     def add_register_tokens_and_masks(
         self,
