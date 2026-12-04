@@ -131,11 +131,11 @@ class OlmoEarthSpeedMonitorCallback(SpeedMonitorCallback):
         # Save BPS average so we can use the beaker callback to estimate time remaining
         self._bps_avg = bps_avg
         data_pct = 100 * self._batch_load_time / step_time
-        tps_encoded = self._total_tokens_encoded / step_time
+        tps_encoded = self._step_tokens_encoded / step_time
         tps_encoded_avg = self._total_tokens_encoded / total_time
-        tps_decoded = self._total_tokens_decoded / step_time
+        tps_decoded = self._step_tokens_decoded / step_time
         tps_decoded_avg = self._total_tokens_decoded / total_time
-        tps_target_encoder = self._total_tokens_target_encoder / step_time
+        tps_target_encoder = self._step_tokens_target_encoder / step_time
         tps_target_encoder_avg = self._total_tokens_target_encoder / total_time
         self.trainer.record_metric(
             "throughput/total tokens target encoder-since-restart",
