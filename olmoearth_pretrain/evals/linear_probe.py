@@ -447,10 +447,15 @@ def train_and_eval_probe(
     best_val_score = float("-inf")
     best_epoch = 0
 
+    # Its own generator, so the shuffle order does not depend on how often
+    # validation runs: every DataLoader iterator draws from the generator it is given.
+    shuffle_generator = torch.Generator()
+    shuffle_generator.manual_seed(int(torch.empty((), dtype=torch.int64).random_()))
     data_loader = DataLoader(
         TensorDataset(train_embeddings, train_labels),
         batch_size=batch_size,
         shuffle=True,
+        generator=shuffle_generator,
         # A final batch of size 1 breaks BatchNorm1d in training mode.
         drop_last=len(train_embeddings) % batch_size == 1,
     )
@@ -461,7 +466,7 @@ def train_and_eval_probe(
 
         probe = train_probe(
             probe=probe,
-            optimizer=optimizer,
+            opt=optimizer,
             data_loader=data_loader,
             lr=lr,
             epochs=end_epoch,
@@ -711,7 +716,7 @@ def weighted_dice_loss(
 def train_probe(
     data_loader: DataLoader,
     probe: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    opt: torch.optim.Optimizer,
     lr: float,
     current_epoch: int,
     epochs: int,
@@ -770,7 +775,7 @@ def train_probe(
 
             loss.backward()
             adjust_learning_rate(
-                optimizer=optimizer,
+                optimizer=opt,
                 epoch=epoch + (i / len(data_loader)),
                 total_epochs=total_epochs,
                 warmup_epochs=int(total_epochs * 0.1),
@@ -778,8 +783,8 @@ def train_probe(
                 min_lr=1.0e-5,  # maybe this is too low and should just be 10x smaller
             )
 
-            optimizer.step()
-            optimizer.zero_grad()
+            opt.step()
+            opt.zero_grad()
 
     return probe
 
