@@ -383,6 +383,48 @@ EVAL_TASKS = {
         )
         for name in PLANTEUR_LOIO_DATASETS
     },
+    # PANGAEA-bench datasets exported with their original imagery
+    # (evals/datasets/pangaea_rslearn_export.py).
+    "pangaea_ai4smallfarms": DownstreamTaskConfig(
+        dataset="pangaea_ai4smallfarms",
+        embedding_batch_size=32,
+        probe_batch_size=8,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=True,
+        probe_lr=0.1,
+        eval_interval=Duration.epochs(50),
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.MIOU,
+        window_size=128,
+        tile_samples=True,
+    ),
+    **{
+        f"pangaea_croptypemapping_{suffix}": DownstreamTaskConfig(
+            dataset="pangaea_croptypemapping",
+            embedding_batch_size=32,
+            probe_batch_size=8,
+            num_workers=2,
+            pooling_type=PoolingType.MEAN,
+            norm_stats_from_pretrained=True,
+            probe_lr=0.1,
+            eval_interval=Duration.epochs(50),
+            input_modalities=modalities,
+            epochs=50,
+            eval_mode=EvalMode.LINEAR_PROBE,
+            primary_metric=EvalMetric.MIOU,
+        )
+        for suffix, modalities in {
+            "sentinel2": [Modality.SENTINEL2_L2A.name],
+            "sentinel1": [Modality.SENTINEL1.name],
+            "sentinel1_sentinel2": [
+                Modality.SENTINEL1.name,
+                Modality.SENTINEL2_L2A.name,
+            ],
+        }.items()
+    },
     # GeoPathfinder: are two dots on a Landsat patch connected by land? The
     # probe sees the tokens under both dots plus the pooled patch. The imagery
     # is Level-2 surface reflectance while pretraining saw Level-1, so it is
