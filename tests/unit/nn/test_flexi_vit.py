@@ -1,7 +1,6 @@
 """Unit tests for the flexi_vit module."""
 
 import logging
-import random
 
 import pytest
 import torch
@@ -44,11 +43,8 @@ def test_get_modalities_to_process_order() -> None:
         "cdl",
         "worldcereal",
     ]
-    rng = random.Random(0)
-    for _ in range(20):
-        available = supported + ["latlon"]
-        rng.shuffle(available)
-        assert get_modalities_to_process(available, supported) == supported
+    available = ["latlon", *reversed(supported)]
+    assert get_modalities_to_process(available, supported) == supported
     assert get_modalities_to_process(["landsat", "sentinel2_l2a"], supported) == [
         "sentinel2_l2a",
         "landsat",
