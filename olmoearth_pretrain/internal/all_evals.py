@@ -416,7 +416,14 @@ EVAL_TASKS = {
             eval_mode=EvalMode.LINEAR_PROBE,
             primary_metric=EvalMetric.MIOU,
         )
-        for suffix, modalities in PLANTEUR_MODALITIES.items()
+        for suffix, modalities in {
+            "sentinel2": [Modality.SENTINEL2_L2A.name],
+            "sentinel1": [Modality.SENTINEL1.name],
+            "sentinel1_sentinel2": [
+                Modality.SENTINEL1.name,
+                Modality.SENTINEL2_L2A.name,
+            ],
+        }.items()
     },
     # 50Cities: single-timestep S2+S1 land-cover segmentation, 64x64 tiles.
     # Three split modes (random / by_city / by_continent), each with an S2-only,
