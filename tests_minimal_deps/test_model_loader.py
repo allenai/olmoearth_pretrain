@@ -189,10 +189,6 @@ class TestLoadModelFromPath:
         model = load_model_from_path(temp_model_dir, load_weights=False)
         assert model is not None
         assert isinstance(model, torch.nn.Module)
-
-    def test_load_returns_eval_mode(self, temp_model_dir: Path) -> None:
-        """Test that the loaded model is in eval mode."""
-        model = load_model_from_path(temp_model_dir, load_weights=False)
         assert not model.training
 
 

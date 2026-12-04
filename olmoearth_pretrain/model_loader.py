@@ -58,7 +58,7 @@ class ModelID(StrEnum):
 def load_model_from_id(model_id: ModelID, load_weights: bool = True) -> torch.nn.Module:
     """Initialize and load the weights for the specified model from Hugging Face.
 
-    The model is returned in eval mode.
+    The model is returned in eval mode. Call ``.train()`` before fine-tuning.
 
     Args:
         model_id: the model ID to load.
@@ -84,7 +84,7 @@ def load_model_from_path(
 ) -> torch.nn.Module:
     """Initialize and load the weights for the specified model from a path.
 
-    The model is returned in eval mode.
+    The model is returned in eval mode. Call ``.train()`` before fine-tuning.
 
     Args:
         model_path: the path to the model.
