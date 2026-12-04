@@ -15,7 +15,6 @@ import torch
 from olmo_core.optim.adamw import AdamWConfig
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.nn.flexi_vit import (
     AttentionPooler,
     AttentionPoolerConfig,
@@ -222,7 +221,6 @@ def test_train_module_pixel_target_forward(patch_size: int) -> None:
         masking_config=MaskingConfig(strategy_config={"type": "random"}),
         token_exit_cfg={modality: 0 for modality in Modality.names()},
         ema_decay=(1.0, 1.0),
-        transform_config=TransformConfig(transform_type="no_transform"),
         pixel_targets=True,
         subpatch_offset_loss_weight=1.0,
     )
@@ -253,7 +251,6 @@ def test_pixel_targets_require_projection_target() -> None:
         optim_config=AdamWConfig(lr=1e-4),
         rank_microbatch_size=B,
         token_exit_cfg={modality: 0 for modality in Modality.names()},
-        transform_config=TransformConfig(transform_type="no_transform"),
         pixel_targets=True,
     )
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):

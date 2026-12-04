@@ -24,5 +24,5 @@ python scripts/X.py launch [name] ai2/titan-cirrascale --launch.hostnames=["tita
 
 To add mixup, add the following CLI arguments:
 ```
---train_module.transform_config.transform_type=mixup --train_module.transform_config.transform_kwargs={"alpha": 1.3}
+--data_loader.transform_config.transform_type=mixup --data_loader.transform_config.transform_kwargs.alpha=1.3
 ```
