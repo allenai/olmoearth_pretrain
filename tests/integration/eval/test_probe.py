@@ -81,8 +81,7 @@ def test_probe_result_independent_of_eval_interval() -> None:
             test_embeddings=None,
             test_labels=None,
             device=train_embeddings.device,
-            # One batch per epoch, so both runs see the same batches.
-            batch_size=num_samples,
+            batch_size=8,
             lr=0.1,
             epochs=epochs,
             eval_interval=eval_interval,
