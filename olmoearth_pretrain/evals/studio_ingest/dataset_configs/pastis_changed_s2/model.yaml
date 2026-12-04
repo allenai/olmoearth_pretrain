@@ -1,10 +1,10 @@
 # Canonical model/task config for the pastis_changed eval dataset (PASTIS
-# changed-year benchmark). Trains on the pastis_rslearn 2019 train/val folds
-# (symlinked windows) and tests on the same places re-imaged in a year when
-# their crop changed (group "changed"), plus the 2019 test fold as reference.
+# changed-year benchmark). Trains on the PASTIS 2019 train/val folds and tests
+# on the same places re-imaged in a year when their crop changed (group
+# "changed"), plus the 2019 test fold as reference.
 # Per-set test metrics are computed by olmoearth_pretrain/evals/changed_year.py
 # from changed_year_scoring.npz in the dataset folder. Built by
-# /weka/dfive-default/agent/piperbots/2026-10-28-rpg-history/pastis_changed/build_dataset.py.
+# scripts/tools/pastis_changed/build_dataset.py.
 data:
   class_path: rslearn.train.data_module.RslearnDataModule
   init_args:
