@@ -81,11 +81,9 @@ def pool_spatially(
                 token_mask = token_mask.unsqueeze(-1)
             masked_tokens = attr * token_mask.float()
             if pooling_type == PoolingType.MEAN:
-                count = token_mask.float().sum(dim=(-2, -3))
-                spatial_average.append(
-                    masked_tokens.sum(dim=(-2, -3)) / count.clamp(min=1)
-                )
-                modality_present.append((count > 0).float())
+                count = token_mask.float().sum(dim=(-2, -3)).clamp(min=1)
+                spatial_average.append(masked_tokens.sum(dim=(-2, -3)) / count)
+                modality_present.append(token_mask.any(dim=(-2, -3)))
             else:
                 masked_tokens = masked_tokens.masked_fill(~token_mask, float("-inf"))
                 spatial_average.append(
