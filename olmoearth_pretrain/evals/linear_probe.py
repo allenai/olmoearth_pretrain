@@ -435,6 +435,8 @@ def train_and_eval_probe(
         task_type=config.task_type,
         num_output_pixels_per_side_of_patch=output_pixels_per_side_of_patch,
     ).to(device)
+    # One optimizer for the whole run, so its state carries across eval intervals.
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=lr)
 
     num_times_to_run_eval = math.ceil(epochs / eval_interval)
     val_results: list[EvalResult] = []
@@ -459,6 +461,7 @@ def train_and_eval_probe(
 
         probe = train_probe(
             probe=probe,
+            optimizer=optimizer,
             data_loader=data_loader,
             lr=lr,
             epochs=end_epoch,
@@ -708,6 +711,7 @@ def weighted_dice_loss(
 def train_probe(
     data_loader: DataLoader,
     probe: nn.Module,
+    optimizer: torch.optim.Optimizer,
     lr: float,
     current_epoch: int,
     epochs: int,
@@ -718,8 +722,6 @@ def train_probe(
     use_dice_loss: bool = False,
 ) -> nn.Module:
     """Train a linear probe on a classification or segmentation task."""
-    opt = torch.optim.AdamW(probe.parameters(), lr=lr)
-
     probe = probe.train()
     loss_function: nn.Module | functools.partial
     if task_type in (TaskType.PER_PIXEL_REGRESSION, TaskType.WINDOW_REGRESSION):
@@ -768,7 +770,7 @@ def train_probe(
 
             loss.backward()
             adjust_learning_rate(
-                optimizer=opt,
+                optimizer=optimizer,
                 epoch=epoch + (i / len(data_loader)),
                 total_epochs=total_epochs,
                 warmup_epochs=int(total_epochs * 0.1),
@@ -776,8 +778,8 @@ def train_probe(
                 min_lr=1.0e-5,  # maybe this is too low and should just be 10x smaller
             )
 
-            opt.step()
-            opt.zero_grad()
+            optimizer.step()
+            optimizer.zero_grad()
 
     return probe
 
