@@ -1,4 +1,4 @@
-"""CPU unit tests for GeoBench v2 band mapping and the opt-in naip_10 path.
+"""CPU unit tests for GeoBench v2 band mapping and the opt-in naip_10 / highres paths.
 
 All tests use fake samples (no GeoBench v2 data needed).
 """
@@ -549,3 +549,349 @@ def test_rearrange_sanity() -> None:
     x = _const_bands([1, 2, 3, 4], 2)
     assert rearrange(x, "c h w -> h w 1 c")[0, 0, 0].tolist() == [1, 2, 3, 4]
     assert gb2._bchw_to_hwtc(x)[0, 0, 0].tolist() == [1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# highres slot (highres RGB + highres_nir, 0.625 m, token_pixels per token)
+# ---------------------------------------------------------------------------
+
+HR = Modality.HIGHRES.name
+HR_NIR = Modality.HIGHRES_NIR.name
+TP = gb2.HIGHRES_TOKEN_PIXELS
+NIR_SLUGS = ("flair2", "spacenet2", "chesapeake")
+
+
+def test_highres_constants() -> None:
+    """0.625 m stored pixels, 32 x 32 input pixels per token."""
+    assert gb2.HIGHRES_NOMINAL_GSD_M == pytest.approx(0.625)
+    assert TP == 32
+    assert set(NIR_SLUGS) == set(gb2.GB2_HIGHRES_NIR_SLUGS)
+
+
+def test_highres_dataset_name_roundtrip() -> None:
+    """-highres / -highres-nominal suffixes select the highres slot."""
+    cases = {
+        "gb2-loveda-highres": (HighresModality.HIGHRES, HighresResample.NATIVE),
+        "gb2-loveda-highres-nominal": (
+            HighresModality.HIGHRES,
+            HighresResample.NOMINAL,
+        ),
+    }
+    for name, (mod, res) in cases.items():
+        slug, m, r = parse_gb2_dataset_name(name)
+        assert (slug, m, r) == ("loveda", mod, res)
+        assert gb2_dataset_name(slug, m, r) == name
+    with pytest.raises(ValueError):
+        parse_gb2_dataset_name("gb2-loveda-highres-native")
+
+
+def test_highres_configs() -> None:
+    """Highres variants: RGB (+ NIR where the source has it); rest as the S2 config."""
+    for slug in GB2_NAIP10_SLUGS:
+        base = dataset_to_config(f"gb2-{slug}")
+        expected = [HR, HR_NIR] if slug in NIR_SLUGS else [HR]
+        for suffix in ("highres", "highres-nominal"):
+            cfg = dataset_to_config(f"gb2-{slug}-{suffix}")
+            assert cfg.supported_modalities == expected
+            assert cfg.task_type == base.task_type
+            assert cfg.num_classes == base.num_classes
+            assert cfg.height_width == base.height_width
+
+
+@pytest.mark.parametrize(
+    "h,gsd,patch_size,expected",
+    [
+        (512, 0.625, 1, 32),  # native at ps1: 16 px per token
+        (512, 0.625, 2, 16),  # native at ps2: 32 px per token (no resampling)
+        (512, 0.625, 4, 8),
+        (512, 0.2, 1, 10),  # flair2 nominal: 102.4 m
+        (512, 0.3 * 650 / 512, 1, 20),  # spacenet2 nominal: 195 m -> 19.5 -> 20
+        (512, 4.777, 4, 61),  # spacenet7 nominal: 2446 m
+        (512, 0.5, 1, 26),  # isaid
+        (512, 0.3, 1, 15),  # loveda
+        (512, 1.0, 1, 51),  # chesapeake
+        (8, 0.2, 8, 1),  # never below one token
+    ],
+)
+def test_highres_token_grid(h: int, gsd: float, patch_size: int, expected: int) -> None:
+    """Tokens per side = chip extent / (patch_size * 10 m), rounded."""
+    assert gb2.highres_token_grid(h, gsd, patch_size) == expected
+
+
+@pytest.mark.parametrize(
+    "slug,rgb,nir",
+    [
+        ("flair2", [10, 20, 30], 40),
+        ("spacenet7", [11, 22, 33], None),  # alpha is not NIR
+        ("spacenet2", [v * 255 / 2047 for v in (500, 300, 200)], 700 * 255 / 2047),
+        ("isaid", [12, 24, 36], None),
+        ("loveda", [12, 24, 36], None),
+        ("chesapeake", [13, 26, 39], 52),
+    ],
+)
+def test_highres_mapping(slug: str, rgb: list[float], nir: float | None) -> None:
+    """RGB -> highres (H, W, 1, 3), NIR -> highres_nir (H, W, 1, 1), uint8 scale."""
+    raw = _fake_raw(slug)
+    band_order = SLUG_TO_DATASET[slug].band_order
+    olmo = gb2._sample_to_highres(raw, band_order, slug, include_nir=True)
+    assert olmo.highres is not None and olmo.highres.shape == (H, H, 1, 3)
+    vals = _channel_values(olmo.highres, ["R", "G", "B"])
+    for name, exp in zip(["R", "G", "B"], rgb):
+        assert vals[name] == pytest.approx(exp, rel=1e-5), name
+    if nir is None:
+        assert olmo.highres_nir is None
+        assert olmo.modalities == [HR]
+    else:
+        assert olmo.highres_nir is not None
+        assert olmo.highres_nir.shape == (H, H, 1, 1)
+        assert float(olmo.highres_nir.mean()) == pytest.approx(nir, rel=1e-5)
+    assert olmo.timestamps is not None and olmo.timestamps.shape == (1, 3)
+    # include_nir=False never builds highres_nir.
+    olmo = gb2._sample_to_highres(raw, band_order, slug, include_nir=False)
+    assert olmo.highres_nir is None
+
+
+@pytest.mark.parametrize("slug", GB2_NAIP10_SLUGS)
+@pytest.mark.parametrize("patch_size", [1, 2, 4])
+def test_dataset_highres_native(slug: str, patch_size: int, fake_loaders: Any) -> None:
+    """Native: 64 px chip = 64 / (16 ps) tokens of 32 px; values = normalized raw."""
+    fake_loaders(64)
+    inputs = [HR, HR_NIR] if slug in NIR_SLUGS else [HR]
+    ds = get_eval_dataset(
+        f"gb2-{slug}-highres",
+        "train",
+        norm_stats_from_pretrained=True,
+        input_modalities=inputs,
+        patch_size=patch_size,
+    )
+    assert isinstance(ds, GeobenchV2Dataset)
+    masked, label = ds[0]
+    assert isinstance(masked, MaskedOlmoEarthSample)
+    assert masked.modalities == inputs
+    tokens = 64 // (16 * patch_size)
+    size = tokens * TP
+    assert masked.highres is not None and masked.highres_mask is not None
+    assert masked.highres.shape == (size, size, 1, 3)
+    assert masked.highres_mask.shape == (size, size, 1, 3)
+    assert label.shape == (64, 64)
+    raw = gb2._sample_to_highres(_fake_raw(slug, 64), ds._band_order, slug, True)
+    norm = Normalizer(Strategy.COMPUTED)
+    assert raw.highres is not None
+    # Constant fake bands: any resampling keeps the value, so the input equals the
+    # normalized raw value (pretraining stats) everywhere.
+    expected = norm.normalize(Modality.HIGHRES, raw.highres[:1, :1].numpy())
+    np.testing.assert_allclose(
+        masked.highres.numpy(), np.broadcast_to(expected, masked.highres.shape),
+        rtol=1e-5, atol=1e-6,
+    )  # fmt: skip
+    if slug in NIR_SLUGS:
+        assert masked.highres_nir is not None and raw.highres_nir is not None
+        assert masked.highres_nir.shape == (size, size, 1, 1)
+        expected = norm.normalize(Modality.HIGHRES_NIR, raw.highres_nir[:1, :1].numpy())
+        np.testing.assert_allclose(
+            masked.highres_nir.numpy(),
+            np.broadcast_to(expected, masked.highres_nir.shape),
+            rtol=1e-5, atol=1e-6,
+        )  # fmt: skip
+    else:
+        assert masked.highres_nir is None
+
+
+def test_dataset_highres_native_ps2_is_an_exact_copy(monkeypatch: Any) -> None:
+    """At ps2 a native 32 px block is one token, unresampled (pretraining's native case)."""
+    image = torch.randint(0, 256, (3, 64, 64)).float()
+
+    class _Loader(_FakeLoader):
+        def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+            return {"image": image, "mask": torch.zeros(64, 64, dtype=torch.long)}
+
+    monkeypatch.setitem(gb2.SLUG_TO_DATASET, "loveda", _Loader("loveda", 64))
+    ds = GeobenchV2Dataset("gb2-loveda-highres", "train", "", patch_size=2)
+    masked, _ = ds[0]
+    assert masked.highres is not None
+    expected = Normalizer(Strategy.COMPUTED).normalize(
+        Modality.HIGHRES, rearrange(image, "c h w -> h w 1 c").numpy()
+    )
+    np.testing.assert_allclose(masked.highres.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "slug,patch_size,tokens",
+    [
+        ("flair2", 1, 10),
+        ("spacenet2", 1, 20),
+        ("spacenet7", 4, 61),
+        ("isaid", 1, 26),
+        ("loveda", 1, 15),
+        ("chesapeake", 1, 51),
+        ("flair2", 2, 5),
+    ],
+)
+def test_dataset_highres_nominal_resamples_image_not_label(
+    slug: str, patch_size: int, tokens: int, fake_loaders: Any
+) -> None:
+    """Nominal: image -> 0.625 m -> tokens * 32 px covering the chip; label stays 512."""
+    fake_loaders(512)
+    ds = GeobenchV2Dataset(
+        f"gb2-{slug}-highres-nominal", "train", "",
+        norm_stats_from_pretrained=True, patch_size=patch_size,
+    )  # fmt: skip
+    masked, label = ds[0]
+    assert masked.highres is not None
+    assert masked.highres.shape == (tokens * TP, tokens * TP, 1, 3)
+    if slug in NIR_SLUGS:
+        assert masked.highres_nir is not None
+        assert masked.highres_nir.shape == (tokens * TP, tokens * TP, 1, 1)
+    assert label.shape == (512, 512)
+
+
+def test_dataset_highres_nominal_downsamples_before_token_grid(
+    monkeypatch: Any,
+) -> None:
+    """Sub-0.625 m sources are area/antialias-reduced to 0.625 m first.
+
+    A 0.2 m checkerboard of 1-px squares has no signal at 0.625 m, so the nominal
+    input is (nearly) flat; the native input keeps it.
+    """
+    yy, xx = torch.meshgrid(torch.arange(512), torch.arange(512), indexing="ij")
+    board = ((yy + xx) % 2 * 200 + 20).float()
+    image = torch.stack([board, board, board, board, board])  # flair2: RGBN + elev
+
+    class _Loader(_FakeLoader):
+        def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+            return {"image": image, "mask": torch.zeros(512, 512, dtype=torch.long)}
+
+    monkeypatch.setitem(gb2.SLUG_TO_DATASET, "flair2", _Loader("flair2", 512))
+    nominal, _ = GeobenchV2Dataset(
+        "gb2-flair2-highres-nominal", "train", "", norm_stats_from_pretrained=True,
+        patch_size=1,
+    )[0]  # fmt: skip
+    native, _ = GeobenchV2Dataset(
+        "gb2-flair2-highres", "train", "", norm_stats_from_pretrained=True,
+        patch_size=2,
+    )[0]  # fmt: skip
+    assert nominal.highres is not None and native.highres is not None
+    assert float(nominal.highres.std()) < 0.1 * float(native.highres.std())
+
+
+def test_dataset_highres_input_modalities_drop_nir(fake_loaders: Any) -> None:
+    """highres_nir is only fed when it is a task input modality."""
+    fake_loaders(64)
+    ds = GeobenchV2Dataset(
+        "gb2-chesapeake-highres", "train", "", patch_size=2, input_modalities=[HR]
+    )
+    masked, _ = ds[0]
+    assert masked.modalities == [HR]
+    assert masked.highres_nir is None and masked.highres_nir_mask is None
+    with pytest.raises(ValueError):
+        GeobenchV2Dataset("gb2-fotw", "train", "", highres_modality="highres")
+    with pytest.raises(ValueError):
+        GeobenchV2Dataset("gb2-flair2-highres", "train", "", highres_modality="naip_10")
+
+
+def _highres_encoder() -> torch.nn.Module:
+    return EncoderConfig(
+        supported_modality_names=[HR, HR_NIR],
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=1.0,
+        depth=1,
+        drop_path=0.0,
+        max_sequence_length=12,
+    ).build()
+
+
+@pytest.mark.parametrize("slug", ["chesapeake", "loveda"])
+@pytest.mark.parametrize("patch_size", [1, 2, 4])
+def test_highres_batch_token_grid(
+    slug: str, patch_size: int, fake_loaders: Any
+) -> None:
+    """A highres-only eval batch yields a tokens x tokens grid; the probe fits 512 px."""
+    from olmoearth_pretrain.evals.datasets.configs import EvalDatasetConfig
+    from olmoearth_pretrain.evals.linear_probe import train_and_eval_probe
+
+    fake_loaders(64)
+    inputs = [HR, HR_NIR] if slug in NIR_SLUGS else [HR]
+    ds = GeobenchV2Dataset(
+        f"gb2-{slug}-highres", "train", "", norm_stats_from_pretrained=True,
+        patch_size=patch_size, input_modalities=inputs,
+    )  # fmt: skip
+    batch, labels = eval_collate_fn_variable_time([ds[0], ds[1]])
+    wrapper = OlmoEarthEvalWrapper(
+        model=_highres_encoder(),
+        task_type=TaskType.SEGMENTATION,
+        patch_size=patch_size,
+        pooling_type=PoolingType.MEAN,
+    )
+    wrapper.eval()
+    with torch.no_grad():
+        emb, out_labels = wrapper(batch, labels)
+    grid = 64 // (16 * patch_size)
+    assert emb.shape == (2, grid, grid, 16)
+    assert out_labels.shape == (2, 64, 64)
+
+    cfg = EvalDatasetConfig(
+        task_type=TaskType.SEGMENTATION,
+        imputes=[],
+        num_classes=2,
+        is_multilabel=False,
+        height_width=64,
+        supported_modalities=inputs,
+    )
+    lbl = torch.randint(0, 2, (2, 64, 64))
+    result = train_and_eval_probe(
+        config=cfg,
+        train_embeddings=emb.float(),
+        train_labels=lbl,
+        val_embeddings=emb.float(),
+        val_labels=lbl,
+        test_embeddings=None,
+        test_labels=None,
+        device=torch.device("cpu"),
+        batch_size=2,
+        lr=0.1,
+        epochs=1,
+    )
+    assert result.val_result is not None
+
+
+def test_all_evals_has_highres_tasks() -> None:
+    """LP task table carries the highres-slot variants with consistent settings."""
+    pytest.importorskip("beaker")
+    from olmoearth_pretrain.internal.all_evals import EVAL_TASKS
+
+    nominal_ps = {
+        "flair2": 1,
+        "spacenet2": 1,
+        "spacenet7": 4,
+        "isaid": 1,
+        "loveda": 1,
+        "chesapeake": 1,
+    }
+    for slug in GB2_NAIP10_SLUGS:
+        s2 = EVAL_TASKS[f"gb2_{slug}"]
+        full = [HR, HR_NIR] if slug in NIR_SLUGS else [HR]
+        for suffix, dataset_suffix, ps in (
+            ("highres", "highres", 1),
+            ("highres_nominal", "highres-nominal", nominal_ps[slug]),
+        ):
+            names = {f"gb2_{slug}_{suffix}": full}
+            if slug in NIR_SLUGS:
+                names[f"gb2_{slug}_{suffix}_rgb"] = [HR]
+            else:
+                assert f"gb2_{slug}_{suffix}_rgb" not in EVAL_TASKS
+            for name, inputs in names.items():
+                task = EVAL_TASKS[name]
+                assert task.dataset == f"gb2-{slug}-{dataset_suffix}"
+                assert task.input_modalities == inputs
+                assert task.patch_size == ps
+                assert set(task.input_modalities) <= set(
+                    dataset_to_config(task.dataset).supported_modalities
+                )
+                # Same probe protocol as the S2 / naip10 tasks.
+                assert task.eval_mode == s2.eval_mode
+                assert task.probe_lr == s2.probe_lr
+                assert task.epochs == s2.epochs
+                assert task.norm_stats_from_pretrained

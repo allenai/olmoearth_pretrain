@@ -85,6 +85,7 @@ def get_eval_dataset(
             highres_modality=kwargs.get("highres_modality"),
             highres_resample=kwargs.get("highres_resample"),
             patch_size=kwargs.get("patch_size"),
+            input_modalities=input_modalities,
         )
     elif eval_dataset.startswith("m-"):
         # m- == "modified for geobench"

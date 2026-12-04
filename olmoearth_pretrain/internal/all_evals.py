@@ -1169,8 +1169,64 @@ def _gb2_naip10_tasks(
     return out
 
 
+# Opt-in highres-slot variants of the same six tasks, for models trained with the
+# highres (R, G, B) / highres_nir modalities (0.625 m stored; every token is embedded
+# from Modality.HIGHRES.token_pixels = 32 x 32 input pixels, so a token at patch size p
+# is p * 10 m = 16 p pixels at 0.625 m, resampled to 32 x 32). Models without highres
+# skip them (and models without highres_nir skip the NIR tasks: use the _rgb ones).
+#   gb2_<slug>_highres          the dataset's pixels taken as 0.625 m pixels; ps1 ->
+#                               512 px = 32 x 32 tokens (the naip10-slot token grid).
+#   gb2_<slug>_highres_nominal  image resampled to the true 0.625 m/px first; per-slug
+#                               patch size below (flair2 102 m -> 10 x 10 tokens at
+#                               ps1, spacenet7 2.4 km -> 61 x 61 at ps4).
+#   ..._rgb                     the NIR slugs (flair2, spacenet2, chesapeake) without
+#                               highres_nir (RGB-only models, or an NIR ablation).
+# Labels stay 512 px; the token grid always covers the full chip, and the probe
+# upsamples its per-token logits to the label grid.
+# Keys: gb2_<slug>_highres[_nominal][_rgb] for the six slugs.
+_GB2_HIGHRES_NATIVE_PATCH_SIZE = 1
+_GB2_HIGHRES_NOMINAL_PATCH_SIZE = {
+    # chip extent at the dataset GSD -> tokens per side at that patch size
+    "flair2": 1,  # 102 m -> 10
+    "spacenet2": 1,  # 195 m -> 20 (rounded from 19.5)
+    "spacenet7": 4,  # 2446 m -> 61 (40 m tokens, area-averaged 1.25 m input)
+    "isaid": 1,  # 256 m -> 26
+    "loveda": 1,  # 154 m -> 15
+    "chesapeake": 1,  # 512 m -> 51
+}
+_GB2_HIGHRES_NIR_SLUGS = ("flair2", "spacenet2", "chesapeake")
+
+
+def _gb2_highres_tasks(
+    tasks: dict[str, DownstreamTaskConfig],
+) -> dict[str, DownstreamTaskConfig]:
+    """Build the gb2 highres-slot variants from the S2 task configs in ``tasks``."""
+    out: dict[str, DownstreamTaskConfig] = {}
+    rgb = [Modality.HIGHRES.name]
+    rgbn = [Modality.HIGHRES.name, Modality.HIGHRES_NIR.name]
+    for slug, nominal_patch_size in _GB2_HIGHRES_NOMINAL_PATCH_SIZE.items():
+        base = tasks[f"gb2_{slug}"]
+        has_nir = slug in _GB2_HIGHRES_NIR_SLUGS
+        for resample, dataset_suffix, patch_size in (
+            ("", "highres", _GB2_HIGHRES_NATIVE_PATCH_SIZE),
+            ("_nominal", "highres-nominal", nominal_patch_size),
+        ):
+            name = f"gb2_{slug}_highres{resample}"
+            variant = replace(
+                base,
+                dataset=f"gb2-{slug}-{dataset_suffix}",
+                input_modalities=list(rgbn if has_nir else rgb),
+                patch_size=patch_size,
+            )
+            out[name] = variant
+            if has_nir:
+                out[f"{name}_rgb"] = replace(variant, input_modalities=list(rgb))
+    return out
+
+
 EVAL_TASKS.update(_gb2_extra_highres_tasks(EVAL_TASKS))
 EVAL_TASKS.update(_gb2_naip10_tasks(EVAL_TASKS))
+EVAL_TASKS.update(_gb2_highres_tasks(EVAL_TASKS))
 
 # Pretrain-subset evals read from frozen snapshots under presto_eval_sets, NOT
 # from the live pretraining datasets: the live datasets are periodically

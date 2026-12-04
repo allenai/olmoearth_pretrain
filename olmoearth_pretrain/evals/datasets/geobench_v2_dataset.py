@@ -17,10 +17,13 @@ from einops import rearrange
 from torch.utils.data import Dataset
 
 import olmoearth_pretrain.evals.datasets.paths as paths
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec
-from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.constants import BASE_GSD, Modality, ModalitySpec
+from olmoearth_pretrain.data.dataset import OlmoEarthSample, resample_to_token_pixels
 from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 from olmoearth_pretrain.evals.datasets.configs import (
+    GB2_HIGHRES_NIR_SLUGS,
+    GB2_HIGHRES_NOMINAL_SUFFIX,
+    GB2_HIGHRES_SUFFIX,
     GB2_NAIP10_NOMINAL_SUFFIX,
     GB2_NAIP10_SLUGS,
     GB2_NAIP10_SUFFIX,
@@ -48,6 +51,11 @@ _WORLDVIEW_DN_MAX = 2047.0
 _NAIP10_ORDER = list(Modality.NAIP_10.band_order)  # R, G, B, IR
 # naip_10 is NAIP resampled to 10 m / image_tile_size_factor = 2.5 m/px.
 NAIP10_NOMINAL_GSD_M = 10.0 / Modality.NAIP_10.image_tile_size_factor
+# highres is stored at 10 m / image_tile_size_factor = 0.625 m/px, and every token
+# is embedded from token_pixels x token_pixels input pixels (native at patch size 2).
+HIGHRES_NOMINAL_GSD_M = float(BASE_GSD) / Modality.HIGHRES.image_tile_size_factor
+assert Modality.HIGHRES.token_pixels == Modality.HIGHRES_NIR.token_pixels
+HIGHRES_TOKEN_PIXELS: int = Modality.HIGHRES.token_pixels  # type: ignore[assignment]
 
 # Generic RGBN band names used by the GeoBench v2 loaders -> S2 / NAIP names.
 _RGBN_TO_S2 = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08"}
@@ -93,13 +101,14 @@ class HighresModality(StrEnum):
 
     SENTINEL2_L2A = "sentinel2_l2a"  # default: rescaled into the S2 DN range
     NAIP_10 = "naip_10"  # RGBN into the 2.5 m NAIP slot
+    HIGHRES = "highres"  # RGB (+ NIR) into the 0.625 m highres / highres_nir slots
 
 
 class HighresResample(StrEnum):
-    """How naip_10 inputs are resampled before entering the model."""
+    """How naip_10 / highres inputs are resampled before entering the model."""
 
-    NATIVE = "native"  # keep the dataset's pixel grid (finer than 2.5 m)
-    NOMINAL = "nominal"  # resample to naip_10's nominal 2.5 m/px
+    NATIVE = "native"  # keep the dataset's pixel grid (as if it were 2.5 / 0.625 m)
+    NOMINAL = "nominal"  # resample to the slot's nominal 2.5 / 0.625 m/px
 
 
 # Ground sample distance (m/px) of each high-res slug's image *as returned by
@@ -123,19 +132,27 @@ HIGHRES_SLUG_GSD_M: dict[str, float] = {
 assert set(HIGHRES_SLUG_GSD_M) == set(GB2_NAIP10_SLUGS)
 
 
+# Dataset-name suffix of each non-default slot, and its "nominal" suffix.
+_SLOT_SUFFIXES: dict[HighresModality, tuple[str, str]] = {
+    HighresModality.NAIP_10: (GB2_NAIP10_SUFFIX, GB2_NAIP10_NOMINAL_SUFFIX),
+    HighresModality.HIGHRES: (GB2_HIGHRES_SUFFIX, GB2_HIGHRES_NOMINAL_SUFFIX),
+}
+
+
 def parse_gb2_dataset_name(
     dataset: str,
 ) -> tuple[str, HighresModality, HighresResample]:
-    """Split a ``gb2-<slug>[-naip10[-nominal]]`` name into its parts."""
+    """Split a ``gb2-<slug>[-naip10|-highres[-nominal]]`` name into its parts."""
     if not dataset.startswith("gb2-"):
         raise ValueError(dataset)
     slug, *suffix = dataset[len("gb2-") :].split("-", 1)
     if not suffix:
         return slug, HighresModality.SENTINEL2_L2A, HighresResample.NATIVE
-    if suffix[0] == GB2_NAIP10_SUFFIX:
-        return slug, HighresModality.NAIP_10, HighresResample.NATIVE
-    if suffix[0] == f"{GB2_NAIP10_SUFFIX}-{GB2_NAIP10_NOMINAL_SUFFIX}":
-        return slug, HighresModality.NAIP_10, HighresResample.NOMINAL
+    for modality, (slot, nominal) in _SLOT_SUFFIXES.items():
+        if suffix[0] == slot:
+            return slug, modality, HighresResample.NATIVE
+        if suffix[0] == f"{slot}-{nominal}":
+            return slug, modality, HighresResample.NOMINAL
     raise ValueError(f"unknown gb2 dataset variant: {dataset}")
 
 
@@ -145,19 +162,34 @@ def gb2_dataset_name(
     highres_resample: HighresResample | str = HighresResample.NATIVE,
 ) -> str:
     """Inverse of :func:`parse_gb2_dataset_name`."""
-    if HighresModality(highres_modality) == HighresModality.SENTINEL2_L2A:
+    modality = HighresModality(highres_modality)
+    if modality == HighresModality.SENTINEL2_L2A:
         if HighresResample(highres_resample) != HighresResample.NATIVE:
-            raise ValueError("highres_resample='nominal' requires naip_10 inputs")
+            raise ValueError(
+                "highres_resample='nominal' requires naip_10 or highres inputs"
+            )
         return f"gb2-{slug}"
+    slot, nominal = _SLOT_SUFFIXES[modality]
     if HighresResample(highres_resample) == HighresResample.NATIVE:
-        return f"gb2-{slug}-{GB2_NAIP10_SUFFIX}"
-    return f"gb2-{slug}-{GB2_NAIP10_SUFFIX}-{GB2_NAIP10_NOMINAL_SUFFIX}"
+        return f"gb2-{slug}-{slot}"
+    return f"gb2-{slug}-{slot}-{nominal}"
 
 
 def nominal_naip10_size(height: int, gsd_m: float, multiple: int) -> int:
     """Pixel size that resamples ``height`` px at ``gsd_m`` to 2.5 m, rounded to ``multiple``."""
     target = height * gsd_m / NAIP10_NOMINAL_GSD_M
     return max(multiple, int(round(target / multiple)) * multiple)
+
+
+def highres_token_grid(height: int, gsd_m: float, patch_size: int) -> int:
+    """Tokens per side for a ``height`` px image at ``gsd_m`` m/px at ``patch_size``.
+
+    A token at patch size ``p`` covers ``p * BASE_GSD`` m (the encoder's RoPE / pooler
+    positions are in that frame for every modality), i.e. ``16 p`` pixels at 0.625 m.
+    Rounded to the nearest whole token (at least one); the image is then resized to
+    ``tokens * token_pixels`` px so the token grid covers the full label extent.
+    """
+    return max(1, int(round(height * gsd_m / (BASE_GSD * patch_size))))
 
 
 def _flat_names(band_order: Any, key: str | None = None) -> list[str]:
@@ -441,6 +473,50 @@ def _sample_to_naip10(
     return OlmoEarthSample(naip_10=hwtc, timestamps=_timestamps(1, device))
 
 
+def _sample_to_highres(
+    sample: dict[str, torch.Tensor],
+    band_order: Any,
+    slug: str,
+    include_nir: bool,
+) -> OlmoEarthSample:
+    """Map a raw high-res GeoBench sample into a highres(+highres_nir) OlmoEarthSample.
+
+    ``highres`` is (H, W, 1, 3) R, G, B and ``highres_nir`` (H, W, 1, 1), both in the
+    uint8 [0–255] scale of OlmoEarth's highres stats (same band mapping and scaling
+    as the naip_10 slot). ``highres_nir`` is only built for sources with a real NIR
+    band (``GB2_HIGHRES_NIR_SLUGS``) and when ``include_nir``; otherwise it is left
+    out of the sample (absent, as for RGB-only sources in pretraining) rather than
+    zero-filled.
+    """
+    rgbn = _sample_to_naip10(sample, band_order, slug)
+    assert rgbn.naip_10 is not None
+    hwtc = rgbn.naip_10  # (H, W, 1, 4) R, G, B, IR
+    nir = None
+    if include_nir and slug in GB2_HIGHRES_NIR_SLUGS:
+        nir = hwtc[..., 3:4].contiguous()
+    return OlmoEarthSample(
+        highres=hwtc[..., :3].contiguous(),
+        highres_nir=nir,
+        timestamps=rgbn.timestamps,
+    )
+
+
+def _resample_hwtc_to_token_pixels(hwtc: torch.Tensor, out_size: int) -> torch.Tensor:
+    """Per-timestep resample of a square (H, W, T, C) image as the pretraining dataset does.
+
+    Uses ``resample_to_token_pixels`` (area when shrinking, bilinear when enlarging,
+    copy at equal size), the same function the pretraining dataset applies to the
+    stored 0.625 m highres crops.
+    """
+    if hwtc.shape[0] != hwtc.shape[1]:
+        raise ValueError(f"highres inputs must be square, got {tuple(hwtc.shape)}")
+    frames = [
+        torch.from_numpy(resample_to_token_pixels(hwtc[:, :, t].numpy(), out_size))
+        for t in range(hwtc.shape[2])
+    ]
+    return torch.stack(frames, dim=2)
+
+
 def _resize_spatial(
     olmo: OlmoEarthSample, field_name: str, size: tuple[int, int]
 ) -> OlmoEarthSample:
@@ -481,6 +557,8 @@ _MODALITY_NORM_MAP: dict[str, ModalitySpec] = {
     "landsat": Modality.LANDSAT,
     "naip": Modality.NAIP,
     "naip_10": Modality.NAIP_10,
+    "highres": Modality.HIGHRES,
+    "highres_nir": Modality.HIGHRES_NIR,
     "srtm": Modality.SRTM,
 }
 
@@ -608,13 +686,15 @@ class GeobenchV2Dataset(Dataset):
         highres_modality: HighresModality | str | None = None,
         highres_resample: HighresResample | str | None = None,
         patch_size: int | None = None,
+        input_modalities: list[str] | None = None,
     ) -> None:
         """Initialize dataset for the given gb2 slug and split.
 
         Args:
             dataset: ``gb2-<slug>`` dataset identifier, optionally suffixed with
-                ``-naip10`` or ``-naip10-nominal`` to select the high-res options
-                below (this is how eval task configs select them).
+                ``-naip10``, ``-naip10-nominal``, ``-highres`` or ``-highres-nominal``
+                to select the high-res options below (this is how eval task configs
+                select them).
             split: One of ``train``, ``valid``, ``test``.
             partition: Unused; splits are fixed per-dataset.
             norm_stats_from_pretrained: If True, always normalize with the
@@ -624,14 +704,22 @@ class GeobenchV2Dataset(Dataset):
             norm_method: Normalization method applied when using dataset stats.
             highres_modality: ``"sentinel2_l2a"`` (default) feeds the imagery
                 through the S2 slot rescaled to S2 DN; ``"naip_10"`` feeds RGBN
-                through the NAIP_10 slot (only flair2, spacenet2, spacenet7).
+                through the NAIP_10 slot; ``"highres"`` feeds RGB through the
+                HIGHRES slot and NIR (when the source has it) through HIGHRES_NIR
+                (naip_10 / highres: the ``HIGHRES_SLUG_GSD_M`` slugs only).
                 Defaults to what the dataset name implies.
-            highres_resample: For naip_10 only. ``"native"`` (default) keeps the
-                dataset's pixel grid; ``"nominal"`` resamples the image (not the
-                label) to naip_10's 2.5 m/px given the dataset GSD.
+            highres_resample: For naip_10 / highres only. ``"native"`` (default)
+                keeps the dataset's pixel grid as the slot's pixels (2.5 / 0.625 m);
+                ``"nominal"`` resamples the image (not the label) to the slot's
+                nominal 2.5 / 0.625 m/px given the dataset GSD.
             patch_size: Encoder patch size. naip_10 inputs must have H, W
                 divisible by ``image_tile_size_factor * patch_size``; nominal
-                sizes are rounded to that multiple. Defaults to 1.
+                sizes are rounded to that multiple. highres inputs are resized to
+                ``highres_token_grid(...) * token_pixels`` px (a token is
+                ``patch_size * 10`` m = ``16 * patch_size`` px at 0.625 m). Defaults
+                to 1.
+            input_modalities: Task input modalities. For highres, ``highres_nir``
+                is only fed when listed here (or when this is empty / None).
         """
         del partition  # splits are fixed per-dataset; partition is not applicable
         slug, name_modality, name_resample = parse_gb2_dataset_name(dataset)
@@ -651,11 +739,11 @@ class GeobenchV2Dataset(Dataset):
         self._highres_modality = HighresModality(highres_modality or name_modality)
         self._highres_resample = HighresResample(highres_resample or name_resample)
         if (
-            self._highres_modality == HighresModality.NAIP_10
+            self._highres_modality in (HighresModality.NAIP_10, HighresModality.HIGHRES)
             and slug not in HIGHRES_SLUG_GSD_M
         ):
             raise ValueError(
-                f"highres_modality=naip_10 is only supported for "
+                f"highres_modality={self._highres_modality} is only supported for "
                 f"{sorted(HIGHRES_SLUG_GSD_M)}, got {slug!r}"
             )
         # Validates the (modality, resample) combination too.
@@ -664,6 +752,10 @@ class GeobenchV2Dataset(Dataset):
         )
         self._size_multiple = Modality.NAIP_10.image_tile_size_factor * (
             patch_size or 1
+        )
+        self._patch_size = patch_size or 1
+        self._include_highres_nir = (
+            not input_modalities or Modality.HIGHRES_NIR.name in input_modalities
         )
 
         self.config = dataset_to_config(canonical)
@@ -711,6 +803,52 @@ class GeobenchV2Dataset(Dataset):
             )
         return olmo
 
+    def _highres_input(self, raw: dict[str, torch.Tensor]) -> OlmoEarthSample:
+        """Build the highres(+highres_nir) input on the token_pixels-per-token grid.
+
+        Nominal: the image is first resized (antialiased bilinear) to 0.625 m/px
+        from the dataset GSD, i.e. to what a stored highres chip of the same extent
+        would be (skipped for sources coarser than 0.625 m). Native: the dataset's pixels are taken as 0.625 m pixels. Then,
+        as the pretraining dataset does for stored highres crops, the 0.625 m image
+        is resampled to ``tokens * token_pixels`` px with ``resample_to_token_pixels``
+        (copy at patch size 2, bilinear up at 1, area down at > 2), with ``tokens``
+        rounded so the grid covers the whole label extent.
+        """
+        olmo = _sample_to_highres(
+            raw, self._band_order, self._slug, self._include_highres_nir
+        )
+        assert olmo.highres is not None
+        h = olmo.highres.shape[0]
+        gsd = (
+            HIGHRES_SLUG_GSD_M[self._slug]
+            if self._highres_resample == HighresResample.NOMINAL
+            else HIGHRES_NOMINAL_GSD_M
+        )
+        tokens = highres_token_grid(h, gsd, self._patch_size)
+        nominal_size = max(1, int(round(h * gsd / HIGHRES_NOMINAL_GSD_M)))
+        updates: dict[str, torch.Tensor] = {}
+        for name in ("highres", "highres_nir"):
+            hwtc = getattr(olmo, name)
+            if hwtc is None:
+                continue
+            # Only an antialiased *downsample* to 0.625 m changes what the model can
+            # see; an upsampled 0.625 m intermediate (sources coarser than 0.625 m,
+            # e.g. spacenet7 at ~4.8 m) adds nothing, so those go straight to the
+            # token grid.
+            if nominal_size < h:
+                hwtc = getattr(
+                    _resize_spatial(
+                        OlmoEarthSample(**{name: hwtc}),
+                        name,
+                        (nominal_size, nominal_size),
+                    ),
+                    name,
+                )
+            updates[name] = _resample_hwtc_to_token_pixels(
+                hwtc, tokens * HIGHRES_TOKEN_PIXELS
+            )
+        return olmo._replace(**updates)
+
     def __len__(self) -> int:
         """Return number of samples in the split."""
         return len(self._inner)
@@ -723,6 +861,8 @@ class GeobenchV2Dataset(Dataset):
         )
         if self._highres_modality == HighresModality.NAIP_10:
             olmo = self._naip10_input(raw)
+        elif self._highres_modality == HighresModality.HIGHRES:
+            olmo = self._highres_input(raw)
         else:
             olmo = _sample_to_olmoearth(raw, self._band_order, self._slug)
         pre_norm = olmo

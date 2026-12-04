@@ -597,6 +597,30 @@ for _slug in GB2_NAIP10_SLUGS:
             _GB2_DATASET_TO_CONFIG[f"gb2-{_slug}"],
             supported_modalities=[Modality.NAIP_10.name],
         )
+
+# Opt-in variants that feed the same imagery through the highres slot (8-bit RGB
+# as ``highres`` plus ``highres_nir`` where the source has NIR; 0.625 m nominal,
+# Modality.HIGHRES.token_pixels input pixels per token at any patch size).
+# ``gb2-<slug>-highres`` treats the dataset's pixels as 0.625 m pixels;
+# ``gb2-<slug>-highres-nominal`` first resamples the image to 0.625 m/px from the
+# dataset GSD. Labels (and so height_width) are unchanged.
+GB2_HIGHRES_SLUGS = GB2_NAIP10_SLUGS
+GB2_HIGHRES_SUFFIX = "highres"
+GB2_HIGHRES_NOMINAL_SUFFIX = "nominal"
+# Slugs whose imagery has a real NIR band (spacenet7's 4th band is an alpha mask).
+GB2_HIGHRES_NIR_SLUGS = ("flair2", "spacenet2", "chesapeake")
+for _slug in GB2_HIGHRES_SLUGS:
+    _highres_modalities = [Modality.HIGHRES.name]
+    if _slug in GB2_HIGHRES_NIR_SLUGS:
+        _highres_modalities.append(Modality.HIGHRES_NIR.name)
+    for _suffix in (
+        GB2_HIGHRES_SUFFIX,
+        f"{GB2_HIGHRES_SUFFIX}-{GB2_HIGHRES_NOMINAL_SUFFIX}",
+    ):
+        _GB2_DATASET_TO_CONFIG[f"gb2-{_slug}-{_suffix}"] = replace(
+            _GB2_DATASET_TO_CONFIG[f"gb2-{_slug}"],
+            supported_modalities=list(_highres_modalities),
+        )
 DATASET_TO_CONFIG.update(_GB2_DATASET_TO_CONFIG)
 
 
