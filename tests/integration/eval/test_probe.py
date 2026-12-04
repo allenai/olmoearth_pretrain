@@ -1,5 +1,6 @@
 """Test Linear Probe."""
 
+import pytest
 import torch
 
 from olmoearth_pretrain.data.constants import Modality
@@ -50,6 +51,45 @@ def test_probe_cls() -> None:
     # Classification returns EvalResult with accuracy
     assert "accuracy" in result.val_result.metrics
     assert "accuracy" in result.test_result.metrics
+
+
+def test_probe_result_independent_of_eval_interval() -> None:
+    """How often validation runs must not change how the probe trains."""
+    num_samples, embedding_dim, epochs = 32, 16, 10
+    generator = torch.Generator().manual_seed(0)
+    train_embeddings = torch.rand(num_samples, embedding_dim, generator=generator)
+    val_embeddings = torch.rand(num_samples, embedding_dim, generator=generator)
+    labels = torch.ones(num_samples).long()
+    labels[: num_samples // 2] = 0
+
+    config = EvalDatasetConfig(
+        task_type=TaskType.CLASSIFICATION,
+        imputes=[],
+        num_classes=2,
+        is_multilabel=False,
+        supported_modalities=[Modality.SENTINEL2_L2A.name],
+    )
+
+    def val_metrics(eval_interval: int) -> dict[str, float]:
+        torch.manual_seed(0)
+        result = train_and_eval_probe(
+            config=config,
+            train_embeddings=train_embeddings,
+            train_labels=labels,
+            val_embeddings=val_embeddings,
+            val_labels=labels,
+            test_embeddings=None,
+            test_labels=None,
+            device=train_embeddings.device,
+            batch_size=8,
+            lr=0.1,
+            epochs=epochs,
+            eval_interval=eval_interval,
+        )
+        assert result.val_result is not None
+        return result.val_result.metrics
+
+    assert val_metrics(1) == pytest.approx(val_metrics(epochs))
 
 
 def test_probe_seg() -> None:
