@@ -58,6 +58,8 @@ class ModelID(StrEnum):
 def load_model_from_id(model_id: ModelID, load_weights: bool = True) -> torch.nn.Module:
     """Initialize and load the weights for the specified model from Hugging Face.
 
+    The model is returned in eval mode.
+
     Args:
         model_id: the model ID to load.
         load_weights: whether to load the weights. Set false to skip downloading the
@@ -66,6 +68,7 @@ def load_model_from_id(model_id: ModelID, load_weights: bool = True) -> torch.nn
     """
     config_fpath = _resolve_artifact_path(model_id, CONFIG_FILENAME)
     model = _load_model_from_config(config_fpath)
+    model.eval()
 
     if not load_weights:
         return model
@@ -81,6 +84,8 @@ def load_model_from_path(
 ) -> torch.nn.Module:
     """Initialize and load the weights for the specified model from a path.
 
+    The model is returned in eval mode.
+
     Args:
         model_path: the path to the model.
         load_weights: whether to load the weights. Set false to skip downloading the
@@ -88,6 +93,7 @@ def load_model_from_path(
     """
     config_fpath = _resolve_artifact_path(model_path, CONFIG_FILENAME)
     model = _load_model_from_config(config_fpath)
+    model.eval()
 
     if not load_weights:
         return model

@@ -190,6 +190,11 @@ class TestLoadModelFromPath:
         assert model is not None
         assert isinstance(model, torch.nn.Module)
 
+    def test_load_returns_eval_mode(self, temp_model_dir: Path) -> None:
+        """Test that the loaded model is in eval mode."""
+        model = load_model_from_path(temp_model_dir, load_weights=False)
+        assert not model.training
+
 
 class TestLoadModelFromId:
     """Tests for load_model_from_id with mocked HuggingFace downloads."""
@@ -207,6 +212,7 @@ class TestLoadModelFromId:
             model = load_model_from_id(ModelID.OLMOEARTH_V1_NANO, load_weights=False)
             assert model is not None
             assert isinstance(model, torch.nn.Module)
+            assert not model.training
 
     def test_model_id_repo_id(self) -> None:
         """Test that ModelID.repo_id() returns correct format."""
