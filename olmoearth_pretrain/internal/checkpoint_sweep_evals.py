@@ -440,6 +440,19 @@ if __name__ == "__main__":
     trainer_config_builder = build_trainer_config
     if os.environ.get("OE_LOOP_EVAL_FROM_TRAIN_CONFIG"):
         train_eval_tasks = get_train_run_eval_tasks(user_mod, common)
+        subset = os.environ.get("OE_EVAL_TASK_SUBSET")
+        if train_eval_tasks and subset:
+            # Evaluate only these tasks (comma-separated names), e.g. to split one
+            # checkpoint's evals across several jobs.
+            wanted = {name.strip() for name in subset.split(",") if name.strip()}
+            missing = wanted - set(train_eval_tasks)
+            if missing:
+                raise ValueError(
+                    f"OE_EVAL_TASK_SUBSET names not in the run's tasks: {sorted(missing)}"
+                )
+            train_eval_tasks = {
+                k: v for k, v in train_eval_tasks.items() if k in wanted
+            }
         if train_eval_tasks:
             logger.info(
                 "In-loop eval: using %d tasks from the training run's config: %s",
