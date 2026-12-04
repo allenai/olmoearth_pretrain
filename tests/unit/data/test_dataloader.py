@@ -23,6 +23,7 @@ from olmoearth_pretrain.data.dataset import (
     OlmoEarthSample,
     compute_bandset_rates,
 )
+from olmoearth_pretrain.data.transform import FlipAndRotateSpace, NoTransform
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.train.masking import MaskingConfig
 
@@ -586,6 +587,24 @@ class TestDataLoaderConfigValidation:
 
         # Should not raise
         config.validate()
+
+    def test_transform_defaults_to_no_op_and_can_be_overridden(self) -> None:
+        """The default transform is an explicit no-op that an override can change."""
+        config = OlmoEarthDataLoaderConfig(
+            work_dir="/tmp/test",
+            global_batch_size=2,
+            min_patch_size=1,
+            max_patch_size=8,
+            sampled_hw_p_list=[4],
+            seed=42,
+            masking_config=MaskingConfig(strategy_config={"type": "random"}),
+        )
+        assert config.transform_config is not None
+        assert isinstance(config.transform_config.build(), NoTransform)
+
+        overridden = config.merge(["transform_config.transform_type=flip_and_rotate"])
+        assert overridden.transform_config is not None
+        assert isinstance(overridden.transform_config.build(), FlipAndRotateSpace)
 
     def test_config_validation_valid_double_masked(self) -> None:
         """Test that valid double masked config passes validation."""
