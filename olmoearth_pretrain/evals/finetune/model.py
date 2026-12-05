@@ -9,7 +9,10 @@ import torch.nn as nn
 
 from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.eval_wrapper import get_eval_wrapper
-from olmoearth_pretrain.evals.finetune.conv_skip_head import ConvSkipHead
+from olmoearth_pretrain.evals.finetune.conv_skip_head import (
+    ConvSkipHead,
+    pretrained_conv_skip_stem,
+)
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
@@ -131,7 +134,7 @@ class BackboneWithHead(nn.Module):
         if emb.device != dev:
             emb = emb.to(dev, non_blocking=True)
         if self.head_type == "convskip":
-            out = self._head(emb, batch, stem=getattr(self.backbone, "conv_skip_stem", None))
+            out = self._head(emb, batch, stem=pretrained_conv_skip_stem(self.backbone))
         else:
             out = self._head(emb)
         if self.task_type == TaskType.PER_PIXEL_REGRESSION:

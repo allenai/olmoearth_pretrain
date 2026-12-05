@@ -9,8 +9,10 @@ full-resolution features with the backbone's output grid upsampled to label reso
                                                                      +-> 2 x (3x3 conv, GN, GELU) -> 1x1 -> logits
     raw inputs -> stem -> (B, C_s, H, W) -----------------------------+
 
-Stem: if the backbone exposes ``conv_skip_stem`` (a pretrained conv path, see the
-efficient-model pretraining arms) it is used and fine-tuned with the backbone; otherwise
+Stem: if the backbone (encoder) has a pretrained conv path ``conv_skip`` (the
+efficient-model pretraining arms B/C, olmoearth_pretrain/nn/conv_skip.py on branch
+favyen/20261205-ft-efficient: ``conv_skip(sample, visible_only=False)["mean"]`` is
+[B, H, W, 64]) it is used and fine-tuned with the backbone; otherwise
 the head builds a randomly initialized stem: for every modality a shared per-timestep
 two-layer conv over its bands, masked mean over valid timesteps, concatenated across
 modalities and projected to ``stem_dim``. A pretrained stem must map a
@@ -88,6 +90,28 @@ class RandomInitConvStem(nn.Module):
                 *_conv_block(self.hidden * len(feats), self.out_dim, k=1)
             ).to(feats[0].device)
         return self.proj(torch.cat(feats, dim=1))
+
+
+class _PretrainedConvSkip(nn.Module):
+    """Adapter: encoder.conv_skip(...)["mean"] [B, H, W, C] -> [B, C, H, W] (no own params)."""
+
+    def __init__(self, conv_skip: nn.Module) -> None:
+        super().__init__()
+        # Not registered as a submodule: it belongs to (and is saved/frozen with) the backbone.
+        self.__dict__["conv_skip"] = conv_skip
+
+    def forward(self, batch: MaskedOlmoEarthSample) -> torch.Tensor:
+        return (
+            self.conv_skip(batch, visible_only=False)["mean"]
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+
+
+def pretrained_conv_skip_stem(backbone: nn.Module) -> nn.Module | None:
+    """The backbone's pretrained per-pixel conv path as a stem, or None if it has none."""
+    conv_skip = getattr(backbone, "conv_skip", None)
+    return _PretrainedConvSkip(conv_skip) if conv_skip is not None else None
 
 
 class ConvSkipHead(nn.Module):
