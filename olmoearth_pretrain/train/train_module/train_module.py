@@ -402,13 +402,15 @@ class OlmoEarthTrainModule(TrainModule):
         if not hasattr(self.model, "encoder"):
             # hack to allow other models for EVAL
             return
-        if self.trainer.data_loader.min_patch_size != self.model.encoder.min_patch_size:
+        # The dataloader may draw from a sub-range of the model's patch sizes (the
+        # seasonal distillation runs train at patch size 2 only).
+        if self.trainer.data_loader.min_patch_size < self.model.encoder.min_patch_size:
             raise ValueError(
-                f"min_patch_size of dataloader ({self.trainer.data_loader.min_patch_size}) must match min_patch_size of model ({self.model.encoder.min_patch_size})"
+                f"min_patch_size of dataloader ({self.trainer.data_loader.min_patch_size}) must be >= min_patch_size of model ({self.model.encoder.min_patch_size})"
             )
-        if self.trainer.data_loader.max_patch_size != self.model.encoder.max_patch_size:
+        if self.trainer.data_loader.max_patch_size > self.model.encoder.max_patch_size:
             raise ValueError(
-                f"max_patch_size of dataloader ({self.trainer.data_loader.max_patch_size}) must match max_patch_size of model ({self.model.encoder.max_patch_size})"
+                f"max_patch_size of dataloader ({self.trainer.data_loader.max_patch_size}) must be <= max_patch_size of model ({self.model.encoder.max_patch_size})"
             )
 
     def state_dict(self) -> dict[str, Any]:

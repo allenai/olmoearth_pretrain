@@ -57,6 +57,7 @@ TRAIN_KEEP_IDX = "/weka/dfive-default/favyen/seasonal_emb/data/train_keep_idx.np
 DISTILL_PATCH_SIZE = 2
 DISTILL_HW_P = 8
 DISTILL_TEMPORAL_BIAS = 200.0
+MIM_RANK_MICROBATCH_SIZE = 32
 
 
 @dataclass
@@ -103,7 +104,12 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
         return config
 
     def build_train_module_config(common: CommonComponents):
-        return build_release_train_module_config(common)
+        config = build_release_train_module_config(common)
+        if seasonal.mim:
+            # The seasonal teacher/student passes on top of the release losses OOM
+            # at 64 on an H100 (first launch 2026-12-05); same global batch.
+            config.rank_microbatch_size = MIM_RANK_MICROBATCH_SIZE
+        return config
 
     def build_dataloader_config(common: CommonComponents):
         config = _base_build_dataloader_config(common)
