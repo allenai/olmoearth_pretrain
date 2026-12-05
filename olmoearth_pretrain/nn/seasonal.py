@@ -332,8 +332,26 @@ class SeasonalConfig(Config):
             raise ValueError("crop_px must be a multiple of patch_size")
 
 
-def center_crop(batch: MaskedOlmoEarthSample, size: int) -> MaskedOlmoEarthSample:
-    """Spatial centre crop of every spatial modality (and its mask) to ``size`` px."""
+def center_crop(
+    batch: MaskedOlmoEarthSample, size: int, multiple: int = 1
+) -> MaskedOlmoEarthSample | None:
+    """Spatial centre crop of every spatial modality (and its mask) to ``size`` px.
+
+    The side is rounded down to a multiple of ``multiple`` (the seasonal patch size):
+    the MIM arms draw tiles of any patch size x grid (e.g. 3 px at ps3), and an odd
+    side gives fewer patch tokens than the strided token mask. Returns None when the
+    tile is smaller than one patch.
+    """
+    hw = [
+        min(val.shape[1], val.shape[2]) // Modality.get(name).image_tile_size_factor
+        for name in batch.modalities
+        if Modality.get(name).is_spatial
+        for val in [getattr(batch, name)]
+    ]
+    side = min([size, *hw])
+    side -= side % multiple
+    if side <= 0:
+        return None
     updates: dict[str, Any] = {}
     for name in batch.modalities:
         spec = Modality.get(name)
@@ -343,11 +361,9 @@ def center_crop(batch: MaskedOlmoEarthSample, size: int) -> MaskedOlmoEarthSampl
             val = getattr(batch, key, None)
             if val is None:
                 continue
-            f = spec.image_tile_size_factor
-            h, w = val.shape[1], val.shape[2]
-            s = min(size * f, h, w)
-            top = (h - s) // 2
-            left = (w - s) // 2
+            s = side * spec.image_tile_size_factor
+            top = (val.shape[1] - s) // 2
+            left = (val.shape[2] - s) // 2
             updates[key] = val[:, top : top + s, left : left + s]
     return batch._replace(**updates)
 

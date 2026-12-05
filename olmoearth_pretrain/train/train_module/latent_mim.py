@@ -667,7 +667,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self._seasonal_rng = np.random.default_rng(20261204 + 7919 * get_rank())
         rng = self._seasonal_rng
         only_decode = set(self.masking_strategy.only_decode_modalities)
-        full = center_crop(unmask_encoder_modalities(batch, only_decode), cfg.crop_px)
+        full = center_crop(
+            unmask_encoder_modalities(batch, only_decode), cfg.crop_px, cfg.patch_size
+        )
+        if full is None:
+            # Tile smaller than one seasonal patch (MIM arms only): no seasonal term.
+            # DDP runs with find_unused_parameters, and missing metric keys are fine.
+            return batch.timestamps.new_zeros((), dtype=torch.float32), {}
         periods = period_index(full.timestamps)
         valid = valid_timesteps(full)
         lists: dict[str, Any] = {}

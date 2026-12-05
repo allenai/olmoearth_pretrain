@@ -13,6 +13,7 @@ from olmoearth_pretrain.nn.seasonal import (
     RANGES,
     RangeHeads,
     causal_cutoffs,
+    center_crop,
     draw_ranges,
     period_index,
     quantize_int8_st,
@@ -201,3 +202,14 @@ def test_causal_cutoff_uses_rope_time() -> None:
     cut = causal_cutoffs(ts, periods, torch.tensor([4]), 1 / 30)
     days = timestamps_to_days(ts)[0] / 30
     assert days[4] < cut[0] < days[5]
+
+
+@pytest.mark.parametrize("hw,expect", [(4, 4), (3, 2), (1, None)])
+def test_center_crop_rounds_to_patch_multiple(hw: int, expect: int | None) -> None:
+    """Odd tiles are cropped to a multiple of the patch size; sub-patch tiles skip."""
+    out = center_crop(_sample(hw=hw), 16, multiple=2)
+    if expect is None:
+        assert out is None
+    else:
+        assert out.sentinel2_l2a.shape[1:3] == (expect, expect)
+        assert out.sentinel2_l2a_mask.shape[1:3] == (expect, expect)
