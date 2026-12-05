@@ -2280,6 +2280,9 @@ class PerceiverConfig(Config):
     max_latents: int | None = None
     eval_latent_stride: int | None = None
     latent_stride_bias: float | None = None
+    # None = True: the student reads DETACHED registers (v1.3). False lets the student's
+    # loss train the encoder (the seasonal runs, where the student IS the embedding).
+    student_detach: bool | None = None
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2481,6 +2484,7 @@ class Encoder(FlexiVitBase):
         rope_temporal_coordinate_scale: float = 1.0,
         spatial_pos_encoding: str | None = None,
         perceiver_config: PerceiverConfig | JointLatentConfig | None = None,
+        temporal_causal: bool = False,
     ):
         """Initialize the encoder.
 
@@ -2544,6 +2548,14 @@ class Encoder(FlexiVitBase):
                 :class:`PerceiverConfig`. Requires a RoPE position encoding. A
                 :class:`JointLatentConfig` instead produces the register grid by joint
                 token-latent attention (no ViT blocks, no reads; use ``depth=0``).
+            temporal_causal: Self-attention is causal in time: a token attends only to
+                tokens at the same or an earlier time (RoPE time coordinate), so the
+                tokens up to a date never see later data. With ``prefix_cutoffs`` set
+                (a ``[B, K]`` tensor of RoPE-time cutoffs, set by the caller like
+                ``latent_stride_override``), the Perceiver also reads one register grid
+                per prefix from only the tokens at or before each cutoff, returned as
+                ``prefix_registers`` ``[B, K, h, w, D]`` (and ``prefix_student_registers``).
+                Needs a 3D RoPE position encoding and no flash attention.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2652,6 +2664,16 @@ class Encoder(FlexiVitBase):
                 if perceiver_config.student_output_norm:
                     student_layers.append(nn.LayerNorm(student_dim))
                 self.register_student = nn.Sequential(*student_layers)
+        self.register_student_detach = (
+            perceiver_config is None
+            or getattr(perceiver_config, "student_detach", None) is not False
+        )
+        self.temporal_causal = temporal_causal
+        if temporal_causal and use_flash_attn:
+            raise ValueError("temporal_causal needs the masked SDPA path, not flash")
+        # Per-forward input (like Perceiver.latent_stride_override): [B, K] RoPE-time
+        # cutoffs for the per-prefix register reads of a temporal-causal encoder.
+        self.prefix_cutoffs: Tensor | None = None
 
         # With a bottleneck the contrastive head projects from the register latents;
         # otherwise from the encoder patch-token output.
@@ -2821,11 +2843,16 @@ class Encoder(FlexiVitBase):
         new_mask: Tensor,
         fast_pass: bool,
     ) -> Tensor | None:
-        """Get the attention mask or None if we should pass None to the transformer."""
-        if fast_pass or not self.training:
+        """Get the attention mask or None if we should pass None to the transformer.
+
+        Only ``fast_pass`` skips the mask. Outside training the compacted sequence is
+        still padded to the batch's longest sample whenever tokens were removed (e.g.
+        MISSING timesteps), so the padding must be masked in eval too; dropping it there
+        made a sample's embedding depend on its batch neighbours (port of bc8321ab8).
+        """
+        if fast_pass:
             return None
-        else:
-            return new_mask
+        return new_mask
 
     def add_register_tokens_and_masks(
         self,
@@ -3018,6 +3045,18 @@ class Encoder(FlexiVitBase):
             new_mask,
             fast_pass=fast_pass,
         )
+        if self.temporal_causal:
+            if positions is None or positions.shape[-1] != 3 or new_mask is None:
+                raise ValueError(
+                    "temporal_causal needs 3D RoPE positions and the masked token path"
+                )
+            if self.has_register_tokens:
+                raise ValueError("temporal_causal does not support register tokens")
+            t = positions[..., 0]
+            # [B, 1, Nq, Nk]: key valid and key time <= query time.
+            attn_mask = new_mask.bool()[:, None, None, :] & (
+                t[:, None, None, :] <= t[:, None, :, None] + 1e-4
+            )
 
         if self.has_register_tokens:
             tokens, attn_mask = self.add_register_tokens_and_masks(tokens, attn_mask)
@@ -3123,15 +3162,52 @@ class Encoder(FlexiVitBase):
                 "registers": registers,
                 "register_positions": register_positions,
             }
+            if self.prefix_cutoffs is not None:
+                if not self.temporal_causal or isinstance(
+                    self.perceiver, JointLatentTransformer
+                ):
+                    raise ValueError("prefix_cutoffs needs a temporal-causal encoder")
+                assert positions is not None and new_mask is not None
+                t = positions[..., 0]
+                prefix_grids = []
+                for k in range(self.prefix_cutoffs.shape[1]):
+                    visible = new_mask.bool() & (
+                        t <= self.prefix_cutoffs[:, k : k + 1].to(t.dtype)
+                    )
+                    grid, _ = self.perceiver(
+                        patch_tokens=tokens,
+                        patch_positions=positions,
+                        visible_mask=visible,
+                        spatial_grid=spatial_grid,
+                        grid_extent_positions=register_kv_positions,
+                        cell_ids=cell_ids[..., 0] if cell_ids is not None else None,
+                        patch_size=patch_size,
+                        patch_spacing=CompositeEncodings.calculate_gsd_ratio(
+                            input_res, patch_size
+                        )
+                        * self.rope_coordinate_scale,
+                    )
+                    prefix_grids.append(grid)
+                register_output["prefix_registers"] = torch.stack(prefix_grids, 1)
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
         tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
 
         if register_output is not None and self.register_student is not None:
-            # Detached student readout of the registers just computed.
-            register_output["student_registers"] = self.register_student(
-                register_output["registers"].detach()
+            # Student readout of the registers just computed: detached (v1.3) unless
+            # the student is the trained embedding (student_detach=False).
+            def _student(grid: Tensor) -> Tensor:
+                return self.register_student(
+                    grid.detach() if self.register_student_detach else grid
+                )
+
+            register_output["student_registers"] = _student(
+                register_output["registers"]
             )
+            if "prefix_registers" in register_output:
+                register_output["prefix_student_registers"] = _student(
+                    register_output["prefix_registers"]
+                )
 
         tokens_per_modality_dict = self.split_and_expand_per_modality(
             tokens, modalities_to_dims_dict
@@ -3199,6 +3275,9 @@ class Encoder(FlexiVitBase):
             output_dict["register_positions"] = register_output["register_positions"]
             if "student_registers" in register_output:
                 output_dict["student_registers"] = register_output["student_registers"]
+            for key in ("prefix_registers", "prefix_student_registers"):
+                if key in register_output:
+                    output_dict[key] = register_output[key]
 
         if not fast_pass:
             if self.contrastive_from_registers:
@@ -3941,6 +4020,9 @@ class EncoderConfig(Config):
     spatial_pos_encoding: str | None = None
     # Perceiver-style spatial Perceiver; None -> plain encoder.
     perceiver_config: PerceiverConfig | JointLatentConfig | None = None
+    # Temporal-causal self-attention (a token sees only tokens at the same or earlier
+    # times); None = off. See Encoder.
+    temporal_causal: bool | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""

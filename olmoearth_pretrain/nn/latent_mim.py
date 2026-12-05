@@ -22,6 +22,7 @@ from olmoearth_pretrain.nn.register_distillation_head import (
     RegisterDistillationHead,
     RegisterDistillationHeadConfig,
 )
+from olmoearth_pretrain.nn.seasonal import RangeHeads, SeasonalConfig
 from olmoearth_pretrain.nn.strata_aux import (
     EmaInvarianceConfig,
     RecDiscHeadConfig,
@@ -112,6 +113,9 @@ class LatentMIM(nn.Module, DistributedMixins):
         resid_rec_head: nn.Module | None = None,
         resid_rec_config: ResidRecConfig | None = None,
         slow_ema_decay: float | None = None,
+        seasonal_config: SeasonalConfig | None = None,
+        seasonal_teacher: nn.Module | None = None,
+        range_heads: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -147,6 +151,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             slow_ema_decay: When set, keep a frozen copy of the encoder
                 (``slow_ema_encoder``) updated as an EMA of the weights at this
                 momentum. Never used in training; saved for evaluation.
+            seasonal_config: Seasonal distillation options (``nn.seasonal``).
+            seasonal_teacher: The frozen v1.3 encoder the seasonal loss distils from;
+                always kept in eval mode.
+            range_heads: The per-range heads applied to the student's embedding.
         """
         super().__init__()
         self.encoder = encoder
@@ -182,6 +190,21 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.slow_ema_encoder: nn.Module | None = None
         if slow_ema_decay is not None:
             self.slow_ema_encoder = build_ema_teacher(self.encoder)
+        # Seasonal distillation (olmoearth_pretrain.nn.seasonal).
+        self.seasonal_config = seasonal_config
+        self.seasonal_teacher = seasonal_teacher
+        if seasonal_teacher is not None:
+            for p in seasonal_teacher.parameters():
+                p.requires_grad = False
+            seasonal_teacher.eval()
+        self.range_heads = range_heads
+
+    def train(self, mode: bool = True) -> "LatentMIM":
+        """Set train/eval mode; the seasonal teacher always stays in eval mode."""
+        super().train(mode)
+        if self.seasonal_teacher is not None:
+            self.seasonal_teacher.eval()
+        return self
 
     def forward(
         self,
@@ -324,6 +347,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             or self.mixup_config is not None
             or self.resid_rec_head is not None
             or self.slow_ema_decay is not None
+            or self.seasonal_config is not None
         ):
             raise NotImplementedError(
                 "the Strata auxiliary losses are only wired for replicated (ddp) training"
@@ -368,6 +392,8 @@ class LatentMIMConfig(Config):
     resid_rec_config: ResidRecConfig | None = None
     # EMA-of-weights copy of the encoder, for evaluation only.
     slow_ema_decay: float | None = None
+    # Seasonal distillation from a frozen v1.3 teacher (olmoearth_pretrain.nn.seasonal).
+    seasonal_config: SeasonalConfig | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -499,7 +525,17 @@ class LatentMIMConfig(Config):
                     getattr(self.encoder_config, "tokenization_config", None),
                 ),
             )
-        return LatentMIM(
+        seasonal_teacher = None
+        range_heads = None
+        if self.seasonal_config is not None:
+            self.seasonal_config.validate()
+            seasonal_teacher = build_seasonal_teacher(
+                self.encoder_config, self.seasonal_config.teacher_checkpoint
+            )
+            range_heads = RangeHeads(
+                dim=self.seasonal_config.embedding_dim, kind=self.seasonal_config.head
+            )
+        model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
             reconstructor=reconstructor,
@@ -517,4 +553,78 @@ class LatentMIMConfig(Config):
             resid_rec_head=resid_rec_head,
             resid_rec_config=self.resid_rec_config,
             slow_ema_decay=self.slow_ema_decay,
+            seasonal_config=self.seasonal_config,
+            seasonal_teacher=seasonal_teacher,
+            range_heads=range_heads,
         )
+        if (
+            self.seasonal_config is not None
+            and self.seasonal_config.init_student_from_teacher
+        ):
+            state = load_v13_state_dict(self.seasonal_config.teacher_checkpoint)
+            own = model.state_dict()
+            # Only tensors whose name and shape match (the decoder/heads of a modified
+            # config may differ); report what was skipped.
+            load = {
+                k: v for k, v in state.items() if k in own and own[k].shape == v.shape
+            }
+            result = model.load_state_dict(load, strict=False)
+            skipped = sorted(set(state) - set(load))
+            student_missing = [
+                k
+                for k in result.missing_keys
+                if k.startswith("encoder.") and not k.startswith("encoder.prefix")
+            ]
+            logger.info(
+                f"seasonal: initialised {len(load)} tensors from "
+                f"{self.seasonal_config.teacher_checkpoint}; skipped {len(skipped)} "
+                f"({skipped[:8]}); encoder tensors left at init: {student_missing[:8]}"
+            )
+            if student_missing:
+                raise ValueError(
+                    f"seasonal init left encoder tensors uninitialised: {student_missing}"
+                )
+        return model
+
+
+def load_v13_state_dict(checkpoint_dir: str) -> dict[str, torch.Tensor]:
+    """The legacy-named v1.3 ``weights.pth`` with keys renamed to this codebase.
+
+    The conversion names the student readout ``encoder.perceiver.student.*``; here it
+    is ``encoder.register_student.*``. Everything else matches.
+    """
+    state = torch.load(
+        f"{checkpoint_dir}/weights.pth", map_location="cpu", weights_only=True
+    )
+    return {
+        k.replace("encoder.perceiver.student.", "encoder.register_student."): v
+        for k, v in state.items()
+    }
+
+
+def build_seasonal_teacher(encoder_config: Config, checkpoint_dir: str) -> nn.Module:
+    """Frozen v1.3 encoder for the seasonal loss: the release encoder config, v1.3 weights.
+
+    Built from a copy of ``encoder_config`` with the student-only switches reset
+    (non-causal attention, detached student readout), so a causal or non-detached
+    student still distils from the released model.
+    """
+    config = deepcopy(encoder_config)
+    if hasattr(config, "temporal_causal"):
+        config.temporal_causal = None
+    perceiver = getattr(config, "perceiver_config", None)
+    if perceiver is not None and hasattr(perceiver, "student_detach"):
+        perceiver.student_detach = None
+    teacher = config.build()
+    state = load_v13_state_dict(checkpoint_dir)
+    prefix = "encoder."
+    enc_state = {k[len(prefix) :]: v for k, v in state.items() if k.startswith(prefix)}
+    result = teacher.load_state_dict(enc_state, strict=False)
+    if result.missing_keys:
+        raise ValueError(f"seasonal teacher is missing tensors: {result.missing_keys}")
+    if result.unexpected_keys:
+        logger.info(f"seasonal teacher ignored tensors: {result.unexpected_keys[:8]}")
+    for p in teacher.parameters():
+        p.requires_grad = False
+    teacher.eval()
+    return teacher

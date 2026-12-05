@@ -352,7 +352,9 @@ def center_crop(batch: MaskedOlmoEarthSample, size: int) -> MaskedOlmoEarthSampl
     return batch._replace(**updates)
 
 
-def causal_cutoffs(timestamps: Tensor, periods: Tensor, x: Tensor, scale: float) -> Tensor:
+def causal_cutoffs(
+    timestamps: Tensor, periods: Tensor, x: Tensor, scale: float
+) -> Tensor:
     """RoPE-time cutoff ``[B]`` for prefix ``[0, x]``: the last timestep with period <= x."""
     days = timestamps_to_days(timestamps).float() * scale  # [B, T]
     big = torch.finfo(days.dtype).max

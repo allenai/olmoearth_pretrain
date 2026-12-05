@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed.checkpoint.state_dict as dist_cp_sd
 from olmo_core.distributed.parallel import DataParallelConfig
-from olmo_core.distributed.utils import get_local_rank, get_local_tensor
+from olmo_core.distributed.utils import get_local_rank, get_local_tensor, get_rank
 from olmo_core.optim import OptimConfig
 from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.common import ReduceType
@@ -26,6 +27,18 @@ from olmoearth_pretrain.nn.pixel_targets import (
     sample_pixel_offsets,
     sample_pooled_pixel_queries,
     spatial_token_grid,
+)
+from olmoearth_pretrain.nn.seasonal import (
+    causal_cutoffs,
+    center_crop,
+    draw_ranges,
+    period_index,
+    quantize_int8_st,
+    range_bounds,
+    range_keep_mask,
+    restrict_to_timesteps,
+    seasonal_loss,
+    valid_timesteps,
 )
 from olmoearth_pretrain.nn.strata_aux import (
     ema_invariance_loss,
@@ -245,6 +258,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 f"{pixel_target_draw!r}"
             )
         self.pixel_target_draw = pixel_target_draw
+        self._seasonal_rng: np.random.Generator | None = None
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
@@ -569,6 +583,160 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 metrics[f"emainv/{key}"] = value
         return total, metrics
 
+    # ------------------------------------------------------------------ seasonal
+    @staticmethod
+    def _cat_samples(samples: list[MaskedOlmoEarthSample]) -> MaskedOlmoEarthSample:
+        """Concatenate masked samples along the batch dimension."""
+        keys = samples[0].as_dict().keys()
+        return MaskedOlmoEarthSample(
+            **{k: torch.cat([getattr(s, k) for s in samples], 0) for k in keys}
+        )
+
+    def _seasonal_student(
+        self, sample: MaskedOlmoEarthSample, prefix_cutoffs: torch.Tensor | None = None
+    ) -> dict[str, Any]:
+        """Student encoder pass at the seasonal patch size / latent stride."""
+        cfg = self.model.seasonal_config
+        encoder = self.model.encoder
+        if encoder.register_student_detach:
+            raise ValueError("seasonal runs need perceiver_config.student_detach=False")
+        encoder.perceiver.latent_stride_override = cfg.latent_stride
+        encoder.prefix_cutoffs = prefix_cutoffs
+        try:
+            return encoder(sample, patch_size=cfg.patch_size)
+        finally:
+            encoder.perceiver.latent_stride_override = None
+            encoder.prefix_cutoffs = None
+
+    @torch.no_grad()
+    def _seasonal_teacher(self, sample: MaskedOlmoEarthSample) -> torch.Tensor:
+        """Frozen v1.3 128-d embedding ``[B, N, d]`` of ``sample``."""
+        cfg = self.model.seasonal_config
+        teacher = self.model.seasonal_teacher
+        teacher.perceiver.latent_stride_override = cfg.latent_stride
+        try:
+            out = teacher(sample, patch_size=cfg.patch_size)
+        finally:
+            teacher.perceiver.latent_stride_override = None
+        return out["student_registers"].flatten(1, 2)
+
+    def _range_targets(
+        self,
+        full: MaskedOlmoEarthSample,
+        periods: torch.Tensor,
+        range_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Teacher embeddings ``[B, K, N, d]`` on each sample's ranges (one batched pass)."""
+        bsz, k = range_ids.shape
+        views = []
+        for j in range(k):
+            a, b = range_bounds(range_ids[:, j])
+            views.append(restrict_to_timesteps(full, range_keep_mask(periods, a, b)))
+        z = self._seasonal_teacher(self._cat_samples(views))
+        return z.view(k, bsz, *z.shape[1:]).transpose(0, 1)
+
+    def _score_ranges(
+        self,
+        s: torch.Tensor,
+        range_ids: torch.Tensor,
+        range_valid: torch.Tensor,
+        targets: torch.Tensor,
+        tag: str,
+        metrics: dict[str, Any],
+    ) -> torch.Tensor:
+        """Mean over the K ranges of the heads' loss on ``s`` against ``targets``."""
+        cfg = self.model.seasonal_config
+        k = range_ids.shape[1]
+        total = s.new_zeros(())
+        for j in range(k):
+            pred = self.model.range_heads(s, range_ids[:, j])
+            loss, m = seasonal_loss(
+                pred, targets[:, j], range_valid[:, j], cfg.mse_weight
+            )
+            total = total + loss / k
+            name = "official" if j == 0 else "other"
+            metrics.setdefault(f"seasonal/{tag}_cos_{name}", []).append(m["cos"])
+        return total
+
+    def _seasonal_loss(
+        self, batch: MaskedOlmoEarthSample
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Seasonal distillation loss (``olmoearth_pretrain.nn.seasonal``)."""
+        cfg = self.model.seasonal_config
+        if self._seasonal_rng is None:
+            self._seasonal_rng = np.random.default_rng(20261204 + 7919 * get_rank())
+        rng = self._seasonal_rng
+        only_decode = set(self.masking_strategy.only_decode_modalities)
+        full = center_crop(unmask_encoder_modalities(batch, only_decode), cfg.crop_px)
+        periods = period_index(full.timestamps)
+        valid = valid_timesteps(full)
+        lists: dict[str, Any] = {}
+        total = full.timestamps.new_zeros((), dtype=torch.float32)
+
+        def _embed(grid: torch.Tensor) -> torch.Tensor:
+            emb = grid.flatten(1, 2)
+            return quantize_int8_st(emb) if cfg.quantize else emb
+
+        if cfg.causal:
+            draws = [
+                draw_ranges(periods, valid, 2, cfg.prefix_only, rng)
+                for _ in range(cfg.num_causal_prefixes)
+            ]
+            scale = self.model.encoder.rope_temporal_coordinate_scale
+            cutoffs = torch.stack(
+                [causal_cutoffs(full.timestamps, periods, d.x, scale) for d in draws], 1
+            )
+            out = self._seasonal_student(full, prefix_cutoffs=cutoffs)
+            grids = out["prefix_student_registers"]  # [B, K, h, w, d]
+            for j, d in enumerate(draws):
+                targets = self._range_targets(full, periods, d.range_ids)
+                total = total + self._score_ranges(
+                    _embed(grids[:, j]),
+                    d.range_ids,
+                    d.range_valid,
+                    targets,
+                    "student",
+                    lists,
+                ) / len(draws)
+            student_full = _embed(out["student_registers"])
+            draw = draws[0]
+        else:
+            draw = draw_ranges(
+                periods, valid, cfg.num_ranges_per_sample, cfg.prefix_only, rng
+            )
+            student_in = restrict_to_timesteps(full, periods <= draw.x[:, None])
+            out = self._seasonal_student(student_in)
+            s = _embed(out["student_registers"])
+            targets = self._range_targets(full, periods, draw.range_ids)
+            total = total + self._score_ranges(
+                s, draw.range_ids, draw.range_valid, targets, "student", lists
+            )
+            student_full = s
+
+        if cfg.compat:
+            # The heads must also decode the annual store (teacher on all the data,
+            # int8 round trip) into the same range embeddings.
+            z_full = self._seasonal_teacher(full)
+            z_full_q = quantize_int8_st(z_full) if cfg.quantize else z_full
+            if cfg.causal:
+                targets = self._range_targets(full, periods, draw.range_ids)
+            total = total + self._score_ranges(
+                z_full_q, draw.range_ids, draw.range_valid, targets, "store", lists
+            )
+            # Tie: where the prefix already covers all the sample's data, the student's
+            # embedding should BE the store's (past years keep the annual store).
+            covers_all = (~draw.full_year_valid) & draw.range_valid[:, 0]
+            if cfg.causal:
+                covers_all = valid.any(1)  # the causal full read sees everything
+            tie, tie_m = seasonal_loss(student_full, z_full, covers_all, cfg.mse_weight)
+            total = total + cfg.compat_tie_weight * tie
+            lists.setdefault("seasonal/tie_cos", []).append(tie_m["cos"])
+
+        metrics = {k: torch.stack(v).mean() for k, v in lists.items()}
+        metrics["seasonal/loss"] = total.detach()
+        metrics["seasonal/prefix_end"] = draw.x.float().mean() + 1
+        return cfg.loss_weight * total, metrics
+
     def _check_single_bandsets(self, batch: MaskedOlmoEarthSample) -> None:
         """The independent draw gives a token's band sets the same pixel: insist on one."""
         tokenization = self.model.target_encoder.patch_embeddings.tokenization_config
@@ -595,6 +763,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         dict[str, Any] | None,
     ]:
         """Run a forward pass."""
+        seasonal_config = getattr(self.model, "seasonal_config", None)
+        if seasonal_config is not None and not seasonal_config.mim:
+            # Pure distillation: no masking, no decoder, no MIM target.
+            with self._model_forward_context():
+                loss, metrics = self._seasonal_loss(batch)
+            return loss, None, None, None, metrics
         # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
         # the pixel, so the standard path is already pixel-resolution.
         pixel_offsets: torch.Tensor | dict[str, torch.Tensor] | None = None
@@ -737,5 +911,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 if extra_metrics is None:
                     extra_metrics = {}
                 extra_metrics.update(strata_metrics)
+            if seasonal_config is not None:
+                seasonal, seasonal_metrics = self._seasonal_loss(batch)
+                loss = loss + seasonal
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics.update(seasonal_metrics)
 
             return loss, latent, decoded, target_output, extra_metrics
