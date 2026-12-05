@@ -4320,7 +4320,7 @@
       "timeseries": true,
       "use_pretrain_norm": true,
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/solar_farm",
-      "window_size": 319
+      "window_size": 64
     },
     "surface_fuels": {
       "classes": [
