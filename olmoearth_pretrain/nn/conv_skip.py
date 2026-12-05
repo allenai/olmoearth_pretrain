@@ -3,14 +3,20 @@
 The ViT tokenizes at a coarse patch size (8 px = 80 m), which is cheap but loses
 sub-patch detail. The conv skip path keeps that detail at pixel resolution:
 
-* a per-modality 2-layer 3x3 conv stem runs on every (modality, timestep) image;
-* inputs the online encoder does not see are zeroed BEFORE the stem, and each
-  (modality, timestep) feature map is weighted by its per-pixel visibility, so a
-  pixel whose token is masked (or missing) contributes nothing (no leakage of
-  decoder targets into the decoder's queries);
-* the per-modality features are averaged over the visible modalities per timestep
-  (``per_t``, ``[B, T, H, W, C]``) and over all visible (modality, timestep) pairs
-  (``mean``, ``[B, H, W, C]``).
+* per modality, a temporal summary of the encoder-visible inputs: the masked mean
+  and masked standard deviation of every band over the timesteps where that band's
+  token is visible, plus the fraction of visible timesteps (``2 * num_bands + 1``
+  channels);
+* inputs the online encoder does not see never enter the summary, and a pixel with
+  no visible timestep of a modality drops out of that modality's features (no
+  leakage of decoder targets into the decoder's queries);
+* a per-modality 2-layer 3x3 conv on that summary, averaged over the modalities
+  visible at each pixel (``mean``, ``[B, H, W, C]``).
+
+Running the convs once per modality on a temporal summary, rather than on every
+timestep's image, keeps the stem cheap at inference (the per-timestep stem cost
+more than the ViT itself on 32 px tiles); per-timestep information still flows
+through the token path.
 
 In pretraining the decoder adds a projection of these features, read at the pixel
 each masked token is scored on (pixel targets), to that token's query, so the
@@ -23,8 +29,7 @@ import logging
 from dataclasses import dataclass, field
 
 import torch
-import torch.nn as nn
-from torch import Tensor
+from torch import Tensor, nn
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import Modality
@@ -41,7 +46,7 @@ DEFAULT_CONV_SKIP_MODALITIES = [
 
 
 class ConvSkip(nn.Module):
-    """Per-modality conv stems pooled over visible (modality, timestep) pairs."""
+    """Per-modality conv stems on masked temporal summaries, averaged over modalities."""
 
     def __init__(
         self,
@@ -70,7 +75,7 @@ class ConvSkip(nn.Module):
                 raise ValueError(
                     f"conv skip supports multitemporal spatial modalities, got {name}"
                 )
-            in_ch = spec.num_bands + 1  # +1: the pixel's visibility flag
+            in_ch = 2 * spec.num_bands + 1  # mean, std per band + visible fraction
             self.stems[name] = nn.Sequential(
                 nn.Conv2d(in_ch, hidden_dim, kernel_size=3, padding=1),
                 nn.GELU(),
@@ -83,12 +88,34 @@ class ConvSkip(nn.Module):
             ):
                 channel_to_bandset[torch.tensor(idxs, dtype=torch.long)] = bs_idx
             self.register_buffer(f"_ch2bs_{name}", channel_to_bandset, persistent=False)
-        self.norm_t = nn.LayerNorm(out_dim)
-        self.norm_mean = nn.LayerNorm(out_dim)
+        self.norm = nn.LayerNorm(out_dim)
+
+    @staticmethod
+    def temporal_summary(data: Tensor, ch_visible: Tensor) -> Tensor:
+        """Masked per-band mean and std over time plus the visible-time fraction.
+
+        Args:
+            data: ``[B, H, W, T, C]`` inputs.
+            ch_visible: ``[B, H, W, T, C]`` bool, which inputs may be used.
+
+        Returns:
+            ``[B, H, W, 2C + 1]`` float32.
+        """
+        vis = ch_visible.to(torch.float32)
+        x = torch.where(ch_visible, data, torch.zeros_like(data)).to(torch.float32)
+        n = vis.sum(dim=3)  # [B, H, W, C]
+        n_safe = n.clamp(min=1.0)
+        mean = x.sum(dim=3) / n_safe
+        var = (x * x).sum(dim=3) / n_safe - mean * mean
+        # std is 0 with fewer than two visible timesteps; the eps keeps sqrt's
+        # gradient finite.
+        std = torch.sqrt(var.clamp(min=0.0) + 1e-6) * (n > 1).to(torch.float32)
+        frac = ch_visible.any(dim=-1).to(torch.float32).mean(dim=3, keepdim=True)
+        return torch.cat([mean, std, frac], dim=-1)
 
     def forward(
         self, sample: MaskedOlmoEarthSample, visible_only: bool = True
-    ) -> dict[str, Tensor | None]:
+    ) -> dict[str, Tensor]:
         """Compute pixel features.
 
         Args:
@@ -98,13 +125,12 @@ class ConvSkip(nn.Module):
                 every non-MISSING input (fine-tuning / inference).
 
         Returns:
-            ``per_t`` ``[B, T, H, W, C]`` (per-timestep features, mean over visible
-            modalities), ``mean`` ``[B, H, W, C]`` (mean over visible modality and
-            timestep pairs), ``count_t`` ``[B, T, H, W]`` (visible modalities per
-            pixel and timestep).
+            ``mean`` ``[B, H, W, C]`` (features averaged over the modalities with
+            a visible timestep at that pixel) and ``count`` ``[B, H, W]`` (number
+            of such modalities).
         """
-        sum_t: Tensor | None = None
-        count_t: Tensor | None = None
+        feat_sum: Tensor | None = None
+        count: Tensor | None = None
         for name in self.modalities:
             data = getattr(sample, name, None)
             if data is None:
@@ -117,42 +143,37 @@ class ConvSkip(nn.Module):
             ch2bs = getattr(self, f"_ch2bs_{name}")
             in_any_bs = ch2bs >= 0
             ch_visible = bs_visible[..., ch2bs.clamp(min=0)] & in_any_bs
-            pixel_visible = bs_visible.any(dim=-1)  # [B, H, W, T]
-            x = torch.where(ch_visible, data, torch.zeros_like(data))
-            x = torch.cat([x, pixel_visible.unsqueeze(-1).to(x.dtype)], dim=-1)
-            b, h, w, t, c = x.shape
-            x = x.permute(0, 3, 4, 1, 2).reshape(b * t, c, h, w)
-            feats = self.stems[name](x)
-            feats = feats.reshape(b, t, self.out_dim, h, w).permute(0, 1, 3, 4, 2)
-            vis = pixel_visible.permute(0, 3, 1, 2)  # [B, T, H, W]
-            feats = feats * vis.unsqueeze(-1).to(feats.dtype)
-            if sum_t is None:
-                sum_t = feats
-                count_t = vis.to(feats.dtype)
+            summary = self.temporal_summary(data, ch_visible)  # [B, H, W, 2C+1]
+            dtype = (
+                torch.get_autocast_dtype(summary.device.type)
+                if torch.is_autocast_enabled(summary.device.type)
+                else summary.dtype
+            )
+            # NCHW view of NHWC memory (channels_last) for the convs.
+            feats = self.stems[name](summary.to(dtype).permute(0, 3, 1, 2))
+            feats = feats.permute(0, 2, 3, 1)  # [B, H, W, C]
+            vis = (ch_visible.any(dim=-1).any(dim=-1)).to(feats.dtype)  # [B, H, W]
+            feats = feats * vis.unsqueeze(-1)
+            if feat_sum is None or count is None:
+                feat_sum, count = feats, vis
             else:
-                if feats.shape != sum_t.shape:
+                if feats.shape != feat_sum.shape:
                     raise ValueError(
                         f"conv skip modalities disagree on shape: {name} "
-                        f"{tuple(feats.shape)} vs {tuple(sum_t.shape)}"
+                        f"{tuple(feats.shape)} vs {tuple(feat_sum.shape)}"
                     )
-                sum_t = sum_t + feats
-                count_t = count_t + vis.to(feats.dtype)
-        if sum_t is None or count_t is None:
+                feat_sum, count = feat_sum + feats, count + vis
+        if feat_sum is None or count is None:
             raise ValueError("conv skip found none of its modalities in the sample")
-        per_t = sum_t / count_t.clamp(min=1.0).unsqueeze(-1)
-        mean = sum_t.sum(dim=1) / count_t.sum(dim=1).clamp(min=1.0).unsqueeze(-1)
-        return {
-            "per_t": self.norm_t(per_t),
-            "mean": self.norm_mean(mean),
-            "count_t": count_t,
-        }
+        mean = feat_sum / count.clamp(min=1.0).unsqueeze(-1)
+        return {"mean": self.norm(mean), "count": count}
 
 
 def gather_conv_features(
-    feats: dict[str, Tensor | None],
+    feats: dict[str, Tensor],
     patch_size: int,
     pixel_offsets: Tensor | None,
-) -> tuple[Tensor, Tensor]:
+) -> Tensor:
     """Read conv features at one pixel per token cell.
 
     Args:
@@ -162,14 +183,12 @@ def gather_conv_features(
             (pixel targets); None reads the cell's center pixel.
 
     Returns:
-        ``(per_t_q [B, h_p, w_p, T, C], mean_q [B, h_p, w_p, C])``.
+        ``[B, h_p, w_p, C]``.
     """
-    per_t = feats["per_t"]
     mean = feats["mean"]
-    assert per_t is not None and mean is not None
-    b, _, h, w, _ = per_t.shape
+    b, h, w, _ = mean.shape
     h_p, w_p = h // patch_size, w // patch_size
-    device = per_t.device
+    device = mean.device
     if pixel_offsets is None:
         pixel_offsets = torch.full(
             (b, h_p, w_p, 2), patch_size // 2, dtype=torch.long, device=device
@@ -183,10 +202,7 @@ def gather_conv_features(
         + pixel_offsets[..., 1]
     )
     bidx = torch.arange(b, device=device).view(b, 1, 1)
-    # per_t: [B, T, H, W, C] -> [B, H, W, T, C] then gather.
-    per_t_q = per_t.permute(0, 2, 3, 1, 4)[bidx, rows, cols]
-    mean_q = mean[bidx, rows, cols]
-    return per_t_q, mean_q
+    return mean[bidx, rows, cols]
 
 
 @dataclass

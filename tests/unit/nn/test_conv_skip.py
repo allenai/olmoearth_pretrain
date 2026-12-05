@@ -16,7 +16,11 @@ from olmo_core.optim.adamw import AdamWConfig
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
-from olmoearth_pretrain.nn.conv_skip import ConvSkipConfig, gather_conv_features
+from olmoearth_pretrain.nn.conv_skip import (
+    ConvSkip,
+    ConvSkipConfig,
+    gather_conv_features,
+)
 from olmoearth_pretrain.nn.flexi_vit import (
     AttentionPoolerConfig,
     EncoderConfig,
@@ -140,10 +144,9 @@ def _model_config(pixel_recon: bool = False) -> LatentMIMConfig:
 def _build_model(pixel_recon: bool = False) -> LatentMIM:
     torch.manual_seed(0)
     model = _model_config(pixel_recon).build()
-    # The decoder's conv projections are zero-initialized; randomize them so the
+    # The decoder's conv projection is zero-initialized; randomize it so the
     # leakage test exercises the conv path end to end.
-    for lin in (model.decoder.conv_skip_t_proj, model.decoder.conv_skip_mean_proj):
-        torch.nn.init.normal_(lin.weight, std=0.5)
+    torch.nn.init.normal_(model.decoder.conv_skip_proj.weight, std=0.5)
     model.eval()
     return model
 
@@ -176,24 +179,37 @@ def _forward(model: LatentMIM, sample: MaskedOlmoEarthSample, offsets: torch.Ten
 
 
 def test_conv_skip_shapes() -> None:
-    """per_t is [B, T, H, W, C], mean [B, H, W, C]; reads are per token cell."""
+    """Mean is [B, H, W, C]; reads are per token cell."""
     model = _build_model()
     sample = _make_sample()
     assert model.encoder.conv_skip is not None
     feats = model.encoder.conv_skip(sample, visible_only=True)
-    assert feats["per_t"].shape == (B, T, H, W, CONV_DIM)
     assert feats["mean"].shape == (B, H, W, CONV_DIM)
-    assert feats["count_t"].shape == (B, T, H, W)
+    assert feats["count"].shape == (B, H, W)
     offsets = sample_pixel_offsets(
         B, (H // PATCH_SIZE, W // PATCH_SIZE), PATCH_SIZE, torch.device("cpu")
     )
-    per_t_q, mean_q = gather_conv_features(feats, PATCH_SIZE, offsets)
-    assert per_t_q.shape == (B, H // PATCH_SIZE, W // PATCH_SIZE, T, CONV_DIM)
+    mean_q = gather_conv_features(feats, PATCH_SIZE, offsets)
     assert mean_q.shape == (B, H // PATCH_SIZE, W // PATCH_SIZE, CONV_DIM)
     r = 1 * PATCH_SIZE + int(offsets[0, 1, 2, 0])
     c = 2 * PATCH_SIZE + int(offsets[0, 1, 2, 1])
     torch.testing.assert_close(mean_q[0, 1, 2], feats["mean"][0, r, c])
-    torch.testing.assert_close(per_t_q[0, 1, 2, 1], feats["per_t"][0, 1, r, c])
+
+
+def test_temporal_summary_matches_reference() -> None:
+    """Masked mean/std over time equal a direct computation on the visible values."""
+    torch.manual_seed(0)
+    data = torch.randn(2, 3, 3, 5, 4)
+    vis = torch.rand(2, 3, 3, 5, 4) > 0.4
+    out = ConvSkip.temporal_summary(data, vis)
+    assert out.shape == (2, 3, 3, 9)
+    for idx in [(0, 0, 0, 1), (1, 2, 1, 3), (0, 1, 2, 0)]:
+        b, i, j, ch = idx
+        vals = data[b, i, j, :, ch][vis[b, i, j, :, ch]]
+        exp_mean = vals.mean() if len(vals) else torch.tensor(0.0)
+        exp_std = vals.std(unbiased=False) if len(vals) > 1 else torch.tensor(0.0)
+        torch.testing.assert_close(out[b, i, j, ch], exp_mean)
+        torch.testing.assert_close(out[b, i, j, 4 + ch], exp_std, atol=2e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize("pixel_recon", [False, True])
@@ -212,7 +228,7 @@ def test_no_leakage_from_invisible_inputs(pixel_recon: bool) -> None:
     feats_hidden = model.encoder.conv_skip(
         _perturb(sample, visible=False), visible_only=True
     )
-    for key in ("per_t", "mean", "count_t"):
+    for key in ("mean", "count"):
         torch.testing.assert_close(feats_hidden[key], feats_base[key])
 
     decoded_base, decoded_hidden, decoded_shown = base[1], hidden[1], shown[1]
@@ -255,8 +271,7 @@ def test_train_module_forward(pixel_recon: bool) -> None:
     """Finite loss, gradients into the conv stem, MAE metric logged with the head."""
     torch.manual_seed(0)
     model: LatentMIM = _model_config(pixel_recon).build()
-    for lin in (model.decoder.conv_skip_t_proj, model.decoder.conv_skip_mean_proj):
-        torch.nn.init.normal_(lin.weight, std=0.1)
+    torch.nn.init.normal_(model.decoder.conv_skip_proj.weight, std=0.1)
     config = LatentMIMTrainModuleConfig(
         optim_config=AdamWConfig(lr=1e-4),
         rank_microbatch_size=B,

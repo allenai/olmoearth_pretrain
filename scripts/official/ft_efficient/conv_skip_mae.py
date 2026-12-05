@@ -34,7 +34,9 @@ PIXEL_RECON_MODALITIES = [
     Modality.SENTINEL1.name,
     Modality.LANDSAT.name,
 ]
-MAE_LOSS_WEIGHT = 1.0
+# 400-step smoke (weight 1): raw mae_loss 0.08 vs latent loss ~6, so weight 8 puts
+# the weighted reconstruction loss at ~0.1x the latent loss.
+MAE_LOSS_WEIGHT = 8.0
 MAE_SMOOTH_L1_BETA = 0.1
 
 
