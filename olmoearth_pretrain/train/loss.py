@@ -1108,6 +1108,14 @@ class MAELoss(Loss):
         self.only_decode = only_decode
         self.loss = getattr(torch.nn, loss_function)(reduction="sum", **kwargs)
         self.weight = weight
+        if isinstance(tokenization_config, dict):
+            tokenization_config = TokenizationConfig(
+                **{
+                    k: v
+                    for k, v in tokenization_config.items()
+                    if not k.startswith("_")
+                }
+            )
         self.tokenization_config = tokenization_config or TokenizationConfig()
 
     # data: [B, H, W, T, C]

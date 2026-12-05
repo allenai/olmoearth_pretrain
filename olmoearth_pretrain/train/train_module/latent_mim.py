@@ -381,6 +381,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 patch_size,
                 query_pixel_shift=query_pixel_shift,
                 location_query_patch_size=location_query_patch_size,
+                pixel_offsets=pixel_offsets,
             )
 
             with torch.no_grad():
@@ -408,7 +409,18 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             with torch.autocast(torch.device(self.device).type, enabled=False):
                 loss = self.loss_fn(decoded, target_output)
                 if self.mae_loss is not None:
-                    loss += self.mae_loss.compute(reconstructed, batch)
+                    mae_target = batch
+                    if (
+                        pixel_offsets is not None
+                        and self.model.pixel_recon_head is not None
+                    ):
+                        # The pixel head reconstructs each cell's drawn pixel.
+                        mae_target = gather_pixels(batch, pixel_offsets, patch_size)
+                    mae_loss = self.mae_loss.compute(reconstructed, mae_target)
+                    loss += mae_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["mae_loss"] = mae_loss.detach()
 
                 if (
                     supervision_preds is not None

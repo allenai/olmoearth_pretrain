@@ -17,6 +17,7 @@ from torch.distributed.fsdp import (
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.nn.conv_skip import PixelReconHead, gather_conv_features
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
@@ -89,6 +90,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         supervision_head: SupervisionHead | None = None,
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
+        pixel_recon_head: PixelReconHead | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -107,6 +109,8 @@ class LatentMIM(nn.Module, DistributedMixins):
                 instead of a full copy of the encoder. Only valid when all token
                 exit depths are 0 and the target is never EMA-updated
                 (ema_decay=(1.0, 1.0)).
+            pixel_recon_head: Optional head reconstructing raw bands from the decoded
+                tokens (see ``nn/conv_skip.py``); its output is ``reconstructed``.
         """
         super().__init__()
         self.encoder = encoder
@@ -114,6 +118,9 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
         self.location_token_distillation_head = location_token_distillation_head
+        # Pixel reconstruction from the decoded tokens (one pixel per cell with pixel
+        # targets); its output is returned as ``reconstructed``.
+        self.pixel_recon_head = pixel_recon_head
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -127,6 +134,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         patch_size: int,
         query_pixel_shift: torch.Tensor | None = None,
         location_query_patch_size: int | None = None,
+        pixel_offsets: torch.Tensor | None = None,
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -147,6 +155,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 the patch grid.
             location_query_patch_size: Pixels per location query along each side (see
                 ``Encoder.forward``). None = one location query per token.
+            pixel_offsets: Optional ``[B, h_p, w_p, 2]`` pixel drawn per token cell
+                (pixel targets). With an encoder conv skip path the decoder queries
+                read the conv features at these pixels (cell centers if None).
 
         Returns:
             latent: embeddings from encoder
@@ -183,9 +194,19 @@ class LatentMIM(nn.Module, DistributedMixins):
             reconstructed = self.reconstructor(latent, x.timestamps, patch_size)
         if query_pixel_shift is not None:
             decoder_kwargs["query_pixel_shift"] = query_pixel_shift
+        conv_skip = getattr(self.encoder, "conv_skip", None)
+        if conv_skip is not None:
+            # Only encoder-visible pixels enter the stem (masked/missing are zeroed),
+            # so the decoder queries carry no information about their targets.
+            conv_feats = conv_skip(x, visible_only=True)
+            decoder_kwargs["conv_query"] = gather_conv_features(
+                conv_feats, patch_size, pixel_offsets
+            )
         decoded = self.decoder(
             latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
         )
+        if self.pixel_recon_head is not None:
+            reconstructed = TokensAndMasks(**self.pixel_recon_head(decoded))
 
         # The encoder hands back the location-token grid as [B, n_h, n_w, D]; it is
         # otherwise visible only inside decoder_kwargs.
@@ -243,6 +264,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.target_encoder.apply_fsdp(**fsdp_config)
         if self.reconstructor:
             self.reconstructor.apply_fsdp(**fsdp_config)
+        if self.pixel_recon_head is not None:
+            fully_shard(self.pixel_recon_head, **fsdp_config)
         if self.supervision_head is not None:
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
@@ -280,6 +303,9 @@ class LatentMIMConfig(Config):
         LocationTokenDistillationHeadConfig | None
     ) = None
     projection_only_target: bool = False
+    # Modalities whose raw (normalized) bands are reconstructed from the decoded
+    # tokens by a linear head (MAE-style auxiliary target; see nn/conv_skip.py).
+    pixel_recon_modalities: list[str] | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -371,6 +397,17 @@ class LatentMIMConfig(Config):
                     student_dims=attention_pooler_config.sorted_student_dims,
                 )
             )
+        pixel_recon_head = None
+        if self.pixel_recon_modalities:
+            decoder_out = (
+                self.decoder_config.output_embedding_size
+                or self.decoder_config.encoder_embedding_size
+            )
+            pixel_recon_head = PixelReconHead(
+                modalities=self.pixel_recon_modalities,
+                in_dim=decoder_out,
+                tokenization_config=self.encoder_config.tokenization_config,
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -378,4 +415,5 @@ class LatentMIMConfig(Config):
             supervision_head=supervision_head,
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
+            pixel_recon_head=pixel_recon_head,
         )
