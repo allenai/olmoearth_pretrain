@@ -10,9 +10,9 @@ full-resolution features with the backbone's output grid upsampled to label reso
     raw inputs -> stem -> (B, C_s, H, W) -----------------------------+
 
 Stem: if the backbone (encoder) has a pretrained conv path ``conv_skip`` (the
-efficient-model pretraining arms B/C, olmoearth_pretrain/nn/conv_skip.py on branch
-favyen/20261205-ft-efficient: ``conv_skip(sample, visible_only=False)["mean"]`` is
-[B, H, W, 64]) it is used and fine-tuned with the backbone; otherwise
+efficient-model pretraining arms B/C, olmoearth_pretrain/nn/conv_skip.py:
+``conv_skip(sample, visible_only=False)["mean"]`` is [B, H, W, 64]) it is used and
+fine-tuned with the backbone; otherwise
 the head builds a randomly initialized stem: for every modality a shared per-timestep
 two-layer conv over its bands, masked mean over valid timesteps, concatenated across
 modalities and projected to ``stem_dim``. A pretrained stem must map a
@@ -22,12 +22,16 @@ modalities and projected to ``stem_dim``. A pretrained stem must map a
 
 from __future__ import annotations
 
+from logging import getLogger
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from olmoearth_pretrain.datatypes import MaskValue
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+
+logger = getLogger(__name__)
 
 
 def _conv_block(cin: int, cout: int, k: int = 3) -> list[nn.Module]:
@@ -146,6 +150,11 @@ class ConvSkipHead(nn.Module):
         ``stem``: a pretrained conv path owned by the backbone (``conv_skip_stem``);
         when None the head's own randomly initialized stem is used.
         """
+        if self.fuse is None:
+            logger.info(
+                "ConvSkipHead stem: "
+                + ("pretrained encoder.conv_skip" if stem is not None else "random init")
+            )
         if stem is None:
             if self.stem is None:
                 self.stem = RandomInitConvStem(out_dim=self.stem_dim).to(emb.device)
