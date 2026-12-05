@@ -151,8 +151,9 @@ def eval_seg(
     patch_size: int,
     primary_metric: EvalMetric | None = None,
     primary_metric_class: int | None = None,
+    score_metrics: bool = True,
 ) -> EvalResult:
-    """Evaluate segmentation metrics."""
+    """Evaluate segmentation metrics (``score_metrics=False`` skips auroc/prauc)."""
     module.eval()
     preds_all, labels_all, scores_all = [], [], []
     for masked, label in loader:
@@ -169,10 +170,11 @@ def eval_seg(
             )
         preds_all.append(torch.argmax(logits, dim=1).cpu())
         labels_all.append(label.cpu())
-        scores_all.append(torch.softmax(logits.float(), dim=1).cpu())
+        if score_metrics:
+            scores_all.append(torch.softmax(logits.float(), dim=1).cpu())
     preds = torch.cat(preds_all, 0)
     labels = torch.cat(labels_all, 0)
-    scores = torch.cat(scores_all, 0)
+    scores = torch.cat(scores_all, 0) if score_metrics else None
     return segmentation_metrics(
         preds,
         labels,

@@ -1946,15 +1946,16 @@ FT_EVAL_TASKS["solar_farm_ft"] = DownstreamTaskConfig(
 # Fast FT suite (favyen 2026-12-05, efficient-model FT evals): the same tasks read from
 # packs built once by scripts/tools/build_ft_packs.py (evals/datasets/packed.py), copied
 # to node-local disk per job, with persistent workers, and the linear segmentation head
-# sized to the label grid (ft_linear_head_fix). Samples equal the source loader's up to
-# float16 rounding of the normalized imagery.
+# sized to the label grid (ft_linear_head_fix), and no per-pixel auroc/prauc in per-epoch
+# validation (ft_epoch_val_score_metrics; final val/test still report them). Samples
+# equal the source loader's up to float16 rounding of the normalized imagery.
 FAST_FT_PACK_ROOT = "/weka/dfive-default/favyen/ftfast/packs"
 FAST_FT_NUM_WORKERS = 8
 for _src, _extra in {
     "pastis_year_aligned_ft": {},
     "worldcover_200_per_class_ft": {},
     "lfmc_woody_3k_s1_s2_ft": {},
-    # ~87k train crops: 16384 per epoch (as rslp's random sampler); per-epoch model
+    # 64,768 train crops: 16384 per epoch (as rslp's random sampler); per-epoch model
     # selection on a fixed 8192-crop val subset, test on every test crop.
     "solar_farm_ft": {
         "fast_train_samples_per_epoch": 16384,
@@ -1966,6 +1967,7 @@ for _src, _extra in {
         fast_pack_dir=f"{FAST_FT_PACK_ROOT}/{FT_EVAL_TASKS[_src].dataset}",
         num_workers=FAST_FT_NUM_WORKERS,
         ft_linear_head_fix=True,
+        ft_epoch_val_score_metrics=False,
         **_extra,
     )
 

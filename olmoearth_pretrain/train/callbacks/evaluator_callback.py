@@ -194,6 +194,11 @@ class DownstreamTaskConfig:
     # bilinearly downsampled back. False keeps the legacy head (results comparable to
     # runs before 2026-12-05).
     ft_linear_head_fix: bool = False
+    # Per-epoch FT validation of segmentation tasks also computes per-pixel auroc/prauc
+    # (sklearn over every val pixel: ~2 min/epoch on PASTIS). False skips them during
+    # training (model selection uses the primary metric; kept if the primary metric is
+    # auroc/prauc); the final val/test evaluation always computes every metric.
+    ft_epoch_val_score_metrics: bool = True
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -317,6 +322,7 @@ class DownstreamEvaluator:
         self.fast_train_samples_per_epoch = task.fast_train_samples_per_epoch
         self.fast_val_max_samples = task.fast_val_max_samples
         self.ft_linear_head_fix = task.ft_linear_head_fix
+        self.ft_epoch_val_score_metrics = task.ft_epoch_val_score_metrics
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1084,6 +1090,7 @@ class DownstreamEvaluator:
             ft_grad_accum_steps=self.ft_grad_accum_steps,
             head_type=self.ft_head_type,  # type: ignore[arg-type]
             linear_head_fix=self.ft_linear_head_fix,
+            epoch_val_score_metrics=self.ft_epoch_val_score_metrics,
             use_dice_loss=self.use_dice_loss,
         )
         logger.info(

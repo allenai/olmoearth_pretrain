@@ -197,6 +197,7 @@ def run_finetune_eval(
     use_dice_loss: bool = False,
     location_query_patch_size: int | None = None,
     linear_head_fix: bool = False,
+    epoch_val_score_metrics: bool = True,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate."""
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
@@ -437,6 +438,8 @@ def run_finetune_eval(
                 patch_size,
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
+                score_metrics=epoch_val_score_metrics
+                or primary_metric in (EvalMetric.AUROC, EvalMetric.PRAUC),
             )
 
         if device.type == "cuda":

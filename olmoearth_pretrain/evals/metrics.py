@@ -347,7 +347,7 @@ def segmentation_metrics(
     predictions: torch.Tensor,
     labels: torch.Tensor,
     num_classes: int,
-    scores: torch.Tensor,
+    scores: torch.Tensor | None,
     ignore_label: int = SEGMENTATION_IGNORE_LABEL,
     primary_metric: EvalMetric | None = None,
     primary_metric_class: int | None = None,
@@ -359,7 +359,8 @@ def segmentation_metrics(
         labels: Ground truth segmentation masks of shape (N, H, W), integer class indices
         num_classes: Number of classes in the segmentation task
         scores: Per-pixel per-class softmax scores of shape (N, C, H, W). Used to
-            compute the macro one-vs-rest ``auroc``.
+            compute the macro one-vs-rest ``auroc``. None skips ``auroc``/``prauc``
+            (both are per-pixel sklearn passes, minutes per epoch on large val sets).
         ignore_label: Label value to ignore (default: -1)
         primary_metric: Override the default primary metric (None = MIOU)
         primary_metric_class: Class index for CLASS_F1 primary metric
@@ -370,14 +371,16 @@ def segmentation_metrics(
     confusion = _build_confusion_matrix(predictions, labels, num_classes, ignore_label)
 
     # Flatten to (M, C) / (M,) over valid pixels, then macro OVR AUROC / PR-AUC.
-    scores_np = scores.detach().cpu().float().numpy()
-    scores_np = scores_np.transpose(0, 2, 3, 1).reshape(-1, num_classes)
-    labels_np = labels.detach().cpu().numpy().reshape(-1)
-    valid_mask = labels_np != ignore_label
-    valid_scores = scores_np[valid_mask]
-    one_hot = _indices_to_one_hot(labels_np[valid_mask], num_classes)
-    auroc = _macro_binary_score(valid_scores, one_hot, roc_auc_score)
-    prauc = _macro_binary_score(valid_scores, one_hot, average_precision_score)
+    auroc = prauc = None
+    if scores is not None:
+        scores_np = scores.detach().cpu().float().numpy()
+        scores_np = scores_np.transpose(0, 2, 3, 1).reshape(-1, num_classes)
+        labels_np = labels.detach().cpu().numpy().reshape(-1)
+        valid_mask = labels_np != ignore_label
+        valid_scores = scores_np[valid_mask]
+        one_hot = _indices_to_one_hot(labels_np[valid_mask], num_classes)
+        auroc = _macro_binary_score(valid_scores, one_hot, roc_auc_score)
+        prauc = _macro_binary_score(valid_scores, one_hot, average_precision_score)
 
     # Per-class statistics from confusion matrix
     # confusion[i, j] = number of pixels with true label i predicted as j
