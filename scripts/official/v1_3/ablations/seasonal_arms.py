@@ -58,6 +58,8 @@ DISTILL_PATCH_SIZE = 2
 DISTILL_HW_P = 8
 DISTILL_TEMPORAL_BIAS = 200.0
 MIM_RANK_MICROBATCH_SIZE = 32
+# 12-timestep distill crops (2304 tokens) OOM at the release microbatch of 64.
+DISTILL_RANK_MICROBATCH_SIZE = 32
 
 
 @dataclass
@@ -109,6 +111,8 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
             # The seasonal teacher/student passes on top of the release losses OOM
             # at 64 on an H100 (first launch 2026-12-05); same global batch.
             config.rank_microbatch_size = MIM_RANK_MICROBATCH_SIZE
+        else:
+            config.rank_microbatch_size = DISTILL_RANK_MICROBATCH_SIZE
         return config
 
     def build_dataloader_config(common: CommonComponents):
