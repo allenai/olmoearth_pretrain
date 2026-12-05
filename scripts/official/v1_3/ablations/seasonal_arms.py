@@ -120,6 +120,12 @@ def make_arm(arm: str, module_path: str) -> SimpleNamespace:
             config.min_tokens_per_instance = 0
             config.time_priority_prob = 1.0
             config.temporal_bias = DISTILL_TEMPORAL_BIAS
+            # Count the model's band groups (one per sensor) against the budget. With
+            # the default groups (S2 3, Landsat 2, S1 1) max_t is 3072 // 384 = 8, so
+            # periods 8-11 never appear and their range heads never train.
+            config.tokenization_config = build_release_model_config(
+                common
+            ).encoder_config.tokenization_config
         return config
 
     def build_dataset_config(common: CommonComponents):
