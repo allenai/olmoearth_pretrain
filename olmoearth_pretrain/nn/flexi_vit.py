@@ -25,6 +25,7 @@ from olmoearth_pretrain.datatypes import (
     TokensAndMasks,
 )
 from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.conv_skip import ConvSkip, ConvSkipConfig
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
     axial_3d_dim_split,
@@ -1992,6 +1993,7 @@ class Encoder(FlexiVitBase):
         rope_temporal_coordinate_scale: float = 1.0,
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
+        conv_skip_config: ConvSkipConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2053,6 +2055,8 @@ class Encoder(FlexiVitBase):
             attention_pooler_config: If set, add an AttentionPooler: a dense spatial attention-pooling
                 bottleneck (and optionally its detached student readout); see
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
+            conv_skip_config: If set, add a pixel-resolution conv skip path
+                (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2161,6 +2165,14 @@ class Encoder(FlexiVitBase):
         self._warned_searchlight_without_rope = False
 
         self.apply(self._init_weights)
+
+        # Optional pixel-resolution conv skip path (see nn/conv_skip.py). Not used by
+        # Encoder.forward: LatentMIM calls it for the decoder queries, fine-tuning heads
+        # call it for per-pixel features. Built after _init_weights so the convs keep
+        # PyTorch's default init.
+        self.conv_skip: ConvSkip | None = None
+        if conv_skip_config is not None:
+            self.conv_skip = conv_skip_config.build(self.tokenization_config)
 
         if frozen_patch_embeddings:
             for p in self.patch_embeddings.parameters():
@@ -2791,6 +2803,7 @@ class PredictorBase(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         use_attention_pooler: bool = False,
         pooler_dim: int | None = None,
+        conv_skip_dim: int | None = None,
     ):
         """Initialize the predictor.
 
@@ -2826,6 +2839,10 @@ class PredictorBase(FlexiVitBase):
             use_attention_pooler: If True, the decoder cross-attends to the encoder
                 location-token grid instead of the visible patch tokens.
             pooler_dim: Width of the location-token grid; required when use_attention_pooler.
+            conv_skip_dim: Width of the encoder's conv skip features (see
+                ``nn/conv_skip.py``). When set, ``forward(conv_query=...)`` adds a
+                projection of the per-pixel features read at each masked token's
+                scored pixel to that token's decoder query.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2880,6 +2897,56 @@ class PredictorBase(FlexiVitBase):
             )
 
         self.apply(self._init_weights)
+
+        self.conv_skip_t_proj: nn.Linear | None = None
+        self.conv_skip_mean_proj: nn.Linear | None = None
+        if conv_skip_dim is not None:
+            # Zero-init: the decoder starts exactly as without the skip path.
+            self.conv_skip_t_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
+            self.conv_skip_mean_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
+            for lin in (self.conv_skip_t_proj, self.conv_skip_mean_proj):
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+
+    def add_conv_query(
+        self, x: dict[str, Tensor], conv_query: tuple[Tensor, Tensor]
+    ) -> dict[str, Tensor]:
+        """Add projected conv skip features to the DECODER (masked) tokens' queries.
+
+        ``conv_query`` is ``(per_t_q [B, h_p, w_p, T, C], mean_q [B, h_p, w_p, C])``,
+        the conv features at each cell's scored pixel. Spatial tokens are
+        ``[B, h_p, w_p, T, bs, D]``; every spatial modality gets the time-mean
+        features, multitemporal ones also their timestep's features.
+        """
+        assert self.conv_skip_t_proj is not None
+        assert self.conv_skip_mean_proj is not None
+        per_t_q, mean_q = conv_query
+        mean_add = self.conv_skip_mean_proj(mean_q)  # [B, h, w, D]
+        t_add = self.conv_skip_t_proj(per_t_q)  # [B, h, w, T, D]
+        output_dict = {}
+        available_modalities = return_modalities_from_dict(x)
+        modalities_to_process = get_modalities_to_process(
+            available_modalities, self.supported_modality_names
+        )
+        for modality in modalities_to_process:
+            spec = Modality.get(modality)
+            tokens = x[modality]
+            if not spec.is_spatial or tokens.ndim != 6:
+                continue
+            if tokens.shape[1:3] != mean_add.shape[1:3]:
+                raise ValueError(
+                    f"conv query grid {tuple(mean_add.shape[1:3])} does not match "
+                    f"{modality} tokens {tuple(tokens.shape[1:3])}"
+                )
+            add = mean_add[:, :, :, None, None, :]
+            if spec.is_multitemporal and tokens.shape[3] == t_add.shape[3]:
+                add = add + t_add[:, :, :, :, None, :]
+            mask = x[MaskedOlmoEarthSample.get_masked_modality_name(modality)]
+            decode = (mask == MaskValue.DECODER.value).unsqueeze(-1)
+            output_dict[modality] = torch.where(
+                decode, tokens + add.to(tokens.dtype), tokens
+            )
+        return output_dict
 
     def add_masks(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
         """Replace tokens that should be decoded (MaskValue.DECODER_ONLY) with the learnable mask token.
@@ -3214,6 +3281,7 @@ class Predictor(PredictorBase):
         location_tokens: Tensor | None = None,
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        conv_query: tuple[Tensor, Tensor] | None = None,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -3231,6 +3299,9 @@ class Predictor(PredictorBase):
             query_pixel_shift: Optional ``[B, h_p, w_p, 2]`` per-cell query shift in
                 patch units (pixel-resolution targets; see
                 ``olmoearth_pretrain.nn.pixel_targets``).
+            conv_query: Optional conv skip features at each cell's scored pixel,
+                ``(per_t [B, h_p, w_p, T, C], mean [B, h_p, w_p, C])``, added (projected)
+                to the masked tokens' queries (see ``add_conv_query``).
 
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
@@ -3254,6 +3325,10 @@ class Predictor(PredictorBase):
 
         tokens_only_dict = self.add_masks(decoder_emedded_dict)
         decoder_emedded_dict.update(tokens_only_dict)
+        if conv_query is not None:
+            decoder_emedded_dict.update(
+                self.add_conv_query(decoder_emedded_dict, conv_query)
+            )
         tokens_and_masks = self.apply_attn(
             decoder_emedded_dict,
             timestamps,
@@ -3333,11 +3408,21 @@ class EncoderConfig(Config):
     spatial_pos_encoding: str | None = None
     # Dense spatial attention pooler (see AttentionPoolerConfig); None -> plain encoder.
     attention_pooler_config: AttentionPoolerConfig | None = None
+    # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
+    conv_skip_config: ConvSkipConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
         if isinstance(self.tokenization_config, dict):
             self.tokenization_config = TokenizationConfig(**self.tokenization_config)
+        if isinstance(self.conv_skip_config, dict):
+            self.conv_skip_config = ConvSkipConfig(
+                **{
+                    k: v
+                    for k, v in self.conv_skip_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
         if isinstance(self.attention_pooler_config, dict):
             self.attention_pooler_config = AttentionPoolerConfig(
                 **{
@@ -3459,6 +3544,8 @@ class PredictorConfig(Config):
     # encoder location-token grid (of width pooler_dim) instead of the visible patch tokens.
     use_attention_pooler: bool = False
     pooler_dim: int | None = None
+    # Conv skip feature width (see nn/conv_skip.py); None -> no conv queries.
+    conv_skip_dim: int | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""
