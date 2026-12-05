@@ -1938,7 +1938,10 @@ FT_EVAL_TASKS["solar_farm_ft"] = DownstreamTaskConfig(
     input_modalities=[Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name],
     epochs=50,
     eval_mode=EvalMode.FINETUNE,
-    primary_metric=EvalMetric.MIOU,
+    # ~1% of pixels are solar: select on the solar class's F1 (Dice; IoU = F1 / (2 - F1),
+    # reported as iou_class_1), not mIoU/accuracy, which the background class dominates.
+    primary_metric=EvalMetric.CLASS_F1,
+    primary_metric_class=1,
     patch_size=4,
     location_query_patch_size=1,
 )

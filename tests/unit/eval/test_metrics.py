@@ -295,6 +295,7 @@ class TestSegmentationMetrics:
             "auroc",
             "prauc",
         } | {f"f1_class_{i}" for i in range(num_classes)}
+        expected_keys |= {f"iou_class_{i}" for i in range(num_classes)}
         assert set(result.metrics.keys()) == expected_keys
 
         for key in expected_keys:

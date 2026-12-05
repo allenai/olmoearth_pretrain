@@ -199,6 +199,7 @@ class EvalResult:
         prauc: float | None = None,
         primary_metric: EvalMetric | None = None,
         primary_metric_class: int | None = None,
+        per_class_iou: list[float] | None = None,
     ) -> EvalResult:
         """Create EvalResult from segmentation metrics. Primary defaults to MIOU."""
         metrics = {
@@ -215,6 +216,9 @@ class EvalResult:
         if per_class_f1 is not None:
             for i, score in enumerate(per_class_f1):
                 metrics[f"f1_class_{i}"] = score
+        if per_class_iou is not None:
+            for i, score in enumerate(per_class_iou):
+                metrics[f"iou_class_{i}"] = score
         if primary_metric is None:
             primary_metric = EvalMetric.MIOU
         resolved_key = cls._resolve_metric_key(primary_metric, primary_metric_class)
@@ -433,6 +437,7 @@ def segmentation_metrics(
         prauc=prauc,
         primary_metric=primary_metric,
         primary_metric_class=primary_metric_class,
+        per_class_iou=iou.tolist(),
     )
 
 
