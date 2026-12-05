@@ -196,6 +196,7 @@ def run_finetune_eval(
     head_type: HeadType = "linear",
     use_dice_loss: bool = False,
     location_query_patch_size: int | None = None,
+    linear_head_fix: bool = False,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate."""
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
@@ -222,6 +223,7 @@ def run_finetune_eval(
         location_query_patch_size=location_query_patch_size,
         eval_on_encoder_tokens=eval_on_encoder_tokens,
         head_type=head_type,
+        linear_head_fix=linear_head_fix,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
@@ -381,7 +383,7 @@ def run_finetune_eval(
                         label,
                         ft.pixel_space_output,
                         task_config.num_classes,
-                        patch_size,
+                        ft.logit_patch,
                     )
                 if task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
                     reg_logits = _reg_logits_to_pixel(

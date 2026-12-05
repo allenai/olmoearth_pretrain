@@ -1,0 +1,141 @@
+"""Conv-skip segmentation/regression head: token features fused with a per-pixel conv path.
+
+Large patch sizes lose fine spatial detail. This head gives the decoder direct access to
+the raw (normalized) input pixels through a small conv stem, and fuses the stem's
+full-resolution features with the backbone's output grid upsampled to label resolution
+(U-Net-style skip, single scale):
+
+    grid (B, Hg, Wg, D) -> 1x1 conv -> bilinear upsample to (H, W) --+
+                                                                     +-> 2 x (3x3 conv, GN, GELU) -> 1x1 -> logits
+    raw inputs -> stem -> (B, C_s, H, W) -----------------------------+
+
+Stem: if the backbone exposes ``conv_skip_stem`` (a pretrained conv path, see the
+efficient-model pretraining arms) it is used and fine-tuned with the backbone; otherwise
+the head builds a randomly initialized stem: for every modality a shared per-timestep
+two-layer conv over its bands, masked mean over valid timesteps, concatenated across
+modalities and projected to ``stem_dim``. A pretrained stem must map a
+``MaskedOlmoEarthSample`` (normalized imagery, (B, H, W, T, C) per modality, with
+``<modality>_mask``) to ``(B, C_s, H, W)`` features at input resolution.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from olmoearth_pretrain.datatypes import MaskValue
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+
+
+def _conv_block(cin: int, cout: int, k: int = 3) -> list[nn.Module]:
+    return [
+        nn.Conv2d(cin, cout, kernel_size=k, padding=k // 2),
+        nn.GroupNorm(8, cout),
+        nn.GELU(),
+    ]
+
+
+class RandomInitConvStem(nn.Module):
+    """Per-modality shared per-timestep conv, masked temporal mean, fused across modalities.
+
+    Submodules are created on the first forward (band counts and modalities come from the
+    batch), so run one forward before building the optimizer (run_finetune_eval's dry
+    pass does).
+    """
+
+    def __init__(self, out_dim: int = 128, hidden: int = 64) -> None:
+        """Initialize (lazily) with output and per-modality hidden widths."""
+        super().__init__()
+        self.out_dim = out_dim
+        self.hidden = hidden
+        self.per_modality = nn.ModuleDict()
+        self.proj: nn.Module | None = None
+
+    def _modalities(self, batch: MaskedOlmoEarthSample) -> list[str]:
+        return [
+            m
+            for m in sorted(batch.modalities)
+            if isinstance(getattr(batch, m), torch.Tensor)
+            and getattr(batch, m).dim() == 5
+        ]
+
+    def forward(self, batch: MaskedOlmoEarthSample) -> torch.Tensor:
+        """Return (B, out_dim, H, W) per-pixel features."""
+        mods = self._modalities(batch)
+        feats = []
+        for m in mods:
+            x = getattr(batch, m)  # (B, H, W, T, C)
+            mask = getattr(batch, MaskedOlmoEarthSample.get_masked_modality_name(m))
+            b, h, w, t, c = x.shape
+            valid = (
+                (mask != MaskValue.MISSING.value).any(-1)
+                if mask is not None
+                else torch.ones(b, h, w, t, dtype=torch.bool, device=x.device)
+            )  # (B, H, W, T)
+            if m not in self.per_modality:
+                self.per_modality[m] = nn.Sequential(
+                    *_conv_block(c, self.hidden), *_conv_block(self.hidden, self.hidden)
+                ).to(x.device)
+            xt = (x * valid.unsqueeze(-1).to(x.dtype)).permute(0, 3, 4, 1, 2)
+            f = self.per_modality[m](xt.reshape(b * t, c, h, w)).reshape(
+                b, t, self.hidden, h, w
+            )
+            v = valid.permute(0, 3, 1, 2).unsqueeze(2).to(f.dtype)  # (B, T, 1, H, W)
+            feats.append((f * v).sum(1) / v.sum(1).clamp(min=1.0))
+        if self.proj is None:
+            self.proj = nn.Sequential(
+                *_conv_block(self.hidden * len(feats), self.out_dim, k=1)
+            ).to(feats[0].device)
+        return self.proj(torch.cat(feats, dim=1))
+
+
+class ConvSkipHead(nn.Module):
+    """Fuse the backbone output grid with per-pixel conv features (see module docstring)."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        num_classes: int,
+        token_dim: int = 256,
+        stem_dim: int = 128,
+        fuse_dim: int = 256,
+    ) -> None:
+        """Initialize; the stem and the fuse input width are resolved on first forward."""
+        super().__init__()
+        self.token_proj = nn.Conv2d(in_dim, token_dim, kernel_size=1)
+        self.token_dim = token_dim
+        self.stem_dim = stem_dim
+        self.fuse_dim = fuse_dim
+        self.num_classes = num_classes
+        self.stem: nn.Module | None = None
+        self.fuse: nn.Module | None = None
+
+    def forward(
+        self,
+        emb: torch.Tensor,
+        batch: MaskedOlmoEarthSample,
+        stem: nn.Module | None = None,
+    ) -> torch.Tensor:
+        """Map grid (B, Hg, Wg, D) + raw inputs to per-pixel logits (B, C, H, W).
+
+        ``stem``: a pretrained conv path owned by the backbone (``conv_skip_stem``);
+        when None the head's own randomly initialized stem is used.
+        """
+        if stem is None:
+            if self.stem is None:
+                self.stem = RandomInitConvStem(out_dim=self.stem_dim).to(emb.device)
+            stem = self.stem
+        skip = stem(batch)  # (B, C_s, H, W)
+        tok = self.token_proj(emb.permute(0, 3, 1, 2).contiguous())
+        if tok.shape[-2:] != skip.shape[-2:]:
+            tok = F.interpolate(
+                tok, size=skip.shape[-2:], mode="bilinear", align_corners=False
+            )
+        if self.fuse is None:
+            self.fuse = nn.Sequential(
+                *_conv_block(self.token_dim + skip.shape[1], self.fuse_dim),
+                *_conv_block(self.fuse_dim, self.fuse_dim),
+                nn.Conv2d(self.fuse_dim, self.num_classes, kernel_size=1),
+            ).to(emb.device)
+        return self.fuse(torch.cat([tok, skip.to(tok.dtype)], dim=1))

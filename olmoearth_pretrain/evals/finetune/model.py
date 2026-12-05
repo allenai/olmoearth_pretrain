@@ -9,12 +9,13 @@ import torch.nn as nn
 
 from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.eval_wrapper import get_eval_wrapper
+from olmoearth_pretrain.evals.finetune.conv_skip_head import ConvSkipHead
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
-HeadType = Literal["linear", "unet"]
+HeadType = Literal["linear", "unet", "convskip"]
 # Dense (per-pixel) heads that emit (B, num_classes, H, W) pixel-space logits.
-_PIXEL_HEADS = ("unet",)
+_PIXEL_HEADS = ("unet", "convskip")
 
 
 class BackboneWithHead(nn.Module):
@@ -31,8 +32,14 @@ class BackboneWithHead(nn.Module):
         eval_on_encoder_tokens: bool = False,
         head_type: HeadType = "linear",
         location_query_patch_size: int | None = None,
+        linear_head_fix: bool = False,
     ) -> None:
-        """Initialize the backbone with head."""
+        """Initialize the backbone with head.
+
+        linear_head_fix: size the linear segmentation head's per-cell logit block to the
+        label (label_size / grid_size per side) instead of patch_size (see
+        DownstreamTaskConfig.ft_linear_head_fix). ``logit_patch`` records the side used.
+        """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
             TaskType.PER_PIXEL_REGRESSION,
@@ -57,6 +64,10 @@ class BackboneWithHead(nn.Module):
         self.patch_size = patch_size
         self.num_classes = num_classes
         self.head_type: HeadType = head_type
+        self.linear_head_fix = linear_head_fix
+        # Pixels per output-grid cell along each side that the linear segmentation head
+        # emits (pixel-shuffled by _seg_logits_to_pixel); patch_size for the legacy head.
+        self.logit_patch = patch_size
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
         self.pixel_space_output: bool = head_type in _PIXEL_HEADS
         # placeholder head; real in_dim discovered on first forward
@@ -69,9 +80,17 @@ class BackboneWithHead(nn.Module):
         self.register_buffer("reg_mean", torch.zeros(()))
         self.register_buffer("reg_std", torch.ones(()))
 
-    def _init_head(self, emb_dim: int, device: torch.device) -> None:
+    def _init_head(
+        self,
+        emb_dim: int,
+        device: torch.device,
+        grid_size: int | None = None,
+        label_size: int | None = None,
+    ) -> None:
         """Initialize the head based on the embedding dimension."""
-        if self.head_type == "unet":
+        if self.head_type == "convskip":
+            self._head = ConvSkipHead(in_dim=emb_dim, num_classes=self.num_classes)
+        elif self.head_type == "unet":
             # Per-pixel decoder; num_classes=1 yields dense regression values.
             self._head = UNetDecoder(
                 in_dim=emb_dim,
@@ -81,7 +100,13 @@ class BackboneWithHead(nn.Module):
         elif self.task_type in (TaskType.CLASSIFICATION, TaskType.PER_PIXEL_REGRESSION):
             self._head = nn.Linear(emb_dim, self.num_classes, bias=True)
         else:
-            logits_per_patch = int(self.num_classes * self.patch_size * self.patch_size)
+            if self.linear_head_fix and grid_size and label_size:
+                if label_size % grid_size != 0:
+                    raise ValueError(
+                        f"label size {label_size} not a multiple of grid {grid_size}"
+                    )
+                self.logit_patch = label_size // grid_size
+            logits_per_patch = int(self.num_classes * self.logit_patch**2)
             self._head = nn.Linear(emb_dim, logits_per_patch, bias=True)
 
         self._head = self._head.to(device=device)
@@ -96,10 +121,19 @@ class BackboneWithHead(nn.Module):
         emb = cast(torch.Tensor, emb)
         emb_dim = emb.shape[-1]
         if not self._inited:
-            self._init_head(emb_dim, dev)
+            spatial = emb.dim() == 4 and labels.dim() >= 3
+            self._init_head(
+                emb_dim,
+                dev,
+                grid_size=emb.shape[1] if spatial else None,
+                label_size=labels.shape[-1] if spatial else None,
+            )
         if emb.device != dev:
             emb = emb.to(dev, non_blocking=True)
-        out = self._head(emb)
+        if self.head_type == "convskip":
+            out = self._head(emb, batch, stem=getattr(self.backbone, "conv_skip_stem", None))
+        else:
+            out = self._head(emb)
         if self.task_type == TaskType.PER_PIXEL_REGRESSION:
             out = out * self.reg_std.to(out.dtype) + self.reg_mean.to(out.dtype)
         return out, labels

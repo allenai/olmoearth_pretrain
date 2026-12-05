@@ -1,0 +1,317 @@
+"""Packed eval datasets: every sample of a split preprocessed once into flat arrays.
+
+The rslearn-backed eval datasets re-read every window from WEKA on every epoch (a tiled
+task such as pastis_year_aligned re-reads the full 128 px window for each of its sixteen
+32 px tiles), which leaves fine-tuning data-bound. ``build_pack`` runs a split through the
+normal eval dataset once (same crops, tiles and normalization, so samples are identical
+up to float16 rounding of the normalized imagery) and writes one ``.npy`` per sample
+field. ``PackedEvalDataset`` memory-maps the arrays and rebuilds the same
+``(MaskedOlmoEarthSample, label)`` pairs, so the rest of the eval pipeline (collate,
+model, metrics) is unchanged. ``localize_pack`` copies a pack to node-local disk once per
+job so training reads local NVMe / page cache instead of WEKA.
+
+Layout of one split directory::
+
+    meta.json                 fields, dtypes, per-sample shapes, provenance
+    <field>.npy               (N, *padded shape) per sample field (imagery float16,
+                              masks uint8, timestamps int32)
+    label.npy                 (N, *label shape)
+    t.npy                     (N, n_fields) int16: true length of each field's time axis
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess  # nosec
+import time
+from concurrent.futures import ThreadPoolExecutor
+from logging import getLogger
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, IterableDataset
+
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+
+logger = getLogger(__name__)
+
+PACK_FORMAT_VERSION = 1
+DONE_MARKER = "_DONE"
+# Node-local root that packs are copied to at job start (override with FT_PACK_LOCAL_ROOT).
+DEFAULT_LOCAL_ROOT = "/tmp/ftpack"
+
+
+def _time_axis(name: str, ndim: int) -> int | None:
+    """Axis holding time for a sample field: (H, W, T, C) imagery/masks, (T, 3) timestamps."""
+    if name == "timestamps":
+        return 0
+    if ndim == 4:
+        return 2
+    return None
+
+
+def _store_dtype(name: str, tensor: torch.Tensor) -> np.dtype:
+    if name == "timestamps":
+        return np.dtype(np.int32)
+    if name.endswith("_mask"):
+        return np.dtype(np.uint8)
+    if tensor.is_floating_point():
+        return np.dtype(np.float16) if tensor.ndim == 4 else np.dtype(np.float32)
+    return np.dtype(np.int32)
+
+
+def _label_store_dtype(label: torch.Tensor) -> np.dtype:
+    if label.is_floating_point():
+        return np.dtype(np.float32)
+    return np.dtype(np.int16)
+
+
+def _identity_collate(batch: list[Any]) -> list[Any]:
+    return batch
+
+
+def build_pack(
+    dataset: Dataset,
+    out_dir: str,
+    t_max: int,
+    num_workers: int = 32,
+    chunk: int = 16,
+    provenance: dict[str, Any] | None = None,
+) -> int:
+    """Run ``dataset`` once in order and write its samples to ``out_dir``.
+
+    ``chunk`` consecutive indices go to one worker so tiled datasets reuse their loaded
+    window across its tiles. ``t_max`` is the padded time length (every field's time
+    axis must fit). Returns the number of samples written. Writes to ``out_dir.partial``
+    and renames on success.
+    """
+    tmp = out_dir.rstrip("/") + ".partial"
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp)
+    os.makedirs(tmp)
+    is_iterable = isinstance(dataset, IterableDataset)
+    loader = DataLoader(
+        dataset,
+        batch_size=chunk,
+        num_workers=num_workers,
+        collate_fn=_identity_collate,
+        shuffle=False,
+        prefetch_factor=4 if num_workers > 0 else None,
+    )
+    n_total = None if is_iterable else len(dataset)  # type: ignore[arg-type]
+    arrays: dict[str, Any] = {}
+    fields: dict[str, dict[str, Any]] = {}
+    names: list[str] = []
+    t_lists: list[np.ndarray] = []
+    # Iterable datasets have no length: buffer per-field chunks in RAM, write at the end.
+    buffers: dict[str, list[np.ndarray]] = {}
+    n = 0
+    t0 = time.time()
+
+    def _init(sample: MaskedOlmoEarthSample, label: torch.Tensor) -> None:
+        d = sample.as_dict()
+        for k, v in d.items():
+            if not isinstance(v, torch.Tensor):
+                continue
+            ax = _time_axis(k, v.ndim)
+            shape = list(v.shape)
+            if ax is not None:
+                if shape[ax] > t_max:
+                    raise ValueError(f"{k} has {shape[ax]} timesteps > t_max {t_max}")
+                shape[ax] = t_max
+            fields[k] = {
+                "store_dtype": _store_dtype(k, v).str,
+                "orig_dtype": str(v.dtype).replace("torch.", ""),
+                "shape": shape,
+                "t_axis": ax,
+            }
+            names.append(k)
+        fields["label"] = {
+            "store_dtype": _label_store_dtype(label).str,
+            "orig_dtype": str(label.dtype).replace("torch.", ""),
+            "shape": list(label.shape),
+            "t_axis": None,
+        }
+        for k, f in fields.items():
+            if n_total is not None:
+                arrays[k] = np.lib.format.open_memmap(
+                    os.path.join(tmp, f"{k}.npy"),
+                    mode="w+",
+                    dtype=np.dtype(f["store_dtype"]),
+                    shape=(n_total, *f["shape"]),
+                )
+            else:
+                buffers[k] = []
+
+    def _put(k: str, i: int, v: torch.Tensor) -> np.ndarray | None:
+        f = fields[k]
+        a = v.numpy() if not v.is_floating_point() else v.float().numpy()
+        ax = f["t_axis"]
+        out = np.zeros(f["shape"], dtype=np.dtype(f["store_dtype"]))
+        if ax is None:
+            if list(a.shape) != f["shape"]:
+                raise ValueError(f"{k}: shape {a.shape} != {f['shape']} (sample {i})")
+            out[...] = a
+        else:
+            sl = [slice(None)] * a.ndim
+            sl[ax] = slice(0, a.shape[ax])
+            out[tuple(sl)] = a
+        if n_total is not None:
+            arrays[k][i] = out
+            return None
+        return out
+
+    for batch in loader:
+        for sample, label in batch:
+            if not fields:
+                _init(sample, label)
+            d = sample.as_dict()
+            missing = [k for k in names if not isinstance(d.get(k), torch.Tensor)]
+            if missing:
+                raise ValueError(f"sample {n} lacks fields {missing}")
+            t_row = np.zeros(len(names), dtype=np.int16)
+            for j, k in enumerate(names):
+                v = d[k]
+                ax = fields[k]["t_axis"]
+                t_row[j] = v.shape[ax] if ax is not None else 0
+                r = _put(k, n, v)
+                if r is not None:
+                    buffers[k].append(r)
+            r = _put("label", n, label)
+            if r is not None:
+                buffers["label"].append(r)
+            t_lists.append(t_row)
+            n += 1
+        if n % 2048 < chunk:
+            logger.info(
+                f"packed {n}/{n_total if n_total is not None else '?'} samples "
+                f"({n / max(time.time() - t0, 1e-6):.1f}/s)"
+            )
+    if n_total is not None:
+        if n != n_total:
+            raise RuntimeError(f"wrote {n} samples, dataset length is {n_total}")
+        for a in arrays.values():
+            a.flush()
+        del arrays
+    else:
+        for k, chunks in buffers.items():
+            np.save(os.path.join(tmp, f"{k}.npy"), np.stack(chunks))
+    np.save(os.path.join(tmp, "t.npy"), np.stack(t_lists))
+    meta = {
+        "version": PACK_FORMAT_VERSION,
+        "n": n,
+        "t_max": t_max,
+        "names": names,
+        "fields": fields,
+        "provenance": provenance or {},
+        "seconds": round(time.time() - t0, 1),
+    }
+    with open(os.path.join(tmp, "meta.json"), "w") as fh:
+        json.dump(meta, fh, indent=1)
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    os.rename(tmp, out_dir)
+    logger.info(f"wrote pack {out_dir}: {n} samples in {meta['seconds']}s")
+    return n
+
+
+def _copy_file(src: str, dst: str) -> None:
+    # cp is faster than shutil for multi-GB files on WEKA (larger reads).
+    subprocess.run(["cp", src, dst], check=True)  # nosec
+
+
+def localize_pack(src_dir: str, local_root: str | None = None) -> str:
+    """Copy a pack split directory to node-local disk once (file-locked); return its path.
+
+    The local copy lives at ``<local_root>/<last three components of src_dir>``. Returns
+    ``src_dir`` unchanged if ``FT_PACK_LOCAL_ROOT`` is set to an empty string.
+    """
+    local_root = (
+        os.environ.get("FT_PACK_LOCAL_ROOT", DEFAULT_LOCAL_ROOT)
+        if local_root is None
+        else local_root
+    )
+    if not local_root:
+        return src_dir
+    rel = os.path.join(*os.path.normpath(src_dir).split(os.sep)[-3:])
+    dst = os.path.join(local_root, rel)
+    if os.path.exists(os.path.join(dst, DONE_MARKER)):
+        return dst
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst.rstrip("/") + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.exists(os.path.join(dst, DONE_MARKER)):
+            return dst
+        t0 = time.time()
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        os.makedirs(dst)
+        files = sorted(os.listdir(src_dir))
+        with ThreadPoolExecutor(max(1, min(16, len(files)))) as ex:
+            list(
+                ex.map(
+                    lambda f: _copy_file(os.path.join(src_dir, f), os.path.join(dst, f)),
+                    files,
+                )
+            )
+        size = sum(os.path.getsize(os.path.join(dst, f)) for f in files)
+        open(os.path.join(dst, DONE_MARKER), "w").close()
+        logger.info(
+            f"localized pack {src_dir} -> {dst}: {size / 1e9:.1f} GB in "
+            f"{time.time() - t0:.0f}s"
+        )
+    return dst
+
+
+class PackedEvalDataset(Dataset):
+    """Map-style dataset over a pack split directory (see ``build_pack``)."""
+
+    def __init__(self, pack_dir: str, indices: list[int] | None = None) -> None:
+        """Open the pack metadata; arrays are memory-mapped lazily per worker."""
+        self.pack_dir = pack_dir
+        with open(os.path.join(pack_dir, "meta.json")) as fh:
+            self.meta = json.load(fh)
+        if self.meta["version"] != PACK_FORMAT_VERSION:
+            raise ValueError(f"unsupported pack version {self.meta['version']}")
+        self.names: list[str] = self.meta["names"]
+        self.fields: dict[str, dict[str, Any]] = self.meta["fields"]
+        self.t = np.load(os.path.join(pack_dir, "t.npy"))
+        self.indices = indices
+        self._arrays: dict[str, np.ndarray] | None = None
+
+    def _open(self) -> dict[str, np.ndarray]:
+        if self._arrays is None:
+            self._arrays = {
+                k: np.load(os.path.join(self.pack_dir, f"{k}.npy"), mmap_mode="r")
+                for k in self.fields
+            }
+        return self._arrays
+
+    def __len__(self) -> int:
+        """Number of samples."""
+        return self.meta["n"] if self.indices is None else len(self.indices)
+
+    def __getitem__(self, idx: int) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
+        """Rebuild one (sample, label) pair in the original dtypes and time lengths."""
+        i = idx if self.indices is None else self.indices[idx]
+        arrays = self._open()
+        d: dict[str, torch.Tensor] = {}
+        for j, k in enumerate(self.names):
+            f = self.fields[k]
+            a = arrays[k][i]
+            ax = f["t_axis"]
+            if ax is not None:
+                sl = [slice(None)] * a.ndim
+                sl[ax] = slice(0, int(self.t[i, j]))
+                a = a[tuple(sl)]
+            # np.array copies out of the read-only memmap (torch wants writable memory).
+            d[k] = torch.from_numpy(np.array(a)).to(getattr(torch, f["orig_dtype"]))
+        f = self.fields["label"]
+        label = torch.from_numpy(np.array(arrays["label"][i])).to(
+            getattr(torch, f["orig_dtype"])
+        )
+        return MaskedOlmoEarthSample.from_dict(d), label

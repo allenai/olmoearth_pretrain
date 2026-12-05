@@ -1923,6 +1923,52 @@ FT_EVAL_TASKS.update(
     }
 )
 
+# Solar farm segmentation (rslp data/olmoearth_evals/tasks/solar_farm_mm.yaml; favyen
+# 2026-12-05, efficient-model FT suite): ~430 px windows of 4 Sentinel-2 + 4 Sentinel-1
+# ascending images over ~6 months, 2 classes (background / solar farm), split by
+# olmoearth_evals_split (train 1776 / val 923 / test 862 windows). The eval dataset's
+# model.yaml reads every 64 px crop of each window (rslearn load_all_crops; rslp used
+# random 128 px crops for train). Meant to be run from its fast pack (below).
+FT_EVAL_TASKS["solar_farm_ft"] = DownstreamTaskConfig(
+    dataset="solar_farm",
+    ft_batch_size=16,
+    num_workers=STRATA_FT_NUM_WORKERS,
+    pooling_type=PoolingType.MEAN,
+    norm_stats_from_pretrained=True,
+    input_modalities=[Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name],
+    epochs=50,
+    eval_mode=EvalMode.FINETUNE,
+    primary_metric=EvalMetric.MIOU,
+    patch_size=4,
+    location_query_patch_size=1,
+)
+
+# Fast FT suite (favyen 2026-12-05, efficient-model FT evals): the same tasks read from
+# packs built once by scripts/tools/build_ft_packs.py (evals/datasets/packed.py), copied
+# to node-local disk per job, with persistent workers, and the linear segmentation head
+# sized to the label grid (ft_linear_head_fix). Samples equal the source loader's up to
+# float16 rounding of the normalized imagery.
+FAST_FT_PACK_ROOT = "/weka/dfive-default/favyen/ftfast/packs"
+FAST_FT_NUM_WORKERS = 8
+for _src, _extra in {
+    "pastis_year_aligned_ft": {},
+    "worldcover_200_per_class_ft": {},
+    "lfmc_woody_3k_s1_s2_ft": {},
+    # ~87k train crops: 16384 per epoch (as rslp's random sampler); per-epoch model
+    # selection on a fixed 8192-crop val subset, test on every test crop.
+    "solar_farm_ft": {
+        "fast_train_samples_per_epoch": 16384,
+        "fast_val_max_samples": 8192,
+    },
+}.items():
+    FT_EVAL_TASKS[_src.removesuffix("_ft") + "_fast_ft"] = replace(
+        FT_EVAL_TASKS[_src],
+        fast_pack_dir=f"{FAST_FT_PACK_ROOT}/{FT_EVAL_TASKS[_src].dataset}",
+        num_workers=FAST_FT_NUM_WORKERS,
+        ft_linear_head_fix=True,
+        **_extra,
+    )
+
 # PASTIS with every 2019 S2/S1 capture instead of the monthly layers (favyen 2026-12-02,
 # Strata dense-dates FT): same windows, tiles and labels as pastis_year_aligned_ft, but
 # imagery is read from Strata's packed every-capture shards (~70-146 S2 + up to 200 S1

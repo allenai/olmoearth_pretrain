@@ -161,7 +161,11 @@ def eval_seg(
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
             logits, _ = module(masked, label, is_train=False)
             logits = _seg_logits_to_pixel(
-                logits, label, module.pixel_space_output, num_classes, patch_size
+                logits,
+                label,
+                module.pixel_space_output,
+                num_classes,
+                getattr(module, "logit_patch", patch_size),
             )
         preds_all.append(torch.argmax(logits, dim=1).cpu())
         labels_all.append(label.cpu())

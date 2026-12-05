@@ -42,6 +42,7 @@ from olmoearth_pretrain.evals.datasets.configs import (
     get_eval_mode,
 )
 from olmoearth_pretrain.evals.datasets.normalize import NormMethod
+from olmoearth_pretrain.evals.datasets.packed import PackedEvalDataset, localize_pack
 from olmoearth_pretrain.evals.datasets.utils import eval_collate_fn_variable_time
 from olmoearth_pretrain.evals.embedding_diagnostics import (
     compute_embedding_diagnostics,
@@ -174,6 +175,25 @@ class DownstreamTaskConfig:
     # sentinel2_l2a / sentinel1 from these every-capture HDF5 shards instead of the
     # rslearn layers, every capture on its own timestep (dense_pack.py). None = off.
     dense_pack_dir: str | None = None
+    # Fast FT: read every split from a pack built once by
+    # scripts/tools/build_ft_packs.py (evals/datasets/packed.py) instead of the dataset's
+    # own loader: <fast_pack_dir>/{train,valid,test}. Each job copies the pack to node-local
+    # disk (FT_PACK_LOCAL_ROOT, default /tmp/ftpack) and keeps its workers alive across
+    # epochs. Samples equal the source loader's up to float16 rounding. None = off.
+    fast_pack_dir: str | None = None
+    # With fast_pack_dir: draw this many train samples (without replacement) per epoch
+    # instead of the whole train split (e.g. solar_farm's many 64 px crops). None = all.
+    fast_train_samples_per_epoch: int | None = None
+    # With fast_pack_dir: validate every epoch on a fixed seeded subset of at most this
+    # many val samples (best-epoch selection); test always uses the full split.
+    fast_val_max_samples: int | None = None
+    # Linear segmentation head: emit one logit block per output-grid cell sized to the
+    # label (label_size / grid_size per side) instead of num_classes * patch_size**2 per
+    # cell. With per-pixel location queries (location_query_patch_size=1) the grid is
+    # already at label resolution, so the legacy head oversampled by patch_size**2 and
+    # bilinearly downsampled back. False keeps the legacy head (results comparable to
+    # runs before 2026-12-05).
+    ft_linear_head_fix: bool = False
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -293,6 +313,10 @@ class DownstreamEvaluator:
         self.label_at_center_pixel = task.label_at_center_pixel
         self.tile_samples = task.tile_samples
         self.dense_pack_dir = task.dense_pack_dir
+        self.fast_pack_dir = task.fast_pack_dir
+        self.fast_train_samples_per_epoch = task.fast_train_samples_per_epoch
+        self.fast_val_max_samples = task.fast_val_max_samples
+        self.ft_linear_head_fix = task.ft_linear_head_fix
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -532,6 +556,8 @@ class DownstreamEvaluator:
         max_train_samples_seed and kept in dataset order, so it is identical at
         every checkpoint and still reads sequentially.
         """
+        if self.fast_pack_dir:
+            return self._get_packed_data_loader(split, batch_size, seed, shuffle)
         logger.info(
             f"Getting data loader for {self.dataset} with norm method {self.norm_method} and norm stats from pretrained {self.norm_stats_from_pretrained}"
         )
@@ -596,6 +622,60 @@ class DownstreamEvaluator:
             generator=None if is_iterable else generator,
             worker_init_fn=worker_init_fn,
             shuffle=False if is_iterable else shuffle,
+        )
+
+    def _get_packed_data_loader(
+        self,
+        split: str,
+        batch_size: int,
+        seed: int | None = None,
+        shuffle: bool = False,
+    ) -> DataLoader:
+        """Data loader over the task's fast pack (see DownstreamTaskConfig.fast_pack_dir)."""
+        assert self.fast_pack_dir is not None
+        split_dir = "valid" if split in ("val", "valid") else split
+        local = localize_pack(os.path.join(self.fast_pack_dir, split_dir))
+        indices = None
+        if split_dir == "valid" and self.fast_val_max_samples is not None:
+            n = PackedEvalDataset(local).meta["n"]
+            if n > self.fast_val_max_samples:
+                g = torch.Generator().manual_seed(self.max_train_samples_seed)
+                indices = sorted(
+                    torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
+                )
+        eval_ds = PackedEvalDataset(local, indices=indices)
+        logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
+        generator = None
+        worker_init_fn: Any = _worker_ignore_sigterm
+        if seed is not None:
+            split_seed = seed + {"train": 0, "valid": 1, "test": 2}.get(split_dir, 0)
+            generator = torch.Generator()
+            generator.manual_seed(split_seed)
+            worker_init_fn = partial(_seed_worker, base_seed=split_seed)
+        sampler = None
+        if (
+            shuffle
+            and split_dir == "train"
+            and self.fast_train_samples_per_epoch is not None
+        ):
+            sampler = torch.utils.data.RandomSampler(
+                eval_ds,
+                replacement=False,
+                num_samples=min(self.fast_train_samples_per_epoch, len(eval_ds)),
+                generator=generator,
+            )
+        return DataLoader(
+            eval_ds,
+            collate_fn=eval_collate_fn_variable_time,
+            batch_size=batch_size,
+            num_workers=self.num_workers,
+            generator=generator if sampler is None else None,
+            sampler=sampler,
+            worker_init_fn=worker_init_fn,
+            shuffle=shuffle if sampler is None else False,
+            persistent_workers=self.num_workers > 0,
+            pin_memory=torch.cuda.is_available(),
+            prefetch_factor=4 if self.num_workers > 0 else None,
         )
 
     def _resolve_normalizer(self) -> EmbeddingNormalizer | None:
@@ -1003,6 +1083,7 @@ class DownstreamEvaluator:
             primary_metric_class=self.primary_metric_class,
             ft_grad_accum_steps=self.ft_grad_accum_steps,
             head_type=self.ft_head_type,  # type: ignore[arg-type]
+            linear_head_fix=self.ft_linear_head_fix,
             use_dice_loss=self.use_dice_loss,
         )
         logger.info(
