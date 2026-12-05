@@ -3,6 +3,7 @@
 import logging
 import math
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -280,6 +281,9 @@ class MultiModalPatchEmbeddings(nn.Module):
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
+        # Optional S2 front-end (nn/r1_front): rewrites sentinel2_l2a before embedding.
+        self.s2_front: nn.Module | None = None
+        self._s2_front_bypass = False
 
         for modality in self.supported_modality_names:
             self.per_modality_embeddings[modality] = (
@@ -299,6 +303,57 @@ class MultiModalPatchEmbeddings(nn.Module):
                 )
 
         # Create a dictionary of per modality index tensors to do  index select with registered buffer
+
+    def attach_s2_front(self, front: nn.Module, init_fn: Any | None = None) -> None:
+        """Route sentinel2_l2a through ``front`` (an R1Front) before its patch embedding.
+
+        When the front changes the channel count (expand mode), the S2 embedding is rebuilt for the new
+        width (one band set over all channels) and initialized with ``init_fn``.
+        """
+        modality = Modality.SENTINEL2_L2A.name
+        self.s2_front = front
+        out_ch = front.out_channels
+        if out_ch != len(Modality.SENTINEL2_L2A.band_order):
+            if self.tokenization_config.get_num_bandsets(modality) != 1:
+                raise ValueError("an S2 front with new channels needs a single S2 band set")
+            emb = FlexiPatchEmbed(
+                in_chans=out_ch,
+                embedding_size=self.embedding_size,
+                base_patch_size_at_16=self.max_patch_size,
+                modality_spec=Modality.SENTINEL2_L2A,
+                use_linear_patch_embed=self.use_linear_patch_embed,
+                patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
+                post_proj_hidden_sizes=self.post_proj_hidden_sizes,
+            )
+            if init_fn is not None:
+                emb.apply(init_fn)
+            self.per_modality_embeddings[modality] = nn.ModuleDict(
+                {self._get_embedding_module_name(modality, 0): emb}
+            )
+            self.register_buffer(
+                self._get_buffer_name(modality, 0),
+                torch.arange(out_ch, dtype=torch.long),
+                persistent=False,
+            )
+
+    def apply_s2_front(self, input_data: MaskedOlmoEarthSample) -> MaskedOlmoEarthSample:
+        """Replace sentinel2_l2a by the front's output (no-op without a front or S2)."""
+        if self.s2_front is None or input_data.sentinel2_l2a is None:
+            return input_data
+        out = self.s2_front(
+            input_data.sentinel2_l2a, input_data.sentinel2_l2a_mask, input_data.timestamps
+        )
+        return input_data._replace(sentinel2_l2a=out)
+
+    @contextmanager
+    def s2_front_bypassed(self) -> Any:
+        """Within this context the input's S2 is already the front's output (see apply_s2_front)."""
+        prev = self._s2_front_bypass
+        self._s2_front_bypass = True
+        try:
+            yield
+        finally:
+            self._s2_front_bypass = prev
 
     @staticmethod
     def _get_buffer_name(modality: str, idx: int) -> str:
@@ -462,6 +517,8 @@ class MultiModalPatchEmbeddings(nn.Module):
         for the H, W dimensions
         """
         output_dict = {}
+        if not self._s2_front_bypass:
+            input_data = self.apply_s2_front(input_data)
         modalities_to_process = get_modalities_to_process(
             input_data.modalities, self.supported_modality_names
         )

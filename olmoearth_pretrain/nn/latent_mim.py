@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
+from olmoearth_pretrain.nn.r1_front.front import R1FrontConfig
 from olmoearth_pretrain.nn.register_distillation_head import (
     RegisterDistillationHead,
     RegisterDistillationHeadConfig,
@@ -284,6 +285,8 @@ class LatentMIMConfig(Config):
     # Distillation of the register grid into the Perceiver's detached student.
     register_distillation_head_config: RegisterDistillationHeadConfig | None = None
     projection_only_target: bool = False
+    # Optional S2 front-end (nn/r1_front): S2 is compressed by a frozen annual model first.
+    s2_front_config: R1FrontConfig | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -339,6 +342,11 @@ class LatentMIMConfig(Config):
         """Build the Latent Predictor."""
         self.validate()
         encoder = self.encoder_config.build()
+        if self.s2_front_config is not None:
+            # Before LatentMIM copies the patch embeddings into the target projection.
+            encoder.patch_embeddings.attach_s2_front(
+                self.s2_front_config.build(), init_fn=encoder._init_weights
+            )
         decoder = self.decoder_config.build()
         reconstructor = (
             self.reconstructor_config.build()

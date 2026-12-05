@@ -1,5 +1,6 @@
 """Training and optimizer abstraction for OlmoEarth Pretrain."""
 
+import contextlib
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any
@@ -401,6 +402,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 logger.info("Target Encoder forward pass...")
                 target_input = batch.unmask()
                 target_patch_size = patch_size
+                target_pe = self.model.target_encoder.patch_embeddings
+                front_ctx: Any = contextlib.nullcontext()
+                if getattr(target_pe, "s2_front", None) is not None and (
+                    pooled_queries is not None or pixel_offsets is not None
+                ):
+                    # The S2 front-end needs the full-resolution sample (spatial context):
+                    # compress first, then keep one pixel per cell.
+                    target_input = target_pe.apply_s2_front(target_input)
+                    front_ctx = target_pe.s2_front_bypassed()
                 if pooled_queries is not None:
                     # One target per pooled slot, in forward_pooled's layout.
                     target_input = gather_pooled_pixels(
@@ -414,11 +424,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         target_input, pixel_offsets, patch_size
                     )
                     target_patch_size = 1
-                output_dict = self.model.target_encoder.forward(
-                    target_input,
-                    patch_size=target_patch_size,
-                    token_exit_cfg=token_exit_cfg,
-                )
+                with front_ctx:
+                    output_dict = self.model.target_encoder.forward(
+                        target_input,
+                        patch_size=target_patch_size,
+                        token_exit_cfg=token_exit_cfg,
+                    )
                 target_output, _, _ = unpack_encoder_output(output_dict)
             # Compute losses outside autocast: the loss internals cast to fp32
             # explicitly, but under autocast ops like bmm get re-cast to bf16,
