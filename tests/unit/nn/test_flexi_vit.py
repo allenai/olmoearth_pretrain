@@ -22,11 +22,33 @@ from olmoearth_pretrain.nn.flexi_vit import (
     PredictorConfig,
     ProjectAndAggregate,
     TokensAndMasks,
+    get_modalities_to_process,
 )
 from olmoearth_pretrain.nn.pooling import pool_unmasked_tokens
 from olmoearth_pretrain.train.masking import MaskValue
 
 logger = logging.getLogger(__name__)
+
+
+def test_get_modalities_to_process_order() -> None:
+    """Modalities come back in supported order however they are listed."""
+    supported = [
+        "sentinel2_l2a",
+        "sentinel1",
+        "landsat",
+        "worldcover",
+        "srtm",
+        "openstreetmap_raster",
+        "wri_canopy_height_map",
+        "cdl",
+        "worldcereal",
+    ]
+    available = ["latlon", *reversed(supported)]
+    assert get_modalities_to_process(available, supported) == supported
+    assert get_modalities_to_process(["landsat", "sentinel2_l2a"], supported) == [
+        "sentinel2_l2a",
+        "landsat",
+    ]
 
 
 class TestCompositeEncodings:

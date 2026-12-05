@@ -50,11 +50,13 @@ logger = logging.getLogger(__name__)
 def get_modalities_to_process(
     available_modalities: list[str], supported_modality_names: list[str]
 ) -> list[str]:
-    """Get the modalities to process."""
-    modalities_to_process = set(supported_modality_names).intersection(
-        set(available_modalities)
-    )
-    return list(modalities_to_process)
+    """Get the modalities to process, in supported-modality order.
+
+    Callers concatenate and split tokens by this order, so it must not depend
+    on set iteration order, which varies with the Python hash seed.
+    """
+    available = set(available_modalities)
+    return [m for m in supported_modality_names if m in available]
 
 
 def return_modalities_from_dict(
