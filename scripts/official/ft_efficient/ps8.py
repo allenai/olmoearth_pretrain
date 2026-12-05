@@ -65,6 +65,8 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     config.encoder_config.rope_mixed_base = ROPE_MIXED_BASE
     config.decoder_config.rope_mixed_base = ROPE_MIXED_BASE
     assert config.encoder_config.max_patch_size == PATCH_SIZE
+    # The train module requires the dataloader and model patch-size ranges to match.
+    config.encoder_config.min_patch_size = PATCH_SIZE
     return config
 
 
