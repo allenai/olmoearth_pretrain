@@ -70,8 +70,27 @@ def _label_store_dtype(label: torch.Tensor) -> np.dtype:
     return np.dtype(np.int16)
 
 
-def _identity_collate(batch: list[Any]) -> list[Any]:
-    return batch
+def _compact_collate(
+    batch: list[tuple[MaskedOlmoEarthSample, torch.Tensor]],
+) -> list[tuple[dict[str, tuple[np.ndarray, str]], tuple[np.ndarray, str]]]:
+    """Worker side: cast every field to its store dtype as numpy (name -> (array, torch dtype)).
+
+    Numpy arrays reach the main process pickled through the worker pipe instead of as
+    torch tensors in /dev/shm (5 GB on the interactive hosts; full-width float32 samples
+    from dozens of workers overflow it -> "Bus error"), and float16/uint8 are 2-4x smaller.
+    """
+    out = []
+    for sample, label in batch:
+        d = {}
+        for k, v in sample.as_dict().items():
+            if isinstance(v, torch.Tensor):
+                a = v.float().numpy() if v.is_floating_point() else v.numpy()
+                d[k] = (a.astype(_store_dtype(k, v)), str(v.dtype).replace("torch.", ""))
+        a = label.float().numpy() if label.is_floating_point() else label.numpy()
+        out.append(
+            (d, (a.astype(_label_store_dtype(label)), str(label.dtype).replace("torch.", "")))
+        )
+    return out
 
 
 def build_pack(
@@ -81,13 +100,16 @@ def build_pack(
     num_workers: int = 32,
     chunk: int = 16,
     provenance: dict[str, Any] | None = None,
+    multiprocessing_context: str | None = "fork",
 ) -> int:
     """Run ``dataset`` once in order and write its samples to ``out_dir``.
 
     ``chunk`` consecutive indices go to one worker so tiled datasets reuse their loaded
     window across its tiles. ``t_max`` is the padded time length (every field's time
     axis must fit). Returns the number of samples written. Writes to ``out_dir.partial``
-    and renames on success.
+    and renames on success. Workers are forked by default (CPU-only builds): spawned
+    workers each re-import the package and receive the pickled dataset one at a time,
+    which takes minutes for dozens of workers.
     """
     tmp = out_dir.rstrip("/") + ".partial"
     if os.path.exists(tmp):
@@ -98,9 +120,10 @@ def build_pack(
         dataset,
         batch_size=chunk,
         num_workers=num_workers,
-        collate_fn=_identity_collate,
+        collate_fn=_compact_collate,
         shuffle=False,
         prefetch_factor=4 if num_workers > 0 else None,
+        multiprocessing_context=multiprocessing_context if num_workers > 0 else None,
     )
     n_total = None if is_iterable else len(dataset)  # type: ignore[arg-type]
     arrays: dict[str, Any] = {}
@@ -112,11 +135,8 @@ def build_pack(
     n = 0
     t0 = time.time()
 
-    def _init(sample: MaskedOlmoEarthSample, label: torch.Tensor) -> None:
-        d = sample.as_dict()
-        for k, v in d.items():
-            if not isinstance(v, torch.Tensor):
-                continue
+    def _init(d: dict[str, tuple[np.ndarray, str]], label: tuple[np.ndarray, str]) -> None:
+        for k, (v, orig) in d.items():
             ax = _time_axis(k, v.ndim)
             shape = list(v.shape)
             if ax is not None:
@@ -124,16 +144,16 @@ def build_pack(
                     raise ValueError(f"{k} has {shape[ax]} timesteps > t_max {t_max}")
                 shape[ax] = t_max
             fields[k] = {
-                "store_dtype": _store_dtype(k, v).str,
-                "orig_dtype": str(v.dtype).replace("torch.", ""),
+                "store_dtype": v.dtype.str,
+                "orig_dtype": orig,
                 "shape": shape,
                 "t_axis": ax,
             }
             names.append(k)
         fields["label"] = {
-            "store_dtype": _label_store_dtype(label).str,
-            "orig_dtype": str(label.dtype).replace("torch.", ""),
-            "shape": list(label.shape),
+            "store_dtype": label[0].dtype.str,
+            "orig_dtype": label[1],
+            "shape": list(label[0].shape),
             "t_axis": None,
         }
         for k, f in fields.items():
@@ -147,9 +167,10 @@ def build_pack(
             else:
                 buffers[k] = []
 
-    def _put(k: str, i: int, v: torch.Tensor) -> np.ndarray | None:
+    def _put(k: str, i: int, a: np.ndarray) -> np.ndarray | None:
         f = fields[k]
-        a = v.numpy() if not v.is_floating_point() else v.float().numpy()
+        if a.dtype.str != f["store_dtype"]:
+            raise ValueError(f"{k}: dtype {a.dtype} != {f['store_dtype']} (sample {i})")
         ax = f["t_axis"]
         out = np.zeros(f["shape"], dtype=np.dtype(f["store_dtype"]))
         if ax is None:
@@ -166,22 +187,21 @@ def build_pack(
         return out
 
     for batch in loader:
-        for sample, label in batch:
+        for d, label in batch:
             if not fields:
-                _init(sample, label)
-            d = sample.as_dict()
-            missing = [k for k in names if not isinstance(d.get(k), torch.Tensor)]
+                _init(d, label)
+            missing = [k for k in names if k not in d]
             if missing:
                 raise ValueError(f"sample {n} lacks fields {missing}")
             t_row = np.zeros(len(names), dtype=np.int16)
             for j, k in enumerate(names):
-                v = d[k]
+                v = d[k][0]
                 ax = fields[k]["t_axis"]
                 t_row[j] = v.shape[ax] if ax is not None else 0
                 r = _put(k, n, v)
                 if r is not None:
                     buffers[k].append(r)
-            r = _put("label", n, label)
+            r = _put("label", n, label[0])
             if r is not None:
                 buffers["label"].append(r)
             t_lists.append(t_row)
