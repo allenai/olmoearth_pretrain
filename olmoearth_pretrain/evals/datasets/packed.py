@@ -40,6 +40,9 @@ from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 logger = getLogger(__name__)
 
 PACK_FORMAT_VERSION = 1
+# Iterable datasets (unknown length): samples are flushed to per-field shard files every
+# SHARD_SIZE samples and concatenated into the final memmaps at the end (bounded RAM).
+SHARD_SIZE = 2048
 DONE_MARKER = "_DONE"
 # Node-local root that packs are copied to at job start (override with FT_PACK_LOCAL_ROOT).
 DEFAULT_LOCAL_ROOT = "/tmp/ftpack"
@@ -130,8 +133,19 @@ def build_pack(
     fields: dict[str, dict[str, Any]] = {}
     names: list[str] = []
     t_lists: list[np.ndarray] = []
-    # Iterable datasets have no length: buffer per-field chunks in RAM, write at the end.
+    # Iterable datasets have no length: buffer up to SHARD_SIZE samples per field in RAM,
+    # then flush them to <field>.shard<k>.npy; concatenated at the end.
     buffers: dict[str, list[np.ndarray]] = {}
+    shard_counts: list[int] = []
+
+    def _flush_shard() -> None:
+        if not buffers or not buffers["label"]:
+            return
+        k_shard = len(shard_counts)
+        for k, chunks in buffers.items():
+            np.save(os.path.join(tmp, f"{k}.shard{k_shard:05d}.npy"), np.stack(chunks))
+            chunks.clear()
+        shard_counts.append(len(t_lists) - sum(shard_counts))
     n = 0
     t0 = time.time()
 
@@ -206,6 +220,8 @@ def build_pack(
                 buffers["label"].append(r)
             t_lists.append(t_row)
             n += 1
+            if n_total is None and n % SHARD_SIZE == 0:
+                _flush_shard()
         if n % 2048 < chunk:
             logger.info(
                 f"packed {n}/{n_total if n_total is not None else '?'} samples "
@@ -217,9 +233,23 @@ def build_pack(
         for a in arrays.values():
             a.flush()
         del arrays
-    else:
-        for k, chunks in buffers.items():
-            np.save(os.path.join(tmp, f"{k}.npy"), np.stack(chunks))
+    elif n > 0:
+        _flush_shard()
+        for k, f in fields.items():
+            out = np.lib.format.open_memmap(
+                os.path.join(tmp, f"{k}.npy"),
+                mode="w+",
+                dtype=np.dtype(f["store_dtype"]),
+                shape=(n, *f["shape"]),
+            )
+            i0 = 0
+            for k_shard, cnt in enumerate(shard_counts):
+                sp = os.path.join(tmp, f"{k}.shard{k_shard:05d}.npy")
+                out[i0 : i0 + cnt] = np.load(sp, mmap_mode="r")
+                i0 += cnt
+                os.remove(sp)
+            out.flush()
+            del out
     np.save(os.path.join(tmp, "t.npy"), np.stack(t_lists))
     meta = {
         "version": PACK_FORMAT_VERSION,
