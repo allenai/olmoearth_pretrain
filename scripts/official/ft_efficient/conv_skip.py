@@ -3,10 +3,13 @@
 A patch-size-8 ViT sees the scene at 80 m. To keep fine detail, the encoder gets a
 small pixel-resolution conv stem (``olmoearth_pretrain/nn/conv_skip.py``):
 
-* a 2-layer 3x3 conv per modality (Sentinel-2, Sentinel-1, Landsat) on every
-  timestep's image, run on the encoder-VISIBLE inputs only (pixels of masked or
-  missing tokens are zeroed before the stem and drop out of the pooling), pooled into
-  per-timestep and time-mean feature maps at 10 m;
+* per modality (Sentinel-2, Sentinel-1, Landsat), the masked mean and standard
+  deviation of every band over the timesteps where its token is encoder-VISIBLE
+  (masked and missing inputs never enter), plus the visible-time fraction; a 2-layer
+  3x3 conv on that summary, averaged over the modalities visible at each pixel, gives
+  a 10 m feature map. One conv pass per modality instead of one per timestep keeps
+  the stem cheap at inference (per-timestep information still flows through the
+  tokens);
 * pixel-resolution MIM targets (``pixel_targets``, as in Josiah's RC recipe): each
   token cell is scored on one uniformly drawn pixel, and the decoder query of every
   masked token in that cell is placed at that pixel (RoPE shift) and gets a

@@ -2882,31 +2882,24 @@ class PredictorBase(FlexiVitBase):
 
         self.apply(self._init_weights)
 
-        self.conv_skip_t_proj: nn.Linear | None = None
-        self.conv_skip_mean_proj: nn.Linear | None = None
+        self.conv_skip_proj: nn.Linear | None = None
         if conv_skip_dim is not None:
             # Zero-init: the decoder starts exactly as without the skip path.
-            self.conv_skip_t_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
-            self.conv_skip_mean_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
-            for lin in (self.conv_skip_t_proj, self.conv_skip_mean_proj):
-                nn.init.zeros_(lin.weight)
-                nn.init.zeros_(lin.bias)
+            self.conv_skip_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
+            nn.init.zeros_(self.conv_skip_proj.weight)
+            nn.init.zeros_(self.conv_skip_proj.bias)
 
     def add_conv_query(
-        self, x: dict[str, Tensor], conv_query: tuple[Tensor, Tensor]
+        self, x: dict[str, Tensor], conv_query: Tensor
     ) -> dict[str, Tensor]:
         """Add projected conv skip features to the DECODER (masked) tokens' queries.
 
-        ``conv_query`` is ``(per_t_q [B, h_p, w_p, T, C], mean_q [B, h_p, w_p, C])``,
-        the conv features at each cell's scored pixel. Spatial tokens are
-        ``[B, h_p, w_p, T, bs, D]``; every spatial modality gets the time-mean
-        features, multitemporal ones also their timestep's features.
+        ``conv_query`` ``[B, h_p, w_p, C]`` holds the conv features at each cell's
+        scored pixel. Spatial tokens are ``[B, h_p, w_p, T, bs, D]``; every spatial
+        modality's masked tokens get the projection added.
         """
-        assert self.conv_skip_t_proj is not None
-        assert self.conv_skip_mean_proj is not None
-        per_t_q, mean_q = conv_query
-        mean_add = self.conv_skip_mean_proj(mean_q)  # [B, h, w, D]
-        t_add = self.conv_skip_t_proj(per_t_q)  # [B, h, w, T, D]
+        assert self.conv_skip_proj is not None
+        add_hw = self.conv_skip_proj(conv_query)  # [B, h, w, D]
         output_dict = {}
         available_modalities = return_modalities_from_dict(x)
         modalities_to_process = get_modalities_to_process(
@@ -2917,14 +2910,12 @@ class PredictorBase(FlexiVitBase):
             tokens = x[modality]
             if not spec.is_spatial or tokens.ndim != 6:
                 continue
-            if tokens.shape[1:3] != mean_add.shape[1:3]:
+            if tokens.shape[1:3] != add_hw.shape[1:3]:
                 raise ValueError(
-                    f"conv query grid {tuple(mean_add.shape[1:3])} does not match "
+                    f"conv query grid {tuple(add_hw.shape[1:3])} does not match "
                     f"{modality} tokens {tuple(tokens.shape[1:3])}"
                 )
-            add = mean_add[:, :, :, None, None, :]
-            if spec.is_multitemporal and tokens.shape[3] == t_add.shape[3]:
-                add = add + t_add[:, :, :, :, None, :]
+            add = add_hw[:, :, :, None, None, :]
             mask = x[MaskedOlmoEarthSample.get_masked_modality_name(modality)]
             decode = (mask == MaskValue.DECODER.value).unsqueeze(-1)
             output_dict[modality] = torch.where(
@@ -3265,7 +3256,7 @@ class Predictor(PredictorBase):
         location_tokens: Tensor | None = None,
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
-        conv_query: tuple[Tensor, Tensor] | None = None,
+        conv_query: Tensor | None = None,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -3284,8 +3275,8 @@ class Predictor(PredictorBase):
                 patch units (pixel-resolution targets; see
                 ``olmoearth_pretrain.nn.pixel_targets``).
             conv_query: Optional conv skip features at each cell's scored pixel,
-                ``(per_t [B, h_p, w_p, T, C], mean [B, h_p, w_p, C])``, added (projected)
-                to the masked tokens' queries (see ``add_conv_query``).
+                ``[B, h_p, w_p, C]``, added (projected) to the masked tokens' queries
+                (see ``add_conv_query``).
 
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
