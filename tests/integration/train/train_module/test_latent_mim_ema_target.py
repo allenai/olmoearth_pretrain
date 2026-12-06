@@ -348,3 +348,83 @@ def test_cast_once_matches_autocast_with_ema_target(
     assert grads_ref.keys() == grads_test.keys()
     mismatched = [n for n in grads_ref if not torch.equal(grads_ref[n], grads_test[n])]
     assert not mismatched, mismatched
+
+
+def _pooler_model_config() -> LatentMIMConfig:
+    """The mixed-target model with an AttentionPooler + student (as in v1.3)."""
+    from olmoearth_pretrain.nn.flexi_vit import AttentionPoolerConfig
+
+    config = _model_config()
+    enc, dec = config.encoder_config, config.decoder_config
+    enc.embedding_size = dec.encoder_embedding_size = dec.decoder_embedding_size = 32
+    enc.position_encoding = "rope_3d_mixed"
+    dec.position_encoding = "rope"
+    enc.attention_pooler_config = AttentionPoolerConfig(
+        pooler_dim=32, pooler_depth=1, attn_dim=32, student_dims=[8]
+    )
+    dec.use_attention_pooler = True
+    dec.pooler_dim = 32
+    return config
+
+
+def test_skip_attention_pooler_gives_identical_tokens(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    set_random_seeds: None,
+) -> None:
+    """Skipping the pooler leaves the full-depth target tokens bit-identical."""
+    model = _pooler_model_config().build()
+    model.eval()
+    assert model.ema_target_encoder is not None
+    assert model.ema_target_encoder.attention_pooler is not None
+    patch_size, batch = _batch(samples_without_missing_modalities)[:2]
+    depth = len(model.ema_target_encoder.blocks)
+    drop = {"worldcover": None, "worldcover_mask": None}
+    drop.update({"latlon": None, "latlon_mask": None})
+    ema_input = batch.unmask()._replace(**drop)
+    exits = {m: depth for m in EMA_MODALITIES}
+    with torch.no_grad():
+        full = model.ema_target_encoder(
+            ema_input, patch_size=patch_size, token_exit_cfg=exits
+        )
+        skipped = model.ema_target_encoder(
+            ema_input,
+            patch_size=patch_size,
+            token_exit_cfg=exits,
+            skip_attention_pooler=True,
+        )
+    assert "location_tokens" in full and "location_tokens" not in skipped
+    for m in EMA_MODALITIES:
+        assert torch.equal(
+            getattr(full["tokens_and_masks"], m),
+            getattr(skipped["tokens_and_masks"], m),
+        )
+        mask = full["tokens_and_masks"].get_masked_modality_name(m)
+        assert torch.equal(
+            getattr(full["tokens_and_masks"], mask),
+            getattr(skipped["tokens_and_masks"], mask),
+        )
+
+
+def test_ema_target_pass_skips_pooler_and_trains(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+) -> None:
+    """With an AttentionPooler, the EMA target pass never runs the EMA pooler."""
+    model = _pooler_model_config().build()
+    assert model.ema_target_encoder is not None
+    calls = []
+    model.ema_target_encoder.attention_pooler.register_forward_hook(
+        lambda *a: calls.append(1)
+    )
+    online_calls = []
+    model.encoder.attention_pooler.register_forward_hook(
+        lambda *a: online_calls.append(1)
+    )
+    train_module, trainer = _build(train_module_config, model)
+    train_module.train_batch(_batch(samples_without_missing_modalities))
+    assert not calls
+    assert online_calls
+    check_loss_is_a_reasonable_value(
+        trainer._metrics[f"train/{train_module.total_loss_name}"]
+    )

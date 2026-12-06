@@ -430,10 +430,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ema_input = batch.unmask()._replace(**drop)
         depth = len(ema_encoder.blocks)
         with torch.no_grad():
+            # Only the patch tokens are the target: the AttentionPooler (and its
+            # student) would be wasted work here.
             output_dict = ema_encoder.forward(
                 ema_input,
                 patch_size=patch_size,
                 token_exit_cfg={m: depth for m in keep},
+                skip_attention_pooler=True,
             )
         target, _, _ = unpack_encoder_output(output_dict)
         return target

@@ -2443,12 +2443,15 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        skip_attention_pooler: bool = False,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
         ``location_query_patch_size`` sets the AttentionPooler's location-query grid
         (see :meth:`AttentionPooler.forward`); it requires an AttentionPooler. ``searchlight`` runs the
         attention under a sliding neighborhood (``nn/searchlight.py``).
+        ``skip_attention_pooler`` returns the patch tokens without running the
+        AttentionPooler (and its student); the location-token output is then None.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2626,7 +2629,7 @@ class Encoder(FlexiVitBase):
         tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
 
         location_token_output = None
-        if self.attention_pooler is not None:
+        if self.attention_pooler is not None and not skip_attention_pooler:
             spatial_grid = self._patch_grid_hw(tokens_only_dict)
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
@@ -2667,6 +2670,7 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        skip_attention_pooler: bool = False,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2684,6 +2688,9 @@ class Encoder(FlexiVitBase):
                 instead of the window it was cropped to. None = the stock forward.
                 See ``nn/searchlight.py``; ``searchlight.embed_domain`` runs large
                 areas in pieces.
+            skip_attention_pooler: Return only the patch tokens: the AttentionPooler
+                (and its student) does not run, so no location tokens are returned.
+                For target passes that consume only ``tokens_and_masks``.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2708,6 +2715,7 @@ class Encoder(FlexiVitBase):
                     fast_pass=fast_pass,
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
+                    skip_attention_pooler=skip_attention_pooler,
                 )
             )
         else:
