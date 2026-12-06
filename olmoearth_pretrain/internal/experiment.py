@@ -38,6 +38,7 @@ from olmoearth_pretrain.internal.utils import (
 )
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.train.olmo_core_patches import (
+    allow_beaker_url_change_in_wandb,
     drop_async_checkpoint_duration_metric,
 )
 from olmoearth_pretrain.train.train_module.train_module import (
@@ -314,6 +315,8 @@ def train(config: OlmoEarthExperimentConfig) -> None:
     # The async-save duration metric is recorded at a rank-dependent step and can hang the
     # gloo bookkeeping all-reduce; see olmo_core_patches.
     drop_async_checkpoint_duration_metric()
+    # A relaunch as a new Beaker experiment resumes the W&B run with an old Beaker URL.
+    allow_beaker_url_change_in_wandb()
 
     # Set RNG states on all devices. Also, done in prepare_training_environment
     seed_all(config.init_seed)

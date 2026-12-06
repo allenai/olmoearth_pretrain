@@ -15,6 +15,12 @@ or the extra metric flush at an epoch end. The v1.3 NISAR runs hit it five times
 ~2 days. Dropping the metric removes the rank-dependent record; the synchronous
 ``checkpoint/save_duration_s`` (recorded on the main thread) is unaffected.
 ``internal.experiment.train`` applies this patch before building the trainer.
+
+``allow_beaker_url_change_in_wandb``: when a run is relaunched as a NEW Beaker experiment
+on the same save folder, the resumed W&B run already holds the old
+``beaker_experiment_url``/``beaker_experiment_id``, and olmo_core's BeakerCallback updates
+them without ``allow_val_change``, so wandb raises ConfigError on rank 0 and the other
+ranks time out (seen 2026-12-06 relaunching ft_eff A/C). Allow changing just those keys.
 """
 
 from olmo_core.train.trainer import Trainer
@@ -35,3 +41,25 @@ def drop_async_checkpoint_duration_metric() -> None:
 
     record_metric._drops_async_ckpt_metric = True  # type: ignore[attr-defined]
     Trainer.record_metric = record_metric  # type: ignore[method-assign]
+
+
+BEAKER_WANDB_KEYS = frozenset({"beaker_experiment_url", "beaker_experiment_id"})
+
+
+def allow_beaker_url_change_in_wandb() -> None:
+    """Let W&B config updates of only the Beaker URL/ID keys overwrite old values (idempotent)."""
+    try:
+        from wandb.sdk.wandb_config import Config
+    except ImportError:
+        return
+    if getattr(Config.update, "_allows_beaker_url_change", False) is True:
+        return
+    original = Config.update
+
+    def update(self, d, allow_val_change=None):  # type: ignore[no-untyped-def]
+        if isinstance(d, dict) and d and set(d) <= BEAKER_WANDB_KEYS:
+            allow_val_change = True
+        return original(self, d, allow_val_change=allow_val_change)
+
+    update._allows_beaker_url_change = True  # type: ignore[attr-defined]
+    Config.update = update  # type: ignore[method-assign]
