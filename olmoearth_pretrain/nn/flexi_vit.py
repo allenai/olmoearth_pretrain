@@ -2304,9 +2304,7 @@ class Encoder(FlexiVitBase):
         """Get the attention mask or None if we should pass None to the transformer."""
         if fast_pass:
             return None
-        if self.training:
-            return new_mask
-        if self.use_flash_attn or bool(new_mask.all()):
+        if not self.training and (self.use_flash_attn or new_mask.all()):
             return None
         return new_mask
 
