@@ -73,6 +73,10 @@ DISCRIMINATOR_DEPTH = 4
 DISCRIMINATOR_BETAS = (0.5, 0.9)
 ADV_WARMUP_START_STEP = 10_000
 ADV_WARMUP_END_STEP = 20_000
+# At init the discriminator BCE sends a ~20-30x larger gradient into the shared
+# encoder than the L1 term does (bin/grad_breakdown.py in the session folder); at 1.0
+# the smoke runs' L1 already lagged the L1-only arm after 300 steps.
+DISC_LOSS_WEIGHT = 0.1
 # Lazy per-node copy of the H5 samples on the node's local disk (filled during the
 # first epoch, read from there afterwards).
 LOCAL_H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"
@@ -186,6 +190,7 @@ def build_train_module_config(
         adversarial=adversarial,
         adv_warmup_start_step=ADV_WARMUP_START_STEP,
         adv_warmup_end_step=ADV_WARMUP_END_STEP,
+        disc_loss_weight=DISC_LOSS_WEIGHT,
     )
 
 
