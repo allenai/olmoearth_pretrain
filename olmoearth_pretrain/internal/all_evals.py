@@ -1974,6 +1974,27 @@ for _src, _extra in {
         **_extra,
     )
 
+# Few-label go/no-go on the October open-set checkpoints (2026-12-06): nigeria_settlement as an
+# FT task. Point labels (one labeled pixel per 16 px window, S2 time series), and clean w.r.t. the
+# open-set label bank (0 windows overlapping a bank window in space and time; 55/3620 train, 16/987
+# val, 4/499 test overlap in space only). Packed by build_ft_packs.py into FEWLABEL_PACK_ROOT.
+FEWLABEL_PACK_ROOT = "/weka/dfive-default/favyen/fewlabel/packs"
+FT_EVAL_TASKS["nigeria_settlement_ft"] = replace(
+    EVAL_TASKS["nigeria_settlement"],
+    eval_mode=EvalMode.FINETUNE,
+    ft_batch_size=32,
+    patch_size=4,
+    location_query_patch_size=1,
+    epochs=50,
+)
+FT_EVAL_TASKS["nigeria_settlement_fast_ft"] = replace(
+    FT_EVAL_TASKS["nigeria_settlement_ft"],
+    fast_pack_dir=f"{FEWLABEL_PACK_ROOT}/nigeria_settlement",
+    num_workers=FAST_FT_NUM_WORKERS,
+    ft_linear_head_fix=True,
+    ft_epoch_val_score_metrics=False,
+)
+
 # PASTIS with every 2019 S2/S1 capture instead of the monthly layers (favyen 2026-12-02,
 # Strata dense-dates FT): same windows, tiles and labels as pastis_year_aligned_ft, but
 # imagery is read from Strata's packed every-capture shards (~70-146 S2 + up to 200 S1

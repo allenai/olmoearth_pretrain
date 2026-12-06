@@ -265,7 +265,8 @@ class DownstreamTaskConfig:
     fast_subset_group_size: int = 1
     # Epoch length floor: an epoch draws max(len(train subset), this) samples, cycling
     # through fresh permutations of the subset, so small fractions keep a minimum number
-    # of optimizer steps (and the plateau scheduler a comparable epoch).
+    # of optimizer steps (and the plateau scheduler a comparable epoch). Also applies to
+    # the non-packed loader (e.g. a GEO-Bench label_fraction partition).
     fast_min_train_samples_per_epoch: int | None = None
     # An extra test evaluation on these pack test indices (.npy), logged as
     # "test_clean score: ..." and in extra_test_results["<task>_testclean"].
@@ -700,14 +701,30 @@ class DownstreamEvaluator:
                 :max_samples
             ]
             eval_ds = Subset(eval_ds, sorted(indices.tolist()))
+        sampler: Any = None
+        if (
+            shuffle
+            and split == "train"
+            and not is_iterable
+            and self.fast_min_train_samples_per_epoch is not None
+            and len(eval_ds) < self.fast_min_train_samples_per_epoch
+        ):
+            sampler = CyclingPermutationSampler(
+                len(eval_ds), self.fast_min_train_samples_per_epoch, generator
+            )
+            logger.info(
+                f"Train split of {len(eval_ds)} samples, {len(sampler)} per epoch "
+                "(fast_min_train_samples_per_epoch)"
+            )
         return DataLoader(
             eval_ds,
             collate_fn=eval_collate_fn_variable_time,
             batch_size=batch_size,
             num_workers=self.num_workers,
-            generator=None if is_iterable else generator,
+            generator=None if (is_iterable or sampler is not None) else generator,
+            sampler=sampler,
             worker_init_fn=worker_init_fn,
-            shuffle=False if is_iterable else shuffle,
+            shuffle=False if (is_iterable or sampler is not None) else shuffle,
         )
 
     def _get_packed_data_loader(
