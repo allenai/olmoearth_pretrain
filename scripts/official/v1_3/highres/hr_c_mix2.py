@@ -2,6 +2,10 @@
 
 R4: two thirds of the batches come from the highres sets (by set size the share is
 ~40% with stage A data).
+
+2026-12-06 relaunch (resumes the same run): mix2 was data-loader starved on highres
+batches (~75% of wall time waiting), so it reads through the node-local H5 cache and
+uses 24 loader workers per rank instead of 16.
 """
 
 import sys
@@ -21,8 +25,8 @@ build_common_components = hc.build_common_components_fn([HIGHRES, HIGHRES_NIR])
 
 
 def build_dataset_config(common):
-    """Set A + highres sets."""
-    return hc.build_dataset_config(common)
+    """Set A + highres sets, read through the node-local H5 cache."""
+    return hc.build_dataset_config(common, local_cache=True)
 
 
 def build_train_module_config(common):
@@ -32,7 +36,9 @@ def build_train_module_config(common):
 
 def build_dataloader_config(common):
     """Run C's loader, one sub-dataset per global batch."""
-    return hc.build_dataloader_config(common, highres_batch_fraction=2 / 3)
+    return hc.build_dataloader_config(
+        common, highres_batch_fraction=2 / 3, num_workers=24
+    )
 
 
 def build_trainer_config(common):

@@ -75,6 +75,11 @@ HIGHRES_SIZES = [64, 32]
 SET_A_GROUP = "osm_sampling"
 HIGHRES_GROUP = "highres"
 
+# Lazy per-node copy of the sample H5s on the container's local disk (jupiter/ceres
+# have ~9 TiB free in /tmp): filled during the first epoch, read from there afterwards;
+# a restarted job starts the copy again (2026-12-06, from favyen/20261206-gan-loss).
+LOCAL_H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"
+
 WANDB_PROJECT = "2026_12_03_highres_pretrain"
 MAX_STEPS = 667_200
 
@@ -105,14 +110,18 @@ def build_common_components_fn(highres_modalities: list[str]):
 
 
 def build_dataset_config(
-    common: CommonComponents, highres_patch_sizes: list[int] | None = None
+    common: CommonComponents,
+    highres_patch_sizes: list[int] | None = None,
+    local_cache: bool = False,
 ) -> OlmoEarthConcatDatasetConfig:
     """Set A (highres absent) + the highres chip sets (64 and/or 32) under HIGHRES_H5_ROOT.
 
     ``highres_patch_sizes``: patch sizes of the highres-set batches (None = the
     loader's 1..8). Highres modalities that are not training modalities (ctrl_nohr,
-    hr_c_rgb) are simply not read.
+    hr_c_rgb) are simply not read. ``local_cache``: read every set through
+    ``LOCAL_H5_CACHE_DIR``.
     """
+    local_cache_dir = LOCAL_H5_CACHE_DIR if local_cache else None
     highres_in_training = [
         m for m in (HIGHRES, HIGHRES_NIR) if m in common.training_modalities
     ]
@@ -124,6 +133,7 @@ def build_dataset_config(
             tile_size=128,
             absent_modalities=highres_in_training or None,
             sampling_group=SET_A_GROUP,
+            local_cache_dir=local_cache_dir,
         )
     ]
     sizes = [
@@ -145,6 +155,7 @@ def build_dataset_config(
                 tile_size=size,
                 patch_sizes=highres_patch_sizes,
                 sampling_group=HIGHRES_GROUP,
+                local_cache_dir=local_cache_dir,
             )
         )
     return OlmoEarthConcatDatasetConfig(dataset_configs=configs)
@@ -161,12 +172,16 @@ def build_dataloader_config(
     common: CommonComponents,
     solo_visible_prob: float = 0.0,
     highres_batch_fraction: float | None = None,
+    num_workers: int | None = None,
 ) -> OlmoEarthDataLoaderConfig:
     """Run C's loader, one sub-dataset per global batch.
 
     ``highres_batch_fraction``: share of batches from the highres sets (None = by size).
+    ``num_workers``: data loader workers per rank (None = run C's 16).
     """
     config = nisar_naip_c.build_dataloader_config(common)
+    if num_workers is not None:
+        config.num_workers = num_workers
     _set_solo(config.masking_config, common, solo_visible_prob)
     config.batch_per_sub_dataset = True
     if highres_batch_fraction is not None:
