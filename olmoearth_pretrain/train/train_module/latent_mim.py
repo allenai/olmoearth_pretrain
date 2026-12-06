@@ -16,7 +16,11 @@ from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
-from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
+from olmoearth_pretrain.nn.latent_mim import (
+    AUX_DECODED_KEY,
+    FrozenTargetProjection,
+    LatentMIM,
+)
 from olmoearth_pretrain.nn.pixel_targets import (
     gather_pixels,
     offsets_to_query_shift,
@@ -58,6 +62,16 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             gradient back to fp32 in one kernel (see
             ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
+        ema_target_decay: ``(start, end)`` EMA decay of the model's
+            ``ema_target_encoder`` (linear in the step, like ``ema_decay``). Only
+            used when the model has one.
+        ema_target_loss_weight: Weight on the EMA-target latent loss (the
+            ``loss_config`` loss between the decoder's aux-head predictions and the
+            EMA encoder's full-depth tokens), added to the main latent loss.
+        ema_target_modalities: Modalities the EMA target covers. The EMA encoder
+            runs on the unmasked sample restricted to these, so decode-only map
+            modalities (never encoder inputs) must be left out. Required with an
+            ``ema_target_encoder``.
     """
 
     loss_config: LossConfig = field(
@@ -75,6 +89,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
     cast_linear_weights_once: bool = False
+    ema_target_decay: tuple[float, float] = (0.999, 1.0)
+    ema_target_loss_weight: float = 1.0
+    ema_target_modalities: list[str] | None = None
 
     def build(
         self,
@@ -146,6 +163,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
         cast_linear_weights_once: bool = False,
+        ema_target_decay: tuple[float, float] = (0.999, 1.0),
+        ema_target_loss_weight: float = 1.0,
+        ema_target_modalities: list[str] | None = None,
     ):
         """Initialize the training module.
 
@@ -178,6 +198,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
             cast_linear_weights_once: Cast Linear weights to the autocast dtype once
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
+            ema_target_decay: ``(start, end)`` EMA decay of the model's
+                ``ema_target_encoder``.
+            ema_target_loss_weight: Weight on the EMA-target latent loss.
+            ema_target_modalities: Modalities the EMA target covers (encoder input
+                modalities only).
         """
         super().__init__(
             model=model,
@@ -229,6 +254,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         if subpatch_offset_loss_weight > 0:
             self.total_loss_name = f"{self.total_loss_name}+subpatch_offset"
 
+        self.ema_target_start, self.ema_target_end = ema_target_decay
+        self.ema_target_loss_weight = ema_target_loss_weight
+        self.ema_target_modalities = ema_target_modalities
+        if self.model.ema_target_encoder is not None:
+            if not ema_target_modalities:
+                raise ValueError(
+                    "a model with an ema_target_encoder needs ema_target_modalities"
+                )
+            if pixel_targets:
+                raise ValueError(
+                    "the EMA target is on the patch grid; pixel_targets is unsupported"
+                )
+            self.total_loss_name = f"{self.total_loss_name}+ema_target"
+
         self.weight_caster: LinearWeightCaster | None = None
         if cast_linear_weights_once:
             if self.autocast_precision is None:
@@ -271,6 +310,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         """
         if not dry_run:
             self.update_target_encoder()
+            self.update_ema_target_encoder()
         if self.weight_caster is not None:
             self.weight_caster.begin_step()
         # Set the model to train mode
@@ -352,6 +392,64 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         del masked_batch
         del latent, decoded, target_output
 
+    def update_ema_target_encoder(self) -> None:
+        """EMA-update the model's ``ema_target_encoder`` (if any) from the encoder."""
+        ema_encoder = self.model.ema_target_encoder
+        if ema_encoder is None:
+            return
+        decay = (
+            self.ema_target_start
+            + self.trainer.global_step
+            * (self.ema_target_end - self.ema_target_start)
+            / self.trainer.max_steps
+        )
+        with torch.no_grad():
+            self.trainer.record_metric("train/ema_target_decay", decay, ReduceType.mean)
+            for p, tp in zip(
+                self.model.encoder.parameters(), ema_encoder.parameters(), strict=True
+            ):
+                p_local, tp_local = get_local_tensor(p.data), get_local_tensor(tp.data)
+                tp_local.mul_(decay).add_(p_local, alpha=1 - decay)
+
+    def ema_target_forward(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> TokensAndMasks:
+        """Full-depth EMA-encoder tokens of the unmasked sample (no grad).
+
+        Only ``ema_target_modalities`` enter the EMA encoder (the rest, e.g. the
+        decode-only maps, are dropped from the sample), and only they are returned.
+        """
+        ema_encoder = self.model.ema_target_encoder
+        assert ema_encoder is not None and self.ema_target_modalities is not None
+        keep = [m for m in batch.modalities if m in self.ema_target_modalities]
+        drop: dict[str, None] = {}
+        for m in batch.modalities:
+            if m not in keep:
+                drop[m] = None
+                drop[batch.get_masked_modality_name(m)] = None
+        ema_input = batch.unmask()._replace(**drop)
+        depth = len(ema_encoder.blocks)
+        with torch.no_grad():
+            output_dict = ema_encoder.forward(
+                ema_input,
+                patch_size=patch_size,
+                token_exit_cfg={m: depth for m in keep},
+            )
+        target, _, _ = unpack_encoder_output(output_dict)
+        return target
+
+    @staticmethod
+    def _select_modalities_fp32(
+        x: TokensAndMasks, modalities: list[str]
+    ) -> TokensAndMasks:
+        """``x`` restricted to ``modalities``, tokens in float32 (masks as they are)."""
+        fields: dict[str, torch.Tensor] = {}
+        for m in modalities:
+            fields[m] = getattr(x, m).float()
+            mask_name = MaskedOlmoEarthSample.get_masked_modality_name(m)
+            fields[mask_name] = getattr(x, mask_name)
+        return TokensAndMasks(**fields)
+
     def model_forward(
         self,
         batch: MaskedOlmoEarthSample,
@@ -398,6 +496,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 location_query_patch_size=location_query_patch_size,
                 pixel_offsets=pixel_offsets,
             )
+            aux_decoded = (
+                extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
+            )
+            ema_target = None
+            if self.model.ema_target_encoder is not None:
+                ema_target = self.ema_target_forward(batch, patch_size)
 
             with torch.no_grad():
                 logger.info("Target Encoder forward pass...")
@@ -423,6 +527,23 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # FSDP-param-cast and autocast (ddp) precision modes.
             with torch.autocast(torch.device(self.device).type, enabled=False):
                 loss = self.loss_fn(decoded, target_output)
+                if ema_target is not None:
+                    if aux_decoded is None:
+                        raise ValueError(
+                            "the EMA target needs the decoder aux output head"
+                        )
+                    # In float32: the EMA target ends in the encoder's LayerNorm (fp32
+                    # under autocast) while the aux predictions are bf16.
+                    ema_modalities = list(ema_target.modalities)
+                    ema_loss = self.loss_fn(
+                        self._select_modalities_fp32(aux_decoded, ema_modalities),
+                        self._select_modalities_fp32(ema_target, ema_modalities),
+                    )
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["projection_target_loss"] = loss.detach()
+                    extra_metrics["ema_target_loss"] = ema_loss.detach()
+                    loss = loss + self.ema_target_loss_weight * ema_loss
                 if self.mae_loss is not None:
                     mae_target = batch
                     if (

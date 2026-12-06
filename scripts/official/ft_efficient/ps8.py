@@ -101,6 +101,7 @@ def build_trainer_config(common: CommonComponents):
 def run(
     model_config_builder=build_model_config,
     train_module_config_builder=build_train_module_config,
+    dataloader_config_builder=build_dataloader_config,
 ) -> None:
     """Run the experiment."""
     main(
@@ -108,7 +109,7 @@ def run(
         model_config_builder=model_config_builder,
         train_module_config_builder=train_module_config_builder,
         dataset_config_builder=build_dataset_config,
-        dataloader_config_builder=build_dataloader_config,
+        dataloader_config_builder=dataloader_config_builder,
         trainer_config_builder=build_trainer_config,
         visualize_config_builder=build_visualize_config,
     )

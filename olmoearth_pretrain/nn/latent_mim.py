@@ -31,6 +31,10 @@ from olmoearth_pretrain.nn.utils import DistributedMixins, unpack_encoder_output
 
 logger = logging.getLogger(__name__)
 
+# ``extra_metrics`` key carrying the decoder's aux-head predictions (the EMA-target
+# latent predictions) from ``LatentMIM.forward`` to the train module, which pops it.
+AUX_DECODED_KEY = "_aux_decoded"
+
 
 class FrozenTargetProjection(nn.Module):
     """Frozen projection-only target encoder.
@@ -91,6 +95,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
         pixel_recon_head: PixelReconHead | None = None,
+        ema_target_encoder: bool = False,
     ):
         """Initialize the Latent MIM Style.
 
@@ -111,6 +116,10 @@ class LatentMIM(nn.Module, DistributedMixins):
                 (ema_decay=(1.0, 1.0)).
             pixel_recon_head: Optional head reconstructing raw bands from the decoded
                 tokens (see ``nn/conv_skip.py``); its output is ``reconstructed``.
+            ema_target_encoder: If True, also keep ``ema_target_encoder``, a frozen
+                full copy of the encoder that the train module EMA-updates and runs
+                to full depth for a second latent target, predicted by the
+                decoder's aux output head (in addition to ``target_encoder``).
         """
         super().__init__()
         self.encoder = encoder
@@ -127,6 +136,11 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.target_encoder = deepcopy(self.encoder)
         for p in self.target_encoder.parameters():
             p.requires_grad = False
+        self.ema_target_encoder: nn.Module | None = None
+        if ema_target_encoder:
+            self.ema_target_encoder = deepcopy(self.encoder)
+            for p in self.ema_target_encoder.parameters():
+                p.requires_grad = False
 
     def forward(
         self,
@@ -164,7 +178,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             decoded: predictions from decoder for masked tokens
             latent_projected_and_pooled: pooled tokens for contrastive loss
             reconstructed: MAE predictions if enabled
-            extra_metrics: additional metrics to log
+            extra_metrics: additional metrics to log (with a decoder aux head, also
+                its predictions under ``AUX_DECODED_KEY``, not a metric)
             supervision_preds: per-modality supervision predictions (or None)
             student_outputs: location-token outputs when the encoder has a
                 AttentionPooler (else None): the teacher ``location_tokens`` and, with a
@@ -202,9 +217,19 @@ class LatentMIM(nn.Module, DistributedMixins):
             decoder_kwargs["conv_query"] = gather_conv_features(
                 conv_feats, patch_size, pixel_offsets
             )
-        decoded = self.decoder(
-            latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
-        )
+        if getattr(self.decoder, "to_aux_output_embed", None) is not None:
+            decoded, aux_decoded = self.decoder(
+                latent,
+                timestamps=x.timestamps,
+                patch_size=patch_size,
+                return_aux_output=True,
+                **decoder_kwargs,
+            )
+            extra_metrics[AUX_DECODED_KEY] = aux_decoded
+        else:
+            decoded = self.decoder(
+                latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
+            )
         if self.pixel_recon_head is not None:
             reconstructed = TokensAndMasks(**self.pixel_recon_head(decoded))
 
@@ -262,6 +287,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.target_encoder, **fsdp_config)
         else:
             self.target_encoder.apply_fsdp(**fsdp_config)
+        if self.ema_target_encoder is not None:
+            self.ema_target_encoder.apply_fsdp(**fsdp_config)
         if self.reconstructor:
             self.reconstructor.apply_fsdp(**fsdp_config)
         if self.pixel_recon_head is not None:
@@ -273,6 +300,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
+        if self.ema_target_encoder is not None:
+            register_fsdp_forward_method(self.ema_target_encoder, "forward")
 
     def apply_compile(self) -> None:
         """Apply torch.compile to the model."""
@@ -306,6 +335,9 @@ class LatentMIMConfig(Config):
     # Modalities whose raw (normalized) bands are reconstructed from the decoded
     # tokens by a linear head (MAE-style auxiliary target; see nn/conv_skip.py).
     pixel_recon_modalities: list[str] | None = None
+    # Second latent target from an EMA copy of the encoder at full depth (predicted by
+    # the decoder's aux output head, which this requires); see LatentMIM.
+    ema_target_encoder: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -348,6 +380,13 @@ class LatentMIMConfig(Config):
                     f"({self.decoder_config.pooler_dim}) must match the encoder's "
                     f"shipped location-token dim ({encoder_pooler_dim})"
                 )
+        if self.ema_target_encoder != getattr(
+            self.decoder_config, "aux_output_head", False
+        ):
+            raise ValueError(
+                "ema_target_encoder and decoder_config.aux_output_head must be set "
+                "together (the aux head predicts the EMA target)"
+            )
         if (
             self.supervision_head_config is not None
             and not encoder_uses_location_tokens
@@ -416,4 +455,5 @@ class LatentMIMConfig(Config):
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
             pixel_recon_head=pixel_recon_head,
+            ema_target_encoder=self.ema_target_encoder,
         )

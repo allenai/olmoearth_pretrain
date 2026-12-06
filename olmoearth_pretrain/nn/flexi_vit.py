@@ -2804,6 +2804,7 @@ class PredictorBase(FlexiVitBase):
         use_attention_pooler: bool = False,
         pooler_dim: int | None = None,
         conv_skip_dim: int | None = None,
+        aux_output_head: bool = False,
     ):
         """Initialize the predictor.
 
@@ -2843,6 +2844,9 @@ class PredictorBase(FlexiVitBase):
                 ``nn/conv_skip.py``). When set, ``forward(conv_query=...)`` adds a
                 projection of the per-pixel features read at each masked token's
                 scored pixel to that token's decoder query.
+            aux_output_head: Add a second output projection ``to_aux_output_embed``
+                (same input and width as ``to_output_embed``) for a second latent
+                target; ``forward(return_aux_output=True)`` returns both predictions.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2904,6 +2908,15 @@ class PredictorBase(FlexiVitBase):
             self.conv_skip_proj = nn.Linear(conv_skip_dim, decoder_embedding_size)
             nn.init.zeros_(self.conv_skip_proj.weight)
             nn.init.zeros_(self.conv_skip_proj.bias)
+
+        # Built last so the parameters (and RNG draws) of decoders without it are
+        # unchanged.
+        self.to_aux_output_embed: nn.Linear | None = None
+        if aux_output_head:
+            self.to_aux_output_embed = nn.Linear(
+                decoder_embedding_size, output_embedding_size, bias=True
+            )
+            self._init_weights(self.to_aux_output_embed)
 
     def add_conv_query(
         self, x: dict[str, Tensor], conv_query: Tensor
@@ -3273,7 +3286,8 @@ class Predictor(PredictorBase):
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
         conv_query: Tensor | None = None,
-    ) -> TokensAndMasks:
+        return_aux_output: bool = False,
+    ) -> TokensAndMasks | tuple[TokensAndMasks, TokensAndMasks]:
         """Generate predictions from encoded token representations.
 
         Args:
@@ -3293,10 +3307,15 @@ class Predictor(PredictorBase):
             conv_query: Optional conv skip features at each cell's scored pixel,
                 ``[B, h_p, w_p, C]``, added (projected) to the masked tokens' queries
                 (see ``add_conv_query``).
+            return_aux_output: Also return the ``to_aux_output_embed`` predictions
+                (same tokens and masks); requires ``aux_output_head``.
 
         Returns:
-            TokensAndMasks containing the predicted tokens and their masks
+            TokensAndMasks containing the predicted tokens and their masks; with
+            ``return_aux_output``, a ``(predictions, aux_predictions)`` pair.
         """
+        if return_aux_output and self.to_aux_output_embed is None:
+            raise ValueError("return_aux_output requires aux_output_head=True")
         decoder_emedded_dict = x.as_dict()
         # Apply Input Norms and encoder to decoder embeds to each modality
         available_modalities = x.modalities
@@ -3331,6 +3350,7 @@ class Predictor(PredictorBase):
         )
         # TODO: Factor this out into a more readable function
         output_dict = {}
+        aux_output_dict = {}
         available_modalities = return_modalities_from_dict(tokens_and_masks)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
@@ -3342,15 +3362,23 @@ class Predictor(PredictorBase):
             modality_mask = tokens_and_masks[masked_modality_name]
             # patchify masked data
             per_modality_output_tokens = []
+            per_modality_aux_tokens = []
             modality_data = tokens_and_masks[modality]
 
             num_band_sets = self.tokenization_config.get_num_bandsets(modality)
             for idx in range(num_band_sets):
-                per_channel_modality_data = modality_data[..., idx, :]
-                output_data = self.to_output_embed(self.norm(per_channel_modality_data))
-                per_modality_output_tokens.append(output_data)
+                normed = self.norm(modality_data[..., idx, :])
+                per_modality_output_tokens.append(self.to_output_embed(normed))
+                if return_aux_output:
+                    assert self.to_aux_output_embed is not None
+                    per_modality_aux_tokens.append(self.to_aux_output_embed(normed))
             output_dict[modality] = torch.stack(per_modality_output_tokens, dim=-2)
             output_dict[masked_modality_name] = modality_mask
+            if return_aux_output:
+                aux_output_dict[modality] = torch.stack(per_modality_aux_tokens, dim=-2)
+                aux_output_dict[masked_modality_name] = modality_mask
+        if return_aux_output:
+            return TokensAndMasks(**output_dict), TokensAndMasks(**aux_output_dict)
         return TokensAndMasks(**output_dict)
 
 
@@ -3537,6 +3565,9 @@ class PredictorConfig(Config):
     pooler_dim: int | None = None
     # Conv skip feature width (see nn/conv_skip.py); None -> no conv queries.
     conv_skip_dim: int | None = None
+    # Second output projection for a second latent target (see LatentMIM's
+    # ema_target_encoder).
+    aux_output_head: bool = False
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""
