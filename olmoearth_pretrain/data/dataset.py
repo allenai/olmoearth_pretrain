@@ -408,6 +408,7 @@ class OlmoEarthDataset(Dataset):
         oversample_factor: int = 1,
         tessera_cache_dir: str | None = None,
         tessera_index_file: str | None = None,
+        random_quadrant_per_window: bool = False,
     ):
         """Initialize the dataset.
 
@@ -436,6 +437,11 @@ class OlmoEarthDataset(Dataset):
             oversample_idx_file: If not None, sample indices in this numpy array that
                 survive the filters appear ``oversample_factor`` times per epoch.
             oversample_factor: See ``oversample_idx_file``.
+            random_quadrant_per_window: Index the dataset by export window instead of by
+                tile. The h5 build splits each 256 px window into 4 quadrant tiles with
+                tile index = 4 * window + quadrant; with this set, each item is one window
+                and every read draws one of its surviving quadrant tiles uniformly at
+                random, so a window is a single instance whose quadrant changes per visit.
             tessera_cache_dir: Strata's TESSERA v2 Large cache
                 (``<dir>/<sid // 1000:03d>/<sid>_e128.npy``, ``[128, 128, 128]`` float16,
                 NaN = no observation), read as the ``tessera_v2`` modality when that is a
@@ -485,6 +491,10 @@ class OlmoEarthDataset(Dataset):
             raise ValueError(f"oversample_factor must be >= 1, got {oversample_factor}")
         self.oversample_idx_file = oversample_idx_file
         self.oversample_factor = oversample_factor
+        self.random_quadrant_per_window = random_quadrant_per_window
+        if random_quadrant_per_window and oversample_factor > 1:
+            raise ValueError("random_quadrant_per_window does not support oversampling")
+        self.window_tiles: np.ndarray | None = None
         self.tessera_cache_dir = tessera_cache_dir
         self.tessera_index: np.ndarray | None = (
             np.load(tessera_index_file) if tessera_index_file is not None else None
@@ -534,6 +544,8 @@ class OlmoEarthDataset(Dataset):
                 f",oversample_idx_file={self.oversample_idx_file}"
                 f",oversample_factor={self.oversample_factor}"
             )
+        if self.random_quadrant_per_window:
+            filter_file_string += ",random_quadrant_per_window=True"
 
         sha256_hash.update(
             f"tile_path={tile_path},"
@@ -647,6 +659,14 @@ class OlmoEarthDataset(Dataset):
         self._filter_sample_indices_for_training()
         self._filter_sample_indices_by_dataset_percentage()
         self._oversample_sample_indices()
+        if self.random_quadrant_per_window:
+            self.window_tiles = group_tiles_by_window(self.sample_indices)
+            logger.info(
+                f"random_quadrant_per_window: {len(self.sample_indices)} tiles -> "
+                f"{len(self.window_tiles)} windows"
+            )
+            # one representative tile per window: its latlon is the window centre
+            self.sample_indices = self.window_tiles[:, 0].copy()
         self.latlon_distribution = self.latlon_distribution[self.sample_indices]
 
     def _oversample_sample_indices(self) -> None:
@@ -960,7 +980,11 @@ class OlmoEarthDataset(Dataset):
 
     def __getitem__(self, args: GetItemArgs) -> tuple[int, OlmoEarthSample]:
         """Get the sample at the given index."""
-        if hasattr(self, "sample_indices") and self.sample_indices is not None:
+        if self.window_tiles is not None:
+            tiles = self.window_tiles[args.idx]
+            tiles = tiles[tiles >= 0]
+            index = tiles[np.random.randint(len(tiles))]
+        elif hasattr(self, "sample_indices") and self.sample_indices is not None:
             index = self.sample_indices[args.idx]
         else:
             index = args.idx
@@ -1048,6 +1072,23 @@ class OlmoEarthDataset(Dataset):
         return args.patch_size, OlmoEarthSample(**sample_dict)
 
 
+def group_tiles_by_window(tile_indices: np.ndarray) -> np.ndarray:
+    """Group quadrant tile indices (tile = 4 * window + quadrant) by window.
+
+    Returns an int64 array of shape (num_windows, 4), one row per window that has at least
+    one tile, holding that window's tile indices in ascending order padded with -1.
+    """
+    tiles = np.unique(np.asarray(tile_indices, dtype=np.int64))
+    windows, start, counts = np.unique(
+        tiles // 4, return_index=True, return_counts=True
+    )
+    out = np.full((len(windows), 4), -1, dtype=np.int64)
+    for q in range(4):
+        has = counts > q
+        out[has, q] = tiles[start[has] + q]
+    return out
+
+
 @dataclass
 class OlmoEarthDatasetConfig(Config):
     """Configuration for the OlmoEarthDataset."""
@@ -1066,6 +1107,7 @@ class OlmoEarthDatasetConfig(Config):
     oversample_factor: int = 1
     tessera_cache_dir: str | None = None
     tessera_index_file: str | None = None
+    random_quadrant_per_window: bool = False
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

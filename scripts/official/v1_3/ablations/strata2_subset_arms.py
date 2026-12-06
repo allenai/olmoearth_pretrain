@@ -7,6 +7,9 @@ pinned to the release's 667,200 steps. Subsets (written by the 2026-12-03 subset
 
 * ``W_<frac>``: whole export windows, all 4 quadrant tiles.
 * ``Q_<frac>``: one fixed quadrant per window, so 4x as many distinct windows at the same tile count.
+* ``Qr_all``: every window, one instance per window, a random quadrant drawn on each visit
+  (``random_quadrant_per_window``). Same index structure and repeats as ``Q_25``; differs from it
+  only in drawing the quadrant per visit instead of fixing it.
 
 ``num_dataset_repeats_per_epoch`` brings each epoch back to about the full pool's size, so short
 subsets do not hit thousands of epoch boundaries; repeats are reshuffled within an epoch.
@@ -21,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import strata2_arms  # noqa: E402
 
 SUBSET_DIR = "/weka/dfive-default/gabrielt/coverage_diag/subsets"
-REPEATS = {"6p25": 16, "25": 4}
+REPEATS = {"6p25": 16, "25": 4, "all": 4}
 
 
 def make_subset_arm(subset: str, module_path: str) -> SimpleNamespace:
@@ -31,7 +34,10 @@ def make_subset_arm(subset: str, module_path: str) -> SimpleNamespace:
 
     def build_dataset_config(common):
         config = base.build_dataset_config(common)
-        config.filter_idx_file = f"{SUBSET_DIR}/subset_{subset}.npy"
+        if subset == "Qr_all":
+            config.random_quadrant_per_window = True
+        else:
+            config.filter_idx_file = f"{SUBSET_DIR}/subset_{subset}.npy"
         return config
 
     def build_dataloader_config(common):
