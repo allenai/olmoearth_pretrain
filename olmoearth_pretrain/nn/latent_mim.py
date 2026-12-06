@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
+from olmoearth_pretrain.nn.gan import PixelHead, PixelHeadConfig
 from olmoearth_pretrain.nn.register_distillation_head import (
     RegisterDistillationHead,
     RegisterDistillationHeadConfig,
@@ -89,6 +90,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         supervision_head: SupervisionHead | None = None,
         register_distillation_head: RegisterDistillationHead | None = None,
         projection_only_target: bool = False,
+        pixel_head: PixelHead | None = None,
+        discriminator: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -107,6 +110,10 @@ class LatentMIM(nn.Module, DistributedMixins):
                 instead of a full copy of the encoder. Only valid when all token
                 exit depths are 0 and the target is never EMA-updated
                 (ema_decay=(1.0, 1.0)).
+            pixel_head: Optional token -> pixel head on the decoder output (GAN /
+                pixel-reconstruction training; see ``train_module/gan_mim.py``).
+            discriminator: Optional discriminator decoder (a ``Predictor`` built
+                with ``keep_input_tokens``) that cross-attends the register grid.
         """
         super().__init__()
         self.encoder = encoder
@@ -114,6 +121,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
         self.register_distillation_head = register_distillation_head
+        self.pixel_head = pixel_head
+        self.discriminator = discriminator
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -207,6 +216,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             student_outputs = {
                 "registers": rearrange(registers, "b h w d -> b (h w) d"),
                 "student_registers": None,
+                # Unflattened grid + its RoPE coordinates, for a second decoder
+                # (the GAN discriminator) that cross-attends the same context.
+                "register_grid": registers,
+                "register_positions": decoder_kwargs.get("register_positions"),
             }
         if student_registers is not None:
             assert student_outputs is not None, (
@@ -284,6 +297,10 @@ class LatentMIMConfig(Config):
     # Distillation of the register grid into the Perceiver's detached student.
     register_distillation_head_config: RegisterDistillationHeadConfig | None = None
     projection_only_target: bool = False
+    # GAN / pixel-reconstruction training: token -> pixel head on the decoder output,
+    # and the discriminator decoder (a PredictorConfig with keep_input_tokens=True).
+    pixel_head_config: PixelHeadConfig | None = None
+    discriminator_config: Config | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -334,6 +351,15 @@ class LatentMIMConfig(Config):
                     "register_distillation_head_config requires a Perceiver with a "
                     "student (perceiver_config.student_dims)"
                 )
+        if self.discriminator_config is not None:
+            if self.pixel_head_config is None:
+                raise ValueError("discriminator_config requires pixel_head_config")
+            if not encoder_uses_registers:
+                raise ValueError("the discriminator reads the register grid")
+            if not getattr(self.discriminator_config, "keep_input_tokens", False):
+                raise ValueError("discriminator_config needs keep_input_tokens=True")
+            if getattr(self.discriminator_config, "output_embedding_size", None) != 1:
+                raise ValueError("discriminator_config needs output_embedding_size=1")
 
     def build(self) -> "LatentMIM":
         """Build the Latent Predictor."""
@@ -370,4 +396,14 @@ class LatentMIMConfig(Config):
             supervision_head=supervision_head,
             register_distillation_head=register_distillation_head,
             projection_only_target=self.projection_only_target,
+            pixel_head=(
+                self.pixel_head_config.build()
+                if self.pixel_head_config is not None
+                else None
+            ),
+            discriminator=(
+                self.discriminator_config.build()
+                if self.discriminator_config is not None
+                else None
+            ),
         )

@@ -23,7 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskValue,
     TokensAndMasks,
 )
-from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.attention import Attention, Block
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
     axial_3d_dim_split,
@@ -3255,6 +3255,8 @@ class PredictorBase(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         use_perceiver: bool = False,
         register_dim: int | None = None,
+        query_self_attn: bool = False,
+        keep_input_tokens: bool = False,
     ):
         """Initialize the predictor.
 
@@ -3290,6 +3292,14 @@ class PredictorBase(FlexiVitBase):
             use_perceiver: If True, the decoder cross-attends to the encoder
                 register grid instead of the visible patch tokens.
             register_dim: Width of the register grid; required when use_perceiver.
+            query_self_attn: If True, every block first self-attends among the
+                tokens being decoded (pre-norm, residual), then cross-attends the
+                context, then applies its MLP. Default False keeps the
+                cross-attention-only blocks.
+            keep_input_tokens: If True, tokens marked DECODER keep their input
+                embedding instead of being replaced by the mask token. Used by the
+                GAN discriminator decoder, whose queries carry (real or generated)
+                pixel embeddings.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -3339,6 +3349,35 @@ class PredictorBase(FlexiVitBase):
                 raise ValueError("register_dim is required when use_perceiver is True")
             self.register_to_decoder_embed = nn.Linear(
                 register_dim, decoder_embedding_size, bias=True
+            )
+
+        self.keep_input_tokens = keep_input_tokens
+        self.query_self_attn = query_self_attn
+        self.self_attn_norms: nn.ModuleList | None = None
+        self.self_attn_blocks: nn.ModuleList | None = None
+        if query_self_attn:
+            # One self-attention sub-layer per block, run before that block's
+            # cross-attention (see Predictor.apply_attn).
+            self.self_attn_norms = nn.ModuleList(
+                [nn.LayerNorm(decoder_embedding_size) for _ in range(depth)]
+            )
+            self.self_attn_blocks = nn.ModuleList(
+                [
+                    Attention(
+                        decoder_embedding_size,
+                        num_heads=num_heads,
+                        qkv_bias=True,
+                        qk_norm=qk_norm,
+                        cross_attn=False,
+                        use_flash_attn=use_flash_attn,
+                        position_encoding=self.position_encoding,
+                        rope_base=self.rope_base,
+                        rope_mixed_base=self.rope_mixed_base,
+                        temporal_rope_dim_frac=self.temporal_rope_dim_frac,
+                        rope_temporal_base=self.rope_temporal_base,
+                    )
+                    for _ in range(depth)
+                ]
             )
 
         self.apply(self._init_weights)
@@ -3629,7 +3668,24 @@ class Predictor(PredictorBase):
                 unmasked_tokens_mask.bool() if not self.use_flash_attn else None
             )
 
-        for blk in self.blocks:
+        self_attn_mask = None
+        if self.self_attn_blocks is not None and not self.use_flash_attn:
+            # Key-padding mask for self-attention among the tokens to decode. A sample
+            # with nothing to decode would have an all-False row (NaN softmax), so its
+            # first (padding) slot is let through; its outputs are discarded anyway.
+            self_attn_mask = tokens_to_decode_mask.bool().clone()
+            self_attn_mask[:, 0] |= ~self_attn_mask.any(dim=1)
+
+        for blk_idx, blk in enumerate(self.blocks):
+            if self.self_attn_blocks is not None:
+                assert self.self_attn_norms is not None
+                tokens_to_decode = tokens_to_decode + self.self_attn_blocks[blk_idx](
+                    x=self.self_attn_norms[blk_idx](tokens_to_decode),
+                    cu_seqlens=cu_seqlens_tokens_to_decode,
+                    max_seqlen=max_length_of_tokens_to_decode,
+                    attn_mask=self_attn_mask,
+                    rope_positions=positions_to_decode,
+                )
             # note that we are not taking the inverse of the mask, since split_x_y gives us
             # true values for values we want to take part in attention
             tokens_to_decode = blk(
@@ -3714,8 +3770,9 @@ class Predictor(PredictorBase):
                 x, masked_modality_name
             )
 
-        tokens_only_dict = self.add_masks(decoder_emedded_dict)
-        decoder_emedded_dict.update(tokens_only_dict)
+        if not self.keep_input_tokens:
+            tokens_only_dict = self.add_masks(decoder_emedded_dict)
+            decoder_emedded_dict.update(tokens_only_dict)
         tokens_and_masks = self.apply_attn(
             decoder_emedded_dict,
             timestamps,
@@ -4059,6 +4116,10 @@ class PredictorConfig(Config):
     # encoder register grid (of width register_dim) instead of the visible patch tokens.
     use_perceiver: bool = False
     register_dim: int | None = None
+    # Self-attention among the decode queries before each block's cross-attention.
+    query_self_attn: bool = False
+    # Keep DECODER tokens' input embeddings (GAN discriminator decoder).
+    keep_input_tokens: bool = False
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""

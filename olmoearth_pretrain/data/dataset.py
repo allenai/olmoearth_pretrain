@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
+import os
 import shutil
 import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -375,6 +379,214 @@ def one_hot_worldcover(raw: np.ndarray, dtype: np.dtype) -> np.ndarray:
     return onehot
 
 
+class _LocalFileCache:
+    """Lazily mirror source files (e.g. H5 samples on WEKA) onto a local directory.
+
+    The first time a file is requested it is copied into ``cache_dir`` and the local
+    copy is returned; later requests return the local copy directly. The cache is
+    shared by all processes on a node only through the filesystem: every copy goes to
+    a uniquely named temp file in the destination directory and is then moved into
+    place with ``os.replace``, so concurrent dataloader workers or ranks racing on the
+    same file are safe (the last writer wins, and every candidate is complete).
+
+    Caching is best effort. When free space on the cache disk would drop below
+    ``min_free_gb``, or a copy fails for any reason, the source path is returned so
+    the caller reads it directly. Failures are logged at most once per
+    ``warning_interval_s`` per process.
+
+    Per-process state (counters, the cached free-space reading) is reset whenever the
+    object is used in a new process, so it works with forked or spawned dataloader
+    workers.
+    """
+
+    # Read the source in large chunks; H5 samples are a few MB each.
+    COPY_BUFSIZE = 8 * 1024 * 1024
+
+    def __init__(
+        self,
+        cache_dir: str | os.PathLike,
+        min_free_gb: float = 200.0,
+        disk_check_interval_s: float = 5.0,
+        warning_interval_s: float = 60.0,
+        stats_log_every: int = 10_000,
+    ) -> None:
+        """Create the cache.
+
+        Args:
+            cache_dir: local directory to store cached copies in. Created lazily.
+            min_free_gb: skip caching when free space on the cache disk would drop
+                below this many GiB.
+            disk_check_interval_s: re-read free space (statvfs) at most this often
+                per process; in between, bytes copied by this process are subtracted
+                from the last reading.
+            warning_interval_s: minimum seconds between copy-failure / disk-full
+                warnings per process.
+            stats_log_every: log hit/miss counters every this many requests per
+                process (0 disables).
+        """
+        cache_dir = os.fspath(cache_dir)
+        if "://" in cache_dir:
+            raise ValueError(
+                f"local cache dir must be a local filesystem path, got {cache_dir}"
+            )
+        self.cache_dir = cache_dir
+        self.min_free_bytes = int(min_free_gb * 1024**3)
+        self.disk_check_interval_s = disk_check_interval_s
+        self.warning_interval_s = warning_interval_s
+        self.stats_log_every = stats_log_every
+        # None means "per-process state not initialized in this process yet".
+        self._pid: int | None = None
+
+    def _init_process_state(self) -> None:
+        """Reset per-process state and log that caching is enabled."""
+        self._pid = os.getpid()
+        self.hits = 0
+        self.misses = 0
+        self.skipped_full = 0
+        self.failures = 0
+        self._free_bytes: int | None = None
+        self._last_disk_check = -math.inf
+        self._bytes_since_check = 0
+        self._max_file_size = 0
+        self._last_warning_time = -math.inf
+        self._suppressed_warnings = 0
+        self._made_dirs: set[str] = set()
+        free_gb: float | str
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            free_gb = shutil.disk_usage(self.cache_dir).free / 1024**3
+        except Exception as e:
+            free_gb = f"unknown ({e!r})"
+        if isinstance(free_gb, float):
+            free_gb = f"{free_gb:.1f}"
+        logger.info(
+            f"Local H5 cache enabled (pid {self._pid}): dir={self.cache_dir}, "
+            f"free={free_gb} GiB, reserve={self.min_free_bytes / 1024**3:.1f} GiB"
+        )
+
+    def _ensure_process_state(self) -> None:
+        if self._pid != os.getpid():
+            self._init_process_state()
+
+    def local_path_for(self, source: UPath) -> str:
+        """Return the local cache path for a source file.
+
+        The path is ``cache_dir/<16-hex sha1 of the source directory>/<file name>``,
+        so files with the same name from different source directories never collide.
+        """
+        parent = str(source.parent)
+        digest = hashlib.sha1(parent.encode("utf-8")).hexdigest()[:16]
+        return os.path.join(self.cache_dir, digest, source.name)
+
+    def _warn(self, msg: str) -> None:
+        """Log a warning at most once per ``warning_interval_s`` in this process."""
+        now = time.monotonic()
+        if now - self._last_warning_time < self.warning_interval_s:
+            self._suppressed_warnings += 1
+            return
+        suffix = ""
+        if self._suppressed_warnings:
+            suffix = f" ({self._suppressed_warnings} similar warnings suppressed)"
+        logger.warning(f"Local H5 cache (pid {os.getpid()}): {msg}{suffix}")
+        self._last_warning_time = now
+        self._suppressed_warnings = 0
+
+    def _has_room(self) -> bool:
+        """Whether one more file fits on the cache disk without breaking the reserve."""
+        now = time.monotonic()
+        if (
+            self._free_bytes is None
+            or now - self._last_disk_check >= self.disk_check_interval_s
+        ):
+            self._free_bytes = shutil.disk_usage(self.cache_dir).free
+            self._last_disk_check = now
+            self._bytes_since_check = 0
+        estimated_free = self._free_bytes - self._bytes_since_check
+        return estimated_free - self._max_file_size >= self.min_free_bytes
+
+    def _maybe_log_stats(self) -> None:
+        total = self.hits + self.misses + self.skipped_full + self.failures
+        if self.stats_log_every > 0 and total % self.stats_log_every == 0:
+            logger.info(
+                f"Local H5 cache (pid {os.getpid()}): {total} reads, "
+                f"hits={self.hits} misses={self.misses} "
+                f"skipped_disk_full={self.skipped_full} failures={self.failures}"
+            )
+
+    def _copy(self, source: UPath, local_path: str) -> bool:
+        """Copy ``source`` to ``local_path`` atomically. Returns True on success."""
+        local_dir = os.path.dirname(local_path)
+        tmp_path = f"{local_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            if local_dir not in self._made_dirs:
+                os.makedirs(local_dir, exist_ok=True)
+                self._made_dirs.add(local_dir)
+            if not self._has_room():
+                self.skipped_full += 1
+                self._warn(
+                    f"free space on {self.cache_dir} is below the "
+                    f"{self.min_free_bytes / 1024**3:.1f} GiB reserve; "
+                    "reading from the source without caching"
+                )
+                return False
+            with source.open("rb") as src, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(src, dst, self.COPY_BUFSIZE)
+                size = dst.tell()
+            os.replace(tmp_path, local_path)
+        except Exception as e:
+            self.failures += 1
+            self._warn(
+                f"failed to cache {source} to {local_path} ({e!r}); "
+                "reading from the source"
+            )
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return False
+        self.misses += 1
+        self._bytes_since_check += size
+        self._max_file_size = max(self._max_file_size, size)
+        return True
+
+    def get(
+        self,
+        source: UPath,
+        on_source_read: Callable[[], None] | None = None,
+    ) -> tuple[UPath, bool]:
+        """Return the path to read ``source`` from, caching it locally on a miss.
+
+        Args:
+            source: the source file.
+            on_source_read: called once right before the source is read (on a miss
+                or a fallback), e.g. to apply read throttling. Not called on a hit.
+
+        Returns:
+            ``(path, is_local_copy)``: the local cached copy and True on a hit or a
+            successful copy, otherwise the original ``source`` and False.
+        """
+        self._ensure_process_state()
+        local_path = self.local_path_for(source)
+        if os.path.exists(local_path):
+            self.hits += 1
+            self._maybe_log_stats()
+            return UPath(local_path), True
+        if on_source_read is not None:
+            on_source_read()
+        copied = self._copy(source, local_path)
+        self._maybe_log_stats()
+        if copied:
+            return UPath(local_path), True
+        return source, False
+
+    def invalidate(self, source: UPath) -> None:
+        """Remove the cached copy of ``source`` (e.g. if it turned out unreadable)."""
+        try:
+            os.remove(self.local_path_for(source))
+        except OSError:
+            pass
+
+
 class GetItemArgs(NamedTuple):
     """Arguments for the __getitem__ method of the OlmoEarthDataset."""
 
@@ -404,6 +616,8 @@ class OlmoEarthDataset(Dataset):
         seed: int = 0,
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
+        local_cache_dir: str | os.PathLike | None = None,
+        local_cache_min_free_gb: float = 200.0,
     ):
         """Initialize the dataset.
 
@@ -429,6 +643,13 @@ class OlmoEarthDataset(Dataset):
             seed: For selecting the dataset percentage.
             apply_cutmix: Whether or not to apply CutMix augmentation during subsetting.
             filter_idx_file: If not None, filters indices by the values in this numpy array
+            local_cache_dir: optional directory on node-local disk (e.g. NVMe). When
+                set, each sample H5 file is copied there the first time it is read and
+                later reads use the local copy (see _LocalFileCache). Best effort: on
+                low disk space or copy errors, the source is read directly. Cannot be
+                combined with cache_dir.
+            local_cache_min_free_gb: stop adding files to local_cache_dir when its
+                disk's free space would drop below this many GiB.
 
         Returns:
             None
@@ -439,6 +660,13 @@ class OlmoEarthDataset(Dataset):
         self.cache_dir = cache_dir
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if local_cache_dir is not None and cache_dir is not None:
+            raise ValueError("cache_dir and local_cache_dir cannot both be set")
+        self._local_cache: _LocalFileCache | None = None
+        if local_cache_dir is not None:
+            self._local_cache = _LocalFileCache(
+                local_cache_dir, min_free_gb=local_cache_min_free_gb
+            )
 
         self.training_modalities = training_modalities
 
@@ -814,6 +1042,9 @@ class OlmoEarthDataset(Dataset):
         self, h5_file_path: UPath
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read the h5 file."""
+        if self._local_cache is not None:
+            return self._read_h5_file_with_local_cache(h5_file_path)
+
         if self.cache_dir is not None:
             cache_file_path = self.cache_dir / h5_file_path.name
             logger.debug(f"Caching H5 file {h5_file_path} to {cache_file_path}")
@@ -830,6 +1061,35 @@ class OlmoEarthDataset(Dataset):
         else:
             self._apply_throttling()
 
+        return self._read_h5_contents(h5_file_path)
+
+    def _read_h5_file_with_local_cache(
+        self, h5_file_path: UPath
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read the h5 file through the node-local cache (local_cache_dir)."""
+        assert self._local_cache is not None
+        path, is_local_copy = self._local_cache.get(
+            h5_file_path, on_source_read=self._apply_throttling
+        )
+        if not is_local_copy:
+            return self._read_h5_contents(path)
+        try:
+            return self._read_h5_contents(path)
+        except OSError as e:
+            # A cached copy should never be corrupt (it is moved into place only once
+            # complete), but if it is, drop it and fall back to the source.
+            logger.warning(
+                f"Failed to read cached copy {path} of {h5_file_path} ({e!r}); "
+                "removing it and reading the source"
+            )
+            self._local_cache.invalidate(h5_file_path)
+            self._apply_throttling()
+            return self._read_h5_contents(h5_file_path)
+
+    def _read_h5_contents(
+        self, h5_file_path: UPath
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read the training modalities and missing-timestep masks from an h5 file."""
         sample_dict = {}
         with h5_file_path.open("rb") as f:
             with h5py.File(f, "r") as h5file:
@@ -994,6 +1254,10 @@ class OlmoEarthDatasetConfig(Config):
     seed: int = 0
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
+    # Node-local directory (e.g. ephemeral NVMe) to lazily cache sample H5 files in.
+    local_cache_dir: str | None = None
+    # Stop caching when free space on local_cache_dir's disk would drop below this.
+    local_cache_min_free_gb: float = 200.0
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
@@ -1016,6 +1280,8 @@ class OlmoEarthDatasetConfig(Config):
         # Validate supported_modalities
         if not isinstance(self.training_modalities, list):
             raise ValueError("training_modalities must be a list")
+        if self.local_cache_dir is not None and self.cache_dir is not None:
+            raise ValueError("cache_dir and local_cache_dir cannot both be set")
 
     @property
     def h5py_dir_upath(self) -> UPath:
