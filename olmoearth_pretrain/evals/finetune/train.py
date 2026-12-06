@@ -168,8 +168,14 @@ def compute_eval_metrics(
     patch_size: int,
     primary_metric: EvalMetric | None = None,
     primary_metric_class: int | None = None,
+    extra_test_loaders: dict[str, DataLoader] | None = None,
+    task_name: str = "",
 ) -> EvalTaskResult:
-    """Evaluate a finetuned model on val and test sets."""
+    """Evaluate a finetuned model on val and test sets.
+
+    extra_test_loaders: more test-split subsets (e.g. "testclean"), scored like test and
+    returned in extra_test_results["<task_name>_<key>"].
+    """
     ft.eval()
 
     if task_config.task_type == TaskType.CLASSIFICATION:
@@ -228,7 +234,31 @@ def compute_eval_metrics(
                 primary_metric_class=primary_metric_class,
             )
 
-    return EvalTaskResult(val_result=val_result, test_result=test_result)
+    result = EvalTaskResult(val_result=val_result, test_result=test_result)
+    for key, loader in (extra_test_loaders or {}).items():
+        if task_config.task_type == TaskType.CLASSIFICATION:
+            extra = eval_cls(
+                ft,
+                loader,
+                device,
+                task_config.is_multilabel,
+                primary_metric=primary_metric,
+                primary_metric_class=primary_metric_class,
+            )
+        elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+            extra = eval_reg(ft, loader, device, primary_metric=primary_metric)
+        else:
+            extra = eval_seg(
+                ft,
+                loader,
+                device,
+                task_config.num_classes,
+                patch_size,
+                primary_metric=primary_metric,
+                primary_metric_class=primary_metric_class,
+            )
+        result.extra_test_results[f"{task_name}_{key}"] = extra
+    return result
 
 
 def run_finetune_eval(
@@ -260,8 +290,11 @@ def run_finetune_eval(
     random_flip_aug: bool = False,
     llrd_decay: float | None = None,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+    extra_test_loaders: dict[str, DataLoader] | None = None,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
+
+    extra_test_loaders: extra test subsets scored at the end (compute_eval_metrics).
 
     random_flip_aug: per-sample random h/v flips of train batches (random_flip).
     llrd_decay: layer-wise LR decay (llrd_param_groups) with no frozen-backbone phase,
@@ -332,6 +365,8 @@ def run_finetune_eval(
             patch_size,
             primary_metric=primary_metric,
             primary_metric_class=primary_metric_class,
+            extra_test_loaders=extra_test_loaders,
+            task_name=task_name,
         )
 
     # Freeze the backbone for the first portion of epochs
@@ -416,6 +451,8 @@ def run_finetune_eval(
                 patch_size,
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
+                extra_test_loaders=extra_test_loaders,
+                task_name=task_name,
             )
 
     ft.train()
@@ -572,4 +609,6 @@ def run_finetune_eval(
         patch_size,
         primary_metric=primary_metric,
         primary_metric_class=primary_metric_class,
+        extra_test_loaders=extra_test_loaders,
+        task_name=task_name,
     )

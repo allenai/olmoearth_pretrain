@@ -88,6 +88,48 @@ def _seed_worker(worker_id: int, base_seed: int) -> None:
     torch.manual_seed(worker_seed)
 
 
+def few_label_subset(
+    keep: np.ndarray, fraction: float, seed: int, group_size: int = 1
+) -> np.ndarray:
+    """Deterministic group-wise train subset (see DownstreamTaskConfig.fast_train_fraction).
+
+    keep: sorted kept pack indices. Groups are index // group_size; they are ordered by a
+    permutation seeded with ``seed`` and the first round(fraction * n_groups) (at least
+    one) are kept, so the subset depends only on (keep, fraction, seed, group_size) and a
+    smaller fraction is a subset of a larger one with the same seed.
+    """
+    if not 0 < fraction <= 1:
+        raise ValueError(f"fast_train_fraction must be in (0, 1], got {fraction}")
+    groups = np.unique(keep // group_size)
+    order = np.random.default_rng(seed).permutation(len(groups))
+    n = max(1, int(round(fraction * len(groups))))
+    chosen = groups[np.sort(order[:n])]
+    return keep[np.isin(keep // group_size, chosen)]
+
+
+class CyclingPermutationSampler(torch.utils.data.Sampler[int]):
+    """num_samples indices drawn from consecutive random permutations of range(n)."""
+
+    def __init__(
+        self, n: int, num_samples: int, generator: torch.Generator | None = None
+    ) -> None:
+        """n: dataset size; num_samples: indices per epoch."""
+        self.n = n
+        self.num_samples = num_samples
+        self.generator = generator
+
+    def __iter__(self) -> Any:
+        """One epoch of indices."""
+        out: list[int] = []
+        while len(out) < self.num_samples:
+            out.extend(torch.randperm(self.n, generator=self.generator).tolist())
+        return iter(out[: self.num_samples])
+
+    def __len__(self) -> int:
+        """Indices per epoch."""
+        return self.num_samples
+
+
 class EvalMode(StrEnum):
     """Eval mode."""
 
@@ -209,6 +251,25 @@ class DownstreamTaskConfig:
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
+    # Few-label FT (2026-12-06, open-set go/no-go), all with fast_pack_dir:
+    # fast_keep_dir/<split>.npy lists the pack sample indices kept per split (e.g. dropping
+    # samples whose window intersects the open-set label bank); a missing file keeps all.
+    fast_keep_dir: str | None = None
+    # Train on a deterministic fraction of the (kept) train groups. A group is
+    # fast_subset_group_size consecutive pack samples (the 16 tiles of one 128 px PASTIS
+    # patch), so a patch is in or out as a whole. The groups are ordered by a permutation
+    # seeded with fast_subset_seed and the first round(fraction * n) are kept, so a smaller
+    # fraction is a subset of a larger one, and the draw does not depend on the model.
+    fast_train_fraction: float | None = None
+    fast_subset_seed: int = 42
+    fast_subset_group_size: int = 1
+    # Epoch length floor: an epoch draws max(len(train subset), this) samples, cycling
+    # through fresh permutations of the subset, so small fractions keep a minimum number
+    # of optimizer steps (and the plateau scheduler a comparable epoch).
+    fast_min_train_samples_per_epoch: int | None = None
+    # An extra test evaluation on these pack test indices (.npy), logged as
+    # "test_clean score: ..." and in extra_test_results["<task>_testclean"].
+    fast_extra_test_indices: str | None = None
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -336,6 +397,12 @@ class DownstreamEvaluator:
         self.ft_random_flip = task.ft_random_flip
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
+        self.fast_keep_dir = task.fast_keep_dir
+        self.fast_train_fraction = task.fast_train_fraction
+        self.fast_subset_seed = task.fast_subset_seed
+        self.fast_subset_group_size = task.fast_subset_group_size
+        self.fast_min_train_samples_per_epoch = task.fast_min_train_samples_per_epoch
+        self.fast_extra_test_indices = task.fast_extra_test_indices
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -649,18 +716,27 @@ class DownstreamEvaluator:
         batch_size: int,
         seed: int | None = None,
         shuffle: bool = False,
+        indices_override: list[int] | None = None,
     ) -> DataLoader:
         """Data loader over the task's fast pack (see DownstreamTaskConfig.fast_pack_dir)."""
         assert self.fast_pack_dir is not None
         split_dir = "valid" if split in ("val", "valid") else split
         local = localize_pack(os.path.join(self.fast_pack_dir, split_dir))
         indices = None
+        if indices_override is not None:
+            indices = sorted(indices_override)
+        else:
+            indices = self._packed_split_indices(
+                split_dir, PackedEvalDataset(local).meta["n"]
+            )
         if split_dir == "valid" and self.fast_val_max_samples is not None:
-            n = PackedEvalDataset(local).meta["n"]
+            pool = indices if indices is not None else None
+            n = len(pool) if pool is not None else PackedEvalDataset(local).meta["n"]
             if n > self.fast_val_max_samples:
                 g = torch.Generator().manual_seed(self.max_train_samples_seed)
+                pick = torch.randperm(n, generator=g)[: self.fast_val_max_samples]
                 indices = sorted(
-                    torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
+                    (pool[i] for i in pick.tolist()) if pool is not None else pick.tolist()
                 )
         eval_ds = PackedEvalDataset(local, indices=indices)
         logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
@@ -671,8 +747,21 @@ class DownstreamEvaluator:
             generator = torch.Generator()
             generator.manual_seed(split_seed)
             worker_init_fn = partial(_seed_worker, base_seed=split_seed)
-        sampler = None
+        sampler: Any = None
         if (
+            shuffle
+            and split_dir == "train"
+            and self.fast_min_train_samples_per_epoch is not None
+            and len(eval_ds) < self.fast_min_train_samples_per_epoch
+        ):
+            sampler = CyclingPermutationSampler(
+                len(eval_ds), self.fast_min_train_samples_per_epoch, generator
+            )
+            logger.info(
+                f"Train subset of {len(eval_ds)} samples, {len(sampler)} per epoch "
+                "(fast_min_train_samples_per_epoch)"
+            )
+        elif (
             shuffle
             and split_dir == "train"
             and self.fast_train_samples_per_epoch is not None
@@ -696,6 +785,27 @@ class DownstreamEvaluator:
             pin_memory=torch.cuda.is_available(),
             prefetch_factor=4 if self.num_workers > 0 else None,
         )
+
+    def _packed_split_indices(self, split_dir: str, n: int) -> list[int] | None:
+        """Kept (fast_keep_dir) and, for train, fraction-subsampled pack indices; None = all."""
+        keep: np.ndarray | None = None
+        if self.fast_keep_dir:
+            path = os.path.join(self.fast_keep_dir, f"{split_dir}.npy")
+            if os.path.exists(path):
+                keep = np.sort(np.load(path).astype(np.int64))
+                logger.info(f"fast_keep_dir: keeping {len(keep)}/{n} {split_dir} samples")
+        if split_dir == "train" and self.fast_train_fraction is not None:
+            keep = few_label_subset(
+                np.arange(n) if keep is None else keep,
+                self.fast_train_fraction,
+                self.fast_subset_seed,
+                self.fast_subset_group_size,
+            )
+            logger.info(
+                f"fast_train_fraction {self.fast_train_fraction}: {len(keep)} train samples "
+                f"(seed {self.fast_subset_seed}, group {self.fast_subset_group_size})"
+            )
+        return None if keep is None else keep.tolist()
 
     def _resolve_normalizer(self) -> EmbeddingNormalizer | None:
         """The configured (stateless) embedding normalization, or None for NONE."""
@@ -1038,6 +1148,12 @@ class DownstreamEvaluator:
             test_loader = self._get_data_loader("test", self.ft_batch_size)
         else:
             test_loader = None
+        extra_test_loaders: dict[str, DataLoader] = {}
+        if self.run_on_test and self.fast_extra_test_indices and self.fast_pack_dir:
+            extra_idx = np.load(self.fast_extra_test_indices).astype(np.int64).tolist()
+            extra_test_loaders["testclean"] = self._get_packed_data_loader(
+                "test", self.ft_batch_size, indices_override=extra_idx
+            )
 
         # Use encoder if present
         if hasattr(self.trainer.train_module.model, "encoder"):
@@ -1108,10 +1224,15 @@ class DownstreamEvaluator:
             random_flip_aug=self.ft_random_flip,
             llrd_decay=self.ft_llrd_decay,
             multilevel_blocks=self.ft_multilevel_blocks,
+            extra_test_loaders=extra_test_loaders or None,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
         )
+        for name, extra in result.extra_test_results.items():
+            logger.info(
+                f"Downstream evaluator {self.evaluation_name} {name} test_clean score: {extra}"
+            )
         model.load_state_dict(original_state)
         del original_state
 
