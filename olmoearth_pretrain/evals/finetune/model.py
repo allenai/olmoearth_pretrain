@@ -13,12 +13,15 @@ from olmoearth_pretrain.evals.finetune.conv_skip_head import (
     ConvSkipHead,
     pretrained_conv_skip_stem,
 )
+from olmoearth_pretrain.evals.finetune.multilevel_head import MultiLevelHead
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
-HeadType = Literal["linear", "unet", "convskip"]
+HeadType = Literal["linear", "unet", "convskip", "multilevel", "multilevelskip"]
 # Dense (per-pixel) heads that emit (B, num_classes, H, W) pixel-space logits.
-_PIXEL_HEADS = ("unet", "convskip")
+_PIXEL_HEADS = ("unet", "convskip", "multilevel", "multilevelskip")
+# Multi-level heads: location tokens + the encoder's outputs after these blocks.
+DEFAULT_MULTILEVEL_BLOCKS = (3, 6, 9)
 
 
 class BackboneWithHead(nn.Module):
@@ -36,12 +39,15 @@ class BackboneWithHead(nn.Module):
         head_type: HeadType = "linear",
         location_query_patch_size: int | None = None,
         linear_head_fix: bool = False,
+        multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     ) -> None:
         """Initialize the backbone with head.
 
         linear_head_fix: size the linear segmentation head's per-cell logit block to the
         label (label_size / grid_size per side) instead of patch_size (see
         DownstreamTaskConfig.ft_linear_head_fix). ``logit_patch`` records the side used.
+        multilevel_blocks: for head_type multilevel / multilevelskip, the encoder blocks
+        (1-indexed counts) whose outputs are fused with the location tokens.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -73,6 +79,11 @@ class BackboneWithHead(nn.Module):
         self.logit_patch = patch_size
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
         self.pixel_space_output: bool = head_type in _PIXEL_HEADS
+        self.multilevel_blocks = tuple(multilevel_blocks)
+        if head_type in ("multilevel", "multilevelskip"):
+            # The encoder returns its per-block token dicts for these blocks
+            # (Encoder.apply_attn); BackboneWithHead owns the backbone during FT.
+            model.capture_block_outputs = self.multilevel_blocks
         # placeholder head; real in_dim discovered on first forward
         self._head: nn.Module = nn.Linear(1, 1, bias=True)
         self._inited = False
@@ -93,6 +104,13 @@ class BackboneWithHead(nn.Module):
         """Initialize the head based on the embedding dimension."""
         if self.head_type == "convskip":
             self._head = ConvSkipHead(in_dim=emb_dim, num_classes=self.num_classes)
+        elif self.head_type in ("multilevel", "multilevelskip"):
+            self._head = MultiLevelHead(
+                in_dim=emb_dim,
+                num_classes=self.num_classes,
+                num_intermediate=len(self.multilevel_blocks),
+                use_conv_skip=self.head_type == "multilevelskip",
+            )
         elif self.head_type == "unet":
             # Per-pixel decoder; num_classes=1 yields dense regression values.
             self._head = UNetDecoder(
@@ -135,6 +153,13 @@ class BackboneWithHead(nn.Module):
             emb = emb.to(dev, non_blocking=True)
         if self.head_type == "convskip":
             out = self._head(emb, batch, stem=pretrained_conv_skip_stem(self.backbone))
+        elif self.head_type in ("multilevel", "multilevelskip"):
+            out = self._head(
+                emb,
+                self.wrapper.__dict__.get("last_intermediates") or [],
+                batch,
+                stem=pretrained_conv_skip_stem(self.backbone),
+            )
         else:
             out = self._head(emb)
         if self.task_type == TaskType.PER_PIXEL_REGRESSION:

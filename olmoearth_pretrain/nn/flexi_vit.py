@@ -2551,6 +2551,11 @@ class Encoder(FlexiVitBase):
             if positions is not None:
                 positions = self.add_register_positions(positions)
 
+        # FT multi-level heads: per-modality token dicts after these blocks (1-indexed
+        # block counts), in the same layout as the final output (see forward()).
+        capture_blocks = getattr(self, "capture_block_outputs", None) or ()
+        captured: list[dict[str, Tensor]] = []
+
         # Apply attn with varying encoder depths
         for i_blk, blk in enumerate(self.blocks):
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
@@ -2577,6 +2582,21 @@ class Encoder(FlexiVitBase):
                 attn_mask=attn_mask,
                 rope_positions=positions,
             )
+            if (i_blk + 1) in capture_blocks:
+                inter = tokens
+                if self.has_register_tokens:
+                    inter, _ = self.pop_register_tokens(inter)
+                if self.use_flash_attn:
+                    inter = self.unpack_tokens(inter, new_mask, og_shape)
+                inter = self._maybe_add_removed_tokens(
+                    inter, indices, new_mask, fast_pass
+                )
+                inter_dict = self.split_and_expand_per_modality(
+                    inter, modalities_to_dims_dict
+                )
+                inter_dict.update(original_masks_dict)
+                captured.append(inter_dict)
+        self._captured_block_outputs = captured
 
         if self.has_register_tokens:
             tokens, register_tokens = self.pop_register_tokens(tokens)
@@ -2705,6 +2725,11 @@ class Encoder(FlexiVitBase):
         output_dict: dict[str, Any] = {
             "tokens_and_masks": output,
         }
+        captured = self.__dict__.pop("_captured_block_outputs", None)
+        if captured:
+            output_dict["intermediate_tokens_and_masks"] = [
+                TokensAndMasks(**d) for d in captured
+            ]
         if token_norm_stats:
             output_dict["token_norm_stats"] = token_norm_stats
 

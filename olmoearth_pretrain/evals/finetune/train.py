@@ -38,6 +38,7 @@ from olmoearth_pretrain.evals.finetune.evaluate import (
     eval_seg,
 )
 from olmoearth_pretrain.evals.finetune.model import (
+    DEFAULT_MULTILEVEL_BLOCKS,
     BackboneWithHead,
     HeadType,
     set_backbone_trainable,
@@ -55,6 +56,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
 def _primary_metric_higher_is_better(
@@ -69,6 +71,63 @@ def _primary_metric_higher_is_better(
 
 
 logger = getLogger(__name__)
+
+
+def random_flip(
+    masked: MaskedOlmoEarthSample, label: torch.Tensor
+) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
+    """Per-sample random horizontal and vertical flips of the imagery and its label.
+
+    Every (B, H, W, ...) tensor of the sample (spatial modalities and their masks) and a
+    spatial label (B, H, W, ...) get the same flips; per-sample scalar labels, timestamps
+    and non-spatial modalities are left as they are.
+    """
+    b = label.shape[0]
+    hflip = torch.rand(b, device=label.device) < 0.5
+    vflip = torch.rand(b, device=label.device) < 0.5
+
+    def flip(x: torch.Tensor) -> torch.Tensor:
+        shape = (b,) + (1,) * (x.dim() - 1)
+        x = torch.where(hflip.to(x.device).view(shape), x.flip(2), x)
+        return torch.where(vflip.to(x.device).view(shape), x.flip(1), x)
+
+    d = masked.as_dict()
+    for k, v in d.items():
+        if k != "timestamps" and isinstance(v, torch.Tensor) and v.dim() >= 4:
+            d[k] = flip(v)
+    if label.dim() >= 3:
+        label = flip(label)
+    return MaskedOlmoEarthSample.from_dict(d), label
+
+
+def llrd_param_groups(
+    ft: BackboneWithHead, lr: float, decay: float
+) -> list[dict[str, Any]]:
+    """Layer-wise LR decay param groups, as rslearn's LayerDecayAdamW (Studio's FT default).
+
+    With N encoder blocks: block i gets lr * decay ** (N - i), the patch embeddings and
+    composite encodings get lr * decay ** N (layer 0, as block 0), and everything else
+    (final norm, attention pooler, conv_skip, the FT head) gets lr.
+    """
+    num_layers = len(ft.backbone.blocks)
+    groups: dict[int, list[nn.Parameter]] = {}
+    for name, p in ft.named_parameters():
+        layer = num_layers
+        if name.startswith("backbone."):
+            rel = name[len("backbone.") :]
+            if rel.startswith("blocks."):
+                layer = int(rel.split(".")[1])
+            elif rel.startswith(("patch_embeddings.", "composite_encodings.")):
+                layer = 0
+        groups.setdefault(layer, []).append(p)
+    out = []
+    for layer in sorted(groups):
+        group_lr = lr * decay ** (num_layers - layer)
+        out.append({"params": groups[layer], "lr": group_lr})
+        logger.info(
+            f"LLRD group layer={layer} lr={group_lr:.3e} params={len(groups[layer])}"
+        )
+    return out
 
 
 def _get_wandb_logger(trainer: Trainer) -> Any | None:
@@ -198,8 +257,16 @@ def run_finetune_eval(
     location_query_patch_size: int | None = None,
     linear_head_fix: bool = False,
     epoch_val_score_metrics: bool = True,
+    random_flip_aug: bool = False,
+    llrd_decay: float | None = None,
+    multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
 ) -> EvalTaskResult:
-    """Finetune the model on a downstream task and evaluate."""
+    """Finetune the model on a downstream task and evaluate.
+
+    random_flip_aug: per-sample random h/v flips of train batches (random_flip).
+    llrd_decay: layer-wise LR decay (llrd_param_groups) with no frozen-backbone phase,
+        as Studio's FT default (0.65); None = the frozen-then-unfrozen schedule.
+    """
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
         raise NotImplementedError(
             "Finetune eval does not support scalar (per-sample) regression yet; "
@@ -225,6 +292,7 @@ def run_finetune_eval(
         eval_on_encoder_tokens=eval_on_encoder_tokens,
         head_type=head_type,
         linear_head_fix=linear_head_fix,
+        multilevel_blocks=multilevel_blocks,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
@@ -268,6 +336,8 @@ def run_finetune_eval(
 
     # Freeze the backbone for the first portion of epochs
     freeze_epochs = math.ceil(FREEZE_EPOCH_FRACTION * epochs) if epochs > 0 else 0
+    if llrd_decay is not None:
+        freeze_epochs = 0
     backbone_unfrozen = freeze_epochs == 0
     if not backbone_unfrozen:
         set_backbone_trainable(ft.backbone, False)
@@ -276,7 +346,10 @@ def run_finetune_eval(
         )
 
     current_lr = lr
-    opt = torch.optim.AdamW(ft.parameters(), lr=current_lr)
+    if llrd_decay is not None:
+        opt = torch.optim.AdamW(llrd_param_groups(ft, current_lr, llrd_decay))
+    else:
+        opt = torch.optim.AdamW(ft.parameters(), lr=current_lr)
     higher_is_better = _primary_metric_higher_is_better(
         task_config.task_type, primary_metric
     )
@@ -376,6 +449,8 @@ def run_finetune_eval(
         for i, (masked, label) in enumerate(train_loader):
             label = label.to(device=device)
             masked = to_device(masked, device)
+            if random_flip_aug:
+                masked, label = random_flip(masked, label)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits, label = ft(masked, label)
                 if task_config.task_type == TaskType.SEGMENTATION:

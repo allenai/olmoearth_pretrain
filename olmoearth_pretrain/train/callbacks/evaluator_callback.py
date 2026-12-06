@@ -199,6 +199,16 @@ class DownstreamTaskConfig:
     # training (model selection uses the primary metric; kept if the primary metric is
     # auroc/prauc); the final val/test evaluation always computes every metric.
     ft_epoch_val_score_metrics: bool = True
+    # FT recipe (round 2, 2026-12-06; all off = the earlier recipe):
+    # per-sample random horizontal/vertical flips of train batches (image + label).
+    ft_random_flip: bool = False
+    # Layer-wise LR decay as Studio's FT default (rslearn LayerDecayAdamW, 0.65): block i
+    # of N gets lr * decay ** (N - i), patch embeddings decay ** N, head/pooler lr; no
+    # frozen-backbone phase. None = freeze the first 20% of epochs, then lr x 0.1.
+    ft_llrd_decay: float | None = None
+    # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
+    # outputs are fused with the location tokens (finetune/multilevel_head.py).
+    ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -323,6 +333,9 @@ class DownstreamEvaluator:
         self.fast_val_max_samples = task.fast_val_max_samples
         self.ft_linear_head_fix = task.ft_linear_head_fix
         self.ft_epoch_val_score_metrics = task.ft_epoch_val_score_metrics
+        self.ft_random_flip = task.ft_random_flip
+        self.ft_llrd_decay = task.ft_llrd_decay
+        self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1092,6 +1105,9 @@ class DownstreamEvaluator:
             linear_head_fix=self.ft_linear_head_fix,
             epoch_val_score_metrics=self.ft_epoch_val_score_metrics,
             use_dice_loss=self.use_dice_loss,
+            random_flip_aug=self.ft_random_flip,
+            llrd_decay=self.ft_llrd_decay,
+            multilevel_blocks=self.ft_multilevel_blocks,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

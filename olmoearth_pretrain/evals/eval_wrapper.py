@@ -236,6 +236,11 @@ class OlmoEarthEvalWrapper(EvalWrapper):
                 fast_pass=fast_pass,
                 **location_query_kwargs,
             )
+            # Per-block token dicts when the encoder's capture_block_outputs is set
+            # (FT multi-level head, finetune/multilevel_head.py); None otherwise.
+            self.last_intermediates = encoder_output.get(
+                "intermediate_tokens_and_masks"
+            )
             if (
                 not self.eval_on_encoder_tokens
                 and getattr(self.model, "use_attention_pooler", False)
