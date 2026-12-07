@@ -311,6 +311,7 @@ class OlmoEarthTrainModule(TrainModule):
         self.optimizer: Optimizer = optim_config.build(
             self.model,
         )
+        self._params = list(self.model.parameters())
         self.rank_microbatch_size = rank_microbatch_size
         self.autocast_precision = autocast_precision
         self.max_grad_norm = max_grad_norm
@@ -498,17 +499,17 @@ class OlmoEarthTrainModule(TrainModule):
         world_size = get_world_size(group)
         if world_size == 1:
             return
-        grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
-        for p in self.model.parameters():
+        grads_by_dtype: dict[torch.dtype, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        for p in self._params:
             if p.grad is not None:
-                grads_by_dtype.setdefault(p.grad.dtype, []).append(p.grad)
+                grads_by_dtype.setdefault(p.grad.dtype, []).append((p, p.grad))
         for grads in grads_by_dtype.values():
-            flat = torch.cat([g.reshape(-1) for g in grads])
+            flat = torch.cat([g.reshape(-1) for _, g in grads])
             dist.all_reduce(flat, group=group)
             flat.div_(world_size)
             offset = 0
-            for g in grads:
-                g.copy_(flat[offset : offset + g.numel()].view_as(g))
+            for p, g in grads:
+                p.grad = flat[offset : offset + g.numel()].view_as(g)
                 offset += g.numel()
 
     @contextlib.contextmanager
@@ -587,7 +588,7 @@ class OlmoEarthTrainModule(TrainModule):
         # return torch.nn.utils.clip_grad_norm_(
         #     self.model.parameters(), max_grad_norm, norm_type=norm_type, foreach=foreach
         # )
-        parameters = [p for p in self.model.parameters()]
+        parameters = self._params
         grads = [p.grad for p in parameters if p.grad is not None]
         total_norm = nn.utils.get_total_norm(
             grads, norm_type=norm_type, error_if_nonfinite=False, foreach=foreach
