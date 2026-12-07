@@ -52,10 +52,7 @@ def get_modalities_to_process(
     available_modalities: list[str], supported_modality_names: list[str]
 ) -> list[str]:
     """Get the modalities to process."""
-    modalities_to_process = set(supported_modality_names).intersection(
-        set(available_modalities)
-    )
-    return list(modalities_to_process)
+    return [m for m in supported_modality_names if m in available_modalities]
 
 
 def return_modalities_from_dict(

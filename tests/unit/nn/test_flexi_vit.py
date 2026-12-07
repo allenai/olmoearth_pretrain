@@ -26,6 +26,7 @@ from olmoearth_pretrain.nn.flexi_vit import (
     PredictorConfig,
     ProjectAndAggregate,
     TokensAndMasks,
+    get_modalities_to_process,
 )
 from olmoearth_pretrain.nn.pooling import pool_unmasked_tokens
 from olmoearth_pretrain.train.masking import MaskValue
@@ -1606,3 +1607,11 @@ class TestBandDropout:
         )
         encoder.enable_band_dropout()
         assert encoder.patch_embeddings.band_dropout_rate == 0.5
+
+
+def test_get_modalities_to_process_follows_supported_order() -> None:
+    """The order must not depend on PYTHONHASHSEED (it sets the RNG draw order)."""
+    supported = Modality.names()
+    assert get_modalities_to_process(supported[::-1] + ["unknown"], supported) == (
+        supported
+    )
