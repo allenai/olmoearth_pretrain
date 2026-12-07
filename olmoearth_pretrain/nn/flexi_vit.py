@@ -1783,8 +1783,13 @@ class AttentionPooler(nn.Module):
                 location_query_patch_size,
             )
         # Read mask: the [B, N] key-visibility mask.
+        # A float visible_mask is an additive key bias (ToMe proportional attention).
         read_attn_mask: Tensor | None = (
-            visible_mask.bool() if visible_mask is not None else None
+            None
+            if visible_mask is None
+            else visible_mask
+            if visible_mask.is_floating_point()
+            else visible_mask.bool()
         )
 
         def read(queries: Tensor, i: int, blk: nn.Module, kv: Tensor) -> Tensor:
@@ -2633,7 +2638,19 @@ class Encoder(FlexiVitBase):
                 inter_dict.update(original_masks_dict)
                 captured.append(inter_dict)
         self._captured_block_outputs = captured
+        pooler_merged = None
         if merger is not None:
+            if tome.pooler_merged:
+                # The pooler reads the merged set (fewer keys) at the merged positions;
+                # the norm is per token, so these are the unmerged outputs' values.
+                n_reg = merger.n_protect
+                merged_pos = positions[:, n_reg:]
+                if PositionEncoding.is_3d_rope(self.position_encoding):
+                    merged_pos = merged_pos[..., 1:]
+                key_mask = merger.attn_bias(None, tokens.dtype)[:, n_reg:]
+                if not tome.proportional:
+                    key_mask = merger.body_valid()
+                pooler_merged = (self.norm(tokens[:, n_reg:]), merged_pos, key_mask)
             tokens = merger.unmerge(tokens)
 
         if self.has_register_tokens:
@@ -2670,11 +2687,14 @@ class Encoder(FlexiVitBase):
         location_token_output = None
         if self.attention_pooler is not None:
             spatial_grid = self._patch_grid_hw(tokens_only_dict)
+            pooler_kv = (tokens, pooler_kv_positions, bool_mask)
+            if pooler_merged is not None:
+                pooler_kv = pooler_merged
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
-                    patch_tokens=tokens,
-                    patch_positions=pooler_kv_positions,
-                    visible_mask=bool_mask,
+                    patch_tokens=pooler_kv[0],
+                    patch_positions=pooler_kv[1],
+                    visible_mask=pooler_kv[2],
                     spatial_grid=spatial_grid,
                     patch_size=patch_size,
                     gsd_ratio=CompositeEncodings.calculate_gsd_ratio(

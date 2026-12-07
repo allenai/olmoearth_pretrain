@@ -53,7 +53,8 @@ def parse_config(name: str) -> tuple[int, int, str, ToMeSettings | None, float]:
     """CONFIGS entry plus ToMe / mixed-res suffixes: ``<base>[_tm<pct>x<layers>[np]][_mr<pct>]``.
 
     e.g. ps4_tm25x4 = ps4 merging 25% of the tokens before each of the first 4 blocks
-    (proportional attention; suffix ``np`` turns it off); ps8_mr25 = ps8 with the 25%
+    (proportional attention; suffix ``np`` turns it off, suffix ``pm`` makes the pooler
+    read the merged tokens: ps4_tm25x4pm, ps4_tm25x4nppm); ps8_mr25 = ps8 with the 25%
     most heterogeneous cells split into ps4 tokens (nn/mixres.py).
     """
     mixres = 0.0
@@ -63,9 +64,11 @@ def parse_config(name: str) -> tuple[int, int, str, ToMeSettings | None, float]:
     if "_tm" not in name:
         return (*CONFIGS[name], None, mixres)
     base, spec = name.split("_tm")
+    pm = spec.endswith("pm")
+    spec = spec.removesuffix("pm")
     prop = not spec.endswith("np")
     pct, layers = spec.removesuffix("np").split("x")
-    return (*CONFIGS[base], ToMeSettings(int(pct) / 100, int(layers), prop), mixres)
+    return (*CONFIGS[base], ToMeSettings(int(pct) / 100, int(layers), prop, pm), mixres)
 
 
 def make_batch(
@@ -147,6 +150,7 @@ def main() -> None:
                     tome_ratio=tome.ratio,
                     tome_layers=tome.layers,
                     tome_proportional=tome.proportional,
+                    tome_pooler_merged=tome.pooler_merged,
                 )
             # inference
             best = None
