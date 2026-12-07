@@ -149,6 +149,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         query_pixel_shift: torch.Tensor | None = None,
         location_query_patch_size: int | None = None,
         pixel_offsets: torch.Tensor | None = None,
+        pixel_window: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -172,6 +173,11 @@ class LatentMIM(nn.Module, DistributedMixins):
             pixel_offsets: Optional ``[B, h_p, w_p, 2]`` pixel drawn per token cell
                 (pixel targets). With an encoder conv skip path the decoder queries
                 read the conv features at these pixels (cell centers if None).
+            pixel_window: Optional ``(rows0, cols0, W)``: also compute per-pixel
+                location tokens on a ``W x W`` pixel window of each of the first
+                ``len(rows0)`` samples (``Encoder.forward``), returned as
+                ``student_outputs["window_location_tokens"]`` ``[n, W, W, D]`` (for
+                the fine-patch teacher distillation of the train module).
 
         Returns:
             latent: embeddings from encoder
@@ -193,6 +199,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
+            pixel_window=pixel_window,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
@@ -201,6 +208,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         # The decoder reads only the location tokens; the student projection is for the
         # train module's losses (and evals), never a decoder input.
         student_location_tokens = decoder_kwargs.pop("student_location_tokens", None)
+        window_location_tokens = decoder_kwargs.pop("window_location_tokens", None)
         extra_metrics = {}
         if token_norm_stats is not None:
             extra_metrics["token_norm_stats"] = token_norm_stats
@@ -255,6 +263,9 @@ class LatentMIM(nn.Module, DistributedMixins):
             student_outputs["student_location_tokens"] = rearrange(
                 student_location_tokens, "b h w d -> b (h w) d"
             )
+        if window_location_tokens is not None:
+            assert student_outputs is not None
+            student_outputs["window_location_tokens"] = window_location_tokens
 
         return (
             latent,

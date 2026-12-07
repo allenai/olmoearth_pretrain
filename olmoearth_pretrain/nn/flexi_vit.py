@@ -1705,6 +1705,100 @@ class AttentionPooler(nn.Module):
         grid = torch.stack([grid_h, grid_w], dim=-1).reshape(-1, 2)
         return grid.unsqueeze(0).expand(batch_size, -1, -1)
 
+    def _read_and_self_attend(
+        self,
+        location_queries: Tensor,
+        location_query_positions: Tensor | None,
+        patch_tokens: Tensor,
+        patch_positions: Tensor | None,
+        visible_mask: Tensor | None,
+    ) -> Tensor:
+        """The ``[read -> self-attend]`` layers (before the final norm)."""
+        # With per-depth projections, each read's K/V is built inside the loop below
+        # and freed after that read, so only one token-sized copy is alive at a time.
+        shared_kv = (
+            None
+            if self.per_depth_read_proj
+            else self.kv_proj(self.input_norm(patch_tokens))
+        )
+        # Read mask: the [B, N] key-visibility mask.
+        read_attn_mask: Tensor | None = (
+            visible_mask.bool() if visible_mask is not None else None
+        )
+        for i, read_blk in enumerate(self.read_blocks):
+            kv = (
+                shared_kv
+                if shared_kv is not None
+                else self.kv_projs[i](self.input_norms[i](patch_tokens))
+            )
+            location_queries = read_blk(
+                x=location_queries,
+                y=kv,
+                attn_mask=read_attn_mask,
+                rope_positions=location_query_positions,
+                rope_positions_y=patch_positions,
+            )
+            del kv
+            location_queries = self.self_attn_blocks[i](
+                x=location_queries,
+                rope_positions=location_query_positions,
+            )
+        return location_queries
+
+    def forward_at_pixels(
+        self,
+        patch_tokens: Tensor,
+        patch_positions: Tensor,
+        visible_mask: Tensor | None,
+        patch_size: int,
+        gsd_ratio: float,
+        rows0: Tensor,
+        cols0: Tensor,
+        window: int,
+    ) -> Tensor:
+        """Per-pixel location tokens on one ``window x window`` pixel window per sample.
+
+        The same reads + self-attention as :meth:`forward` with
+        ``location_query_patch_size=1``, but the location queries cover only pixels
+        ``[rows0[b], rows0[b] + window) x [cols0[b], cols0[b] + window)`` of sample
+        ``b`` (the self-attention runs over the window's queries; the reads still see
+        every token). Used to distill a fine-patch teacher's per-pixel tokens on a
+        window (``LatentMIMTrainModuleConfig.distill_*``).
+
+        Returns:
+            ``[B, window, window, pooler_dim]`` normalized location tokens.
+        """
+        if not self.use_2d_rope:
+            raise ValueError("forward_at_pixels requires the RoPE AttentionPooler")
+        batch_size = patch_tokens.shape[0]
+        k = torch.arange(window, device=patch_tokens.device, dtype=torch.float32)
+
+        def axis(start: Tensor) -> Tensor:
+            # Pixel y's centre: ((y + 0.5) / p - 0.5) * gsd_ratio (s = 1 in
+            # build_location_query_positions).
+            pix = start.to(torch.float32)[:, None] + k[None, :]
+            return ((pix + 0.5) / patch_size - 0.5) * gsd_ratio
+
+        rows, cols = axis(rows0), axis(cols0)
+        positions = torch.stack(
+            [
+                rows[:, :, None].expand(-1, -1, window),
+                cols[:, None, :].expand(-1, window, -1),
+            ],
+            dim=-1,
+        ).reshape(batch_size, window * window, 2)
+        location_queries = (
+            self.learned_query.unsqueeze(0)
+            .expand(batch_size, window * window, -1)
+            .contiguous()
+        )
+        location_queries = self._read_and_self_attend(
+            location_queries, positions, patch_tokens, patch_positions, visible_mask
+        )
+        return rearrange(
+            self.norm(location_queries), "b (h w) d -> b h w d", h=window, w=window
+        )
+
     def forward(
         self,
         patch_tokens: Tensor,
@@ -1745,13 +1839,6 @@ class AttentionPooler(nn.Module):
             student_location_tokens: ``[B, n_h, n_w, max(student_dims)]`` -- the detached
                 student's readout of ``location_tokens`` -- or None without a student.
         """
-        # With per-depth projections, each read's K/V is built inside the loop below
-        # and freed after that read, so only one token-sized copy is alive at a time.
-        shared_kv = (
-            None
-            if self.per_depth_read_proj
-            else self.kv_proj(self.input_norm(patch_tokens))
-        )
         reference_tokens = patch_tokens
         batch_size = reference_tokens.shape[0]
         if location_query_patch_size is None:
@@ -1788,33 +1875,13 @@ class AttentionPooler(nn.Module):
                 reference_tokens.device,
                 location_query_patch_size,
             )
-        # Read mask: the [B, N] key-visibility mask.
-        read_attn_mask: Tensor | None = (
-            visible_mask.bool() if visible_mask is not None else None
+        location_queries = self._read_and_self_attend(
+            location_queries,
+            location_query_positions,
+            patch_tokens,
+            patch_positions,
+            visible_mask,
         )
-
-        def read(queries: Tensor, i: int, blk: nn.Module, kv: Tensor) -> Tensor:
-            out = blk(
-                x=queries,
-                y=kv,
-                attn_mask=read_attn_mask,
-                rope_positions=location_query_positions,
-                rope_positions_y=patch_positions,
-            )
-            return out
-
-        for i, read_blk in enumerate(self.read_blocks):
-            kv = (
-                shared_kv
-                if shared_kv is not None
-                else self.kv_projs[i](self.input_norms[i](patch_tokens))
-            )
-            location_queries = read(location_queries, i, read_blk, kv)
-            del kv
-            location_queries = self.self_attn_blocks[i](
-                x=location_queries,
-                rope_positions=location_query_positions,
-            )
         # After every read + self-attention layer and the final norm, the location
         # queries are the location tokens.
         location_tokens = rearrange(
@@ -2444,6 +2511,7 @@ class Encoder(FlexiVitBase):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         skip_attention_pooler: bool = False,
+        pixel_window: tuple[Tensor, Tensor, int] | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
@@ -2452,6 +2520,9 @@ class Encoder(FlexiVitBase):
         attention under a sliding neighborhood (``nn/searchlight.py``).
         ``skip_attention_pooler`` returns the patch tokens without running the
         AttentionPooler (and its student); the location-token output is then None.
+        ``pixel_window = (rows0, cols0, W)`` also runs
+        :meth:`AttentionPooler.forward_at_pixels` on the first ``len(rows0)`` samples
+        (output key ``window_location_tokens``).
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2653,6 +2724,24 @@ class Encoder(FlexiVitBase):
                 location_token_output["student_location_tokens"] = (
                     student_location_tokens
                 )
+            if pixel_window is not None:
+                rows0, cols0, window = pixel_window
+                n = rows0.shape[0]
+                location_token_output["window_location_tokens"] = (
+                    self.attention_pooler.forward_at_pixels(
+                        patch_tokens=tokens[:n],
+                        patch_positions=pooler_kv_positions[:n],
+                        visible_mask=bool_mask[:n] if bool_mask is not None else None,
+                        patch_size=patch_size,
+                        gsd_ratio=CompositeEncodings.calculate_gsd_ratio(
+                            input_res, patch_size
+                        )
+                        * self.rope_coordinate_scale,
+                        rows0=rows0,
+                        cols0=cols0,
+                        window=window,
+                    )
+                )
 
         tokens_per_modality_dict = self.split_and_expand_per_modality(
             tokens, modalities_to_dims_dict
@@ -2671,6 +2760,7 @@ class Encoder(FlexiVitBase):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         skip_attention_pooler: bool = False,
+        pixel_window: tuple[Tensor, Tensor, int] | None = None,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2691,6 +2781,10 @@ class Encoder(FlexiVitBase):
             skip_attention_pooler: Return only the patch tokens: the AttentionPooler
                 (and its student) does not run, so no location tokens are returned.
                 For target passes that consume only ``tokens_and_masks``.
+            pixel_window: ``(rows0, cols0, W)``: also return per-pixel location tokens
+                ``window_location_tokens`` ``[n, W, W, pooler_dim]`` on the pixel window
+                at ``(rows0[b], cols0[b])`` of each of the first ``n = len(rows0)``
+                samples (:meth:`AttentionPooler.forward_at_pixels`).
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2716,6 +2810,7 @@ class Encoder(FlexiVitBase):
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
                     skip_attention_pooler=skip_attention_pooler,
+                    pixel_window=pixel_window,
                 )
             )
         else:
@@ -2740,6 +2835,10 @@ class Encoder(FlexiVitBase):
             if "student_location_tokens" in location_token_output:
                 output_dict["student_location_tokens"] = location_token_output[
                     "student_location_tokens"
+                ]
+            if "window_location_tokens" in location_token_output:
+                output_dict["window_location_tokens"] = location_token_output[
+                    "window_location_tokens"
                 ]
 
         if not fast_pass:

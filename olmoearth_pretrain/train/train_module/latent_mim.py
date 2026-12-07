@@ -30,6 +30,14 @@ from olmoearth_pretrain.nn.pixel_targets import (
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
 from olmoearth_pretrain.train.cast_once import LinearWeightCaster
+from olmoearth_pretrain.train.fine_patch_distill import (
+    crop_pixel_window,
+    fine_patch_distill_loss,
+    load_frozen_teacher_encoder,
+    num_distill_samples,
+    sample_side,
+    teacher_tokens_per_sample,
+)
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
@@ -72,6 +80,21 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             runs on the unmasked sample restricted to these, so decode-only map
             modalities (never encoder inputs) must be left out. Required with an
             ``ema_target_encoder``.
+        distill_teacher_checkpoint: If set, distill a frozen teacher encoder (loaded
+            from this pretraining checkpoint; kept out of the model and its
+            checkpoints) into the student's per-pixel location tokens (see
+            ``olmoearth_pretrain.train.fine_patch_distill``).
+        distill_teacher_patch_size: The teacher's patch size (its location queries
+            are per pixel).
+        distill_window_px: Side of the random pixel window per sample (capped at the
+            sample side, rounded down to a multiple of the teacher patch size).
+        distill_teacher_cost_budget: Teacher cost per microbatch in linear-equivalent
+            tokens (``fine_patch_distill.num_distill_samples``); sets how many
+            samples of each microbatch get a teacher window.
+        distill_loss_weight: Weight on the smooth-L1 distillation loss.
+        distill_max_teacher_timesteps: If set, the teacher sees only the first this
+            many timesteps (a cheaper fallback).
+        distill_modalities: Modalities the teacher sees (encoder inputs only).
     """
 
     loss_config: LossConfig = field(
@@ -92,6 +115,13 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     ema_target_decay: tuple[float, float] = (0.999, 1.0)
     ema_target_loss_weight: float = 1.0
     ema_target_modalities: list[str] | None = None
+    distill_teacher_checkpoint: str | None = None
+    distill_teacher_patch_size: int = 2
+    distill_window_px: int = 32
+    distill_teacher_cost_budget: float = 150_000.0
+    distill_loss_weight: float = 1.0
+    distill_max_teacher_timesteps: int | None = None
+    distill_modalities: list[str] | None = None
 
     def build(
         self,
@@ -166,6 +196,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ema_target_decay: tuple[float, float] = (0.999, 1.0),
         ema_target_loss_weight: float = 1.0,
         ema_target_modalities: list[str] | None = None,
+        distill_teacher_checkpoint: str | None = None,
+        distill_teacher_patch_size: int = 2,
+        distill_window_px: int = 32,
+        distill_teacher_cost_budget: float = 150_000.0,
+        distill_loss_weight: float = 1.0,
+        distill_max_teacher_timesteps: int | None = None,
+        distill_modalities: list[str] | None = None,
     ):
         """Initialize the training module.
 
@@ -203,6 +240,14 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             ema_target_loss_weight: Weight on the EMA-target latent loss.
             ema_target_modalities: Modalities the EMA target covers (encoder input
                 modalities only).
+            distill_teacher_checkpoint: Frozen fine-patch teacher to distill (see
+                :class:`LatentMIMTrainModuleConfig`); None = off.
+            distill_teacher_patch_size: The teacher's patch size.
+            distill_window_px: Pixel window side per distilled sample.
+            distill_teacher_cost_budget: Teacher cost per microbatch.
+            distill_loss_weight: Weight on the distillation loss.
+            distill_max_teacher_timesteps: Cap on the teacher's timesteps.
+            distill_modalities: Modalities the teacher sees.
         """
         super().__init__(
             model=model,
@@ -267,6 +312,32 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     "the EMA target is on the patch grid; pixel_targets is unsupported"
                 )
             self.total_loss_name = f"{self.total_loss_name}+ema_target"
+
+        # The teacher is a plain attribute, not a submodule of the model: it is never
+        # trained, wrapped, cast-once or checkpointed (it is reloaded on resume).
+        self.distill_teacher: torch.nn.Module | None = None
+        self.distill_teacher_patch_size = distill_teacher_patch_size
+        self.distill_window_px = distill_window_px
+        self.distill_teacher_cost_budget = distill_teacher_cost_budget
+        self.distill_loss_weight = distill_loss_weight
+        self.distill_max_teacher_timesteps = distill_max_teacher_timesteps
+        self.distill_modalities = distill_modalities
+        if distill_teacher_checkpoint is not None:
+            if not distill_modalities:
+                raise ValueError("distillation needs distill_modalities")
+            if distill_window_px % distill_teacher_patch_size:
+                raise ValueError(
+                    "distill_window_px must be a multiple of distill_teacher_patch_size"
+                )
+            if getattr(self.model.encoder, "attention_pooler", None) is None:
+                raise ValueError("distillation needs a student AttentionPooler")
+            self.distill_teacher = load_frozen_teacher_encoder(
+                distill_teacher_checkpoint, self.device
+            )
+            logger.info(
+                f"Loaded distillation teacher from {distill_teacher_checkpoint}"
+            )
+            self.total_loss_name = f"{self.total_loss_name}+fine_patch_distill"
 
         self.weight_caster: LinearWeightCaster | None = None
         if cast_linear_weights_once:
@@ -453,6 +524,70 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             fields[mask_name] = getattr(x, mask_name)
         return TokensAndMasks(**fields)
 
+    def _draw_distill_window(
+        self, batch: MaskedOlmoEarthSample
+    ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+        """``(rows0, cols0, W)`` for the first ``n`` samples of ``batch`` (or None)."""
+        assert self.distill_modalities is not None
+        modalities = [m for m in batch.modalities if m in self.distill_modalities]
+        if not modalities:
+            return None
+        side = sample_side(batch, modalities)
+        tps = self.distill_teacher_patch_size
+        window = min(self.distill_window_px, side) // tps * tps
+        if window < tps:
+            return None
+        tokens = teacher_tokens_per_sample(batch, modalities, window, tps)
+        if self.distill_max_teacher_timesteps is not None:
+            timesteps = batch.timestamps.shape[1]
+            tokens = tokens * min(timesteps, self.distill_max_teacher_timesteps)
+            tokens //= max(timesteps, 1)
+        n = num_distill_samples(
+            batch.batch_size, tokens, self.distill_teacher_cost_budget
+        )
+        if n == 0:
+            return None
+        rows0 = torch.randint(0, side - window + 1, (n,), device=self.device)
+        cols0 = torch.randint(0, side - window + 1, (n,), device=self.device)
+        return rows0, cols0, window
+
+    def distill_teacher_forward(
+        self,
+        batch: MaskedOlmoEarthSample,
+        pixel_window: tuple[torch.Tensor, torch.Tensor, int],
+    ) -> torch.Tensor:
+        """The frozen teacher's per-pixel location tokens ``[n, W, W, D]`` (no grad).
+
+        The teacher sees the unmasked window crop of the first ``n`` samples,
+        restricted to ``distill_modalities`` (and, with
+        ``distill_max_teacher_timesteps``, to the first timesteps).
+        """
+        teacher = self.distill_teacher
+        assert teacher is not None and self.distill_modalities is not None
+        rows0, cols0, window = pixel_window
+        crop = crop_pixel_window(
+            batch.unmask(), self.distill_modalities, rows0, cols0, window
+        )
+        max_t = self.distill_max_teacher_timesteps
+        if max_t is not None and crop.timestamps.shape[1] > max_t:
+            updates: dict[str, torch.Tensor] = {
+                "timestamps": crop.timestamps[:, :max_t]
+            }
+            for m in crop.modalities:
+                if not Modality.get(m).is_multitemporal:
+                    continue
+                for field in (m, crop.get_masked_modality_name(m)):
+                    value = getattr(crop, field)
+                    updates[field] = value[..., :max_t, :]
+            crop = crop._replace(**updates)
+        with torch.no_grad():
+            output_dict = teacher(
+                crop,
+                patch_size=self.distill_teacher_patch_size,
+                location_query_patch_size=1,
+            )
+        return output_dict["location_tokens"]
+
     def model_forward(
         self,
         batch: MaskedOlmoEarthSample,
@@ -483,6 +618,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 device=self.device,
             )
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
+        pixel_window = None
+        if self.distill_teacher is not None:
+            pixel_window = self._draw_distill_window(batch)
         with self._model_forward_context():
             (
                 latent,
@@ -498,7 +636,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 query_pixel_shift=query_pixel_shift,
                 location_query_patch_size=location_query_patch_size,
                 pixel_offsets=pixel_offsets,
+                pixel_window=pixel_window,
             )
+            teacher_window_tokens = None
+            if pixel_window is not None:
+                teacher_window_tokens = self.distill_teacher_forward(
+                    batch, pixel_window
+                )
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
@@ -610,5 +754,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     if extra_metrics is None:
                         extra_metrics = {}
                     extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
+
+                if teacher_window_tokens is not None:
+                    assert student_outputs is not None
+                    fp_loss, fp_cosine = fine_patch_distill_loss(
+                        student_outputs["window_location_tokens"],
+                        teacher_window_tokens,
+                    )
+                    loss = loss + self.distill_loss_weight * fp_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["fine_patch_distill_loss"] = fp_loss.detach()
+                    extra_metrics["fine_patch_distill_cosine"] = fp_cosine
+                    extra_metrics["fine_patch_distill_samples"] = torch.tensor(
+                        float(teacher_window_tokens.shape[0]), device=self.device
+                    )
 
             return loss, latent, decoded, target_output, extra_metrics
