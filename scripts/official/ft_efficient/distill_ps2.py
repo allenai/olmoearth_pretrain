@@ -19,12 +19,19 @@ fine-patch model's pixel-level detail into the fast patch-size-8 student.
   the same window, reading all of its (masked) encoder tokens.
 * Loss: smooth-L1 (beta 1) between the LayerNorm'd (no affine) 768-d student and
   teacher tokens, weight 1.0.
+* ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`` (memory fragmentation).
 * Checkpoints: permanent every 20,000 steps with ``max_checkpoints=None``
   (olmo_core otherwise keeps only the last 3 permanent checkpoints per job).
 """
 
+import os
 import sys
 from pathlib import Path
+
+# The heaviest batches peak near 80 GiB with ~7.5 GiB reserved-but-unallocated
+# (fragmentation from the variable-size teacher/window passes) -> OOM in the smoke.
+# Set before CUDA initializes in each rank.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
