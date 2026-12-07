@@ -1974,6 +1974,113 @@ for _src, _extra in {
         **_extra,
     )
 
+# ps4-vs-ps8 task screen (favyen 2026-12-07, efficient-model FT suite): candidate tasks for a
+# 5-task suite where finer patches should matter, all from fast packs named screen_<key>
+# (scripts/tools/build_ft_packs.py; FLD uses a re-split file, gb2 burn scars --tile 64; see
+# agent/favyen/2026-12-05-favyen-ft-efficient-model/task_inventory/screen/README.md).
+# Point-labeled segmentation rasters become center-pixel classification at 32 px (so ps8 still
+# has a 4x4 token grid) read from the labeled pixel's 1 px location token.
+SCREEN_PACK_ROOT = FAST_FT_PACK_ROOT
+
+
+def _screen_task(
+    dataset: str, modalities: list[str], **kw: Any
+) -> DownstreamTaskConfig:
+    return DownstreamTaskConfig(
+        dataset=dataset,
+        **{
+            "ft_batch_size": 32,
+            "num_workers": FAST_FT_NUM_WORKERS,
+            "pooling_type": PoolingType.MEAN,
+            "norm_stats_from_pretrained": True,
+            "norm_method": NormMethod.NORM_NO_CLIP_2_STD,
+            "input_modalities": modalities,
+            "epochs": 50,
+            "eval_mode": EvalMode.FINETUNE,
+            "patch_size": 4,
+            "location_query_patch_size": 1,
+            "ft_linear_head_fix": True,
+            "ft_epoch_val_score_metrics": False,
+            **kw,
+        },
+    )
+
+
+def _screen_point_task(
+    dataset: str, modalities: list[str], **kw: Any
+) -> DownstreamTaskConfig:
+    return _screen_task(
+        dataset,
+        modalities,
+        window_size=32,
+        use_center_token=True,
+        label_at_center_pixel=True,
+        **kw,
+    )
+
+
+_S2 = [Modality.SENTINEL2_L2A.name]
+SCREEN_FT_TASKS = {
+    # 64 px single-date S2 chips centered on the vessel (classification / regression tasks
+    # cannot be center-cropped by the loader, so they stay at 64 px).
+    "small_sentinel2_vessel_length": _screen_task(
+        "small_sentinel2_vessel_length",
+        _S2,
+        use_center_token=True,
+        primary_metric=EvalMetric.RMSE,
+    ),
+    "small_sentinel2_vessel_type": _screen_task(
+        "small_sentinel2_vessel_type", _S2, use_center_token=True
+    ),
+    "nandi_crop_map": _screen_point_task("nandi_crop_map", _S2),
+    "kenya_intercropping": _screen_point_task(
+        "kenya_intercropping", _S2, primary_metric=EvalMetric.ACCURACY
+    ),
+    **{
+        name: _screen_point_task(
+            name, _STRATA_FT_MODALITIES, primary_metric=EvalMetric.BALANCED_ACCURACY
+        )
+        for name in (
+            "descals_year_aligned",
+            "canada_crops_coarse_year_aligned",
+            "africa_crop_mask_year_aligned",
+        )
+    },
+    # Pre/post-loss S2 at 64 px; pack re-split 2500 / 527 / 527 (spatially blocked, class
+    # stratified; the registry split has 131 test windows).
+    "forest_loss_driver_resplit": _screen_task("forest_loss_driver", _S2),
+    # GeoBench-2 HLS burn scars (stand-in for rslp hls_burn_scars): 512 px scenes packed as
+    # 64 px tiles (64 per scene); selected on the burn class (IoU = F1 / (2 - F1), logged as
+    # iou_class_1). 8192 train tiles per epoch, per-epoch val on a fixed 4096-tile subset.
+    "gb2_burn_scars_t64": _screen_task(
+        "gb2-burn_scars",
+        _S2,
+        ft_batch_size=16,
+        primary_metric=EvalMetric.CLASS_F1,
+        primary_metric_class=1,
+        fast_train_samples_per_epoch=8192,
+        fast_val_max_samples=4096,
+    ),
+    "pastis_fine_grained": _screen_task(
+        "pastis_fine_grained",
+        [Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name],
+        ft_batch_size=16,
+        window_size=32,
+        tile_samples=True,
+        primary_metric=EvalMetric.MIOU,
+    ),
+    "worldcover_fine_grained": _screen_task(
+        "worldcover_fine_grained",
+        _S2,
+        ft_batch_size=16,
+        primary_metric=EvalMetric.MIOU,
+    ),
+}
+for _key, _task in SCREEN_FT_TASKS.items():
+    FT_EVAL_TASKS[f"{_key}_fast_ft"] = replace(
+        _task, fast_pack_dir=f"{SCREEN_PACK_ROOT}/screen_{_key}"
+    )
+
 # PASTIS with every 2019 S2/S1 capture instead of the monthly layers (favyen 2026-12-02,
 # Strata dense-dates FT): same windows, tiles and labels as pastis_year_aligned_ft, but
 # imagery is read from Strata's packed every-capture shards (~70-146 S2 + up to 200 S1
