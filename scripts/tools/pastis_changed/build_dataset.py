@@ -457,6 +457,7 @@ def windows(work: Path, pastis_dir: Path, out: Path) -> None:
     ds = Dataset(UPath(out))
     patches = {p["id"]: p for p in pastis_patches(pastis_dir)}
     sel = pd.read_csv(work / "selection.csv", dtype={"window": str})
+    rpg = {y: dict(np.load(work / "rpg_labels" / f"{y}.npz")) for y in set(sel.year)}
 
     def official(w: str) -> np.ndarray:
         return np.load(pastis_dir / "ANNOTATIONS" / f"TARGET_{w}.npy")[0].astype(
@@ -497,7 +498,7 @@ def windows(work: Path, pastis_dir: Path, out: Path) -> None:
             "pastis_window": w,
         }
         window = make(w, "changed", f"{w}_{year}", year, options)
-        _write_label(window, "label", np.load(work / "rpg_labels" / f"{year}.npz")[w])
+        _write_label(window, "label", rpg[year][w])
         _write_label(window, "label_2019", official(w))
 
     with ThreadPoolExecutor(16) as ex:
@@ -521,7 +522,7 @@ def _norm(a: np.ndarray) -> np.ndarray:
 
 def sidecar(work: Path, out: Path) -> None:
     """Write changed_year_scoring.npz, one row per test window."""
-    r19 = np.load(work / "rpg_labels" / "2019.npz")
+    r19 = dict(np.load(work / "rpg_labels" / "2019.npz"))
     tif = "layers/{}/label/geotiff.tif"
     rows = []
     for d in sorted(glob.glob(f"{out}/windows/changed/*")):
