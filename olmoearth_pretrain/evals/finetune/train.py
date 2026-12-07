@@ -63,7 +63,7 @@ def _primary_metric_higher_is_better(
     task_type: TaskType, primary_metric: EvalMetric | None
 ) -> bool:
     """Whether validation primary should be maximized (scheduler / best checkpoint)."""
-    if task_type == TaskType.PER_PIXEL_REGRESSION:
+    if task_type in (TaskType.PER_PIXEL_REGRESSION, TaskType.WINDOW_REGRESSION):
         # Regression defaults to NEG_RMSE (higher is better); respect explicit overrides.
         metric = primary_metric or EvalMetric.NEG_RMSE
         return metric_higher_is_better(metric)
@@ -72,24 +72,34 @@ def _primary_metric_higher_is_better(
 
 logger = getLogger(__name__)
 
+# Dense (per-pixel) and scalar (per-sample, one value from the pooled / center token)
+# regression share target standardization, the masked MSE loss and eval_reg.
+_REGRESSION_TYPES = (TaskType.PER_PIXEL_REGRESSION, TaskType.WINDOW_REGRESSION)
+
 
 def random_flip(
-    masked: MaskedOlmoEarthSample, label: torch.Tensor
+    masked: MaskedOlmoEarthSample, label: torch.Tensor, keep_center: bool = False
 ) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
     """Per-sample random horizontal and vertical flips of the imagery and its label.
 
     Every (B, H, W, ...) tensor of the sample (spatial modalities and their masks) and a
     spatial label (B, H, W, ...) get the same flips; per-sample scalar labels, timestamps
     and non-spatial modalities are left as they are.
+
+    keep_center: roll each flipped axis by one pixel so pixel (H // 2, W // 2) stays in
+    place (a plain flip of an even-sized crop moves it to H // 2 - 1); for center-token
+    tasks, whose label describes that pixel.
     """
     b = label.shape[0]
     hflip = torch.rand(b, device=label.device) < 0.5
     vflip = torch.rand(b, device=label.device) < 0.5
 
+    shift = 1 if keep_center else 0
+
     def flip(x: torch.Tensor) -> torch.Tensor:
         shape = (b,) + (1,) * (x.dim() - 1)
-        x = torch.where(hflip.to(x.device).view(shape), x.flip(2), x)
-        return torch.where(vflip.to(x.device).view(shape), x.flip(1), x)
+        x = torch.where(hflip.to(x.device).view(shape), x.flip(2).roll(shift, 2), x)
+        return torch.where(vflip.to(x.device).view(shape), x.flip(1).roll(shift, 1), x)
 
     d = masked.as_dict()
     for k, v in d.items():
@@ -181,7 +191,7 @@ def compute_eval_metrics(
             primary_metric=primary_metric,
             primary_metric_class=primary_metric_class,
         )
-    elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+    elif task_config.task_type in _REGRESSION_TYPES:
         val_result = eval_reg(
             ft,
             val_loader,
@@ -210,7 +220,7 @@ def compute_eval_metrics(
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
             )
-        elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+        elif task_config.task_type in _REGRESSION_TYPES:
             test_result = eval_reg(
                 ft,
                 test_loader,
@@ -261,6 +271,7 @@ def run_finetune_eval(
     llrd_decay: float | None = None,
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+    use_center_token: bool = False,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -270,12 +281,10 @@ def run_finetune_eval(
     llrd_head_warmup: with llrd_decay, keep the frozen-backbone phase (first 20% of epochs,
         head only) and then unfreeze with the LLRD group LRs unchanged (no x0.1), as rslearn's
         SimpleFreeze composes with LayerDecayAdamW.
+    use_center_token: per-sample tasks (classification, scalar regression) read the
+        center cell of the token / location-token grid instead of pooling it (as the
+        probe does); random flips then keep the center pixel in place.
     """
-    if task_config.task_type == TaskType.WINDOW_REGRESSION:
-        raise NotImplementedError(
-            "Finetune eval does not support scalar (per-sample) regression yet; "
-            "use eval_mode=LINEAR_PROBE for scalar regression tasks."
-        )
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
         logger.info(f"Setting finetune random seed to {seed}")
@@ -297,6 +306,7 @@ def run_finetune_eval(
         head_type=head_type,
         linear_head_fix=linear_head_fix,
         multilevel_blocks=multilevel_blocks,
+        use_center_token=use_center_token,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
@@ -304,7 +314,7 @@ def run_finetune_eval(
         sample_batch, label = next(iter(train_loader))
         _, _ = ft(to_device(sample_batch, device), label.to(device))
 
-    if task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+    if task_config.task_type in _REGRESSION_TYPES:
         # Standardize regression targets with train-label stats (as the linear probe
         # does). Without this the head starts near 0 against labels of order 100 (LFMC)
         # and AdamW cannot move it there in 50 epochs: constant predictions, R2 << 0.
@@ -371,7 +381,7 @@ def run_finetune_eval(
             if task_config.is_multilabel
             else nn.CrossEntropyLoss()
         )
-    elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+    elif task_config.task_type in _REGRESSION_TYPES:
         # Sparse labels (e.g. LFMC: NaN except at the labeled pixel), as in the probe.
         loss_fn = MaskedMSELoss()
     elif use_dice_loss:
@@ -457,7 +467,7 @@ def run_finetune_eval(
             label = label.to(device=device)
             masked = to_device(masked, device)
             if random_flip_aug:
-                masked, label = random_flip(masked, label)
+                masked, label = random_flip(masked, label, keep_center=use_center_token)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits, label = ft(masked, label)
                 if task_config.task_type == TaskType.SEGMENTATION:
@@ -468,7 +478,7 @@ def run_finetune_eval(
                         task_config.num_classes,
                         ft.logit_patch,
                     )
-                if task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+                if task_config.task_type in _REGRESSION_TYPES:
                     reg_logits = _reg_logits_to_pixel(
                         logits, label, ft.pixel_space_output
                     )
@@ -504,7 +514,7 @@ def run_finetune_eval(
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
             )
-        elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+        elif task_config.task_type in _REGRESSION_TYPES:
             val_result = eval_reg(
                 ft,
                 val_loader,

@@ -1113,6 +1113,7 @@ class DownstreamEvaluator:
             llrd_decay=self.ft_llrd_decay,
             llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
+            use_center_token=self.use_center_token,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

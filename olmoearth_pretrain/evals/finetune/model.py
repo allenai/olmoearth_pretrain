@@ -40,6 +40,7 @@ class BackboneWithHead(nn.Module):
         location_query_patch_size: int | None = None,
         linear_head_fix: bool = False,
         multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+        use_center_token: bool = False,
     ) -> None:
         """Initialize the backbone with head.
 
@@ -48,6 +49,8 @@ class BackboneWithHead(nn.Module):
         DownstreamTaskConfig.ft_linear_head_fix). ``logit_patch`` records the side used.
         multilevel_blocks: for head_type multilevel / multilevelskip, the encoder blocks
         (1-indexed counts) whose outputs are fused with the location tokens.
+        use_center_token: per-sample tasks take the center cell of the token grid
+        (EvalWrapper.use_center_token) instead of pooling it.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -68,6 +71,7 @@ class BackboneWithHead(nn.Module):
             use_pooled_tokens=use_pooled_tokens,
             eval_on_encoder_tokens=eval_on_encoder_tokens,
             location_query_patch_size=location_query_patch_size,
+            use_center_token=use_center_token,
         )
         self.task_type = task_type
         self.patch_size = patch_size
@@ -87,7 +91,7 @@ class BackboneWithHead(nn.Module):
         # placeholder head; real in_dim discovered on first forward
         self._head: nn.Module = nn.Linear(1, 1, bias=True)
         self._inited = False
-        # Per-pixel regression: the head predicts standardized targets and forward maps
+        # Regression (per-pixel or scalar): the head predicts standardized targets and forward maps
         # them back to label units (pred = head * reg_std + reg_mean), so outputs and
         # metrics stay in label units. run_finetune_eval sets these from the train labels
         # (as the linear probe normalizes its targets); identity until then.
@@ -118,7 +122,11 @@ class BackboneWithHead(nn.Module):
                 num_classes=self.num_classes,
                 patch_size=self.patch_size,
             )
-        elif self.task_type in (TaskType.CLASSIFICATION, TaskType.PER_PIXEL_REGRESSION):
+        elif self.task_type in (
+            TaskType.CLASSIFICATION,
+            TaskType.PER_PIXEL_REGRESSION,
+            TaskType.WINDOW_REGRESSION,
+        ):
             self._head = nn.Linear(emb_dim, self.num_classes, bias=True)
         else:
             if self.linear_head_fix and grid_size and label_size:
@@ -162,7 +170,10 @@ class BackboneWithHead(nn.Module):
             )
         else:
             out = self._head(emb)
-        if self.task_type == TaskType.PER_PIXEL_REGRESSION:
+        if self.task_type in (
+            TaskType.PER_PIXEL_REGRESSION,
+            TaskType.WINDOW_REGRESSION,
+        ):
             out = out * self.reg_std.to(out.dtype) + self.reg_mean.to(out.dtype)
         return out, labels
 
