@@ -985,6 +985,69 @@ class TestPredictor:
             ).unsqueeze(-1),
         )
 
+    def test_forward_output_matches_per_band_set_norm_and_projection(
+        self, supported_modalities: list[ModalitySpec]
+    ) -> None:
+        """Norm + projection on the combined sequence equals applying them per band set."""
+        torch.manual_seed(0)
+        predictor = Predictor(
+            supported_modalities=supported_modalities,
+            encoder_embedding_size=8,
+            decoder_embedding_size=16,
+            depth=1,
+            num_heads=2,
+            max_sequence_length=12,
+            output_embedding_size=6,
+        ).eval()
+        B, H, W, T = 2, 2, 3, 3
+        num_band_sets = predictor.tokenization_config.get_num_bandsets("sentinel2_l2a")
+        mask_values = torch.tensor(
+            [
+                MaskValue.ONLINE_ENCODER.value,
+                MaskValue.TARGET_ENCODER_ONLY.value,
+                MaskValue.DECODER.value,
+                MaskValue.MISSING.value,
+            ]
+        )
+        s2_mask = mask_values[torch.randint(4, (B, H, W, T, num_band_sets))]
+        s2_mask[:, 0, 0, 0, 0] = MaskValue.ONLINE_ENCODER.value
+        s2_mask[:, 0, 0, 0, 1] = MaskValue.DECODER.value
+        x = TokensAndMasks(
+            sentinel2_l2a=torch.randn(B, H, W, T, num_band_sets, 8),
+            sentinel2_l2a_mask=s2_mask.float(),
+            latlon=torch.randn(B, 1, 8),
+            latlon_mask=torch.full((B, 1), float(MaskValue.DECODER.value)),
+        )
+        timestamps = torch.tensor([[15, 0, 2020], [15, 1, 2020], [15, 2, 2020]])
+        timestamps = timestamps.expand(B, -1, -1)
+
+        norm_inputs = []
+        predictor.norm.register_forward_hook(
+            lambda module, args, output: norm_inputs.append(args[0])
+        )
+        output = predictor(x, timestamps, patch_size=1, input_res=10)
+
+        (combined,) = norm_inputs
+        _, _, modalities_to_dims_dict = predictor.split_tokens_masks_and_dims(
+            x.as_dict()
+        )
+        per_modality = predictor.split_and_expand_per_modality(
+            combined, modalities_to_dims_dict
+        )
+        assert per_modality.keys() == {"sentinel2_l2a", "latlon"}
+        for modality, tokens in per_modality.items():
+            expected = torch.stack(
+                [
+                    predictor.to_output_embed(predictor.norm(tokens[..., i, :]))
+                    for i in range(tokens.shape[-2])
+                ],
+                dim=-2,
+            )
+            assert torch.equal(getattr(output, modality), expected)
+            assert torch.equal(
+                getattr(output, f"{modality}_mask"), getattr(x, f"{modality}_mask")
+            )
+
     def test_predictor_config(self, supported_modalities: list[ModalitySpec]) -> None:
         """Tests we can build with default args."""
         supported_modality_names = [m.name for m in supported_modalities]

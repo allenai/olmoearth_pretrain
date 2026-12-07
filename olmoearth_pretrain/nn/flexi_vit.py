@@ -3208,6 +3208,7 @@ class Predictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
+        x = self.to_output_embed(self.norm(x))
         tokens_per_modality_dict = self.split_and_expand_per_modality(
             x, modalities_to_dims_dict
         )
@@ -3283,16 +3284,7 @@ class Predictor(PredictorBase):
                 modality
             )
             modality_mask = tokens_and_masks[masked_modality_name]
-            # patchify masked data
-            per_modality_output_tokens = []
-            modality_data = tokens_and_masks[modality]
-
-            num_band_sets = self.tokenization_config.get_num_bandsets(modality)
-            for idx in range(num_band_sets):
-                per_channel_modality_data = modality_data[..., idx, :]
-                output_data = self.to_output_embed(self.norm(per_channel_modality_data))
-                per_modality_output_tokens.append(output_data)
-            output_dict[modality] = torch.stack(per_modality_output_tokens, dim=-2)
+            output_dict[modality] = tokens_and_masks[modality]
             output_dict[masked_modality_name] = modality_mask
         return TokensAndMasks(**output_dict)
 
