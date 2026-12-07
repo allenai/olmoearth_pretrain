@@ -15,6 +15,7 @@ from olmoearth_pretrain.evals.finetune.conv_skip_head import (
 )
 from olmoearth_pretrain.evals.finetune.multilevel_head import MultiLevelHead
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
+from olmoearth_pretrain.nn.token_merging import ToMeSettings
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 HeadType = Literal["linear", "unet", "convskip", "multilevel", "multilevelskip"]
@@ -40,6 +41,7 @@ class BackboneWithHead(nn.Module):
         location_query_patch_size: int | None = None,
         linear_head_fix: bool = False,
         multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+        tome: ToMeSettings | None = None,
     ) -> None:
         """Initialize the backbone with head.
 
@@ -48,6 +50,7 @@ class BackboneWithHead(nn.Module):
         DownstreamTaskConfig.ft_linear_head_fix). ``logit_patch`` records the side used.
         multilevel_blocks: for head_type multilevel / multilevelskip, the encoder blocks
         (1-indexed counts) whose outputs are fused with the location tokens.
+        tome: token merging in the encoder (nn/token_merging.py); None = off.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -80,6 +83,8 @@ class BackboneWithHead(nn.Module):
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
         self.pixel_space_output: bool = head_type in _PIXEL_HEADS
         self.multilevel_blocks = tuple(multilevel_blocks)
+        # Set (or clear) on every FT run: the encoder object is shared across tasks.
+        model.tome = tome
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
             # (Encoder.apply_attn); BackboneWithHead owns the backbone during FT.

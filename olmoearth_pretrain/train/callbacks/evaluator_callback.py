@@ -212,6 +212,11 @@ class DownstreamTaskConfig:
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
+    # ToMe token merging in the encoder during FT train + eval (nn/token_merging.py):
+    # merge ft_tome_ratio of the tokens before each of the first ft_tome_layers blocks.
+    ft_tome_ratio: float = 0.0
+    ft_tome_layers: int = 0
+    ft_tome_proportional: bool = True
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -340,6 +345,9 @@ class DownstreamEvaluator:
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
+        self.ft_tome_ratio = task.ft_tome_ratio
+        self.ft_tome_layers = task.ft_tome_layers
+        self.ft_tome_proportional = task.ft_tome_proportional
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -667,7 +675,9 @@ class DownstreamEvaluator:
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
         eval_ds = PackedEvalDataset(local, indices=indices)
-        logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
+        logger.info(
+            f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})"
+        )
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
         if seed is not None:
@@ -1113,6 +1123,9 @@ class DownstreamEvaluator:
             llrd_decay=self.ft_llrd_decay,
             llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
+            tome_ratio=self.ft_tome_ratio,
+            tome_layers=self.ft_tome_layers,
+            tome_proportional=self.ft_tome_proportional,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

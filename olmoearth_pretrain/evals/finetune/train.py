@@ -56,6 +56,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.nn.token_merging import ToMeSettings
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
@@ -261,6 +262,9 @@ def run_finetune_eval(
     llrd_decay: float | None = None,
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+    tome_ratio: float = 0.0,
+    tome_layers: int = 0,
+    tome_proportional: bool = True,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -270,6 +274,8 @@ def run_finetune_eval(
     llrd_head_warmup: with llrd_decay, keep the frozen-backbone phase (first 20% of epochs,
         head only) and then unfreeze with the LLRD group LRs unchanged (no x0.1), as rslearn's
         SimpleFreeze composes with LayerDecayAdamW.
+    tome_ratio / tome_layers / tome_proportional: ToMe token merging in the encoder
+        (nn/token_merging.py) for training and evaluation; ratio 0 = off.
     """
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
         raise NotImplementedError(
@@ -297,6 +303,11 @@ def run_finetune_eval(
         head_type=head_type,
         linear_head_fix=linear_head_fix,
         multilevel_blocks=multilevel_blocks,
+        tome=(
+            ToMeSettings(tome_ratio, tome_layers, tome_proportional)
+            if tome_ratio > 0 and tome_layers > 0
+            else None
+        ),
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
