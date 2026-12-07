@@ -248,8 +248,9 @@ def _compute_per_modality_losses(
     """Compute per-modality supervision losses (non-detached, unweighted).
 
     Returns a dict of raw loss values suitable for external weighting.
-    Modalities whose target is absent or entirely missing-valued contribute
-    ``0 * pred.sum()`` so that FSDP still sees gradients for all parameters.
+    Each loss is a mean over the valid pixels; a modality whose target is absent
+    or entirely missing-valued contributes a zero loss that still depends on
+    ``pred`` so that FSDP sees gradients for all parameters.
     """
     modality_configs = supervision_head.modality_configs
     first_pred = next(iter(predictions.values()))
@@ -265,10 +266,6 @@ def _compute_per_modality_losses(
             continue
 
         valid_mask = _build_valid_mask(raw_target, cfg.mask_negatives)
-
-        if not valid_mask.any():
-            per_modality_losses[name] = (0 * pred.sum()).to(dtype)
-            continue
 
         if cfg.task_type == SupervisionTaskType.CLASSIFICATION:
             class_values = supervision_head.get_class_values(name)
@@ -349,9 +346,11 @@ def _classification_loss(
     distances = (target_vals.unsqueeze(-1) - class_values).abs()
     target_indices = distances.argmin(dim=-1)  # [B, H, W]
 
-    pred_flat = pred[valid_mask]  # [N, num_classes]
-    target_flat = target_indices[valid_mask]  # [N]
-    return F.cross_entropy(pred_flat.float(), target_flat).to(pred.dtype)
+    loss = F.cross_entropy(
+        pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"
+    )
+    valid = valid_mask.flatten()
+    return (loss.where(valid, 0.0).sum() / valid.sum().clamp(min=1)).to(pred.dtype)
 
 
 def _binary_classification_loss(
@@ -371,19 +370,14 @@ def _binary_classification_loss(
     # pred, raw_target: [B, H, W, T, C]; valid_mask: [B, H, W, T]
     valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
 
-    if not pos_weight:
-        pred_flat = pred[valid_expanded]
-        target_flat = raw_target[valid_expanded]
-        return F.binary_cross_entropy_with_logits(
-            pred_flat.float(), target_flat.float()
-        ).to(pred.dtype)
-
-    # Per-channel positive rate from the batch's valid pixels.
-    valid_mask_f = valid_mask.float().unsqueeze(-1)  # [B, H, W, T, 1]
-    valid_count = valid_mask_f.sum().clamp(min=1.0)
-    pos_count_per_ch = (raw_target.float() * valid_mask_f).sum(dim=(0, 1, 2, 3))  # [C]
-    p_pos = (pos_count_per_ch / valid_count).clamp(min=1e-3, max=1.0 - 1e-3)
-    pos_weight_tensor = (1.0 - p_pos) / p_pos  # [C], broadcasts on last dim
+    pos_weight_tensor = None
+    if pos_weight:
+        # Per-channel positive rate from the batch's valid pixels.
+        valid_mask_f = valid_mask.float().unsqueeze(-1)  # [B, H, W, T, 1]
+        valid_count = valid_mask_f.sum().clamp(min=1.0)
+        pos_count_per_ch = (raw_target.float() * valid_mask_f).sum(dim=(0, 1, 2, 3))
+        p_pos = (pos_count_per_ch / valid_count).clamp(min=1e-3, max=1.0 - 1e-3)
+        pos_weight_tensor = (1.0 - p_pos) / p_pos  # [C], broadcasts on last dim
 
     elementwise_loss = F.binary_cross_entropy_with_logits(
         pred.float(),
@@ -391,7 +385,10 @@ def _binary_classification_loss(
         pos_weight=pos_weight_tensor,
         reduction="none",
     )  # [B, H, W, T, C]
-    return elementwise_loss[valid_expanded].mean().to(pred.dtype)
+    return (
+        elementwise_loss.where(valid_expanded, 0.0).sum()
+        / valid_expanded.sum().clamp(min=1)
+    ).to(pred.dtype)
 
 
 def _regression_loss(
@@ -416,10 +413,12 @@ def _regression_loss(
     """
     if not norm_pix_loss:
         valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
-        pred_flat = pred[valid_expanded]
-        target_flat = raw_target[valid_expanded]
-        loss_fn = F.l1_loss if regression_loss_type == "l1" else F.mse_loss
-        return loss_fn(pred_flat.float(), target_flat.float()).to(pred.dtype)
+        diff = pred.float() - raw_target.float()
+        elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
+        return (
+            elementwise.where(valid_expanded, 0.0).sum()
+            / valid_expanded.sum().clamp(min=1)
+        ).to(pred.dtype)
 
     b, h, w, t, c = pred.shape
     mps = max_patch_size
@@ -449,4 +448,6 @@ def _regression_loss(
     valid_full = valid_p_c.expand_as(pred_p)
     diff = pred_p.float() - target_normalized
     elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
-    return elementwise[valid_full].mean().to(pred.dtype)
+    return (
+        elementwise.where(valid_full, 0.0).sum() / valid_full.sum().clamp(min=1)
+    ).to(pred.dtype)
