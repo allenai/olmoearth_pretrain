@@ -2756,7 +2756,13 @@ class Encoder(FlexiVitBase):
         location_token_output: dict[str, Any] | None = None
         token_norm_stats: dict[str, Any] | None = None
         mixres_fraction = self._mixres_fraction_for_forward()
-        if mixres_fraction > 0 and token_exit_cfg is None and searchlight is None:
+        # Mixed-res needs an even patch size (the trainer dry-run batch uses ps 1).
+        if (
+            mixres_fraction > 0
+            and patch_size % 2 == 0
+            and token_exit_cfg is None
+            and searchlight is None
+        ):
             from olmoearth_pretrain.nn.mixres import mixres_apply_attn
 
             patchified_tokens_and_masks, token_norm_stats, location_token_output = (
