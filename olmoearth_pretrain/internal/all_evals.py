@@ -2032,9 +2032,11 @@ SCREEN_FT_TASKS = {
     "small_sentinel2_vessel_type": _screen_task(
         "small_sentinel2_vessel_type", _S2, use_center_token=True
     ),
-    "nandi_crop_map": _screen_point_task("nandi_crop_map", _S2),
+    # *_fullwin: the same windows with model.yaml random crops removed (they can drop the
+    # single labeled pixel); the loader's crop centers 32 px on it instead.
+    "nandi_crop_map": _screen_point_task("nandi_crop_map_fullwin", _S2),
     "kenya_intercropping": _screen_point_task(
-        "kenya_intercropping", _S2, primary_metric=EvalMetric.ACCURACY
+        "kenya_intercropping_fullwin", _S2, primary_metric=EvalMetric.ACCURACY
     ),
     **{
         name: _screen_point_task(

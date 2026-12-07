@@ -151,15 +151,25 @@ def main() -> None:
 
             if resplit is not None:
                 want = set(resplit[split])
-                parts = []
+                parts, found = [], set()
                 for src in ("train", "valid", "test"):
                     src_ds = _ds(src)
-                    idx = [i for i, k in enumerate(_window_keys(src_ds)) if k in want]
+                    keys = _window_keys(src_ds)
+                    idx = [i for i, k in enumerate(keys) if k in want]
+                    found.update(keys[i] for i in idx)
                     logger.info(f"{name} {split}: {len(idx)} windows from source {src}")
                     parts.append(Subset(src_ds, idx))
                 ds: Dataset = ConcatDataset(parts)
-                if len(ds) != len(want):
-                    raise ValueError(f"{split}: found {len(ds)} of {len(want)} windows")
+                # windows the dataset index leaves out (e.g. missing layers) are dropped
+                missing = sorted(want - found)
+                if missing:
+                    logger.warning(
+                        f"{split}: {len(missing)} windows not in dataset: {missing}"
+                    )
+                if len(missing) > 0.01 * len(want):
+                    raise ValueError(
+                        f"{split}: found {len(found)} of {len(want)} windows"
+                    )
             else:
                 ds = _ds(split)
             if args.tile:

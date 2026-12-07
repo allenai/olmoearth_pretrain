@@ -1,0 +1,271 @@
+# nandi_crop_map model.yaml without the Pad 31 / random Crop 16 / Flip transforms (FT screen, favyen 2026-12-07):
+# the eval loader's window_size + label_at_center_pixel crop centers 32 px on the labeled pixel instead.
+# Copied from /weka/dfive-default/olmoearth/eval_datasets/nandi_crop_map/model.yaml; data block otherwise unchanged.
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: ${DATASET_PATH}
+    inputs:
+      sentinel2_l2a:
+        data_type: raster
+        layers:
+        - sentinel2
+        bands:
+        - B02
+        - B03
+        - B04
+        - B08
+        - B05
+        - B06
+        - B07
+        - B8A
+        - B11
+        - B12
+        - B01
+        - B09
+        passthrough: true
+        dtype: FLOAT32
+        load_all_item_groups: true
+        load_all_layers: true
+      label:
+        data_type: raster
+        layers:
+        - label_raster
+        bands:
+        - label
+        is_target: true
+        dtype: INT32
+    task:
+      class_path: rslearn.train.tasks.multi_task.MultiTask
+      init_args:
+        tasks:
+          segment:
+            class_path: rslearn.train.tasks.segmentation.SegmentationTask
+            init_args:
+              num_classes: 8
+              zero_is_invalid: false
+              nodata_value: 8
+              metric_kwargs:
+                average: micro
+              other_metrics:
+                coffee_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 0
+                coffee_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 0
+                grassland_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 1
+                grassland_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 1
+                trees_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 2
+                trees_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 2
+                maize_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 3
+                maize_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 3
+                sugarcane_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 4
+                sugarcane_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 4
+                tea_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 5
+                tea_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 5
+                vegetables_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 6
+                vegetables_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 6
+                legumes_precision:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassPrecision
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 7
+                legumes_recall:
+                  class_path: rslearn.train.tasks.segmentation.SegmentationMetric
+                  init_args:
+                    metric:
+                      class_path: torchmetrics.classification.MulticlassRecall
+                      init_args:
+                        num_classes: 8
+                        average: null
+                    class_idx: 7
+        input_mapping:
+          segment:
+            label: targets
+    batch_size: 4
+    num_workers: ${NUM_WORKERS}
+    default_config:
+      transforms:
+      - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+        init_args:
+          band_names:
+            sentinel2_l2a:
+            - B02
+            - B03
+            - B04
+            - B08
+            - B05
+            - B06
+            - B07
+            - B8A
+            - B11
+            - B12
+            - B01
+            - B09
+    train_config:
+      transforms:
+      - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+        init_args:
+          band_names:
+            sentinel2_l2a:
+            - B02
+            - B03
+            - B04
+            - B08
+            - B05
+            - B06
+            - B07
+            - B8A
+            - B11
+            - B12
+            - B01
+            - B09
+      groups:
+      - spatial_split
+      tags:
+        split: train
+    val_config:
+      groups:
+      - spatial_split
+      tags:
+        split: val
+    test_config:
+      groups:
+      - spatial_split
+      tags:
+        split: val
+    predict_config:
+      load_all_crops: true
+      crop_size: 16
+      overlap_pixels: 4
+      skip_targets: true
+      transforms:
+      - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+        init_args:
+          band_names:
+            sentinel2_l2a:
+            - B02
+            - B03
+            - B04
+            - B08
+            - B05
+            - B06
+            - B07
+            - B8A
+            - B11
+            - B12
+            - B01
+            - B09
