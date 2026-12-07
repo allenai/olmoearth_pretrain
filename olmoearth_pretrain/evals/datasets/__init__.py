@@ -1,11 +1,16 @@
 """OlmoEarth Pretrain eval datasets."""
 
 import logging
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
+import torch
 from torch.utils.data import Dataset
+from upath import UPath
 
 import olmoearth_pretrain.evals.datasets.paths as paths
+from olmoearth_pretrain.evals.changed_year import SIDECAR, changed_year_metrics
 from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
 from .breizhcrops import BreizhCropsDataset
@@ -21,6 +26,21 @@ from .rslearn_dataset import from_registry_entry
 from .sbd_dataset import SBDDataset
 
 logger = logging.getLogger(__name__)
+
+# Extra test metrics computed from (preds, labels, num_classes).
+ExtraTestMetrics = Callable[[torch.Tensor, torch.Tensor, int], dict[str, float]]
+CHANGED_YEAR_DATASETS = {"pastis_changed_s2"}
+
+
+def scorer_for_dataset(dataset: str) -> ExtraTestMetrics | None:
+    """Return the extra test-metric scorer for a dataset that has one, else None."""
+    if dataset not in CHANGED_YEAR_DATASETS:
+        return None
+    path = UPath(get_dataset_entry(dataset).weka_path) / SIDECAR
+    if not path.exists():
+        logger.warning(f"{path} not found; skipping changed-year metrics for {dataset}")
+        return None
+    return partial(changed_year_metrics, sidecar_path=str(path))
 
 
 def scale_train_samples(train_samples: int, label_fraction: float) -> int:

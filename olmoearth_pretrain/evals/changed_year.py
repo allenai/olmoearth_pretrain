@@ -21,8 +21,6 @@ to S x S and matched to a row by label content.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
-from functools import partial
 from logging import getLogger
 
 import numpy as np
@@ -32,24 +30,11 @@ from upath import UPath
 logger = getLogger(__name__)
 
 SIDECAR = "changed_year_scoring.npz"
-DATASETS = {"pastis_changed_s2"}
 BENCH_KEYS = {
     "ref2019": "ref2019",
     "changed_trainloc": "trainloc",
     "changed_testloc": "testloc",
 }
-
-ExtraTestMetrics = Callable[[torch.Tensor, torch.Tensor, int], dict[str, float]]
-
-
-def scorer_for_dataset(dataset: str) -> ExtraTestMetrics | None:
-    """Return the changed-year scorer for a dataset that has one, else None."""
-    if dataset not in DATASETS:
-        return None
-    from olmoearth_pretrain.evals.studio_ingest import get_dataset_entry
-
-    path = UPath(get_dataset_entry(dataset).weka_path) / SIDECAR
-    return partial(changed_year_metrics, sidecar_path=str(path))
 
 
 def _key(a: np.ndarray) -> str:

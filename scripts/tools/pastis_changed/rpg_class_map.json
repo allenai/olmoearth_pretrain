@@ -1,230 +1,185 @@
 {
-  "_doc": "RPG CODE_CULTU -> PASTIS class (0 = background, 1-18 crops, 19 = void). Codes not listed are background. The PASTIS-R code table plus codes seen in the 2015-2025 RPG over the PASTIS tiles (added_v2 gives the reason for each); codes for overseas-only classes are void.",
-  "added_v2": {
+  "_doc": "RPG CODE_CULTU -> PASTIS class (0 = background, 1-18 crops, 19 = void). Codes not listed are background. code_to_class is the PASTIS-R code table plus codes seen in the 2015-2025 RPG over the PASTIS tiles; codes for overseas-only classes are void. build_dataset.py reads only code_to_class; added_codes documents the reason for each added code, with judgment calls marked 'uncertain'.",
+  "added_codes": {
     "AAR": {
       "cls": 12,
-      "reason": "non-perennial aromatic herbs; as PPA",
-      "review": false
+      "reason": "non-perennial aromatic herbs; as PPA"
     },
     "ACP": {
       "cls": 0,
-      "reason": "other perennial crop and fallow in banana plantations; 2022: 52% fallow, 43% banana -> mixed",
-      "review": true
+      "reason": "uncertain: other perennial crop and fallow in banana plantations; 2022: 52% fallow, 43% banana -> mixed"
     },
     "AFG": {
       "cls": 0,
-      "reason": "other annual fodder plant (no legume, grass, cereal, oilseed); no PASTIS class",
-      "review": false
+      "reason": "other annual fodder plant (no legume, grass, cereal, oilseed); no PASTIS class"
     },
     "AME": {
       "cls": 12,
-      "reason": "non-perennial medicinal / perfume plants; as PPA",
-      "review": false
+      "reason": "non-perennial medicinal / perfume plants; as PPA"
     },
     "ARP": {
       "cls": 12,
-      "reason": "perennial aromatic plant (not vanilla); as PPF",
-      "review": false
+      "reason": "perennial aromatic plant (not vanilla); as PPF"
     },
     "BDT": {
       "cls": 0,
-      "reason": "spring durum sown late; spring variant -> background (as BDP)",
-      "review": false
+      "reason": "spring durum sown late; spring variant -> background (as BDP)"
     },
     "CAH": {
       "cls": 0,
-      "reason": "other secondary winter cereal; minor cereals (EPE) are background",
-      "review": false
+      "reason": "other secondary winter cereal; minor cereals (EPE) are background"
     },
     "FF5": {
       "cls": 14,
-      "reason": "fodder faba bean sown for 2015; as FFO",
-      "review": false
+      "reason": "fodder faba bean sown for 2015; as FFO"
     },
     "FVP": {
       "cls": 0,
-      "reason": "spring faba bean; grain pulse -> background (as FVL)",
-      "review": false
+      "reason": "spring faba bean; grain pulse -> background (as FVL)"
     },
     "FVT": {
       "cls": 0,
-      "reason": "faba bean sown late; grain pulse -> background (as FVL)",
-      "review": false
+      "reason": "faba bean sown late; grain pulse -> background (as FVL)"
     },
     "GRA": {
       "cls": 1,
-      "reason": "pure grass for turf or certified seed; as GFP (pure fodder grass) -> meadow",
-      "review": true
+      "reason": "uncertain: pure grass for turf or certified seed; as GFP (pure fodder grass) -> meadow"
     },
     "JAC": {
       "cls": 0,
-      "reason": "fallow on arable land; replaces J5M/J6P/J6S (2022 overlap: 71% J5M/J6S), all background",
-      "review": false
+      "reason": "fallow on arable land; replaces J5M/J6P/J6S (2022 overlap: 71% J5M/J6S), all background"
     },
     "JO5": {
       "cls": 14,
-      "reason": "jarosse sown for 2015; as VES (vesce, m\u00e9lilot, jarosse, serradelle)",
-      "review": false
+      "reason": "jarosse sown for 2015; as VES (vesce, m\u00e9lilot, jarosse, serradelle)"
     },
     "LDT": {
       "cls": 0,
-      "reason": "sweet spring lupin sown late; grain pulse -> background",
-      "review": false
+      "reason": "sweet spring lupin sown late; grain pulse -> background"
     },
     "LH5": {
       "cls": 14,
-      "reason": "fodder winter lupin sown for 2015; forage legume",
-      "review": false
+      "reason": "fodder winter lupin sown for 2015; forage legume"
     },
     "LP5": {
       "cls": 14,
-      "reason": "fodder spring lupin sown for 2015; forage legume",
-      "review": false
+      "reason": "fodder spring lupin sown for 2015; forage legume"
     },
     "LU5": {
       "cls": 14,
-      "reason": "alfalfa sown for 2015 harvest; as LUZ / LU7",
-      "review": false
+      "reason": "alfalfa sown for 2015 harvest; as LUZ / LU7"
     },
     "MC5": {
       "cls": 14,
-      "reason": "fodder-legume-dominant mix with cereals, sown for 2015; as CPL",
-      "review": false
+      "reason": "fodder-legume-dominant mix with cereals, sown for 2015; as CPL"
     },
     "MCS": {
       "cls": 17,
-      "reason": "mix of spring cereals; MCR (winter mix) is mixed cereal; PASTIS may mean winter only",
-      "review": true
+      "reason": "uncertain: mix of spring cereals; MCR (winter mix) is mixed cereal; PASTIS may mean winter only"
     },
     "MDI": {
       "cls": 12,
-      "reason": "diversified market gardening, mostly non-perennial fruit & vegetables; R\u00e9union land was 64% FLA in 2022",
-      "review": false
+      "reason": "diversified market gardening, mostly non-perennial fruit & vegetables; R\u00e9union land was 64% FLA in 2022"
     },
     "ME5": {
       "cls": 14,
-      "reason": "melilot sown for 2015; as MEL",
-      "review": false
+      "reason": "melilot sown for 2015; as MEL"
     },
     "MH5": {
       "cls": 14,
-      "reason": "fodder-legume-dominant mix with grasses, sown for 2015; as MLG",
-      "review": false
+      "reason": "fodder-legume-dominant mix with grasses, sown for 2015; as MLG"
     },
     "MH6": {
       "cls": 14,
-      "reason": "same, sown for 2016; as MLG",
-      "review": false
+      "reason": "same, sown for 2016; as MLG"
     },
     "MH7": {
       "cls": 14,
-      "reason": "same, sown for 2017; as MLG",
-      "review": false
+      "reason": "same, sown for 2017; as MLG"
     },
     "ML5": {
       "cls": 14,
-      "reason": "mix of fodder legumes sown for 2015; forage legume mix",
-      "review": false
+      "reason": "mix of fodder legumes sown for 2015; forage legume mix"
     },
     "MLC": {
       "cls": 0,
-      "reason": "multi-species, fodder legumes dominant, no grasses; background in the 2019 labels",
-      "review": true
+      "reason": "uncertain: multi-species, fodder legumes dominant, no grasses; background in the 2019 labels"
     },
     "MLF": {
       "cls": 0,
-      "reason": "pure grain or fodder legume mix; already background in the 2019 labels (in 2022 the same land was 54-67% MLF)",
-      "review": true
+      "reason": "uncertain: pure grain or fodder legume mix; already background in the 2019 labels (in 2022 the same land was 54-67% MLF)"
     },
     "MLS": {
       "cls": 0,
-      "reason": "non-fodder legumes + cereals/oilseeds (2020-22); grain mix -> background",
-      "review": false
+      "reason": "non-fodder legumes + cereals/oilseeds (2020-22); grain mix -> background"
     },
     "MSW": {
       "cls": 0,
-      "reason": "high-biomass perennial (miscanthus, switchgrass, ...); as MCT",
-      "review": false
+      "reason": "high-biomass perennial (miscanthus, switchgrass, ...); as MCT"
     },
     "PEV": {
       "cls": 16,
-      "reason": "nursery, plants in ground < 1 year; PEP (> 1 year) is orchard",
-      "review": true
+      "reason": "uncertain: nursery, plants in ground < 1 year; PEP (> 1 year) is orchard"
     },
     "PH5": {
       "cls": 14,
-      "reason": "fodder winter pea sown for 2015; forage legume",
-      "review": false
+      "reason": "fodder winter pea sown for 2015; forage legume"
     },
     "PHF": {
       "cls": 12,
-      "reason": "fresh peas and beans for human food; vegetable (HAR haricot is 12)",
-      "review": true
+      "reason": "uncertain: fresh peas and beans for human food; vegetable (HAR haricot is 12)"
     },
     "PHS": {
       "cls": 0,
-      "reason": "dry peas and beans; grain pulse -> background",
-      "review": false
+      "reason": "dry peas and beans; grain pulse -> background"
     },
     "PME": {
       "cls": 12,
-      "reason": "perennial medicinal plants; as PPP / PMD",
-      "review": false
+      "reason": "perennial medicinal plants; as PPP / PMD"
     },
     "PP5": {
       "cls": 14,
-      "reason": "fodder spring pea sown for 2015; forage legume",
-      "review": false
+      "reason": "fodder spring pea sown for 2015; forage legume"
     },
     "PPT": {
       "cls": 0,
-      "reason": "spring pea sown late; grain pulse -> background (as PPO)",
-      "review": false
+      "reason": "spring pea sown late; grain pulse -> background (as PPO)"
     },
     "PRF": {
       "cls": 12,
-      "reason": "perennial perfume plants other than lavender; as PPF",
-      "review": false
+      "reason": "perennial perfume plants other than lavender; as PPF"
     },
     "SA5": {
       "cls": 14,
-      "reason": "sainfoin sown for 2015; as SAI",
-      "review": false
+      "reason": "sainfoin sown for 2015; as SAI"
     },
     "SAG": {
       "cls": 0,
-      "reason": "reed bed (non-agricultural for aid)",
-      "review": false
+      "reason": "reed bed (non-agricultural for aid)"
     },
     "SE5": {
       "cls": 14,
-      "reason": "serradelle sown for 2015; as VES",
-      "review": false
+      "reason": "serradelle sown for 2015; as VES"
     },
     "SHD": {
       "cls": 0,
-      "reason": "highly diversified surfaces (DOM); in Mayotte the same land was 87% ACA (background) in 2022",
-      "review": true
+      "reason": "uncertain: highly diversified surfaces (DOM); in Mayotte the same land was 87% ACA (background) in 2022"
     },
     "SIN": {
       "cls": 1,
-      "reason": "unused pastoral surface; 90% was SPL (pastoral, -> meadow) in 2022",
-      "review": true
+      "reason": "uncertain: unused pastoral surface; 90% was SPL (pastoral, -> meadow) in 2022"
     },
     "SNU": {
       "cls": 0,
-      "reason": "livestock park with bare soil",
-      "review": false
+      "reason": "livestock park with bare soil"
     },
     "TR5": {
       "cls": 14,
-      "reason": "clover sown for 2015; as TRE",
-      "review": false
+      "reason": "clover sown for 2015; as TRE"
     },
     "VE5": {
       "cls": 14,
-      "reason": "vetch sown for 2015; as VES",
-      "review": false
+      "reason": "vetch sown for 2015; as VES"
     }
   },
   "class_names": {
@@ -618,17 +573,5 @@
     "VRT": 8,
     "XFE": 1,
     "YLA": 19
-  },
-  "flagged_for_review": {
-    "BVF": "fodder beet -> Beet(9)? PASTIS 'Beet' is likely sugar beet only.",
-    "CPL": "cereal+protein forage mix -> currently Background; maybe Mixed cereal(17).",
-    "MCR": "cereal mix -> Mixed cereal(17); confirm vs m\u00e9teil-style codes.",
-    "MID": "sweet corn -> Fruits/veg(12) via rule, not Corn(3).",
-    "MIE": "silage maize -> Corn(3)? PASTIS may restrict Corn to grain maize (MIS).",
-    "PFR": "red berries -> Fruits/veg(12) vs Orchard(16).",
-    "aromatic_ppam": "lavande/thym/menthe etc. -> Background here; PASTIS 'flowers' is ornamental, not aromatic/medicinal.",
-    "grain_legumes": "PHI/PPR/PPO/PCH/LEC/FVL/LDH/LDP (grain pulses) -> Background (PASTIS has no pulse-grain class); only *forage* legumes -> 14.",
-    "spring_variants": "BTP/BDP/TTP/CZP/SGP/AVP (spring wheat/durum/triticale/rapeseed) -> Background (PASTIS keeps only winter variants + Spring barley).",
-    "tropical_ext": "Classes 19-25 (sugarcane/banana/pineapple/vanilla/tropical-tuber/ylang/coffee-cacao) EXTEND the original PASTIS 18 to label DROM crops. Minor tropical crops (curcuma) still -> Background; ACA (autre culture non pr\u00e9cis\u00e9e) stays Background (genuinely unspecified)."
   }
 }

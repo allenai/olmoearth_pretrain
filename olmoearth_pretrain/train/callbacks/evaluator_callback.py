@@ -23,8 +23,7 @@ from upath import UPath
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataloader import _worker_ignore_sigterm
-from olmoearth_pretrain.evals.changed_year import scorer_for_dataset
-from olmoearth_pretrain.evals.datasets import get_eval_dataset
+from olmoearth_pretrain.evals.datasets import get_eval_dataset, scorer_for_dataset
 from olmoearth_pretrain.evals.datasets.configs import (
     DATASET_TO_CONFIG,
     EvalDatasetConfig,

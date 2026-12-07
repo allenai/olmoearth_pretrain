@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch.utils.data import DataLoader
 
-from olmoearth_pretrain.evals.changed_year import ExtraTestMetrics
+from olmoearth_pretrain.evals.datasets import ExtraTestMetrics
 from olmoearth_pretrain.evals.finetune.model import BackboneWithHead, to_device
 from olmoearth_pretrain.evals.metrics import (
     EvalMetric,

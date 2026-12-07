@@ -6,10 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from olmoearth_pretrain.evals.changed_year import (
-    changed_year_metrics,
-    scorer_for_dataset,
-)
+from olmoearth_pretrain.evals.changed_year import changed_year_metrics
+from olmoearth_pretrain.evals.datasets import scorer_for_dataset
 
 S, WS = 4, 2
 
@@ -83,6 +81,19 @@ def test_changed_year_metrics_counts_unmatched(sidecar: str) -> None:
 def test_scorer_only_for_changed_year_datasets() -> None:
     """Other datasets get no extra metrics."""
     assert scorer_for_dataset("pastis") is None
+
+
+def test_scorer_skipped_without_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing sidecar disables the extra metrics instead of failing the run."""
+    import olmoearth_pretrain.evals.datasets as datasets
+
+    entry = type("Entry", (), {"weka_path": str(tmp_path)})
+    monkeypatch.setattr(datasets, "get_dataset_entry", lambda name: entry)
+    assert scorer_for_dataset("pastis_changed_s2") is None
+    (tmp_path / "changed_year_scoring.npz").touch()
+    assert scorer_for_dataset("pastis_changed_s2") is not None
 
 
 def test_changed_year_dataset_uses_registry_loader(
