@@ -7,6 +7,8 @@ pinned to the release's 667,200 steps. Subsets (written by the 2026-12-03 subset
 
 * ``W_<frac>``: whole export windows, all 4 quadrant tiles.
 * ``Q_<frac>``: one fixed quadrant per window, so 4x as many distinct windows at the same tile count.
+* ``GSW_<frac>``: GeoSelect twins of ``W_<frac>``: the same number of whole windows, picked by
+  GeoSelect over per-window OlmoEarth v1.3 features inside the same pool (``GS_SUBSET_DIR``).
 * ``Qr_all``: every window, one instance per window, a random quadrant drawn on each visit
   (``random_quadrant_per_window``). Same index structure and repeats as ``Q_25``; differs from it
   only in drawing the quadrant per visit instead of fixing it.
@@ -24,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import strata2_arms  # noqa: E402
 
 SUBSET_DIR = "/weka/dfive-default/gabrielt/coverage_diag/subsets"
+GS_SUBSET_DIR = "/weka/dfive-default/gabrielt/coverage_diag/subsets_geoselect"
 REPEATS = {"6p25": 16, "25": 4, "all": 4}
 
 
@@ -37,7 +40,8 @@ def make_subset_arm(subset: str, module_path: str) -> SimpleNamespace:
         if subset == "Qr_all":
             config.random_quadrant_per_window = True
         else:
-            config.filter_idx_file = f"{SUBSET_DIR}/subset_{subset}.npy"
+            subset_dir = GS_SUBSET_DIR if subset.startswith("GS") else SUBSET_DIR
+            config.filter_idx_file = f"{subset_dir}/subset_{subset}.npy"
         return config
 
     def build_dataloader_config(common):
