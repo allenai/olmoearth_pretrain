@@ -15,6 +15,14 @@ A task's ``fast_pack_dir`` then points at ``<out_root>/<pack name>``.
 the dataset's own train/valid/test splits that the file assigns to it (windows in no list
 are dropped). ``--tile N`` cuts every sample (imagery, masks and a 2-D label) into
 non-overlapping ``N x N`` tiles, e.g. 512 px GeoBench-2 scenes into 64 px crops.
+
+Random-crop train packs (``ft_train_pack_dir`` / ``ft_random_crop``) store larger windows
+than the task's input crop: ``--window-size`` overrides the task's window_size (e.g.
+PASTIS 64 px tiles instead of 32) and ``--dataset`` reads another registry entry of the
+same source (e.g. solar_farm_c128, 128 px crops instead of 64)::
+
+    python scripts/tools/build_ft_packs.py --tasks pastis_year_aligned_ft --splits train \
+        --window-size 64 --name pastis_year_aligned_w64 --out-root /weka/dfive-default/favyen/ftfast/packs_rc
 """
 
 from __future__ import annotations
@@ -119,6 +127,8 @@ def main() -> None:
         default=None,
         help="sample size for --tile (default: from sample 0)",
     )
+    p.add_argument("--window-size", type=int, default=None, help="override window_size")
+    p.add_argument("--dataset", default=None, help="override the task's dataset")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     commit = subprocess.run(
@@ -128,11 +138,15 @@ def main() -> None:
         cwd=os.path.dirname(os.path.abspath(__file__)),
     ).stdout.strip()  # nosec
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
-    if (args.name or args.split_file or args.tile) and len(tasks) != 1:
-        raise ValueError("--name / --split-file / --tile need exactly one task")
+    if (args.name or args.split_file or args.tile or args.window_size or args.dataset) and len(tasks) != 1:
+        raise ValueError("--name / --split-file / --tile / --window-size / --dataset need exactly one task")
     resplit = json.load(open(args.split_file)) if args.split_file else None
     for name in tasks:
         task = FT_EVAL_TASKS[name]
+        if args.window_size is not None:
+            task = dataclasses.replace(task, window_size=args.window_size)
+        if args.dataset is not None:
+            task = dataclasses.replace(task, dataset=args.dataset)
         pack_name = args.name or task.dataset
         for split in args.splits.split(","):
             out = os.path.join(args.out_root, pack_name, split)
