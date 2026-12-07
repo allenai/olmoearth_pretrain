@@ -49,6 +49,8 @@ if TYPE_CHECKING:
 SCORE_MODALITIES = ("sentinel2_l2a", "sentinel1", "landsat")
 _ONLINE = MaskValue.ONLINE_ENCODER.value
 _MISSING = MaskValue.MISSING.value
+# Module switch (for profiling): pass no attention mask when no sample is padded.
+DROP_MASK_WHEN_UNPADDED = True
 
 
 def cell_heterogeneity(x: MaskedOlmoEarthSample, patch_size: int) -> Tensor | None:
@@ -102,6 +104,11 @@ def select_split_cells(
     rank = torch.empty_like(order)
     rank.scatter_(1, order, torch.arange(h * w, device=score.device).expand(b, -1))
     return (rank < k[:, None]).reshape(b, h, w) & eligible
+
+
+def _gather(x: Tensor, idx: Tensor) -> Tensor:
+    """X [B, N, C] at idx [B, M] -> [B, M, C]."""
+    return x.gather(1, idx[..., None].expand(-1, -1, x.shape[-1]))
 
 
 def _expand_cells(cells: Tensor, like: Tensor) -> Tensor:
@@ -195,12 +202,25 @@ def mixres_apply_attn(
     positions = torch.cat([pos8, pos4], dim=1)
     pooler_positions = positions[..., 1:] if is_3d else positions
 
-    tokens, indices, new_mask, _, max_seqlen, bool_mask = (
-        enc._maybe_remove_masked_tokens(tokens, mask, fast_pass=False)
+    # Pack the encoder-visible tokens to the front (stable, so in sequence order),
+    # cutting the index list before gathering: only kept tokens are moved.
+    keep = mask == _ONLINE
+    sorted_keep, order = torch.sort(
+        keep.to(torch.int8), dim=1, descending=True, stable=True
     )
-    positions, _, _, _, _ = enc.remove_masked_tokens(positions, bool_mask)
-    pooler_positions, _, _, _, _ = enc.remove_masked_tokens(pooler_positions, bool_mask)
+    max_seqlen = sorted_keep.sum(-1).max()
+    idx = order[:, :max_seqlen]
+    new_mask = sorted_keep[:, :max_seqlen].bool()
+    tokens = _gather(tokens, idx)
+    positions = _gather(positions, idx)
+    pooler_positions = _gather(pooler_positions, idx)
     attn_mask = enc._maybe_get_attn_mask(new_mask, fast_pass=False)
+    # Equal-length samples (e.g. inference with no missing inputs: every sample splits
+    # the same number of cells) have no padding, so drop the mask and let SDPA use its
+    # flash kernel.
+    key_mask: Tensor | None = new_mask
+    if DROP_MASK_WHEN_UNPADDED and bool(new_mask.all()):
+        attn_mask = key_mask = None
     if enc.has_register_tokens:
         tokens, attn_mask = enc.add_register_tokens_and_masks(tokens, attn_mask)
         positions = enc.add_register_positions(positions)
@@ -226,7 +246,7 @@ def mixres_apply_attn(
         location_tokens, location_query_positions, student = enc.attention_pooler(
             patch_tokens=tokens,
             patch_positions=pooler_positions,
-            visible_mask=new_mask,
+            visible_mask=key_mask,
             spatial_grid=grid,
             patch_size=patch_size,
             gsd_ratio=CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
@@ -240,7 +260,12 @@ def mixres_apply_attn(
         if student is not None:
             location_token_output["student_location_tokens"] = student
 
-    full, _ = enc.add_removed_tokens(tokens, indices, new_mask)
+    full = tokens.new_zeros(tokens.shape[0], mask.shape[1], tokens.shape[-1])
+    full.scatter_(
+        1,
+        idx[..., None].expand(-1, -1, tokens.shape[-1]),
+        tokens * new_mask[..., None].to(tokens.dtype),
+    )
     out8 = enc.split_and_expand_per_modality(full[:, :n8], dims8)
     out4 = enc.split_and_expand_per_modality(full[:, n8:], dims4)
     for name in tok8:
