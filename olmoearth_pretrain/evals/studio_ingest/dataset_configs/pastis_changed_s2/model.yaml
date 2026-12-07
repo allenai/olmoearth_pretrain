@@ -2,7 +2,7 @@
 # changed-year benchmark). Trains on the PASTIS 2019 train/val folds and tests
 # on the same places re-imaged in a year when their crop changed (group
 # "changed"), plus the 2019 test fold as reference.
-# Per-set test metrics are computed by olmoearth_pretrain/evals/changed_year.py
+# Per-set test metrics are computed by olmoearth_pretrain/evals/datasets/changed_year.py
 # from changed_year_scoring.npz in the dataset folder. Built by
 # scripts/tools/pastis_changed/build_dataset.py.
 data:

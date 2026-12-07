@@ -30,7 +30,7 @@ class differs. Each window takes the year with the largest share (ties: the late
 if that share is >= --min-changed. This gives 1,412 changed windows; 18 of them (2016/2017)
 have a month with no S2 scene and are dropped by the loader.
 
-The sidecar changed_year_scoring.npz is read by olmoearth_pretrain/evals/changed_year.py.
+The sidecar changed_year_scoring.npz is read by olmoearth_pretrain/evals/datasets/changed_year.py.
 Its label_2019 keeps the official 2019 class only where the RPG 2019 raster agrees with it,
 so differences between the two label pipelines are not scored as change.
 """

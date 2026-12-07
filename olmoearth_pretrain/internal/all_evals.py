@@ -1797,7 +1797,7 @@ FT_EVAL_TASKS = {
 
 # PASTIS changed-year benchmark: train on the pastis_rslearn 2019 folds, test on the same
 # places re-imaged in a year when their crop changed (plus the 2019 test fold as reference).
-# Per-set scores are logged as cy_* test metrics (see evals/changed_year.py).
+# Per-set scores are logged as cy_* test metrics (see evals/datasets/changed_year.py).
 # 16 tiles per embedding batch: 64 runs out of memory on an 80GB GPU with v1.2.
 EVAL_TASKS["pastis_changed_probe_sentinel2"] = replace(
     _planteur_ps1_task(

@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from olmoearth_pretrain.evals.changed_year import changed_year_metrics
 from olmoearth_pretrain.evals.datasets import scorer_for_dataset
+from olmoearth_pretrain.evals.datasets.changed_year import changed_year_metrics
 
 S, WS = 4, 2
 

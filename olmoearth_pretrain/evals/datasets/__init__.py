@@ -10,10 +10,10 @@ from torch.utils.data import Dataset
 from upath import UPath
 
 import olmoearth_pretrain.evals.datasets.paths as paths
-from olmoearth_pretrain.evals.changed_year import SIDECAR, changed_year_metrics
 from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
 from .breizhcrops import BreizhCropsDataset
+from .changed_year import SIDECAR, changed_year_metrics
 from .fifty_cities_dataset import FiftyCitiesDataset
 from .floods_dataset import Sen1Floods11Dataset
 from .geobench_dataset import GeobenchDataset
