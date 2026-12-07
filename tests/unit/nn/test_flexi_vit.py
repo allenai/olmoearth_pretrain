@@ -26,6 +26,7 @@ from olmoearth_pretrain.nn.flexi_vit import (
     PredictorConfig,
     ProjectAndAggregate,
     TokensAndMasks,
+    get_modalities_to_process,
 )
 from olmoearth_pretrain.nn.pooling import pool_unmasked_tokens
 from olmoearth_pretrain.train.masking import MaskValue
@@ -1636,3 +1637,11 @@ class TestBandDropout:
         ).to_device(device)
         output = embed(sample, patch_size=4)
         assert output["sentinel2_l2a"].shape == (B, 2, 2, T, num_band_sets, 16)
+
+
+def test_get_modalities_to_process_follows_supported_order() -> None:
+    """The order must not depend on PYTHONHASHSEED (it sets the RNG draw order)."""
+    supported = Modality.names()
+    assert get_modalities_to_process(supported[::-1] + ["unknown"], supported) == (
+        supported
+    )
