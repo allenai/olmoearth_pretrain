@@ -206,6 +206,9 @@ class DownstreamTaskConfig:
     # of N gets lr * decay ** (N - i), patch embeddings decay ** N, head/pooler lr; no
     # frozen-backbone phase. None = freeze the first 20% of epochs, then lr x 0.1.
     ft_llrd_decay: float | None = None
+    # With ft_llrd_decay: keep the frozen-backbone head warmup (first 20% of epochs), then
+    # unfreeze with the LLRD group LRs unchanged.
+    ft_llrd_head_warmup: bool = False
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
@@ -335,6 +338,7 @@ class DownstreamEvaluator:
         self.ft_epoch_val_score_metrics = task.ft_epoch_val_score_metrics
         self.ft_random_flip = task.ft_random_flip
         self.ft_llrd_decay = task.ft_llrd_decay
+        self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
@@ -1107,6 +1111,7 @@ class DownstreamEvaluator:
             use_dice_loss=self.use_dice_loss,
             random_flip_aug=self.ft_random_flip,
             llrd_decay=self.ft_llrd_decay,
+            llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
         )
         logger.info(

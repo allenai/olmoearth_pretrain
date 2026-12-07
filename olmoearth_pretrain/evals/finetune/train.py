@@ -259,6 +259,7 @@ def run_finetune_eval(
     epoch_val_score_metrics: bool = True,
     random_flip_aug: bool = False,
     llrd_decay: float | None = None,
+    llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
@@ -266,6 +267,9 @@ def run_finetune_eval(
     random_flip_aug: per-sample random h/v flips of train batches (random_flip).
     llrd_decay: layer-wise LR decay (llrd_param_groups) with no frozen-backbone phase,
         as Studio's FT default (0.65); None = the frozen-then-unfrozen schedule.
+    llrd_head_warmup: with llrd_decay, keep the frozen-backbone phase (first 20% of epochs,
+        head only) and then unfreeze with the LLRD group LRs unchanged (no x0.1), as rslearn's
+        SimpleFreeze composes with LayerDecayAdamW.
     """
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
         raise NotImplementedError(
@@ -336,7 +340,7 @@ def run_finetune_eval(
 
     # Freeze the backbone for the first portion of epochs
     freeze_epochs = math.ceil(FREEZE_EPOCH_FRACTION * epochs) if epochs > 0 else 0
-    if llrd_decay is not None:
+    if llrd_decay is not None and not llrd_head_warmup:
         freeze_epochs = 0
     backbone_unfrozen = freeze_epochs == 0
     if not backbone_unfrozen:
@@ -438,13 +442,16 @@ def run_finetune_eval(
         if not backbone_unfrozen and epoch >= freeze_epochs:
             set_backbone_trainable(ft.backbone, True)
             backbone_unfrozen = True
-            current_lr = lr * UNFREEZE_LR_FACTOR
-            for group in opt.param_groups:
-                group["lr"] = current_lr
-            logger.info(
-                "Backbone unfrozen; reducing optimizer learning rate to "
-                f"{current_lr:.3e} for remaining epochs."
-            )
+            if llrd_decay is not None:
+                logger.info("Backbone unfrozen; keeping the LLRD group learning rates.")
+            else:
+                current_lr = lr * UNFREEZE_LR_FACTOR
+                for group in opt.param_groups:
+                    group["lr"] = current_lr
+                logger.info(
+                    "Backbone unfrozen; reducing optimizer learning rate to "
+                    f"{current_lr:.3e} for remaining epochs."
+                )
 
         for i, (masked, label) in enumerate(train_loader):
             label = label.to(device=device)
