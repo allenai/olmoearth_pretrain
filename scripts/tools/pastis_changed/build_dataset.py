@@ -13,7 +13,7 @@ an absolute path for the rslearn commands; built with rslearn 0.1.11):
     rslearn dataset prepare --root $DS --workers 64      # S2 monthly mosaics from
     rslearn dataset materialize --root $DS --workers 64  # Planetary Computer
     rm -r $DS/.rslearn_dataset_index
-    python $S sidecar  --work-dir $WORK --out $DS
+    python $S scoring  --work-dir $WORK --out $DS
 
 Windows follow the PASTIS-R patches (metadata.geojson), keeping those with 12 months of S2,
 on each patch's native 10 m UTM grid:
@@ -30,7 +30,7 @@ class differs. Each window takes the year with the largest share (ties: the late
 if that share is >= --min-changed. This gives 1,412 changed windows; 18 of them (2016/2017)
 have a month with no S2 scene and are dropped by the loader.
 
-The sidecar changed_year_scoring.npz is read by olmoearth_pretrain/evals/datasets/changed_year.py.
+The scoring file changed_year_scoring.npz is read by olmoearth_pretrain/evals/datasets/changed_year.py.
 Its label_2019 keeps the official 2019 class only where the RPG 2019 raster agrees with it,
 so differences between the two label pipelines are not scored as change.
 """
@@ -520,7 +520,7 @@ def _norm(a: np.ndarray) -> np.ndarray:
     return a
 
 
-def sidecar(work: Path, out: Path) -> None:
+def scoring(work: Path, out: Path) -> None:
     """Write changed_year_scoring.npz, one row per test window."""
     r19 = dict(np.load(work / "rpg_labels" / "2019.npz"))
     tif = "layers/{}/label/geotiff.tif"
@@ -562,7 +562,7 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument(
-        "step", choices=["download", "clip", "labels", "select", "windows", "sidecar"]
+        "step", choices=["download", "clip", "labels", "select", "windows", "scoring"]
     )
     ap.add_argument(
         "--work-dir", type=Path, required=True, help="RPG downloads and intermediates"
@@ -578,7 +578,7 @@ def main() -> None:
     ap.add_argument("-j", "--jobs", type=int, default=4)
     a = ap.parse_args()
     a.work_dir.mkdir(parents=True, exist_ok=True)
-    if a.step in ("windows", "sidecar") and a.out is None:
+    if a.step in ("windows", "scoring") and a.out is None:
         ap.error(f"{a.step} needs --out")
     if a.step == "download":
         download(a.work_dir, a.jobs)
@@ -591,7 +591,7 @@ def main() -> None:
     elif a.step == "windows":
         windows(a.work_dir, a.pastis_dir, a.out)
     else:
-        sidecar(a.work_dir, a.out)
+        scoring(a.work_dir, a.out)
 
 
 if __name__ == "__main__":

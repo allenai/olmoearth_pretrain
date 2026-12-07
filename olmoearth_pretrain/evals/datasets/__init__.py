@@ -12,7 +12,7 @@ from olmoearth_pretrain.evals.metrics import ExtraTestMetrics
 from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
 from .breizhcrops import BreizhCropsDataset
-from .changed_year import SIDECAR, changed_year_metrics
+from .changed_year import SCORING_FILE, changed_year_metrics
 from .fifty_cities_dataset import FiftyCitiesDataset
 from .floods_dataset import Sen1Floods11Dataset
 from .geobench_dataset import GeobenchDataset
@@ -33,11 +33,11 @@ def scorer_for_dataset(dataset: str) -> ExtraTestMetrics | None:
     """Return the extra test-metric scorer for a dataset that has one, else None."""
     if dataset not in CHANGED_YEAR_DATASETS:
         return None
-    path = UPath(get_dataset_entry(dataset).weka_path) / SIDECAR
+    path = UPath(get_dataset_entry(dataset).weka_path) / SCORING_FILE
     if not path.exists():
         logger.warning(f"{path} not found; skipping changed-year metrics for {dataset}")
         return None
-    return partial(changed_year_metrics, sidecar_path=str(path))
+    return partial(changed_year_metrics, scoring_file_path=str(path))
 
 
 def scale_train_samples(train_samples: int, label_fraction: float) -> int:

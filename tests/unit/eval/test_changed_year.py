@@ -19,7 +19,7 @@ def _tiles(a: np.ndarray) -> np.ndarray:
 
 
 @pytest.fixture
-def sidecar(tmp_path: Path) -> str:
+def scoring_file(tmp_path: Path) -> str:
     """Three windows: 2019 reference, a train place with half its crop changed, an unchanged test place."""
     ref = np.full((S, S), 2, np.int8)
     ref[0, 0] = -1
@@ -40,9 +40,9 @@ def sidecar(tmp_path: Path) -> str:
     return str(path)
 
 
-def test_changed_year_metrics(sidecar: str) -> None:
+def test_changed_year_metrics(scoring_file: str) -> None:
     """Changed pixels predicted as their 2019 class count as memorised; sets are scored apart."""
-    labels = np.load(sidecar)["label"]
+    labels = np.load(scoring_file)["label"]
     preds = labels.astype(np.int64).copy()
     preds[0, 0, 0] = 0
     preds[1, 0, :] = 1  # 4 of the 8 changed train-place pixels -> 2019 class
@@ -53,7 +53,7 @@ def test_changed_year_metrics(sidecar: str) -> None:
         torch.from_numpy(_tiles(preds[order])),
         torch.from_numpy(_tiles(labels[order].astype(np.int64))),
         num_classes=5,
-        sidecar_path=sidecar,
+        scoring_file_path=scoring_file,
     )
     assert out["cy_unmatched_windows"] == 0
     assert out["cy_ref2019_miou"] == pytest.approx(1.0)
@@ -66,14 +66,14 @@ def test_changed_year_metrics(sidecar: str) -> None:
     assert out["cy_testloc_windows"] == 1
 
 
-def test_changed_year_metrics_counts_unmatched(sidecar: str) -> None:
-    """Windows whose label is not in the sidecar are counted, not scored."""
+def test_changed_year_metrics_counts_unmatched(scoring_file: str) -> None:
+    """Windows whose label is not in the scoring file are counted, not scored."""
     other = np.full((1, S, S), 1, np.int64)
     out = changed_year_metrics(
         torch.from_numpy(_tiles(other)),
         torch.from_numpy(_tiles(other)),
         num_classes=5,
-        sidecar_path=sidecar,
+        scoring_file_path=scoring_file,
     )
     assert out == {"cy_unmatched_windows": 1.0}
 
@@ -83,10 +83,10 @@ def test_scorer_only_for_changed_year_datasets() -> None:
     assert scorer_for_dataset("pastis") is None
 
 
-def test_scorer_skipped_without_sidecar(
+def test_scorer_skipped_without_scoring_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing sidecar disables the extra metrics instead of failing the run."""
+    """A missing scoring file disables the extra metrics instead of failing the run."""
     import olmoearth_pretrain.evals.datasets as datasets
 
     entry = type("Entry", (), {"weka_path": str(tmp_path)})

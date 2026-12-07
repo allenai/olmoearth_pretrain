@@ -6,7 +6,7 @@ plain test mIoU averages over all of them; these metrics score each set on its o
 measure memorisation: on pixels whose crop changed, how often the model still outputs
 the 2019 class, at places it trained on versus places it never saw.
 
-The dataset root holds a sidecar, ``changed_year_scoring.npz``, with one row per test
+The dataset root holds a scoring file, ``changed_year_scoring.npz``, with one row per test
 window:
   label            int8 (N, S, S)  the window's test label as the loader yields it
                                    (void = -1); used to match predictions to windows
@@ -30,7 +30,7 @@ from upath import UPath
 
 logger = getLogger(__name__)
 
-SIDECAR = "changed_year_scoring.npz"
+SCORING_FILE = "changed_year_scoring.npz"
 BENCH_KEYS = {
     "ref2019": "ref2019",
     "changed_trainloc": "trainloc",
@@ -63,7 +63,7 @@ class _Row:
 
 
 @dataclass
-class _Sidecar:
+class _ScoringFile:
     size: int
     labels: np.ndarray
     label_2019: np.ndarray
@@ -84,19 +84,19 @@ class _Sidecar:
         )
 
 
-def _load_sidecar(path: str) -> _Sidecar:
+def _load_scoring_file(path: str) -> _ScoringFile:
     with UPath(path).open("rb") as f:
         side = dict(np.load(f))
-    sidecar = _Sidecar(
+    scoring_file = _ScoringFile(
         size=side["label"].shape[-1],
         labels=side["label"],
         label_2019=side["label_2019"],
         bench=side["bench"],
         year=side["year"],
     )
-    for i, label in enumerate(sidecar.labels):
-        sidecar.rows_by_key.setdefault(_key(label), []).append(i)
-    return sidecar
+    for i, label in enumerate(scoring_file.labels):
+        scoring_file.rows_by_key.setdefault(_key(label), []).append(i)
+    return scoring_file
 
 
 def _stitch_windows(
@@ -165,18 +165,18 @@ def changed_year_metrics(
     preds: torch.Tensor,
     labels: torch.Tensor,
     num_classes: int,
-    sidecar_path: str,
+    scoring_file_path: str,
 ) -> dict[str, float]:
     """Per-set mIoU and changed/unchanged-pixel scores, keyed cy_<set>[_<year>]_<metric>."""
-    sidecar = _load_sidecar(sidecar_path)
-    windows = _stitch_windows(preds, labels, sidecar.size)
+    scoring_file = _load_scoring_file(scoring_file_path)
+    windows = _stitch_windows(preds, labels, scoring_file.size)
     if windows is None:
         return {}
 
     groups: dict[tuple[str, int], _Counts] = {}
     unmatched = 0
     for pred, label in zip(*windows):
-        row = sidecar.match(label)
+        row = scoring_file.match(label)
         if row is None:
             unmatched += 1
             continue
