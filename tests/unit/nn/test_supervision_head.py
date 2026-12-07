@@ -259,6 +259,95 @@ class TestComputeSupervisionLoss:
         total_loss, per_mod = compute_supervision_loss({"srtm": pred}, batch, head)
         assert total_loss == 0.0
 
+    @pytest.mark.parametrize(
+        "name,cfg",
+        [
+            (
+                "worldcover",
+                SupervisionModalityConfig(
+                    task_type=SupervisionTaskType.CLASSIFICATION,
+                    num_output_channels=3,
+                    class_values=[0.1, 0.2, 0.3],
+                ),
+            ),
+            (
+                "srtm",
+                SupervisionModalityConfig(
+                    task_type=SupervisionTaskType.REGRESSION,
+                    num_output_channels=1,
+                    regression_loss_type="l1",
+                ),
+            ),
+            (
+                "srtm",
+                SupervisionModalityConfig(
+                    task_type=SupervisionTaskType.REGRESSION, num_output_channels=1
+                ),
+            ),
+            (
+                "worldcereal",
+                SupervisionModalityConfig(
+                    task_type=SupervisionTaskType.BINARY_CLASSIFICATION,
+                    num_output_channels=4,
+                    pos_weight=True,
+                ),
+            ),
+            (
+                "worldcereal",
+                SupervisionModalityConfig(
+                    task_type=SupervisionTaskType.BINARY_CLASSIFICATION,
+                    num_output_channels=4,
+                ),
+            ),
+        ],
+    )
+    def test_missing_pixels_match_valid_only_loss(
+        self, name: str, cfg: SupervisionModalityConfig
+    ) -> None:
+        """Loss and grads with missing pixels equal those on the valid pixels alone."""
+        head = SupervisionHead({name: cfg}, embedding_dim=D, max_patch_size=1)
+        c = cfg.num_output_channels
+        bands = 1 if cfg.task_type == SupervisionTaskType.CLASSIFICATION else c
+        if cfg.class_values is not None:
+            target = torch.tensor(cfg.class_values)[torch.randint(0, c, (B, 8, 8))]
+            target = target[..., None, None]
+        else:
+            target = torch.randint(0, 2, (B, 8, 8, 1, bands)).float()
+        valid = torch.rand(B, 8, 8) < 0.5
+        target[~valid] = MISSING_VALUE
+        target[0, 0, 0, 0, 0] = MISSING_VALUE
+        valid[0, 0, 0] = False
+        pred = torch.randn(B, 8, 8, 1, c, requires_grad=True)
+        timestamps = torch.zeros(B, 1, 3, dtype=torch.long)
+
+        loss, _ = compute_supervision_loss(
+            {name: pred},
+            MaskedOlmoEarthSample(timestamps=timestamps, **{name: target}),
+            head,
+        )
+        (grad,) = torch.autograd.grad(loss, pred)
+        n = int(valid.sum())
+        ref_loss, _ = compute_supervision_loss(
+            {name: pred[valid].view(n, 1, 1, 1, c)},
+            MaskedOlmoEarthSample(
+                timestamps=timestamps, **{name: target[valid].view(n, 1, 1, 1, bands)}
+            ),
+            head,
+        )
+        (ref_grad,) = torch.autograd.grad(ref_loss, pred)
+        torch.testing.assert_close(loss, ref_loss)
+        torch.testing.assert_close(grad, ref_grad)
+
+        target[:] = MISSING_VALUE
+        loss, _ = compute_supervision_loss(
+            {name: pred},
+            MaskedOlmoEarthSample(timestamps=timestamps, **{name: target}),
+            head,
+        )
+        (grad,) = torch.autograd.grad(loss, pred)
+        assert loss == 0.0
+        assert torch.equal(grad, torch.zeros_like(grad))
+
     def test_binary_classification_loss(self) -> None:
         """Binary classification loss is positive and finite."""
         cfg = {
