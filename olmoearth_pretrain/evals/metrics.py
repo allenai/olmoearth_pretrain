@@ -67,6 +67,9 @@ def metric_higher_is_better(metric: EvalMetric) -> bool:
 # Pixels with this label are excluded from loss and metric calculations.
 SEGMENTATION_IGNORE_LABEL = -1
 
+# Dataset-specific test metrics computed from (preds, labels, num_classes).
+ExtraTestMetrics = Callable[[torch.Tensor, torch.Tensor, int], dict[str, float]]
+
 
 @dataclass
 class EvalTaskResult:

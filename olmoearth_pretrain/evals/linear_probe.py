@@ -17,13 +17,13 @@ from olmo_core.data.utils import get_rng
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
-from olmoearth_pretrain.evals.datasets import ExtraTestMetrics
 from olmoearth_pretrain.evals.datasets.configs import EvalDatasetConfig, TaskType
 from olmoearth_pretrain.evals.metrics import (
     SEGMENTATION_IGNORE_LABEL,
     EvalMetric,
     EvalResult,
     EvalTaskResult,
+    ExtraTestMetrics,
     classification_metrics,
     metric_higher_is_better,
     regression_metrics,

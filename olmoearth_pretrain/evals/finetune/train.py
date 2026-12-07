@@ -16,7 +16,6 @@ from olmo_core.train.trainer import Trainer
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
 
-from olmoearth_pretrain.evals.datasets import ExtraTestMetrics
 from olmoearth_pretrain.evals.datasets.configs import EvalDatasetConfig, TaskType
 from olmoearth_pretrain.evals.finetune.checkpoint import (
     load_training_checkpoint,
@@ -49,6 +48,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalMetric,
     EvalResult,
     EvalTaskResult,
+    ExtraTestMetrics,
     metric_higher_is_better,
 )
 

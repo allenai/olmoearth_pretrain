@@ -1,15 +1,14 @@
 """OlmoEarth Pretrain eval datasets."""
 
 import logging
-from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-import torch
 from torch.utils.data import Dataset
 from upath import UPath
 
 import olmoearth_pretrain.evals.datasets.paths as paths
+from olmoearth_pretrain.evals.metrics import ExtraTestMetrics
 from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
 from .breizhcrops import BreizhCropsDataset
@@ -27,8 +26,6 @@ from .sbd_dataset import SBDDataset
 
 logger = logging.getLogger(__name__)
 
-# Extra test metrics computed from (preds, labels, num_classes).
-ExtraTestMetrics = Callable[[torch.Tensor, torch.Tensor, int], dict[str, float]]
 CHANGED_YEAR_DATASETS = {"pastis_changed_s2"}
 
 
