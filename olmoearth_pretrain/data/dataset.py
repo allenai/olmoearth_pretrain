@@ -6,6 +6,7 @@ import hashlib
 import logging
 import shutil
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -90,7 +91,8 @@ def compute_bandset_rates(
 
 
 def _get_max_t_within_token_budget(
-    sample: OlmoEarthSample,
+    modalities: Iterable[str],
+    time: int,
     h_w_p: int,
     max_tokens_per_instance: int,
     tokenization_config: TokenizationConfig | None = None,
@@ -101,6 +103,7 @@ def _get_max_t_within_token_budget(
     Given a sampled h_w_p (the number of tokens along the h and w dimensions)
     return the maximum t allowed within the max_tokens budget so that the
     patchified OlmoEarthSample will have fewer than max_tokens tokens.
+    ``modalities`` and ``time`` are the sample's modalities and number of timesteps.
 
     ``exclude_modalities`` are not counted against the budget. This is used to
     keep decode-only map modalities (which are never encoded) from consuming the
@@ -112,7 +115,7 @@ def _get_max_t_within_token_budget(
 
     used_tokens = 0
     time_multiply_tokens = 0
-    for attribute in sample.as_dict().keys():
+    for attribute in modalities:
         if attribute in ("timestamps", "latlon"):
             continue
         if attribute in exclude_modalities:
@@ -140,7 +143,7 @@ def _get_max_t_within_token_budget(
             f"patch_size too small for this sample and budget, h_w_p: {h_w_p}, max_tokens: {max_tokens_per_instance}"
         )
 
-    return min(floor(max_t_within_budget), sample.time)
+    return min(floor(max_t_within_budget), time)
 
 
 def get_valid_start_ts(
@@ -169,6 +172,62 @@ def get_valid_start_ts(
             f"No valid start timesteps found for {missing_timesteps} with max_t {max_t} and current_length {current_length}"
         )
     return sorted(valid_start_ts)
+
+
+def _draw_default_crop(
+    modalities: Iterable[str],
+    height: int,
+    width: int,
+    time: int,
+    patch_size: int,
+    max_tokens_per_instance: int,
+    sampled_hw_p: int,
+    current_length: int,
+    missing_timesteps_masks: dict[str, Any],
+    tokenization_config: TokenizationConfig | None = None,
+    target_t: int | None = None,
+    budget_exclude_modalities: frozenset[str] = frozenset(),
+) -> tuple[int, int, int, int]:
+    """Draw the rectangular crop that subset_sample_default applies.
+
+    The draw reads the sample's modalities and size but none of its values, so it
+    can be made before the sample is filled.
+
+    Args:
+        modalities: The modalities of the sample.
+        height: The height of the sample.
+        width: The width of the sample.
+        time: The number of timesteps of the sample.
+        patch_size: See subset_sample_default.
+        max_tokens_per_instance: See subset_sample_default.
+        sampled_hw_p: See subset_sample_default.
+        current_length: See subset_sample_default.
+        missing_timesteps_masks: See subset_sample_default.
+        tokenization_config: See subset_sample_default.
+        target_t: See subset_sample_default.
+        budget_exclude_modalities: See subset_sample_default.
+
+    Returns:
+        The first timestep, the number of timesteps, the first row and the first
+        column of the crop.
+    """
+    max_t = _get_max_t_within_token_budget(
+        modalities,
+        time,
+        sampled_hw_p,
+        max_tokens_per_instance,
+        tokenization_config,
+        exclude_modalities=budget_exclude_modalities,
+    )
+    if target_t is not None:
+        max_t = min(max_t, target_t)
+    valid_start_ts = get_valid_start_ts(missing_timesteps_masks, max_t, current_length)
+    start_t = np.random.choice(valid_start_ts)
+
+    sampled_hw = sampled_hw_p * patch_size
+    start_h = np.random.choice(height - sampled_hw + 1)
+    start_w = np.random.choice(width - sampled_hw + 1)
+    return start_t, max_t, start_h, start_w
 
 
 def subset_sample_default(
@@ -209,23 +268,47 @@ def subset_sample_default(
     if missing_timesteps_masks is None:
         missing_timesteps_masks = {}
 
-    max_t = _get_max_t_within_token_budget(
-        sample,
-        sampled_hw_p,
-        max_tokens_per_instance,
-        tokenization_config,
-        exclude_modalities=budget_exclude_modalities,
+    start_t, max_t, start_h, start_w = _draw_default_crop(
+        sample.as_dict().keys(),
+        sample.height,
+        sample.width,
+        sample.time,
+        patch_size=patch_size,
+        max_tokens_per_instance=max_tokens_per_instance,
+        sampled_hw_p=sampled_hw_p,
+        current_length=current_length,
+        missing_timesteps_masks=missing_timesteps_masks,
+        tokenization_config=tokenization_config,
+        target_t=target_t,
+        budget_exclude_modalities=budget_exclude_modalities,
     )
-    if target_t is not None:
-        max_t = min(max_t, target_t)
-    valid_start_ts = get_valid_start_ts(missing_timesteps_masks, max_t, current_length)
-    start_t = np.random.choice(valid_start_ts)
+    return _crop_sample(
+        sample, start_t, max_t, start_h, start_w, sampled_hw_p * patch_size
+    )
+
+
+def _crop_sample(
+    sample: OlmoEarthSample,
+    start_t: int,
+    max_t: int,
+    start_h: int,
+    start_w: int,
+    sampled_hw: int,
+) -> OlmoEarthSample:
+    """Crop a sample to a rectangle in space and a window in time.
+
+    Args:
+        sample: The sample to crop.
+        start_t: The first timestep to keep.
+        max_t: The number of timesteps to keep.
+        start_h: The first row to keep, in pixels at the base resolution.
+        start_w: The first column to keep, in pixels at the base resolution.
+        sampled_hw: The height and width to keep, in pixels at the base resolution.
+
+    Returns:
+        The cropped sample.
+    """
     new_data_dict: dict[str, ArrayTensor] = {}
-
-    sampled_hw = sampled_hw_p * patch_size
-    start_h = np.random.choice(sample.height - sampled_hw + 1)
-    start_w = np.random.choice(sample.width - sampled_hw + 1)
-
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
         if attribute == "timestamps":
@@ -296,7 +379,8 @@ def subset_sample_cutmix(
         missing_timesteps_masks = {}
 
     max_t = _get_max_t_within_token_budget(
-        sample,
+        sample.as_dict().keys(),
+        sample.time,
         sampled_hw_p,
         max_tokens_per_instance,
         tokenization_config,
@@ -934,6 +1018,36 @@ class OlmoEarthDataset(Dataset):
                 values = precomputed.get(index, height * factor, width * factor)
                 if values is not None:
                     sample_dict[name] = values.astype(self.dtype)
+        if not self.apply_cutmix and args.token_budget is not None:
+            # The fill works along time only, so cropping space first gives the same
+            # sample while only the crop is cast and filled.
+            height, width, num_timesteps = self.extract_hwt_from_sample_dict(
+                sample_dict
+            )
+            sampled_hw = args.sampled_hw_p * args.patch_size
+            start_t, max_t, start_h, start_w = _draw_default_crop(
+                # the filled sample has every training modality
+                {*sample_dict, *self.training_modalities},
+                height,
+                width,
+                num_timesteps,
+                patch_size=args.patch_size,
+                max_tokens_per_instance=args.token_budget,
+                sampled_hw_p=args.sampled_hw_p,
+                current_length=current_length,
+                missing_timesteps_masks=missing_timesteps_masks,
+                tokenization_config=args.tokenization_config,
+                target_t=args.target_t,
+                budget_exclude_modalities=args.budget_exclude_modalities,
+            )
+            sample_dict = _crop_sample(
+                OlmoEarthSample(**sample_dict),
+                0,
+                num_timesteps,
+                start_h,
+                start_w,
+                sampled_hw,
+            ).as_dict()
         # fill sample currently takes like .08 seconds which may bottleneck smaller models
         sample, missing_modalities = self.fill_sample_with_missing_values(
             sample_dict, missing_timesteps_masks
@@ -951,6 +1065,8 @@ class OlmoEarthDataset(Dataset):
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
             )
+        elif args.token_budget is not None:
+            subset_sample = _crop_sample(sample, start_t, max_t, 0, 0, sampled_hw)
         else:
             subset_sample = subset_sample_default(
                 sample,
