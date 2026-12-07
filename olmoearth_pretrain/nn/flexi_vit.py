@@ -853,8 +853,8 @@ class CompositeEncodings(nn.Module):
                 raise ValueError(f"Unsupported tokens shape: {modality_tokens.shape}")
 
         device = modality_tokens.device
-        modality_embed = torch.zeros(modality_tokens.shape, device=device)
         n = self.embedding_dim_per_embedding_type
+        dim = modality_tokens.shape[-1]
         actual_bandsets = modality_tokens.shape[-2]
 
         # Channel embeddings
@@ -868,9 +868,9 @@ class CompositeEncodings(nn.Module):
                     "consistently passed to the encoder/decoder and masking strategy."
                 )
             channel_embed = repeat(
-                channel_embed, f"b_s d -> {ein_string}", **ein_dict
+                F.pad(channel_embed, (0, dim - n)), f"b_s d -> {ein_string}", **ein_dict
             ).to(device)
-            modality_embed[..., :n] += channel_embed
+            modality_tokens = modality_tokens + channel_embed
 
         if modality.is_multitemporal and use_temporal_encodings:
             # Slot-index temporal encoding (additive). Skipped when 3D RoPE
@@ -881,16 +881,24 @@ class CompositeEncodings(nn.Module):
                     torch.arange(t, device=device),
                     self.embedding_dim_per_embedding_type,
                 )
-                time_embed = repeat(pos_embed, f"t d -> {ein_string}", **ein_dict)
-                modality_embed[..., n : n * 2] += time_embed
+                time_embed = repeat(
+                    F.pad(pos_embed, (n, dim - n * 2)),
+                    f"t d -> {ein_string}",
+                    **ein_dict,
+                )
+                modality_tokens = modality_tokens + time_embed
 
             # Month encodings stay additive in all modes (calendar/seasonal
             # signal is orthogonal to slot-index).
             assert timestamps is not None
             months = timestamps[:, :, 1]
             month_embed = self.month_embed(months)
-            month_embed = repeat(month_embed, f"b t d -> {ein_string}", **ein_dict)
-            modality_embed[..., n * 2 : n * 3] += month_embed.to(device)
+            month_embed = repeat(
+                F.pad(month_embed, (n * 2, dim - n * 3)),
+                f"b t d -> {ein_string}",
+                **ein_dict,
+            )
+            modality_tokens = modality_tokens + month_embed.to(device)
         if modality.is_spatial and self.position_encoding == PositionEncoding.ABSOLUTE:
             # Spatial encodings
             assert input_res is not None
@@ -904,10 +912,12 @@ class CompositeEncodings(nn.Module):
             )
             spatial_embed = rearrange(spatial_embed, "b (h w) d -> b h w d", h=h, w=w)
             spatial_embed = repeat(
-                spatial_embed, f"b h w d -> {ein_string}", **ein_dict
+                F.pad(spatial_embed, (n * 3, dim - n * 4)),
+                f"b h w d -> {ein_string}",
+                **ein_dict,
             )
-            modality_embed[..., n * 3 : n * 4] += spatial_embed
-        return modality_tokens + modality_embed
+            modality_tokens = modality_tokens + spatial_embed
+        return modality_tokens
 
     def forward(
         self,

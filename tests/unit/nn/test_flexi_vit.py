@@ -9,6 +9,7 @@ from einops import repeat
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
 from olmoearth_pretrain.nn.encodings import (
     get_1d_sincos_pos_encoding,
+    get_2d_sincos_pos_encoding_with_resolution,
     timestamps_to_days,
 )
 from olmoearth_pretrain.nn.flexi_vit import (
@@ -173,6 +174,56 @@ class TestCompositeEncodings:
         expected_time = get_1d_sincos_pos_encoding(torch.arange(T), n)
         actual_time = result[0, 0, 0, :, 0, n : 2 * n]
         assert torch.allclose(actual_time, expected_time, atol=1e-5)
+
+    def test_encodings_match_slice_assignment(self) -> None:
+        """Encodings equal the earlier slice-assignment build; gradients match to float rounding."""
+        embedding_size = 18
+        ce = CompositeEncodings(
+            embedding_size=embedding_size,
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            random_channel_embeddings=True,
+        )
+        n = ce.embedding_dim_per_embedding_type
+        B, H, W, T, C, D = 2, 3, 4, 5, 3, embedding_size
+        patch_size, input_res = 4, 10
+        tokens = torch.randn(B, H, W, T, C, D, requires_grad=True)
+        timestamps = torch.zeros(B, T, 3, dtype=torch.long)
+        timestamps[:, :, 1] = torch.arange(T) % 12
+        upstream = torch.randn(B, H, W, T, C, D)
+        channel = ce.per_modality_channel_embeddings["sentinel2_l2a"]
+
+        result = ce._apply_encodings_per_modality(
+            "sentinel2_l2a", tokens, timestamps, patch_size, input_res
+        )
+        tokens_grad, channel_grad = torch.autograd.grad(
+            (result * upstream).sum(), [tokens, channel]
+        )
+
+        expected_embed = torch.zeros(B, H, W, T, C, D)
+        expected_embed[..., :n] += channel
+        expected_embed[..., n : 2 * n] += get_1d_sincos_pos_encoding(
+            torch.arange(T), n
+        )[:, None, :]
+        expected_embed[..., 2 * n : 3 * n] += ce.month_embed(timestamps[:, :, 1])[
+            :, None, None, :, None, :
+        ]
+        spatial = get_2d_sincos_pos_encoding_with_resolution(
+            grid_size=(H, W),
+            res=torch.ones(B) * ce.calculate_gsd_ratio(input_res, patch_size),
+            encoding_dim=n,
+            device=tokens.device,
+        )
+        expected_embed[..., 3 * n : 4 * n] += spatial.view(B, H, W, 1, 1, n)
+        expected = tokens + expected_embed
+        expected_tokens_grad, expected_channel_grad = torch.autograd.grad(
+            (expected * upstream).sum(), [tokens, channel]
+        )
+
+        assert torch.equal(result, expected)
+        assert torch.equal(tokens_grad, expected_tokens_grad)
+        torch.testing.assert_close(
+            channel_grad, expected_channel_grad, rtol=1e-5, atol=1e-6
+        )
 
 
 # TODO: Add tests for when the inputs are completely masked or different dims or something
