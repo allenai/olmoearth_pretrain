@@ -56,6 +56,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.nn.token_merging import ToMeSettings
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
@@ -272,6 +273,9 @@ def run_finetune_eval(
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
+    tome_ratio: float = 0.0,
+    tome_layers: int = 0,
+    tome_proportional: bool = True,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -284,6 +288,8 @@ def run_finetune_eval(
     use_center_token: per-sample tasks (classification, scalar regression) read the
         center cell of the token / location-token grid instead of pooling it (as the
         probe does); random flips then keep the center pixel in place.
+    tome_ratio / tome_layers / tome_proportional: ToMe token merging in the encoder
+        (nn/token_merging.py) for training and evaluation; ratio 0 = off.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -307,6 +313,11 @@ def run_finetune_eval(
         linear_head_fix=linear_head_fix,
         multilevel_blocks=multilevel_blocks,
         use_center_token=use_center_token,
+        tome=(
+            ToMeSettings(tome_ratio, tome_layers, tome_proportional)
+            if tome_ratio > 0 and tome_layers > 0
+            else None
+        ),
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
