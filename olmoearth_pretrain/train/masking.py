@@ -145,11 +145,22 @@ class MaskingStrategy:
         flat_mask_tokens = torch.cat(
             [
                 torch.full(
-                    (encode_tokens,), MaskValue.ONLINE_ENCODER.value, device=device
+                    (encode_tokens,),
+                    MaskValue.ONLINE_ENCODER.value,
+                    device=device,
+                    dtype=torch.uint8,
                 ),
-                torch.full((decode_tokens,), MaskValue.DECODER.value, device=device),
                 torch.full(
-                    (target_tokens,), MaskValue.TARGET_ENCODER_ONLY.value, device=device
+                    (decode_tokens,),
+                    MaskValue.DECODER.value,
+                    device=device,
+                    dtype=torch.uint8,
+                ),
+                torch.full(
+                    (target_tokens,),
+                    MaskValue.TARGET_ENCODER_ONLY.value,
+                    device=device,
+                    dtype=torch.uint8,
                 ),
             ]
         )
@@ -214,11 +225,22 @@ class MaskingStrategy:
         flat_mask_tokens = torch.cat(
             [
                 torch.full(
-                    (encode_tokens,), MaskValue.ONLINE_ENCODER.value, device=device
+                    (encode_tokens,),
+                    MaskValue.ONLINE_ENCODER.value,
+                    device=device,
+                    dtype=mask.dtype,
                 ),
-                torch.full((decode_tokens,), MaskValue.DECODER.value, device=device),
                 torch.full(
-                    (target_tokens,), MaskValue.TARGET_ENCODER_ONLY.value, device=device
+                    (decode_tokens,),
+                    MaskValue.DECODER.value,
+                    device=device,
+                    dtype=mask.dtype,
+                ),
+                torch.full(
+                    (target_tokens,),
+                    MaskValue.TARGET_ENCODER_ONLY.value,
+                    device=device,
+                    dtype=mask.dtype,
                 ),
             ]
         )
@@ -278,11 +300,22 @@ class TimeMaskingStrategy(MaskingStrategy):
         encodable_mask_values = torch.cat(
             [
                 torch.full(
-                    (encode_times,), MaskValue.ONLINE_ENCODER.value, device=device
+                    (encode_times,),
+                    MaskValue.ONLINE_ENCODER.value,
+                    device=device,
+                    dtype=torch.uint8,
                 ),
-                torch.full((decode_times,), MaskValue.DECODER.value, device=device),
                 torch.full(
-                    (target_times,), MaskValue.TARGET_ENCODER_ONLY.value, device=device
+                    (decode_times,),
+                    MaskValue.DECODER.value,
+                    device=device,
+                    dtype=torch.uint8,
+                ),
+                torch.full(
+                    (target_times,),
+                    MaskValue.TARGET_ENCODER_ONLY.value,
+                    device=device,
+                    dtype=torch.uint8,
                 ),
             ]
         )
@@ -290,7 +323,10 @@ class TimeMaskingStrategy(MaskingStrategy):
         # Create masks for each sample in the batch
         masks = [
             torch.full(
-                (t,), MaskValue.TARGET_ENCODER_ONLY.value, device=device
+                (t,),
+                MaskValue.TARGET_ENCODER_ONLY.value,
+                device=device,
+                dtype=torch.uint8,
             ).index_put_(
                 (timesteps_with_at_least_one_modality,),
                 encodable_mask_values[torch.randperm(present_t, device=device)],
@@ -423,13 +459,22 @@ class SpaceMaskingStrategy(MaskingStrategy):
         flat_mask = torch.cat(
             [
                 torch.full(
-                    (encode_patches,), MaskValue.ONLINE_ENCODER.value, device=device
+                    (encode_patches,),
+                    MaskValue.ONLINE_ENCODER.value,
+                    device=device,
+                    dtype=torch.uint8,
                 ),
-                torch.full((decode_patches,), MaskValue.DECODER.value, device=device),
+                torch.full(
+                    (decode_patches,),
+                    MaskValue.DECODER.value,
+                    device=device,
+                    dtype=torch.uint8,
+                ),
                 torch.full(
                     (target_patches,),
                     MaskValue.TARGET_ENCODER_ONLY.value,
                     device=device,
+                    dtype=torch.uint8,
                 ),
             ]
         )
@@ -1678,7 +1723,10 @@ class RandomWithDecodeMaskingStrategy(MaskingStrategy):
                     self._get_num_bandsets(modality_name),
                 )
                 mask = torch.full(
-                    mask_shape, fill_value=MaskValue.DECODER.value, device=device
+                    mask_shape,
+                    fill_value=MaskValue.DECODER.value,
+                    device=device,
+                    dtype=torch.uint8,
                 )
                 mask = self.fill_mask_with_missing_values(instance, mask, modality)
                 # if its a decode only modality, we will decode every token that isn't missing.
@@ -1872,7 +1920,10 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                     self._get_num_bandsets(modality_name),
                 )
                 mask = torch.full(
-                    mask_shape, fill_value=MaskValue.DECODER.value, device=device
+                    mask_shape,
+                    fill_value=MaskValue.DECODER.value,
+                    device=device,
+                    dtype=torch.uint8,
                 )
                 mask = self.fill_mask_with_missing_values(instance, mask, modality)
                 output_dict[modality_name] = instance
