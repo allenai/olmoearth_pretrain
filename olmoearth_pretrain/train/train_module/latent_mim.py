@@ -396,6 +396,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 patch_size,
                 query_pixel_shift=query_pixel_shift,
                 location_query_patch_size=location_query_patch_size,
+                only_decode_modalities=getattr(
+                    self.masking_strategy, "only_decode_modalities", []
+                ),
             )
 
             with torch.no_grad():

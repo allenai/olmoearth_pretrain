@@ -1,18 +1,21 @@
 """Unit tests for the flexi_vit module."""
 
 import logging
+from collections.abc import Callable
 
 import pytest
 import torch
 from einops import repeat
 
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.data.constants import BASE_GSD, Modality, ModalitySpec
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.encodings import (
     get_1d_sincos_pos_encoding,
     get_2d_sincos_pos_encoding_with_resolution,
     timestamps_to_days,
 )
 from olmoearth_pretrain.nn.flexi_vit import (
+    AttentionPoolerConfig,
     CompositeEncodings,
     Encoder,
     EncoderConfig,
@@ -664,6 +667,84 @@ class TestEncoder:
         assert config.position_encoding == "rope"
         assert config.spatial_pos_encoding is None
 
+    @pytest.mark.parametrize("position_encoding", ["rope", "rope_3d_mixed"])
+    def test_only_decode_modalities_are_not_embedded(
+        self, position_encoding: str
+    ) -> None:
+        """Skipping a decode-only modality leaves outputs and other gradients unchanged.
+
+        Its patch embedding and channel embedding get no gradient instead of a zero one.
+        """
+        torch.manual_seed(0)
+        encoder = Encoder(
+            embedding_size=16,
+            max_patch_size=8,
+            min_patch_size=1,
+            num_heads=2,
+            mlp_ratio=4.0,
+            depth=2,
+            drop_path=0.0,
+            supported_modalities=[Modality.SENTINEL2_L2A, Modality.WORLDCOVER],
+            max_sequence_length=12,
+            random_channel_embeddings=True,
+            position_encoding=position_encoding,
+            attention_pooler_config=AttentionPoolerConfig(pooler_dim=8, pooler_depth=1),
+        ).train()
+        B, H, W, T, p = 2, 8, 8, 2, 4
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        token_mask = torch.where(
+            torch.rand(B, H // p, W // p, T, num_band_sets) < 0.5,
+            MaskValue.ONLINE_ENCODER.value,
+            MaskValue.DECODER.value,
+        )
+        token_mask[:, 0, 0, 0, 0] = MaskValue.ONLINE_ENCODER.value
+        sample = MaskedOlmoEarthSample(
+            sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
+            sentinel2_l2a_mask=token_mask.repeat_interleave(p, 1).repeat_interleave(
+                p, 2
+            ),
+            worldcover=torch.randn(B, H, W, 1, 1),
+            worldcover_mask=torch.full((B, H, W, 1, 1), MaskValue.DECODER.value),
+            timestamps=torch.tensor([[15, 3, 2021], [15, 7, 2021]]).repeat(B, 1, 1),
+        )
+
+        def run(
+            only_decode_modalities: list[str],
+        ) -> tuple[dict, dict[str, torch.Tensor | None]]:
+            encoder.zero_grad(set_to_none=True)
+            output = encoder(
+                sample, patch_size=p, only_decode_modalities=only_decode_modalities
+            )
+            tokens = output["tokens_and_masks"]
+            loss = output["location_tokens"].square().sum()
+            loss = loss + tokens.sentinel2_l2a.square().sum()
+            loss = loss + tokens.worldcover.square().sum()
+            loss.backward()
+            grads = {n: q.grad for n, q in encoder.named_parameters()}
+            return output, grads
+
+        stock_output, stock_grads = run([])
+        output, grads = run(["worldcover"])
+
+        assert torch.equal(output["location_tokens"], stock_output["location_tokens"])
+        for name, value in stock_output["tokens_and_masks"].as_dict().items():
+            assert torch.equal(output["tokens_and_masks"].as_dict()[name], value)
+        skipped = {
+            n
+            for n in stock_grads
+            if n.startswith("patch_embeddings.per_modality_embeddings.worldcover.")
+            or n == "composite_encodings.per_modality_channel_embeddings.worldcover"
+        }
+        assert len(skipped) == 3
+        for name, stock_grad in stock_grads.items():
+            if name in skipped:
+                assert stock_grad is not None and stock_grad.count_nonzero() == 0
+                assert grads[name] is None
+            elif stock_grad is None:
+                assert grads[name] is None
+            else:
+                assert torch.equal(grads[name], stock_grad), name
+
 
 class TestPredictor:
     """Unit tests for the Predictor class."""
@@ -1091,6 +1172,97 @@ class TestPredictor:
         attn = predictor.blocks[0].attn
         assert attn.position_encoding == "rope_mixed"
         assert attn.rope_mixed_freqs.shape == (2, 2, 4)
+
+    def test_location_tokens_skip_input_projection(self) -> None:
+        """With location tokens the decoded tokens match the stock input projection.
+
+        The stock forward ran ``input_norm`` and ``encoder_to_decoder_embed`` on every
+        patch token; with location tokens those modules now get no gradient instead
+        of a zero one.
+        """
+        torch.manual_seed(0)
+        predictor = Predictor(
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            encoder_embedding_size=16,
+            decoder_embedding_size=8,
+            depth=2,
+            mlp_ratio=4.0,
+            num_heads=2,
+            max_sequence_length=12,
+            drop_path=0.0,
+            output_embedding_size=16,
+            position_encoding="rope",
+            use_attention_pooler=True,
+            pooler_dim=8,
+        ).train()
+        B, h, w, T, patch_size = 2, 2, 2, 2, 4
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        mask = torch.where(
+            torch.rand(B, h, w, T, num_band_sets) < 0.5,
+            MaskValue.ONLINE_ENCODER.value,
+            MaskValue.DECODER.value,
+        )
+        mask[:, 0, 0, 0, 0] = MaskValue.DECODER.value
+        x = TokensAndMasks(
+            sentinel2_l2a=torch.randn(B, h, w, T, num_band_sets, 16),
+            sentinel2_l2a_mask=mask,
+        )
+        timestamps = torch.tensor([[15, 3, 2021], [15, 7, 2021]]).repeat(B, 1, 1)
+        location_tokens = torch.randn(B, h, w, 8, requires_grad=True)
+        location_query_positions = torch.rand(B, h * w, 2)
+        decode = mask == MaskValue.DECODER.value
+
+        def stock_forward() -> torch.Tensor:
+            embedded = x.as_dict()
+            embedded["sentinel2_l2a"] = predictor.encoder_to_decoder_embed(
+                predictor.input_norm(x.sentinel2_l2a)
+            )
+            embedded.update(predictor.add_masks(embedded))
+            return predictor.apply_attn(
+                embedded,
+                timestamps,
+                patch_size,
+                BASE_GSD,
+                location_tokens=location_tokens,
+                location_query_positions=location_query_positions,
+            )["sentinel2_l2a"]
+
+        def forward() -> torch.Tensor:
+            return predictor(
+                x,
+                timestamps,
+                patch_size,
+                location_tokens=location_tokens,
+                location_query_positions=location_query_positions,
+            ).sentinel2_l2a
+
+        def run(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, dict]:
+            predictor.zero_grad(set_to_none=True)
+            location_tokens.grad = None
+            decoded = fn()[decode]
+            decoded.square().sum().backward()
+            grads = {n: q.grad for n, q in predictor.named_parameters()}
+            grads["location_tokens"] = location_tokens.grad
+            return decoded, grads
+
+        stock_decoded, stock_grads = run(stock_forward)
+        decoded, grads = run(forward)
+
+        assert torch.equal(decoded, stock_decoded)
+        skipped = {
+            n
+            for n in stock_grads
+            if n.startswith(("input_norm.", "encoder_to_decoder_embed."))
+        }
+        assert len(skipped) == 4
+        for name, stock_grad in stock_grads.items():
+            if name in skipped:
+                assert stock_grad is not None and stock_grad.count_nonzero() == 0
+                assert grads[name] is None
+            elif stock_grad is None:
+                assert grads[name] is None
+            else:
+                assert torch.equal(grads[name], stock_grad), name
 
 
 class TestTokensAndMasks:
