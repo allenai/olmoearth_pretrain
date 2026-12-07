@@ -144,36 +144,45 @@ def random_flip(
 class WeightEMA:
     """Exponential moving average of a module's floating-point state (parameters + float buffers).
 
-    ``update`` after every optimizer step: shadow = d * shadow + (1 - d) * current, with the
-    usual warmup d = min(decay, (1 + n) / (10 + n)) so early updates are not dominated by the
-    initial weights. ``state_dict`` returns the module's full state dict with the float
-    entries replaced by the shadow (cast back to each entry's dtype).
+    ``update`` after every optimizer step: m = d * m + (1 - d) * current, from m = 0, and the
+    EMA weights are the bias-corrected m / (1 - d^n) (as Adam's moments): a running mean of
+    the iterates while n << 1 / (1 - d), then the plain EMA, so each decay keeps its own
+    horizon from the start (timm's min(d, (1 + n) / (10 + n)) warmup holds every d >= 0.999
+    on the same curve for the first ~9k steps, i.e. most of a short FT run). ``state_dict``
+    returns the module's full state dict with the float entries replaced by the EMA weights
+    (cast back to each entry's dtype).
     """
 
     def __init__(self, module: nn.Module, decay: float) -> None:
-        """Start the shadow at the module's current weights."""
+        """Zero moment; before the first update the EMA weights are the module's."""
         self.decay = decay
         self.num_updates = 0
         sd = module.state_dict()
         self.keys = [k for k, v in sd.items() if v.is_floating_point()]
-        self.shadow = {k: sd[k].detach().float().clone() for k in self.keys}
+        self.shadow = {k: torch.zeros_like(sd[k], dtype=torch.float32) for k in self.keys}
 
     @torch.no_grad()
     def update(self, module: nn.Module) -> None:
         """One EMA step toward the module's current weights."""
         self.num_updates += 1
-        d = min(self.decay, (1 + self.num_updates) / (10 + self.num_updates))
         sd = module.state_dict()
         shadow = [self.shadow[k] for k in self.keys]
         current = [sd[k].detach().float() for k in self.keys]
-        torch._foreach_mul_(shadow, d)
-        torch._foreach_add_(shadow, current, alpha=1.0 - d)
+        torch._foreach_mul_(shadow, self.decay)
+        torch._foreach_add_(shadow, current, alpha=1.0 - self.decay)
 
     def state_dict(self, module: nn.Module) -> dict[str, torch.Tensor]:
-        """The module's state dict with the EMA weights in place of its float entries."""
+        """The module's state dict with the (bias-corrected) EMA weights in its float entries."""
         sd = module.state_dict()
+        if self.num_updates == 0:
+            return {k: v.detach().clone() for k, v in sd.items()}
+        scale = 1.0 / (1.0 - self.decay**self.num_updates)
         return {
-            k: (self.shadow[k].to(v.dtype) if k in self.shadow else v.detach().clone())
+            k: (
+                (self.shadow[k] * scale).to(v.dtype)
+                if k in self.shadow
+                else v.detach().clone()
+            )
             for k, v in sd.items()
         }
 
