@@ -88,7 +88,11 @@ class MaskingStrategy:
         missing_mask = mask.new_zeros(mask.shape, dtype=torch.bool)
         bandset_indices = self._get_bandset_indices(modality.name)
         for i, band_set_indices in enumerate(bandset_indices):
-            instance_band_set = instance[..., band_set_indices]
+            instance_band_set = (
+                instance
+                if sorted(band_set_indices) == list(range(instance.shape[-1]))
+                else instance[..., band_set_indices]
+            )
             missing_mask_band_set = instance_band_set == MISSING_VALUE
             missing_mask_band_set_any = missing_mask_band_set.any(dim=-1)
             # If any band in the band set is missing, set the whole band set to missing
@@ -192,7 +196,7 @@ class MaskingStrategy:
         # this only works because we assume B = 1
         flat_mask = mask.flatten()  # N tokens
         not_missing_tokens = flat_mask != MaskValue.MISSING.value
-        num_not_missing_tokens = sum(not_missing_tokens)
+        num_not_missing_tokens = not_missing_tokens.sum()
 
         if encode_ratio is None:
             encode_ratio = self.encode_ratio

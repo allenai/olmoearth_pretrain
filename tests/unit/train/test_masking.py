@@ -7,6 +7,7 @@ import torch
 
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.nn.tokenization import ModalityTokenization, TokenizationConfig
 from olmoearth_pretrain.train.masking import (
     MaskedOlmoEarthSample,
     MaskValue,
@@ -1694,3 +1695,31 @@ def test_random_decode_masking_with_missing_modality_mask_in_instance() -> None:
             assert total_encoded_bandsets >= 1, (
                 f"Instance {idx} has no encoded bandsets across all modalities"
             )
+
+
+def test_get_missing_mask_for_one_and_several_band_sets() -> None:
+    """A band set is missing wherever any of its bands is missing."""
+    torch.manual_seed(0)
+    s2 = Modality.SENTINEL2_L2A
+    instance = torch.rand(2, 4, 4, 3, s2.num_bands)
+    instance[torch.rand_like(instance) < 0.05] = MISSING_VALUE
+    # One band set of every band, listed in another order than they are stored in
+    all_bands = TokenizationConfig(
+        overrides={
+            s2.name: ModalityTokenization(band_groups=[list(reversed(s2.band_order))])
+        }
+    )
+    for tokenization_config in (None, all_bands):
+        strategy = RandomMaskingStrategy()
+        strategy.tokenization_config = tokenization_config
+        band_sets = strategy._get_bandset_indices(s2.name)
+        mask = torch.zeros(*instance.shape[:-1], len(band_sets))
+        expected = torch.stack(
+            [
+                (instance[..., bands] == MISSING_VALUE).any(dim=-1)
+                for bands in band_sets
+            ],
+            dim=-1,
+        )
+        assert expected.any() and not expected.all()
+        assert torch.equal(strategy.get_missing_mask(instance, s2, mask), expected)
