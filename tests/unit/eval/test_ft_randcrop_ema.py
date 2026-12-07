@@ -65,24 +65,34 @@ def test_random_crop_aligns_image_and_label(tmp_path) -> None:
 
 
 def test_weight_ema_update_and_checkpoint() -> None:
-    """EMA warmup formula, state_dict and checkpoint round trip."""
+    """Bias-corrected EMA: running mean early, decay-weighted later; checkpoint round trip."""
     torch.manual_seed(0)
     m = nn.Linear(3, 2)
     w0 = m.weight.detach().clone()
     ema = WeightEMA(m, decay=0.5)
+    assert torch.allclose(ema.state_dict(m)["weight"], w0)  # no update yet
     with torch.no_grad():
         m.weight.add_(1.0)
-    ema.update(m)  # n=1: d = min(0.5, 2/11) = 2/11
-    d = 2 / 11
-    expect = d * w0 + (1 - d) * (w0 + 1.0)
-    assert torch.allclose(ema.shadow["weight"], expect)
+    ema.update(m)  # one update: exactly the current weights
+    assert torch.allclose(ema.state_dict(m)["weight"], w0 + 1.0)
+    with torch.no_grad():
+        m.weight.add_(1.0)
+    ema.update(m)  # (0.5 * 0.5 * (w0 + 1) + 0.5 * (w0 + 2)) / (1 - 0.25)
+    expect = (0.25 * (w0 + 1.0) + 0.5 * (w0 + 2.0)) / 0.75
     sd = ema.state_dict(m)
     assert torch.allclose(sd["weight"], expect)
-    assert torch.allclose(m.weight, w0 + 1.0)  # module untouched
+    assert torch.allclose(m.weight, w0 + 2.0)  # module untouched
+    slow = WeightEMA(m, decay=0.999)  # different decays give different weights
+    for _ in range(3):
+        with torch.no_grad():
+            m.weight.add_(1.0)
+        slow.update(m)
+        ema.update(m)
+    assert not torch.allclose(slow.state_dict(m)["weight"], ema.state_dict(m)["weight"])
     state = ema.to_checkpoint()
     ema2 = WeightEMA(m, decay=0.5)
     ema2.load_checkpoint(state)
-    assert ema2.num_updates == 1
-    assert torch.allclose(ema2.shadow["weight"], expect)
+    assert ema2.num_updates == 5
+    assert torch.allclose(ema2.state_dict(m)["weight"], ema.state_dict(m)["weight"])
     assert _ema_key(0.999) == "ema0.999"
     assert _ema_key(0.9999) == "ema0.9999"
