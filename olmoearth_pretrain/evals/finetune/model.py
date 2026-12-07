@@ -42,6 +42,7 @@ class BackboneWithHead(nn.Module):
         linear_head_fix: bool = False,
         multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
         tome: ToMeSettings | None = None,
+        mixres_fraction: float = 0.0,
     ) -> None:
         """Initialize the backbone with head.
 
@@ -51,6 +52,9 @@ class BackboneWithHead(nn.Module):
         multilevel_blocks: for head_type multilevel / multilevelskip, the encoder blocks
         (1-indexed counts) whose outputs are fused with the location tokens.
         tome: token merging in the encoder (nn/token_merging.py); None = off.
+        mixres_fraction: mixed-resolution tokens (nn/mixres.py): this fraction of the
+            cells is split into patch_size/2 tokens; 0 = off (also for a model pretrained
+            with a mixres_fraction_range).
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -85,6 +89,7 @@ class BackboneWithHead(nn.Module):
         self.multilevel_blocks = tuple(multilevel_blocks)
         # Set (or clear) on every FT run: the encoder object is shared across tasks.
         model.tome = tome
+        model.mixres_fraction = mixres_fraction
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
             # (Encoder.apply_attn); BackboneWithHead owns the backbone during FT.

@@ -1988,6 +1988,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
+        mixres_fraction_range: list[float] | None = None,
     ):
         """Initialize the encoder.
 
@@ -2155,6 +2156,13 @@ class Encoder(FlexiVitBase):
             num_layers=num_projection_layers,
             aggregate_then_project=aggregate_then_project,
         )
+        # Mixed-resolution tokens (nn/mixres.py): in training, each forward splits a
+        # fraction ~ U(lo, hi) of the visible cells into patch_size/2 tokens. A runtime
+        # ``mixres_fraction`` attribute (FT / eval) overrides it; 0 = off.
+        self.mixres_fraction_range = (
+            tuple(mixres_fraction_range) if mixres_fraction_range is not None else None
+        )
+        self.mixres_fraction: float | None = None
 
         self.apply(self._init_weights)
 
@@ -2725,13 +2733,26 @@ class Encoder(FlexiVitBase):
         if fast_pass and token_exit_cfg is not None:
             raise ValueError("token_exit_cfg cannot be set when fast_pass is True")
 
-        patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
-
         location_token_output: dict[str, Any] | None = None
         token_norm_stats: dict[str, Any] | None = None
-        if token_exit_cfg is None or any(
+        mixres_fraction = self._mixres_fraction_for_forward()
+        if mixres_fraction > 0 and token_exit_cfg is None and searchlight is None:
+            from olmoearth_pretrain.nn.mixres import mixres_apply_attn
+
+            patchified_tokens_and_masks, token_norm_stats, location_token_output = (
+                mixres_apply_attn(
+                    self,
+                    x,
+                    patch_size,
+                    input_res,
+                    mixres_fraction,
+                    location_query_patch_size=location_query_patch_size,
+                )
+            )
+        elif token_exit_cfg is None or any(
             [exit_depth > 0 for exit_depth in token_exit_cfg.values()]
         ):
+            patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
             patchified_tokens_and_masks, token_norm_stats, location_token_output = (
                 self.apply_attn(
                     x=patchified_tokens_and_masks,
@@ -2745,6 +2766,7 @@ class Encoder(FlexiVitBase):
                 )
             )
         else:
+            patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
             token_norm_stats = {}
         output = TokensAndMasks(**patchified_tokens_and_masks)
 
@@ -2789,6 +2811,15 @@ class Encoder(FlexiVitBase):
                 output_dict["project_aggregated"] = self.project_and_aggregate(output)
 
         return output_dict
+
+    def _mixres_fraction_for_forward(self) -> float:
+        """Split fraction for this forward (nn/mixres.py); 0 = plain tokens."""
+        fraction = getattr(self, "mixres_fraction", None)
+        span = getattr(self, "mixres_fraction_range", None)
+        if fraction is None and span is not None and self.training:
+            lo, hi = span
+            fraction = lo + (hi - lo) * torch.rand(()).item()
+        return float(fraction or 0.0)
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
         """Apply FSDP to the model."""
@@ -3440,6 +3471,8 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
     conv_skip_config: ConvSkipConfig | None = None
+    # Mixed-resolution tokens in training (nn/mixres.py): split fraction ~ U(lo, hi).
+    mixres_fraction_range: list[float] | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""

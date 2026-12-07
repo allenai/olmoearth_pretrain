@@ -49,18 +49,23 @@ CONFIGS = {
 }
 
 
-def parse_config(name: str) -> tuple[int, int, str, ToMeSettings | None]:
-    """CONFIGS entry, or a ToMe variant ``<base>_tm<pct>x<layers>[np]``.
+def parse_config(name: str) -> tuple[int, int, str, ToMeSettings | None, float]:
+    """CONFIGS entry plus ToMe / mixed-res suffixes: ``<base>[_tm<pct>x<layers>[np]][_mr<pct>]``.
 
     e.g. ps4_tm25x4 = ps4 merging 25% of the tokens before each of the first 4 blocks
-    (proportional attention; suffix ``np`` turns it off).
+    (proportional attention; suffix ``np`` turns it off); ps8_mr25 = ps8 with the 25%
+    most heterogeneous cells split into ps4 tokens (nn/mixres.py).
     """
+    mixres = 0.0
+    if "_mr" in name:
+        name, pct = name.split("_mr")
+        mixres = int(pct) / 100
     if "_tm" not in name:
-        return (*CONFIGS[name], None)
+        return (*CONFIGS[name], None, mixres)
     base, spec = name.split("_tm")
     prop = not spec.endswith("np")
     pct, layers = spec.removesuffix("np").split("x")
-    return (*CONFIGS[base], ToMeSettings(int(pct) / 100, int(layers), prop))
+    return (*CONFIGS[base], ToMeSettings(int(pct) / 100, int(layers), prop), mixres)
 
 
 def make_batch(
@@ -112,8 +117,7 @@ def main() -> None:
     for pname in a.presets.split(","):
         size, t, mods, ft_bs, ncls = PRESETS[pname]
         for cname in a.configs.split(","):
-            ps, lqps, head, tome = parse_config(cname)
-            model.tome = tome
+            ps, lqps, head, tome, mixres = parse_config(cname)
             ft = BackboneWithHead(
                 model,
                 TaskType.SEGMENTATION,
@@ -123,6 +127,8 @@ def main() -> None:
                 head_type=head,  # type: ignore[arg-type]
                 location_query_patch_size=lqps,
                 linear_head_fix=True,
+                tome=tome,
+                mixres_fraction=mixres,
             ).to(device)
             labels = torch.zeros(ft_bs, size, size, dtype=torch.long, device=device)
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -134,6 +140,8 @@ def main() -> None:
                 "lqps": lqps,
                 "head": head,
             }
+            if mixres:
+                row.update(mixres_fraction=mixres)
             if tome is not None:
                 row.update(
                     tome_ratio=tome.ratio,
