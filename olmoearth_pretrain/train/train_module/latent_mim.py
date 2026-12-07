@@ -622,6 +622,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         if self.distill_teacher is not None:
             pixel_window = self._draw_distill_window(batch)
         with self._model_forward_context():
+            # The teacher runs first, so its activations are freed before the
+            # student's graph is built (peak memory = max, not sum).
+            teacher_window_tokens = None
+            if pixel_window is not None:
+                teacher_window_tokens = self.distill_teacher_forward(
+                    batch, pixel_window
+                )
             (
                 latent,
                 decoded,
@@ -638,11 +645,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 pixel_offsets=pixel_offsets,
                 pixel_window=pixel_window,
             )
-            teacher_window_tokens = None
-            if pixel_window is not None:
-                teacher_window_tokens = self.distill_teacher_forward(
-                    batch, pixel_window
-                )
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
