@@ -276,6 +276,7 @@ def run_finetune_eval(
     tome_ratio: float = 0.0,
     tome_layers: int = 0,
     tome_proportional: bool = True,
+    mixres_fraction: float = 0.0,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -290,6 +291,8 @@ def run_finetune_eval(
         probe does); random flips then keep the center pixel in place.
     tome_ratio / tome_layers / tome_proportional: ToMe token merging in the encoder
         (nn/token_merging.py) for training and evaluation; ratio 0 = off.
+    mixres_fraction: mixed-resolution tokens (nn/mixres.py) for training and
+        evaluation; 0 = off.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -318,6 +321,7 @@ def run_finetune_eval(
             if tome_ratio > 0 and tome_layers > 0
             else None
         ),
+        mixres_fraction=mixres_fraction,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.

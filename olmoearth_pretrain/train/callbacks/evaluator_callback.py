@@ -217,6 +217,9 @@ class DownstreamTaskConfig:
     ft_tome_ratio: float = 0.0
     ft_tome_layers: int = 0
     ft_tome_proportional: bool = True
+    # Mixed-resolution tokens during FT train + eval (nn/mixres.py): this fraction of the
+    # patch_size cells (most heterogeneous first) is split into patch_size/2 tokens.
+    ft_mixres_fraction: float = 0.0
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -348,6 +351,7 @@ class DownstreamEvaluator:
         self.ft_tome_ratio = task.ft_tome_ratio
         self.ft_tome_layers = task.ft_tome_layers
         self.ft_tome_proportional = task.ft_tome_proportional
+        self.ft_mixres_fraction = task.ft_mixres_fraction
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1127,6 +1131,7 @@ class DownstreamEvaluator:
             tome_ratio=self.ft_tome_ratio,
             tome_layers=self.ft_tome_layers,
             tome_proportional=self.ft_tome_proportional,
+            mixres_fraction=self.ft_mixres_fraction,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
