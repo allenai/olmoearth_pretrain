@@ -39,6 +39,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchReconstruction,
 )
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
+from olmoearth_pretrain.nn.token_merging import TokenMerger
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
 
@@ -2556,8 +2557,35 @@ class Encoder(FlexiVitBase):
         capture_blocks = getattr(self, "capture_block_outputs", None) or ()
         captured: list[dict[str, Tensor]] = []
 
+        # Token merging (ToMe, nn/token_merging.py): a runtime attribute set by FT/bench
+        # code (a ToMeSettings). Merges before the first `layers` blocks, unmerged after
+        # the last block so the output layout is unchanged.
+        tome = getattr(self, "tome", None)
+        merger = None
+        if tome is not None and tome.ratio > 0 and tome.layers > 0:
+            if self.use_flash_attn or exit_ids_seq is not None:
+                raise NotImplementedError(
+                    "token merging needs padded (non-flash) attention and no token exit"
+                )
+            merger = TokenMerger(
+                tokens.shape[1],
+                self.num_register_tokens if self.has_register_tokens else 0,
+                attn_mask,
+                tokens.device,
+            )
+        blk_mask = attn_mask
+
         # Apply attn with varying encoder depths
         for i_blk, blk in enumerate(self.blocks):
+            if merger is not None and i_blk < tome.layers:
+                tokens, positions, attn_mask = merger.merge(
+                    tokens, positions, attn_mask, tome.ratio
+                )
+                blk_mask = (
+                    merger.attn_bias(attn_mask, tokens.dtype)
+                    if tome.proportional
+                    else attn_mask
+                )
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
             if (exit_ids_seq is not None) and (i_blk > 0):
                 # this should only ever be called by the target encoder,
@@ -2579,11 +2607,11 @@ class Encoder(FlexiVitBase):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 # we will have to specify k and q lens for cross attention
-                attn_mask=attn_mask,
+                attn_mask=blk_mask,
                 rope_positions=positions,
             )
             if (i_blk + 1) in capture_blocks:
-                inter = tokens
+                inter = tokens if merger is None else merger.unmerge(tokens)
                 if self.has_register_tokens:
                     inter, _ = self.pop_register_tokens(inter)
                 if self.use_flash_attn:
@@ -2597,6 +2625,8 @@ class Encoder(FlexiVitBase):
                 inter_dict.update(original_masks_dict)
                 captured.append(inter_dict)
         self._captured_block_outputs = captured
+        if merger is not None:
+            tokens = merger.unmerge(tokens)
 
         if self.has_register_tokens:
             tokens, register_tokens = self.pop_register_tokens(tokens)

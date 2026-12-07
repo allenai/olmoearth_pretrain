@@ -29,6 +29,7 @@ from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.finetune.evaluate import _seg_logits_to_pixel
 from olmoearth_pretrain.evals.finetune.model import BackboneWithHead
 from olmoearth_pretrain.model_loader import load_pretrain_checkpoint
+from olmoearth_pretrain.nn.token_merging import ToMeSettings
 
 # name: (window px, timesteps, {modality: bands}, FT batch size, classes)
 PRESETS = {
@@ -48,9 +49,27 @@ CONFIGS = {
 }
 
 
-def make_batch(b: int, size: int, t: int, mods: dict[str, int], device) -> MaskedOlmoEarthSample:
+def parse_config(name: str) -> tuple[int, int, str, ToMeSettings | None]:
+    """CONFIGS entry, or a ToMe variant ``<base>_tm<pct>x<layers>[np]``.
+
+    e.g. ps4_tm25x4 = ps4 merging 25% of the tokens before each of the first 4 blocks
+    (proportional attention; suffix ``np`` turns it off).
+    """
+    if "_tm" not in name:
+        return (*CONFIGS[name], None)
+    base, spec = name.split("_tm")
+    prop = not spec.endswith("np")
+    pct, layers = spec.removesuffix("np").split("x")
+    return (*CONFIGS[base], ToMeSettings(int(pct) / 100, int(layers), prop))
+
+
+def make_batch(
+    b: int, size: int, t: int, mods: dict[str, int], device
+) -> MaskedOlmoEarthSample:
     kw = {
-        "timestamps": torch.tensor([[15, m % 12, 2021] for m in range(t)], device=device)
+        "timestamps": torch.tensor(
+            [[15, m % 12, 2021] for m in range(t)], device=device
+        )
         .unsqueeze(0)
         .expand(b, -1, -1)
         .contiguous()
@@ -76,7 +95,9 @@ def main() -> None:
     """Run the benchmark grid and write JSON."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--ckpt", default="/weka/dfive-default/favyen/strata/ckpts/oe_v1_3_base")
+    ap.add_argument(
+        "--ckpt", default="/weka/dfive-default/favyen/strata/ckpts/oe_v1_3_base"
+    )
     ap.add_argument("--presets", default="pastis,solar,s2_32,mm64")
     ap.add_argument("--configs", default="ps2,ps4,ps8,ps8skip")
     ap.add_argument("--max_batch", type=int, default=256)
@@ -91,7 +112,8 @@ def main() -> None:
     for pname in a.presets.split(","):
         size, t, mods, ft_bs, ncls = PRESETS[pname]
         for cname in a.configs.split(","):
-            ps, lqps, head = CONFIGS[cname]
+            ps, lqps, head, tome = parse_config(cname)
+            model.tome = tome
             ft = BackboneWithHead(
                 model,
                 TaskType.SEGMENTATION,
@@ -105,7 +127,19 @@ def main() -> None:
             labels = torch.zeros(ft_bs, size, size, dtype=torch.long, device=device)
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 ft(make_batch(2, size, t, mods, device), labels[:2])  # init head
-            row: dict = {"preset": pname, "config": cname, "patch_size": ps, "lqps": lqps, "head": head}
+            row: dict = {
+                "preset": pname,
+                "config": cname,
+                "patch_size": ps,
+                "lqps": lqps,
+                "head": head,
+            }
+            if tome is not None:
+                row.update(
+                    tome_ratio=tome.ratio,
+                    tome_layers=tome.layers,
+                    tome_proportional=tome.proportional,
+                )
             # inference
             best = None
             b = 1
@@ -115,7 +149,10 @@ def main() -> None:
                     lab = torch.zeros(b, size, size, dtype=torch.long, device=device)
 
                     def infer(batch=batch, lab=lab):
-                        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        with (
+                            torch.no_grad(),
+                            torch.autocast("cuda", dtype=torch.bfloat16),
+                        ):
                             return ft(batch, lab, is_train=False)
 
                     infer()
