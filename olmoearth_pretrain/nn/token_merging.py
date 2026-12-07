@@ -38,11 +38,14 @@ class ToMeSettings:
     """Merge ``ratio`` of the remaining tokens before each of the first ``layers`` blocks.
 
     ``proportional``: ToMe proportional attention (log-size key bias).
+    ``pooler_merged``: the AttentionPooler reads the merged tokens (fewer keys, at their
+    merged positions, with the same key bias) instead of the unmerged full set.
     """
 
     ratio: float
     layers: int
     proportional: bool = True
+    pooler_merged: bool = False
 
 
 class TokenMerger:

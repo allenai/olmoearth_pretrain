@@ -276,6 +276,7 @@ def run_finetune_eval(
     tome_ratio: float = 0.0,
     tome_layers: int = 0,
     tome_proportional: bool = True,
+    tome_pooler_merged: bool = False,
     mixres_fraction: float = 0.0,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
@@ -317,7 +318,7 @@ def run_finetune_eval(
         multilevel_blocks=multilevel_blocks,
         use_center_token=use_center_token,
         tome=(
-            ToMeSettings(tome_ratio, tome_layers, tome_proportional)
+            ToMeSettings(tome_ratio, tome_layers, tome_proportional, tome_pooler_merged)
             if tome_ratio > 0 and tome_layers > 0
             else None
         ),

@@ -217,6 +217,8 @@ class DownstreamTaskConfig:
     ft_tome_ratio: float = 0.0
     ft_tome_layers: int = 0
     ft_tome_proportional: bool = True
+    # ToMe: the AttentionPooler reads the merged tokens instead of the unmerged set.
+    ft_tome_pooler_merged: bool = False
     # Mixed-resolution tokens during FT train + eval (nn/mixres.py): this fraction of the
     # patch_size cells (most heterogeneous first) is split into patch_size/2 tokens.
     ft_mixres_fraction: float = 0.0
@@ -351,6 +353,7 @@ class DownstreamEvaluator:
         self.ft_tome_ratio = task.ft_tome_ratio
         self.ft_tome_layers = task.ft_tome_layers
         self.ft_tome_proportional = task.ft_tome_proportional
+        self.ft_tome_pooler_merged = task.ft_tome_pooler_merged
         self.ft_mixres_fraction = task.ft_mixres_fraction
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
@@ -1131,6 +1134,7 @@ class DownstreamEvaluator:
             tome_ratio=self.ft_tome_ratio,
             tome_layers=self.ft_tome_layers,
             tome_proportional=self.ft_tome_proportional,
+            tome_pooler_merged=self.ft_tome_pooler_merged,
             mixres_fraction=self.ft_mixres_fraction,
         )
         logger.info(
