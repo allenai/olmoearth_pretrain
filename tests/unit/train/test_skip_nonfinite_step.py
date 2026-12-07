@@ -13,6 +13,7 @@ def _train_module(model: nn.Module) -> LatentMIMTrainModule:
     """A train module with only the state that _backward and optim_step use."""
     tm = LatentMIMTrainModule.__new__(LatentMIMTrainModule)
     tm.model = model
+    tm._params = list(model.parameters())
     tm.optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     tm.scheduler = None
     tm.max_grad_norm = 1.0
