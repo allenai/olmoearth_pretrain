@@ -100,6 +100,61 @@ def random_flip(
     return MaskedOlmoEarthSample.from_dict(d), label
 
 
+class WeightEMA:
+    """Exponential moving average of a module's floating-point state (parameters + float buffers).
+
+    ``update`` after every optimizer step: shadow = d * shadow + (1 - d) * current, with the
+    usual warmup d = min(decay, (1 + n) / (10 + n)) so early updates are not dominated by the
+    initial weights. ``state_dict`` returns the module's full state dict with the float
+    entries replaced by the shadow (cast back to each entry's dtype).
+    """
+
+    def __init__(self, module: nn.Module, decay: float) -> None:
+        """Start the shadow at the module's current weights."""
+        self.decay = decay
+        self.num_updates = 0
+        sd = module.state_dict()
+        self.keys = [k for k, v in sd.items() if v.is_floating_point()]
+        self.shadow = {k: sd[k].detach().float().clone() for k in self.keys}
+
+    @torch.no_grad()
+    def update(self, module: nn.Module) -> None:
+        """One EMA step toward the module's current weights."""
+        self.num_updates += 1
+        d = min(self.decay, (1 + self.num_updates) / (10 + self.num_updates))
+        sd = module.state_dict()
+        shadow = [self.shadow[k] for k in self.keys]
+        current = [sd[k].detach().float() for k in self.keys]
+        torch._foreach_mul_(shadow, d)
+        torch._foreach_add_(shadow, current, alpha=1.0 - d)
+
+    def state_dict(self, module: nn.Module) -> dict[str, torch.Tensor]:
+        """The module's state dict with the EMA weights in place of its float entries."""
+        sd = module.state_dict()
+        return {
+            k: (self.shadow[k].to(v.dtype) if k in self.shadow else v.detach().clone())
+            for k, v in sd.items()
+        }
+
+    def to_checkpoint(self) -> dict[str, Any]:
+        """Shadow (CPU) + update count, for the resumable FT checkpoint."""
+        return {
+            "num_updates": self.num_updates,
+            "shadow": {k: v.detach().cpu().clone() for k, v in self.shadow.items()},
+        }
+
+    def load_checkpoint(self, state: dict[str, Any]) -> None:
+        """Restore from ``to_checkpoint``."""
+        self.num_updates = int(state["num_updates"])
+        for k, v in state["shadow"].items():
+            self.shadow[k].copy_(v)
+
+
+def _ema_key(decay: float) -> str:
+    """Result/log key suffix for an EMA decay, e.g. 0.999 -> 'ema0.999'."""
+    return f"ema{decay:g}"
+
+
 def llrd_param_groups(
     ft: BackboneWithHead, lr: float, decay: float
 ) -> list[dict[str, Any]]:
@@ -261,6 +316,7 @@ def run_finetune_eval(
     llrd_decay: float | None = None,
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
+    ema_decays: tuple[float, ...] = (),
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -270,6 +326,10 @@ def run_finetune_eval(
     llrd_head_warmup: with llrd_decay, keep the frozen-backbone phase (first 20% of epochs,
         head only) and then unfreeze with the LLRD group LRs unchanged (no x0.1), as rslearn's
         SimpleFreeze composes with LayerDecayAdamW.
+    ema_decays: keep one WeightEMA per decay (updated every optimizer step); each val pass
+        also scores every EMA copy, each keeps its own best-by-val state, and the best EMA
+        states are scored on val/test as extra results "<task_name>_ema<decay>" (the
+        returned val/test results stay the raw weights').
     """
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
         raise NotImplementedError(
@@ -380,9 +440,85 @@ def run_finetune_eval(
     else:
         loss_fn = nn.CrossEntropyLoss(ignore_index=-1)
 
+    def _validate(epoch: int) -> Any:
+        """One validation pass of ``ft`` as it currently is (raw or EMA weights)."""
+        if task_config.task_type == TaskType.CLASSIFICATION:
+            return eval_cls(
+                ft,
+                val_loader,
+                device,
+                task_config.is_multilabel,
+                primary_metric=primary_metric,
+                primary_metric_class=primary_metric_class,
+            )
+        if task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
+            return eval_reg(
+                ft,
+                val_loader,
+                device,
+                primary_metric=primary_metric,
+            )
+        return eval_seg(
+            ft,
+            val_loader,
+            device,
+            task_config.num_classes,
+            patch_size,
+            primary_metric=primary_metric,
+            primary_metric_class=primary_metric_class,
+            score_metrics=epoch_val_score_metrics
+            or primary_metric in (EvalMetric.AUROC, EvalMetric.PRAUC),
+        )
+
+    def _better(value: float, best: float) -> bool:
+        return value > best if higher_is_better else value < best
+
     best_state = snapshot_state_dict(ft)
     best_val_metric = float("-inf") if higher_is_better else float("inf")
     start_epoch = 0
+    emas = [WeightEMA(ft, d) for d in ema_decays]
+    best_ema_states = [best_state for _ in emas]
+    best_ema_vals = [best_val_metric for _ in emas]
+    if emas:
+        logger.info(f"Fine-tuned weight EMA decays: {list(ema_decays)}")
+
+    def _finish(best_state: dict[str, torch.Tensor]) -> EvalTaskResult:
+        """Score the raw best state (the task result) and each EMA's best state (extras)."""
+        ft.load_state_dict(best_state)
+        result = compute_eval_metrics(
+            ft,
+            task_config,
+            val_loader,
+            test_loader,
+            device,
+            patch_size,
+            primary_metric=primary_metric,
+            primary_metric_class=primary_metric_class,
+        )
+        for d, st, v in zip(ema_decays, best_ema_states, best_ema_vals):
+            ft.load_state_dict(st)
+            r = compute_eval_metrics(
+                ft,
+                task_config,
+                val_loader,
+                test_loader,
+                device,
+                patch_size,
+                primary_metric=primary_metric,
+                primary_metric_class=primary_metric_class,
+            )
+            key = f"{task_name}_{_ema_key(d)}"
+            if r.val_result is not None:
+                result.extra_results[key] = r.val_result
+            if r.test_result is not None:
+                result.extra_test_results[key] = r.test_result
+            logger.info(
+                f"Finetune EMA {d:g} best (epoch val {v:.4f}) val score: {r.val_result}, "
+                f"test score: {r.test_result}"
+            )
+        ft.load_state_dict(best_state)
+        _save_best_and_cleanup(best_state, best_checkpoint_path, resume_checkpoint_path)
+        return result
 
     # Resume from checkpoint if it exists
     if resume_checkpoint_path and os.path.exists(resume_checkpoint_path):
@@ -394,6 +530,11 @@ def run_finetune_eval(
         best_state = ckpt["best_state"]
         best_val_metric = ckpt["best_val_metric"]
         backbone_unfrozen = ckpt["backbone_unfrozen"]
+        if emas and "ema" in ckpt:
+            for e, st in zip(emas, ckpt["ema"]):
+                e.load_checkpoint(st)
+            best_ema_states = ckpt["best_ema_states"]
+            best_ema_vals = ckpt["best_ema_vals"]
         # Handle backbone freeze state on resume
         set_backbone_trainable(ft.backbone, backbone_unfrozen)
         logger.info(
@@ -407,20 +548,7 @@ def run_finetune_eval(
                 "All epochs already completed before preemption. "
                 "Saving best checkpoint and evaluating."
             )
-            ft.load_state_dict(best_state)
-            _save_best_and_cleanup(
-                best_state, best_checkpoint_path, resume_checkpoint_path
-            )
-            return compute_eval_metrics(
-                ft,
-                task_config,
-                val_loader,
-                test_loader,
-                device,
-                patch_size,
-                primary_metric=primary_metric,
-                primary_metric_class=primary_metric_class,
-            )
+            return _finish(best_state)
 
     ft.train()
     wandb_logger = _get_wandb_logger(trainer)
@@ -494,35 +622,10 @@ def run_finetune_eval(
             if (i + 1) % accum_steps == 0 or (i + 1) == num_batches:
                 opt.step()
                 opt.zero_grad()
+                for e in emas:
+                    e.update(ft)
 
-        if task_config.task_type == TaskType.CLASSIFICATION:
-            val_result = eval_cls(
-                ft,
-                val_loader,
-                device,
-                task_config.is_multilabel,
-                primary_metric=primary_metric,
-                primary_metric_class=primary_metric_class,
-            )
-        elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
-            val_result = eval_reg(
-                ft,
-                val_loader,
-                device,
-                primary_metric=primary_metric,
-            )
-        else:
-            val_result = eval_seg(
-                ft,
-                val_loader,
-                device,
-                task_config.num_classes,
-                patch_size,
-                primary_metric=primary_metric,
-                primary_metric_class=primary_metric_class,
-                score_metrics=epoch_val_score_metrics
-                or primary_metric in (EvalMetric.AUROC, EvalMetric.PRAUC),
-            )
+        val_result = _validate(epoch)
 
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -541,17 +644,42 @@ def run_finetune_eval(
         )
         scheduler.step(val_result.primary)
 
-        improved = (
-            val_result.primary > best_val_metric
-            if higher_is_better
-            else val_result.primary < best_val_metric
-        )
+        improved = _better(val_result.primary, best_val_metric)
         if improved:
             best_val_metric = val_result.primary
             best_state = snapshot_state_dict(ft)
             logger.info(
                 f"New best validation metric {best_val_metric:.4f} at epoch {epoch + 1}"
             )
+
+        if emas:
+            raw_state = {k: v.detach().clone() for k, v in ft.state_dict().items()}
+            for j, e in enumerate(emas):
+                ft.load_state_dict(e.state_dict(ft))
+                ema_result = _validate(epoch)
+                tag = _ema_key(e.decay)
+                logger.info(
+                    f"Finetune Epoch [{epoch + 1}/{epochs}] {tag} Validation Metric: "
+                    f"{ema_result.primary:.4f}"
+                )
+                if wandb_logger is not None:
+                    wandb_logger.log(
+                        {
+                            f"{task_name}_step": (epoch + 1) * num_batches,
+                            f"{task_name}/val_metric_{tag}": ema_result.primary,
+                        }
+                    )
+                if _better(ema_result.primary, best_ema_vals[j]):
+                    best_ema_vals[j] = ema_result.primary
+                    best_ema_states[j] = snapshot_state_dict(ft)
+                    logger.info(
+                        f"New best {tag} validation metric {ema_result.primary:.4f} "
+                        f"at epoch {epoch + 1}"
+                    )
+            ft.load_state_dict(raw_state)
+            del raw_state
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
         # Save resumable checkpoint at end of each epoch
         if resume_checkpoint_path:
@@ -564,19 +692,17 @@ def run_finetune_eval(
                 best_state=best_state,
                 best_val_metric=best_val_metric,
                 backbone_unfrozen=backbone_unfrozen,
+                extra=(
+                    {
+                        "ema": [e.to_checkpoint() for e in emas],
+                        "best_ema_states": best_ema_states,
+                        "best_ema_vals": best_ema_vals,
+                    }
+                    if emas
+                    else None
+                ),
             )
 
         ft.train()
 
-    ft.load_state_dict(best_state)
-    _save_best_and_cleanup(best_state, best_checkpoint_path, resume_checkpoint_path)
-    return compute_eval_metrics(
-        ft,
-        task_config,
-        val_loader,
-        test_loader,
-        device,
-        patch_size,
-        primary_metric=primary_metric,
-        primary_metric_class=primary_metric_class,
-    )
+    return _finish(best_state)

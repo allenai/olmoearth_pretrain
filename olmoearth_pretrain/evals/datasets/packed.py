@@ -365,3 +365,50 @@ class PackedEvalDataset(Dataset):
             getattr(torch, f["orig_dtype"])
         )
         return MaskedOlmoEarthSample.from_dict(d), label
+
+
+class RandomCropPackedDataset(Dataset):
+    """Random ``crop`` x ``crop`` crops of a pack whose samples are larger windows (FT train only).
+
+    Every spatial field (``(H, W, ...)`` imagery and masks) and a spatial label ``(H, W)`` of the
+    base sample are cropped at the same uniformly random pixel offset (any offset, not only
+    multiples of the patch size), drawn per item from the worker's torch RNG, so each epoch sees
+    new crops. ``repeats`` items map to each base window (item ``i`` -> window ``i // repeats``),
+    e.g. 4 for 64 px windows that replace four fixed 32 px tiles, so an epoch keeps the
+    original number of samples.
+    """
+
+    def __init__(self, base: PackedEvalDataset, crop: int, repeats: int = 1) -> None:
+        """Wrap ``base`` (larger windows) to emit random ``crop`` px crops."""
+        h, w = base.fields["label"]["shape"][:2]
+        if crop > min(h, w):
+            raise ValueError(f"crop {crop} > pack window {h}x{w}")
+        self.base = base
+        self.crop = crop
+        self.repeats = max(1, repeats)
+        self.h = h
+        self.w = w
+
+    def __len__(self) -> int:
+        """Base windows x repeats."""
+        return len(self.base) * self.repeats
+
+    def __getitem__(self, idx: int) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
+        """A random crop of window ``idx // repeats`` (imagery, masks and label together)."""
+        sample, label = self.base[idx // self.repeats]
+        c = self.crop
+        oy = int(torch.randint(0, self.h - c + 1, (1,)).item())
+        ox = int(torch.randint(0, self.w - c + 1, (1,)).item())
+        d = sample.as_dict()
+        for k, v in d.items():
+            if (
+                k != "timestamps"
+                and isinstance(v, torch.Tensor)
+                and v.dim() >= 2
+                and v.shape[0] == self.h
+                and v.shape[1] == self.w
+            ):
+                d[k] = v[oy : oy + c, ox : ox + c].contiguous()
+        if label.dim() >= 2 and label.shape[0] == self.h and label.shape[1] == self.w:
+            label = label[oy : oy + c, ox : ox + c].contiguous()
+        return MaskedOlmoEarthSample.from_dict(d), label

@@ -42,7 +42,11 @@ from olmoearth_pretrain.evals.datasets.configs import (
     get_eval_mode,
 )
 from olmoearth_pretrain.evals.datasets.normalize import NormMethod
-from olmoearth_pretrain.evals.datasets.packed import PackedEvalDataset, localize_pack
+from olmoearth_pretrain.evals.datasets.packed import (
+    PackedEvalDataset,
+    RandomCropPackedDataset,
+    localize_pack,
+)
 from olmoearth_pretrain.evals.datasets.utils import eval_collate_fn_variable_time
 from olmoearth_pretrain.evals.embedding_diagnostics import (
     compute_embedding_diagnostics,
@@ -209,6 +213,19 @@ class DownstreamTaskConfig:
     # With ft_llrd_decay: keep the frozen-backbone head warmup (first 20% of epochs), then
     # unfreeze with the LLRD group LRs unchanged.
     ft_llrd_head_warmup: bool = False
+    # Random-crop FT (2026-12-07): read the TRAIN split from this pack instead (<dir>/train,
+    # larger windows, e.g. 64 px PASTIS tiles for a 32 px input) and take a random
+    # ft_random_crop px crop of each window per item (any pixel offset, image + label), with
+    # ft_random_crop_repeats items per window (keeps the epoch length). Val/test keep the
+    # fixed fast_pack_dir crops. None = off.
+    ft_train_pack_dir: str | None = None
+    ft_random_crop: int | None = None
+    ft_random_crop_repeats: int = 1
+    # EMA of the fine-tuned weights (2026-12-07): one EMA copy per decay, updated every
+    # optimizer step; each val pass also scores every EMA copy, each keeps its own best
+    # (by val), and the best EMA copies are scored on test as extra results
+    # "<task>_ema<decay>". The raw-weights result stays the task's result. () = off.
+    ft_ema_decays: tuple[float, ...] = ()
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
@@ -339,6 +356,12 @@ class DownstreamEvaluator:
         self.ft_random_flip = task.ft_random_flip
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
+        self.ft_train_pack_dir = task.ft_train_pack_dir
+        self.ft_random_crop = task.ft_random_crop
+        self.ft_random_crop_repeats = task.ft_random_crop_repeats
+        self.ft_ema_decays = tuple(task.ft_ema_decays)
+        if (self.ft_train_pack_dir is None) != (self.ft_random_crop is None):
+            raise ValueError("ft_train_pack_dir and ft_random_crop go together")
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
@@ -657,7 +680,9 @@ class DownstreamEvaluator:
         """Data loader over the task's fast pack (see DownstreamTaskConfig.fast_pack_dir)."""
         assert self.fast_pack_dir is not None
         split_dir = "valid" if split in ("val", "valid") else split
-        local = localize_pack(os.path.join(self.fast_pack_dir, split_dir))
+        random_crop = split_dir == "train" and self.ft_train_pack_dir is not None
+        pack_root = self.ft_train_pack_dir if random_crop else self.fast_pack_dir
+        local = localize_pack(os.path.join(pack_root, split_dir))  # type: ignore[arg-type]
         indices = None
         if split_dir == "valid" and self.fast_val_max_samples is not None:
             n = PackedEvalDataset(local).meta["n"]
@@ -666,7 +691,16 @@ class DownstreamEvaluator:
                 indices = sorted(
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
-        eval_ds = PackedEvalDataset(local, indices=indices)
+        eval_ds: Any = PackedEvalDataset(local, indices=indices)
+        if random_crop:
+            assert self.ft_random_crop is not None
+            eval_ds = RandomCropPackedDataset(
+                eval_ds, self.ft_random_crop, self.ft_random_crop_repeats
+            )
+            logger.info(
+                f"Random {self.ft_random_crop} px crops of {eval_ds.h}x{eval_ds.w} windows, "
+                f"{eval_ds.repeats} per window"
+            )
         logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
@@ -1113,6 +1147,7 @@ class DownstreamEvaluator:
             llrd_decay=self.ft_llrd_decay,
             llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
+            ema_decays=self.ft_ema_decays,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
