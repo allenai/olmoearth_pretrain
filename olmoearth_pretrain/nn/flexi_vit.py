@@ -348,6 +348,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         modality: str,
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
+        only_decode: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Apply embedding to a modality."""
         logger.debug(f"applying embedding to modality:{modality}")
@@ -373,6 +374,16 @@ class MultiModalPatchEmbeddings(nn.Module):
                     idx,
                 ]
                 modality_specific_kwargs = {"patch_size": patch_size}
+
+            if only_decode:
+                modality_tokens.append(
+                    token_mask.new_zeros(
+                        (*token_mask.shape, self.embedding_size),
+                        dtype=next(self.per_modality_embeddings.parameters()).dtype,
+                    )
+                )
+                modality_masks.append(token_mask)
+                continue
 
             buffer_name = self._get_buffer_name(modality, idx)
             inp_data = torch.index_select(modality_data, -1, getattr(self, buffer_name))
@@ -448,6 +459,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         self,
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
+        only_decode_modalities: list[str] = [],
     ) -> dict[str, Tensor]:
         """Return flexibly patchified embeddings for each modality of the input data.
 
@@ -460,6 +472,8 @@ class MultiModalPatchEmbeddings(nn.Module):
         [1, 1, 0, 0]
         [1, 1, 0, 0]
         for the H, W dimensions
+
+        ``only_decode_modalities`` get zero tokens instead of their embeddings.
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
@@ -467,7 +481,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
-                modality, input_data, patch_size
+                modality, input_data, patch_size, modality in only_decode_modalities
             )
             output_dict[modality] = modality_tokens
             modality_mask_name = input_data.get_masked_modality_name(modality)
@@ -1117,6 +1131,7 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        only_decode_modalities: list[str] = [],
     ) -> Tensor | None:
         """Build per-token coordinates for RoPE.
 
@@ -1133,6 +1148,8 @@ class FlexiVitBase(nn.Module):
         ``query_pixel_shift`` (``[B, h_p, w_p, 2]``, patch units, 2D RoPE only)
         moves every spatial token of cell ``(i, j)`` off its patch coordinate by that
         cell's shift -- see ``olmoearth_pretrain.nn.pixel_targets``.
+
+        ``only_decode_modalities`` get zero coordinates.
         """
         if not PositionEncoding.is_rope(self.position_encoding):
             if query_pixel_shift is not None:
@@ -1172,7 +1189,9 @@ class FlexiVitBase(nn.Module):
         for modality_name in modalities_to_process:
             tokens = tokens_only_dict[modality_name]
             modality = Modality.get(modality_name)
-            if is_3d:
+            if modality_name in only_decode_modalities:
+                positions = self._zero_rope_positions(tokens, 3 if is_3d else 2)
+            elif is_3d:
                 positions = self._build_3d_rope_positions_for_modality(
                     modality_name=modality_name,
                     modality=modality,
@@ -2440,12 +2459,14 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
         ``location_query_patch_size`` sets the AttentionPooler's location-query grid
         (see :meth:`AttentionPooler.forward`); it requires an AttentionPooler. ``searchlight`` runs the
         attention under a sliding neighborhood (``nn/searchlight.py``).
+        ``only_decode_modalities`` keep their (zero) tokens and get zero positions.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2462,17 +2483,30 @@ class Encoder(FlexiVitBase):
         exited_tokens, _ = self.collapse_and_combine_hwtc(x)
 
         tokens_dict = self.composite_encodings.forward(
-            tokens_only_dict,
+            {
+                modality: tokens
+                for modality, tokens in tokens_only_dict.items()
+                if modality not in only_decode_modalities
+            },
             timestamps,
             patch_size,
             input_res,
         )
+        # Keep composite_encodings' key order: the modality order of
+        # collapse_and_combine_hwtc depends on it and must match the positions'.
+        tokens_dict = {
+            modality: tokens_dict.get(modality, tokens_only_dict[modality])
+            for modality in get_modalities_to_process(
+                list(tokens_only_dict), self.supported_modality_names
+            )
+        }
         positions = self.build_rope_positions(
             tokens_only_dict,
             original_masks_dict,
             patch_size,
             input_res,
             timestamps=timestamps,
+            only_decode_modalities=only_decode_modalities,
         )
         # Full (pre-masking) positions in collapsed order, kept for the AttentionPooler
         # read so the location queries attend over the encoded *visible* patch tokens
@@ -2664,6 +2698,7 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2681,6 +2716,10 @@ class Encoder(FlexiVitBase):
                 instead of the window it was cropped to. None = the stock forward.
                 See ``nn/searchlight.py``; ``searchlight.embed_domain`` runs large
                 areas in pieces.
+            only_decode_modalities: Modalities with no ``MaskValue.ONLINE_ENCODER``
+                token, as the masking strategy's ``only_decode_modalities`` guarantees.
+                Their tokens are removed before the first block, so they are not
+                embedded: zero tokens and positions stand in for them.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2688,7 +2727,9 @@ class Encoder(FlexiVitBase):
         if fast_pass and token_exit_cfg is not None:
             raise ValueError("token_exit_cfg cannot be set when fast_pass is True")
 
-        patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
+        patchified_tokens_and_masks = self.patch_embeddings.forward(
+            x, patch_size, only_decode_modalities
+        )
 
         location_token_output: dict[str, Any] | None = None
         token_norm_stats: dict[str, Any] | None = None
@@ -2705,6 +2746,7 @@ class Encoder(FlexiVitBase):
                     fast_pass=fast_pass,
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
+                    only_decode_modalities=only_decode_modalities,
                 )
             )
         else:
@@ -3253,6 +3295,13 @@ class Predictor(PredictorBase):
         )
         for modality in modalities_to_process:
             x_modality = getattr(x, modality)
+            if location_tokens is not None:
+                # The decoder reads only the location tokens; the patch tokens survive
+                # only at the positions it does not decode, so zeros stand in for them.
+                decoder_emedded_dict[modality] = x_modality.new_zeros(
+                    (*x_modality.shape[:-1], self.embedding_size)
+                )
+                continue
             # Although, we do not account for missing tokens both proj and normalize are on token dimension so there is no mixing with real tokens
             x_modality = self.input_norm(x_modality)
             x_modality = self.encoder_to_decoder_embed(x_modality)
