@@ -96,6 +96,9 @@ class LocationTokenDistillationHead(nn.Module):
             {str(d): head(d) for d in self.student_dims}
         )
 
+    # Runs eagerly under torch.compile: compiled, the token count's side of
+    # gram_max_tokens would double the variants of the graph it sits in.
+    @torch._dynamo.disable
     def forward(
         self, location_tokens: Tensor, student_location_tokens: Tensor
     ) -> tuple[Tensor, dict[str, Tensor]]:
