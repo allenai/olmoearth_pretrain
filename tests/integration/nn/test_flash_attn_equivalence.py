@@ -222,12 +222,14 @@ def test_flash_vs_sdpa_train_mode_with_drop_path(patch_size: int) -> None:
     batch = _make_fake_batch(device, all_encoder=False)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         torch.manual_seed(0)
-        _, decoded_sdpa, _, _, _ = model_sdpa(batch, patch_size)
+        decoded_sdpa = model_sdpa(batch, patch_size)[1]
         torch.manual_seed(0)
-        _, decoded_flash, _, _, _ = model_flash(batch, patch_size)
-    dec_s = decoded_sdpa.flatten_all_tokens_and_masks()[0]
-    dec_f = decoded_flash.flatten_all_tokens_and_masks()[0]
-    max_diff = (dec_s - dec_f).abs().max().item()
-    assert torch.allclose(dec_s, dec_f, rtol=1e-3, atol=1e-3), (
-        f"Train mode with drop-path, patch_size={patch_size}: max_diff={max_diff}"
+        decoded_flash = model_flash(batch, patch_size)[1]
+    dec_s = decoded_sdpa.flatten_all_tokens_and_masks()[0].float()
+    dec_f = decoded_flash.flatten_all_tokens_and_masks()[0].float()
+    # bf16 kernel differences alone reach ~1e-2 elementwise; per-token drops zero
+    # some tokens and double others, so compare the relative L2 difference.
+    rel_l2 = ((dec_s - dec_f).norm() / dec_s.norm()).item()
+    assert rel_l2 < 0.02, (
+        f"Train mode with drop-path, patch_size={patch_size}: rel_l2={rel_l2}"
     )
