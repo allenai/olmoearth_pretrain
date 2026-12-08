@@ -9,6 +9,11 @@ full-resolution features with the backbone's output grid upsampled to label reso
                                                                      +-> 2 x (3x3 conv, GN, GELU) -> 1x1 -> logits
     raw inputs -> stem -> (B, C_s, H, W) -----------------------------+
 
+Center mode (per-sample classification with ``use_center_token``, ``emb`` is the center
+token (B, D)): the same fuse convs run on a CENTER_CROP x CENTER_CROP crop of the stem
+features around the center pixel (H // 2, W // 2) with the projected center token
+broadcast over it, and the logits at the crop's center pixel are returned (B, C).
+
 Stem: if the backbone (encoder) has a pretrained conv path ``conv_skip`` (the
 efficient-model pretraining arms B/C, olmoearth_pretrain/nn/conv_skip.py:
 ``conv_skip(sample, visible_only=False)["mean"]`` is [B, H, W, 64]) it is used and
@@ -32,6 +37,9 @@ from olmoearth_pretrain.datatypes import MaskValue
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 logger = getLogger(__name__)
+
+# Center mode: side of the stem-feature crop around the labeled center pixel (odd).
+CENTER_CROP = 5
 
 
 def _conv_block(cin: int, cout: int, k: int = 3) -> list[nn.Module]:
@@ -160,6 +168,8 @@ class ConvSkipHead(nn.Module):
                 self.stem = RandomInitConvStem(out_dim=self.stem_dim).to(emb.device)
             stem = self.stem
         skip = stem(batch)  # (B, C_s, H, W)
+        if emb.dim() == 2:
+            return self._forward_center(emb, skip)
         tok = self.token_proj(emb.permute(0, 3, 1, 2).contiguous())
         if tok.shape[-2:] != skip.shape[-2:]:
             tok = F.interpolate(
@@ -172,3 +182,22 @@ class ConvSkipHead(nn.Module):
                 nn.Conv2d(self.fuse_dim, self.num_classes, kernel_size=1),
             ).to(emb.device)
         return self.fuse(torch.cat([tok, skip.to(tok.dtype)], dim=1))
+
+    def _build_fuse(self, in_ch: int, device: torch.device) -> None:
+        self.fuse = nn.Sequential(
+            *_conv_block(in_ch, self.fuse_dim),
+            *_conv_block(self.fuse_dim, self.fuse_dim),
+            nn.Conv2d(self.fuse_dim, self.num_classes, kernel_size=1),
+        ).to(device)
+
+    def _forward_center(self, emb: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        """Center token (B, D) + stem features (B, C_s, H, W) -> logits (B, C)."""
+        r = CENTER_CROP // 2
+        h, w = skip.shape[-2:]
+        cy, cx = h // 2, w // 2
+        crop = F.pad(skip, (r, r, r, r))[:, :, cy : cy + 2 * r + 1, cx : cx + 2 * r + 1]
+        tok = self.token_proj(emb[:, :, None, None]).expand(-1, -1, *crop.shape[-2:])
+        if self.fuse is None:
+            self._build_fuse(self.token_dim + skip.shape[1], emb.device)
+        assert self.fuse is not None
+        return self.fuse(torch.cat([tok, crop.to(tok.dtype)], dim=1))[:, :, r, r]

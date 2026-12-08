@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from olmo_core.train.trainer import Trainer
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 from torch.utils.data import DataLoader
 
 from olmoearth_pretrain.evals.datasets.configs import EvalDatasetConfig, TaskType
@@ -22,6 +22,7 @@ from olmoearth_pretrain.evals.finetune.checkpoint import (
     save_training_checkpoint,
 )
 from olmoearth_pretrain.evals.finetune.constants import (
+    COSINE_WARMUP_FRACTION,
     FREEZE_EPOCH_FRACTION,
     REG_STATS_MAX_BATCHES,
     SCHEDULER_COOLDOWN,
@@ -56,6 +57,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.nn.attention import DropPath
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
@@ -75,6 +77,35 @@ logger = getLogger(__name__)
 # Dense (per-pixel) and scalar (per-sample, one value from the pooled / center token)
 # regression share target standardization, the masked MSE loss and eval_reg.
 _REGRESSION_TYPES = (TaskType.PER_PIXEL_REGRESSION, TaskType.WINDOW_REGRESSION)
+
+
+def set_linear_drop_path(backbone: nn.Module, max_rate: float) -> None:
+    """Stochastic depth with the linear rule over the encoder blocks (MAE / BEiT FT).
+
+    Block i of N drops its residual branches with probability max_rate * i / (N - 1).
+    Replaces each block's ``drop_path`` module (the checkpoint's own rate, e.g. a uniform
+    0.1).
+    """
+    blocks = backbone.blocks
+    n = len(blocks)
+    rates = [max_rate * i / max(n - 1, 1) for i in range(n)]
+    for blk, rate in zip(blocks, rates):
+        blk.drop_path = DropPath(rate) if rate > 0 else nn.Identity()
+    logger.info(
+        f"FT drop path (linear over {n} blocks): {[round(r, 4) for r in rates]}"
+    )
+
+
+def cosine_with_warmup(total_steps: int, warmup_steps: int) -> Any:
+    """LambdaLR multiplier: linear warmup to 1 over warmup_steps, then cosine to 0."""
+
+    def fn(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    return fn
 
 
 def random_flip(
@@ -270,6 +301,9 @@ def run_finetune_eval(
     random_flip_aug: bool = False,
     llrd_decay: float | None = None,
     llrd_head_warmup: bool = False,
+    drop_path: float | None = None,
+    label_smoothing: float = 0.0,
+    lr_schedule: str = "plateau",
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
 ) -> EvalTaskResult:
@@ -284,7 +318,20 @@ def run_finetune_eval(
     use_center_token: per-sample tasks (classification, scalar regression) read the
         center cell of the token / location-token grid instead of pooling it (as the
         probe does); random flips then keep the center pixel in place.
+    drop_path: linear-rule stochastic depth over the encoder blocks (set_linear_drop_path);
+        None keeps the checkpoint's drop_path modules.
+    label_smoothing: cross-entropy label smoothing for single-label classification.
+    lr_schedule: "plateau" (ReduceLROnPlateau on the val metric, per epoch) or "cosine"
+        (per optimizer step, linear warmup over COSINE_WARMUP_FRACTION then cosine to 0;
+        requires llrd_decay without llrd_head_warmup).
     """
+    if lr_schedule not in ("plateau", "cosine"):
+        raise ValueError(f"lr_schedule must be plateau or cosine, got {lr_schedule!r}")
+    if lr_schedule == "cosine" and (llrd_decay is None or llrd_head_warmup):
+        raise ValueError(
+            "lr_schedule='cosine' needs llrd_decay without llrd_head_warmup "
+            "(the frozen-backbone phase changes group LRs by hand)"
+        )
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
         logger.info(f"Setting finetune random seed to {seed}")
@@ -308,6 +355,8 @@ def run_finetune_eval(
         multilevel_blocks=multilevel_blocks,
         use_center_token=use_center_token,
     ).to(device)
+    if drop_path is not None:
+        set_linear_drop_path(ft.backbone, drop_path)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
@@ -367,19 +416,28 @@ def run_finetune_eval(
     higher_is_better = _primary_metric_higher_is_better(
         task_config.task_type, primary_metric
     )
-    scheduler = ReduceLROnPlateau(
-        opt,
-        mode="max" if higher_is_better else "min",
-        factor=SCHEDULER_FACTOR,
-        patience=SCHEDULER_PATIENCE,
-        min_lr=SCHEDULER_MIN_LR,
-        cooldown=SCHEDULER_COOLDOWN,
-    )
+    scheduler: Any
+    if lr_schedule == "cosine":
+        total_steps = epochs * math.ceil(len(train_loader) / accum_steps)
+        warmup_steps = max(1, round(COSINE_WARMUP_FRACTION * total_steps))
+        scheduler = LambdaLR(opt, cosine_with_warmup(total_steps, warmup_steps))
+        logger.info(
+            f"FT cosine schedule: {total_steps} optimizer steps, {warmup_steps} warmup"
+        )
+    else:
+        scheduler = ReduceLROnPlateau(
+            opt,
+            mode="max" if higher_is_better else "min",
+            factor=SCHEDULER_FACTOR,
+            patience=SCHEDULER_PATIENCE,
+            min_lr=SCHEDULER_MIN_LR,
+            cooldown=SCHEDULER_COOLDOWN,
+        )
     if task_config.task_type == TaskType.CLASSIFICATION:
         loss_fn: Any = (
             nn.MultiLabelSoftMarginLoss()
             if task_config.is_multilabel
-            else nn.CrossEntropyLoss()
+            else nn.CrossEntropyLoss(label_smoothing=label_smoothing)
         )
     elif task_config.task_type in _REGRESSION_TYPES:
         # Sparse labels (e.g. LFMC: NaN except at the labeled pixel), as in the probe.
@@ -504,6 +562,8 @@ def run_finetune_eval(
             if (i + 1) % accum_steps == 0 or (i + 1) == num_batches:
                 opt.step()
                 opt.zero_grad()
+                if lr_schedule == "cosine":
+                    scheduler.step()
 
         if task_config.task_type == TaskType.CLASSIFICATION:
             val_result = eval_cls(
@@ -549,7 +609,8 @@ def run_finetune_eval(
         logger.info(
             f"Finetune Epoch [{epoch + 1}/{epochs}] Validation Metric: {val_result.primary:.4f}"
         )
-        scheduler.step(val_result.primary)
+        if lr_schedule == "plateau":
+            scheduler.step(val_result.primary)
 
         improved = (
             val_result.primary > best_val_metric

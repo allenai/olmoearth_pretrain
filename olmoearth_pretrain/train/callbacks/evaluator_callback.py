@@ -209,6 +209,16 @@ class DownstreamTaskConfig:
     # With ft_llrd_decay: keep the frozen-backbone head warmup (first 20% of epochs), then
     # unfreeze with the LLRD group LRs unchanged.
     ft_llrd_head_warmup: bool = False
+    # FT recipe (2026-12-09): stochastic depth with a linear rule over the encoder blocks
+    # (block i of N gets ft_drop_path * i / (N - 1)), replacing the checkpoint's own
+    # drop_path; None keeps the checkpoint's (e.g. uniform 0.1 for v1.2/v1.3-based models).
+    ft_drop_path: float | None = None
+    # Label smoothing of the FT cross-entropy for single-label classification tasks.
+    ft_label_smoothing: float = 0.0
+    # "plateau" (ReduceLROnPlateau on the val metric) or "cosine" (per-step cosine decay
+    # to 0 after a linear warmup over the first 5% of optimizer steps; needs ft_llrd_decay
+    # without the head warmup, i.e. no frozen-backbone phase).
+    ft_lr_schedule: str = "plateau"
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
@@ -339,6 +349,9 @@ class DownstreamEvaluator:
         self.ft_random_flip = task.ft_random_flip
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
+        self.ft_drop_path = task.ft_drop_path
+        self.ft_label_smoothing = task.ft_label_smoothing
+        self.ft_lr_schedule = task.ft_lr_schedule
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
@@ -1112,6 +1125,9 @@ class DownstreamEvaluator:
             random_flip_aug=self.ft_random_flip,
             llrd_decay=self.ft_llrd_decay,
             llrd_head_warmup=self.ft_llrd_head_warmup,
+            drop_path=self.ft_drop_path,
+            label_smoothing=self.ft_label_smoothing,
+            lr_schedule=self.ft_lr_schedule,
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
         )

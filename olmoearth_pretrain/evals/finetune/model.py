@@ -52,13 +52,25 @@ class BackboneWithHead(nn.Module):
         use_center_token: per-sample tasks take the center cell of the token grid
         (EvalWrapper.use_center_token) instead of pooling it.
         """
-        if head_type in _PIXEL_HEADS and task_type not in (
-            TaskType.SEGMENTATION,
-            TaskType.PER_PIXEL_REGRESSION,
+        # convskip also serves center-pixel classification (ConvSkipHead's center mode).
+        center_convskip = (
+            head_type == "convskip"
+            and use_center_token
+            and task_type == TaskType.CLASSIFICATION
+        )
+        if (
+            head_type in _PIXEL_HEADS
+            and task_type
+            not in (
+                TaskType.SEGMENTATION,
+                TaskType.PER_PIXEL_REGRESSION,
+            )
+            and not center_convskip
         ):
             raise ValueError(
                 f"head_type={head_type!r} is only supported for SEGMENTATION and "
-                f"REGRESSION tasks, got {task_type}"
+                f"REGRESSION tasks (convskip also for use_center_token "
+                f"CLASSIFICATION), got {task_type}"
             )
         super().__init__()
         self.backbone = model
@@ -82,7 +94,9 @@ class BackboneWithHead(nn.Module):
         # emits (pixel-shuffled by _seg_logits_to_pixel); patch_size for the legacy head.
         self.logit_patch = patch_size
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
-        self.pixel_space_output: bool = head_type in _PIXEL_HEADS
+        self.pixel_space_output: bool = (
+            head_type in _PIXEL_HEADS and not center_convskip
+        )
         self.multilevel_blocks = tuple(multilevel_blocks)
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
