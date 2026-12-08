@@ -63,8 +63,10 @@ from upath import UPath
 
 from olmoearth_pretrain.evals.datasets.pastis_rslearn_export import (
     DEFAULT_DATASET_CONFIG,
+    DEFAULT_PASTIS_DIR,
     FOLD_TO_SPLIT_TAG,
     PATCH_SIZE_PX,
+    RESOLUTION,
     create_window_with_label,
     load_label,
     metadata_crs,
@@ -79,7 +81,7 @@ CLASS_MAP = json.loads((HERE / "rpg_class_map.json").read_text())["code_to_class
 YEARS = [y for y in range(2016, 2026) if y != 2019]
 S2_LAYERS = [f"sentinel2_l2a_mo{m:02d}" for m in range(1, 13)]
 SIZE = PATCH_SIZE_PX
-RES = 10.0
+RES = RESOLUTION
 NUM_CLASSES = 19  # background + 18 crops; 19 is void
 
 RPG_API = "https://data.geopf.fr/telechargement/resource/RPG"
@@ -278,6 +280,7 @@ def pastis_patches(pastis_dir: Path) -> list[dict[str, Any]]:
                     projection=proj,
                     area=area,
                     patch=p,
+                    crs=src_crs,
                 )
             )
     return out
@@ -416,7 +419,6 @@ def windows(work: Path, pastis_dir: Path, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     ds = Dataset(UPath(out))
-    meta_crs = metadata_crs(json.loads((pastis_dir / "metadata.geojson").read_text()))
     patches = {p["id"]: p for p in pastis_patches(pastis_dir)}
     sel = pd.read_csv(work / "selection.csv", dtype={"window": str})
     rpg = {y: dict(np.load(work / "rpg_labels" / f"{y}.npz")) for y in set(sel.year)}
@@ -427,7 +429,12 @@ def windows(work: Path, pastis_dir: Path, out: Path) -> None:
         if split == "test":
             options["bench"] = "ref2019"
         create_window_with_label(
-            ds, UPath(pastis_dir), meta_crs, patches[w]["patch"], split, options
+            ds,
+            UPath(pastis_dir),
+            patches[w]["crs"],
+            patches[w]["patch"],
+            split,
+            options,
         )
 
     def changed_window(row: Any) -> None:
@@ -525,7 +532,7 @@ def main() -> None:
     ap.add_argument(
         "--pastis-dir",
         type=Path,
-        default=Path("/weka/dfive-default/helios/evaluation/PASTIS-R"),
+        default=Path(DEFAULT_PASTIS_DIR),
         help="PASTIS-R benchmark directory (metadata.geojson + ANNOTATIONS)",
     )
     ap.add_argument("--min-changed", type=float, default=0.3)

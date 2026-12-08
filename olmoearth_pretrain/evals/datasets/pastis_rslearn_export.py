@@ -71,8 +71,10 @@ DEFAULT_DATASET_CONFIG = (
     / "data/rslearn_dataset_configs/config_pastis_rslearn.json"
 )
 
+DEFAULT_PASTIS_DIR = "/weka/dfive-default/helios/evaluation/PASTIS-R"
 WINDOW_GROUP = "pastis"
 PATCH_SIZE_PX = 128
+RESOLUTION = 10.0
 
 # The PASTIS series starts September 2018; 12 x 30-day monthly mosaic layers
 # (time_offset 0d..330d in config_pastis_rslearn.json) tile this window.
@@ -157,7 +159,7 @@ def patch_grid_from_geometry(
     geometry: dict[str, Any],
     source_crs: CRS,
     patch_size_px: int = PATCH_SIZE_PX,
-    resolution: float = 10.0,
+    resolution: float = RESOLUTION,
 ) -> tuple[PixelBounds, Projection]:
     """Compute a patch's native UTM pixel grid from its footprint geometry.
 
@@ -274,7 +276,7 @@ def main() -> None:
     parser.add_argument(
         "--pastis_dir",
         type=str,
-        default="/weka/dfive-default/helios/evaluation/PASTIS-R",
+        default=DEFAULT_PASTIS_DIR,
         help="PASTIS-R benchmark directory (metadata.geojson + ANNOTATIONS)",
     )
     parser.add_argument(
