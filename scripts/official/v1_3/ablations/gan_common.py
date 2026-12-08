@@ -55,9 +55,17 @@ from olmoearth_pretrain.nn.flexi_vit import PredictorConfig  # noqa: E402
 from olmoearth_pretrain.nn.gan import PixelHeadConfig  # noqa: E402
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 from olmoearth_pretrain.train.masking import MaskingConfig  # noqa: E402
+from olmoearth_pretrain.train.olmo_core_patches import (  # noqa: E402
+    drop_async_checkpoint_duration_metric,
+)
 from olmoearth_pretrain.train.train_module.gan_mim import (  # noqa: E402
     GANMIMTrainModuleConfig,
 )
+
+# The async-save duration metric is recorded at a rank-dependent step and hangs or times
+# out the gloo bookkeeping all-reduce (gan_l1 crashed on it at step ~278k); see
+# olmo_core_patches.
+drop_async_checkpoint_duration_metric()
 
 WANDB_PROJECT = "2026_12_06_gan_loss"
 
