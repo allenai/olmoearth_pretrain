@@ -38,7 +38,9 @@ Every recompile Dynamo logs (``torch._dynamo.guards.__recompiles``) and every
 is counted, and appended with the step and the first lines of the message to
 ``<save_folder>/whole_compile/rank{R}_events.csv``. Each real step records
 ``whole/unique_graphs``, ``whole/recompiles`` and ``whole/limit_hits`` (max over
-ranks) to W&B.
+ranks) to W&B. From real step ``WHOLE_MAX_RECOMPILE_STEP`` on, every step (with its
+replays) that still recompiles logs a "WHOLE_RECOMPILE_AFTER_PLATEAU" warning; the
+run goes on.
 
 **Training is untouched.** Replays run before the real step, after the trainer's
 ``zero_grads``. After each variant every gradient is set to None (the trainer's
@@ -120,12 +122,18 @@ ENV_DEFAULTS = {
     "WHOLE_EVERY": "3",
     "WHOLE_DISCARD": "5",
     "WHOLE_SEED": "0",
+    "WHOLE_MAX_RECOMPILE_STEP": "150",
 }
 STEPS = int(os.environ.get("WHOLE_STEPS", ENV_DEFAULTS["WHOLE_STEPS"]))
 WARMUP = int(os.environ.get("WHOLE_WARMUP", ENV_DEFAULTS["WHOLE_WARMUP"]))
 EVERY = int(os.environ.get("WHOLE_EVERY", ENV_DEFAULTS["WHOLE_EVERY"]))
 DISCARD = int(os.environ.get("WHOLE_DISCARD", ENV_DEFAULTS["WHOLE_DISCARD"]))
 SEED = int(os.environ.get("WHOLE_SEED", ENV_DEFAULTS["WHOLE_SEED"]))
+#: Real step after which a recompile is logged as a warning (the variants should have
+#: plateaued by then).
+MAX_RECOMPILE_STEP = int(
+    os.environ.get("WHOLE_MAX_RECOMPILE_STEP", ENV_DEFAULTS["WHOLE_MAX_RECOMPILE_STEP"])
+)
 WANDB_PROJECT = "josiahs_v1_3_profile"
 
 VARIANTS = ("PERBLOCK", "PERBLOCK2", "WHOLE")
@@ -342,11 +350,22 @@ def replay(module: LatentMIMTrainModule, batch: Any, step: int) -> list[tuple]:
 @functools.wraps(_orig_train_batch)
 def _replaying_train_batch(self, batch, dry_run: bool = False):  # noqa: ANN001, ANN202
     step = self.trainer.global_step
+    recompiles_before = _events.recompiles
     if not dry_run and step >= WARMUP and (step - WARMUP) % EVERY == 0:
         _events.step = step
         replay(self, batch, step)
     _events.step = step
     out = _orig_train_batch(self, batch, dry_run)
+    if not dry_run and step >= MAX_RECOMPILE_STEP:
+        if _events.recompiles > recompiles_before:
+            logger.warning(
+                "WHOLE_RECOMPILE_AFTER_PLATEAU step %d: %d recompile(s) in this step "
+                "(%d in total), after WHOLE_MAX_RECOMPILE_STEP=%d; see the events CSV",
+                step,
+                _events.recompiles - recompiles_before,
+                _events.recompiles,
+                MAX_RECOMPILE_STEP,
+            )
     if not dry_run:
         for name, value in (
             ("unique_graphs", _unique_graphs()),
