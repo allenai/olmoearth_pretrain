@@ -210,3 +210,90 @@ def test_grads_reach_merge_layers(mode: str) -> None:
     grads = [p.grad for p in enc.token_grouper.parameters() if p.requires_grad]
     assert all(g is not None and torch.isfinite(g).all() for g in grads)
     assert any(g.abs().sum() > 0 for g in grads)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_train_module_forward_pixel_targets(mode: str) -> None:
+    """R4-style train step (pixel targets, per-pixel location queries): finite loss and grads.
+
+    The projection-only target (token exit 0) skips the encoder's attention, so the
+    targets stay per original token; the decoder reads the location tokens.
+    """
+    from unittest.mock import patch
+
+    from olmo_core.optim.adamw import AdamWConfig
+
+    from olmoearth_pretrain.data.transform import TransformConfig
+    from olmoearth_pretrain.nn.flexi_vit import PredictorConfig
+    from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig
+    from olmoearth_pretrain.train.loss import LossConfig
+    from olmoearth_pretrain.train.masking import MaskingConfig
+    from olmoearth_pretrain.train.train_module.latent_mim import (
+        LatentMIMTrainModuleConfig,
+    )
+
+    torch.manual_seed(0)
+    decoder_config = PredictorConfig(
+        supported_modality_names=MODALITIES,
+        encoder_embedding_size=32,
+        decoder_embedding_size=16,
+        num_heads=2,
+        depth=1,
+        mlp_ratio=2.0,
+        max_sequence_length=12,
+        drop_path=0.0,
+        position_encoding="rope",
+        tokenization_config=TOKENIZATION,
+        use_attention_pooler=True,
+        pooler_dim=16,
+    )
+    encoder_config = EncoderConfig(
+        supported_modality_names=MODALITIES,
+        embedding_size=32,
+        num_heads=2,
+        depth=2,
+        mlp_ratio=2.0,
+        max_patch_size=PATCH_SIZE,
+        min_patch_size=PATCH_SIZE,
+        max_sequence_length=12,
+        drop_path=0.0,
+        position_encoding="rope_3d_mixed",
+        rope_mixed_base=10000.0,
+        tokenization_config=TOKENIZATION,
+        attention_pooler_config=AttentionPoolerConfig(pooler_dim=16, pooler_depth=1),
+        token_grouping_config=TokenGroupingConfig(mode=mode, group_size=4, num_heads=2),
+    )
+    model = LatentMIMConfig(
+        encoder_config=encoder_config,
+        decoder_config=decoder_config,
+        projection_only_target=True,
+    ).build()
+    config = LatentMIMTrainModuleConfig(
+        optim_config=AdamWConfig(lr=1e-4),
+        rank_microbatch_size=B,
+        loss_config=LossConfig(
+            loss_config={
+                "type": "modality_patch_discrimination_masked_negatives_vec",
+                "tau": 0.1,
+                "same_target_threshold": 0.999,
+            }
+        ),
+        masking_config=MaskingConfig(strategy_config={"type": "random"}),
+        token_exit_cfg={modality: 0 for modality in Modality.names()},
+        ema_decay=(1.0, 1.0),
+        transform_config=TransformConfig(transform_type="no_transform"),
+        pixel_targets=True,
+    )
+    with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
+        train_module = config.build(model, device=torch.device("cpu"))
+    loss, _latent, _decoded, _target, _metrics = train_module.model_forward(
+        _sample(6, seed=7),
+        PATCH_SIZE,
+        train_module.token_exit_cfg,
+        location_query_patch_size=1,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    grads = [p.grad for p in model.encoder.token_grouper.parameters()]
+    assert all(g is not None and torch.isfinite(g).all() for g in grads)
+    assert any(g.abs().sum() > 0 for g in grads)
