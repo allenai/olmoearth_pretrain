@@ -428,7 +428,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
 
             with torch.no_grad():
-                logger.info("Target Encoder forward pass...")
                 target_input = batch.unmask()
                 target_patch_size = patch_size
                 if pixel_offsets is not None:
