@@ -1,0 +1,163 @@
+"""GPU inference throughput of token-grouping encoders vs plain ps4 / ps8 (speed gate).
+
+FT-style forward of the encoder only (``fast_pass``, per-pixel location queries, bf16
+autocast, no_grad; the linear FT head is negligible) on synthetic, fully visible
+inputs, at the largest power-of-two batch that fits. Random init: speed only.
+
+    python scripts/tools/bench_token_grouping.py --out bench.json \
+        --rc_config <released OlmoEarth-v1_3-Base config.json> \
+        [--a_config <arm A step config.json>] [--configs v13_ps4,v13_ps8,A_ps8,J,K,L]
+
+Configs: ``v13_ps4`` / ``v13_ps8`` = the released v1.3 model at patch size 4 / 8;
+``A_ps8`` = arm A's model (regbtl recipe, pooler depth 4) at 8; ``J`` / ``K`` / ``L``
+= the released model at a native patch size 4 with ``tstack`` / ``txattn`` /
+``modfuse`` token grouping (group size 4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import time
+
+import torch
+
+from olmoearth_pretrain.config import Config
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+
+# name: (window px, timesteps, {modality: bands})
+PRESETS = {
+    "s2s1_32": (32, 12, {"sentinel2_l2a": 12, "sentinel1": 2}),
+    "pastis": (32, 12, {"sentinel2_l2a": 12, "sentinel1": 2, "landsat": 11}),
+    "s2s1_64": (64, 12, {"sentinel2_l2a": 12, "sentinel1": 2}),
+    "solar": (64, 4, {"sentinel2_l2a": 12, "sentinel1": 2}),
+}
+GROUPING = {"J": "tstack", "K": "txattn", "L": "modfuse"}
+
+
+def build_encoder(model_cfg: dict, patch_size: int, mode: str | None):
+    """Encoder of ``model_cfg`` at a native patch size, optionally with grouping."""
+    cfg = copy.deepcopy(model_cfg)
+    enc = cfg["encoder_config"]
+    enc["max_patch_size"] = patch_size
+    enc["min_patch_size"] = patch_size
+    if mode is not None:
+        enc["token_grouping_config"] = {
+            "_CLASS_": "olmoearth_pretrain.nn.token_grouping.TokenGroupingConfig",
+            "mode": mode,
+            "group_size": 4,
+            "num_heads": enc["num_heads"],
+        }
+    for k in ("max_patch_size", "min_patch_size"):
+        if k in cfg.get("decoder_config", {}):
+            cfg["decoder_config"][k] = patch_size
+    model = Config.from_dict(cfg).build()
+    return model.encoder
+
+
+def make_batch(b: int, size: int, t: int, mods: dict[str, int], device):
+    """Fully visible synthetic sample."""
+    kw = {
+        "timestamps": torch.tensor(
+            [[15, m % 12, 2021] for m in range(t)], device=device
+        )
+        .unsqueeze(0)
+        .expand(b, -1, -1)
+        .contiguous()
+    }
+    for name, c in mods.items():
+        x = torch.rand(b, size, size, t, c, device=device, dtype=torch.bfloat16)
+        kw[name] = x
+        kw[f"{name}_mask"] = torch.zeros_like(x)
+    return MaskedOlmoEarthSample(**kw)
+
+
+def timed(fn, iters: int) -> float:
+    """Mean seconds per call after one warmup."""
+    fn()
+    torch.cuda.synchronize()
+    t0 = time.time()
+    for _ in range(iters):
+        fn()
+    torch.cuda.synchronize()
+    return (time.time() - t0) / iters
+
+
+def main() -> None:
+    """Run the grid and write JSON."""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--rc_config", required=True)
+    ap.add_argument("--a_config", default=None)
+    ap.add_argument("--presets", default="s2s1_32,pastis,s2s1_64,solar")
+    ap.add_argument("--configs", default="v13_ps4,v13_ps8,A_ps8,J,K,L")
+    ap.add_argument("--max_batch", type=int, default=512)
+    ap.add_argument("--iters", type=int, default=5)
+    a = ap.parse_args()
+    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    rc_model = json.load(open(a.rc_config))["model"]
+    a_model = json.load(open(a.a_config))["model"] if a.a_config else None
+    results = []
+    for cname in a.configs.split(","):
+        if cname == "A_ps8":
+            if a_model is None:
+                continue
+            enc, ps = build_encoder(a_model, 8, None), 8
+        elif cname in ("v13_ps4", "v13_ps8"):
+            ps = int(cname[-1])
+            enc = build_encoder(rc_model, ps, None)
+        else:
+            enc, ps = build_encoder(rc_model, 4, GROUPING[cname]), 4
+        enc = enc.to(device).eval()
+        for pname in a.presets.split(","):
+            size, t, mods = PRESETS[pname]
+            row = {"config": cname, "preset": pname, "patch_size": ps}
+            best = None
+            b = 1
+            while b <= a.max_batch:
+                try:
+                    batch = make_batch(b, size, t, mods, device)
+
+                    def infer(batch=batch, enc=enc, ps=ps):
+                        with (
+                            torch.no_grad(),
+                            torch.autocast("cuda", dtype=torch.bfloat16),
+                        ):
+                            return enc(
+                                batch,
+                                patch_size=ps,
+                                fast_pass=True,
+                                location_query_patch_size=1,
+                            )["location_tokens"]
+
+                    infer()
+                    torch.cuda.synchronize()
+                    best = (b, infer)
+                except torch.OutOfMemoryError:
+                    break
+                finally:
+                    torch.cuda.empty_cache()
+                b *= 2
+            if best is not None:
+                b, infer = best
+                torch.cuda.reset_peak_memory_stats()
+                dt = timed(infer, a.iters)
+                row.update(
+                    batch=b,
+                    s=dt,
+                    kpx_s=b * size * size / dt / 1e3,
+                    mem_gb=torch.cuda.max_memory_allocated() / 1e9,
+                )
+                del best, infer
+                torch.cuda.empty_cache()
+            print(json.dumps(row), flush=True)
+            results.append(row)
+        del enc
+        torch.cuda.empty_cache()
+    json.dump(results, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

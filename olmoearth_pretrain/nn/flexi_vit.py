@@ -39,6 +39,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchReconstruction,
 )
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
+from olmoearth_pretrain.nn.token_grouping import TokenGrouper, TokenGroupingConfig
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
 
@@ -1987,6 +1988,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
+        token_grouping_config: TokenGroupingConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2050,6 +2052,9 @@ class Encoder(FlexiVitBase):
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
             conv_skip_config: If set, add a pixel-resolution conv skip path
                 (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
+            token_grouping_config: If set, merge the embedded tokens into fewer
+                encoder tokens over time or modality before the transformer blocks
+                (``self.token_grouper``, see ``nn/token_grouping.py``).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2164,6 +2169,11 @@ class Encoder(FlexiVitBase):
         self.conv_skip: ConvSkip | None = None
         if conv_skip_config is not None:
             self.conv_skip = conv_skip_config.build(self.tokenization_config)
+        # Optional encoder-side token merging (nn/token_grouping.py); built after
+        # _init_weights so its zero-initialized merge layers stay zero.
+        self.token_grouper: TokenGrouper | None = None
+        if token_grouping_config is not None:
+            self.token_grouper = token_grouping_config.build(embedding_size)
 
         if frozen_patch_embeddings:
             for p in self.patch_embeddings.parameters():
@@ -2489,6 +2499,23 @@ class Encoder(FlexiVitBase):
 
         tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
 
+        group_expand_idx: Tensor | None = None
+        if self.token_grouper is not None:
+            if searchlight is not None:
+                raise NotImplementedError("token grouping does not support searchlight")
+            if exit_ids_seq is not None:
+                raise NotImplementedError(
+                    "token grouping does not support token exits > 0"
+                )
+            tokens, mask, positions, group_expand_idx = self.token_grouper(
+                tokens, mask, positions, modalities_to_dims_dict
+            )
+            pooler_kv_positions = positions
+            if pooler_kv_positions is not None and PositionEncoding.is_3d_rope(
+                self.position_encoding
+            ):
+                pooler_kv_positions = pooler_kv_positions[..., 1:]
+
         if searchlight is not None:
             from olmoearth_pretrain.nn.searchlight import encoder_searchlight
 
@@ -2655,6 +2682,9 @@ class Encoder(FlexiVitBase):
                     student_location_tokens
                 )
 
+        if group_expand_idx is not None:
+            # every original token gets the output of the merged token it belongs to
+            tokens = tokens.index_select(1, group_expand_idx)
         tokens_per_modality_dict = self.split_and_expand_per_modality(
             tokens, modalities_to_dims_dict
         )
@@ -3410,6 +3440,8 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
     conv_skip_config: ConvSkipConfig | None = None
+    # Encoder-side token merging over time or modality (nn/token_grouping.py).
+    token_grouping_config: TokenGroupingConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
@@ -3420,6 +3452,14 @@ class EncoderConfig(Config):
                 **{
                     k: v
                     for k, v in self.conv_skip_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
+        if isinstance(self.token_grouping_config, dict):
+            self.token_grouping_config = TokenGroupingConfig(
+                **{
+                    k: v
+                    for k, v in self.token_grouping_config.items()
                     if k != Config.CLASS_NAME_FIELD
                 }
             )
