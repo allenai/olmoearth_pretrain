@@ -12,7 +12,7 @@ no conv skip) plus the v1 MAE pieces.
   Sentinel-2 / Sentinel-1 / Landsat token to its full 8x8 patch of normalized band
   values. The latent decoder (location tokens, projection target) is untouched.
 * Loss: SmoothL1 (beta 0.1, as in arm C) on the decoder-masked pixels only, weighted
-  ``MAE_LOSS_WEIGHT`` against the latent loss (calibrated in a weight-1 smoke to put
+  ``MAE_LOSS_WEIGHT`` (6) against the latent loss (calibrated in a weight-1 smoke to put
   the weighted reconstruction loss at ~0.1x the latent loss, arm C's ratio).
 * Checkpoints: permanent every 20,000 steps with ``max_checkpoints=None``.
 """
@@ -51,7 +51,9 @@ RECON_MODALITIES = [
     Modality.SENTINEL1.name,
     Modality.LANDSAT.name,
 ]
-MAE_LOSS_WEIGHT = 1.0
+# Weight-1 smoke (ft_eff_smoke_H_w1, steps 300-400): raw mae_loss ~0.10 vs latent loss ~6,
+# so weight 6 puts the weighted reconstruction loss at ~0.1x the latent loss (arm C's ratio).
+MAE_LOSS_WEIGHT = 6.0
 MAE_SMOOTH_L1_BETA = 0.1
 
 
