@@ -58,6 +58,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             gradient back to fp32 in one kernel (see
             ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
+        compile_model_forward: ``torch.compile(model_forward, dynamic=True)``: the
+            whole training forward (model, targets and losses) as compiled graphs.
+            Any per-block compile from ``compile_model`` is inlined into them.
     """
 
     loss_config: LossConfig = field(
@@ -75,6 +78,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
     cast_linear_weights_once: bool = False
+    compile_model_forward: bool = False
 
     def build(
         self,
@@ -146,6 +150,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
         cast_linear_weights_once: bool = False,
+        compile_model_forward: bool = False,
     ):
         """Initialize the training module.
 
@@ -178,6 +183,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
             cast_linear_weights_once: Cast Linear weights to the autocast dtype once
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
+            compile_model_forward: Compile ``model_forward`` as one function with
+                dynamic shapes.
         """
         super().__init__(
             model=model,
@@ -240,6 +247,17 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 )
             self.weight_caster = LinearWeightCaster(
                 self.model, dtype=self.autocast_precision
+            )
+
+        if compile_model_forward:
+            # Headroom over Dynamo's default of 8 graphs per code object: token
+            # counts stay symbolic, but patch size 1, the base patch size and
+            # location queries as coarse as the patches each take their own graph.
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, 64
+            )
+            self.model_forward = torch.compile(  # type: ignore[method-assign]
+                self.model_forward, dynamic=True
             )
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
