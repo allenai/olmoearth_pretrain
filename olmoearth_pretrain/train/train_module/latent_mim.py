@@ -15,7 +15,6 @@ from olmo_core.train.common import ReduceType
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
-from olmoearth_pretrain.nn.attention import Attention
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
 from olmoearth_pretrain.nn.pixel_targets import (
@@ -59,12 +58,6 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             gradient back to fp32 in one kernel (see
             ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
-        prefer_cudnn_attention: Have every attention layer ask SDPA to try its cuDNN
-            backend first (see ``olmoearth_pretrain.nn.attention._CUDNN_FIRST``). Our
-            key-padding masks otherwise get the slower memory-efficient kernel. Same
-            math within bf16 rounding; ~8% faster median step compiled on the v1.3 RC
-            recipe. cuDNN builds a plan per new attention shape, so the first ~1k
-            steps after each start are slower.
     """
 
     loss_config: LossConfig = field(
@@ -82,7 +75,6 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
     cast_linear_weights_once: bool = False
-    prefer_cudnn_attention: bool = False
 
     def build(
         self,
@@ -154,7 +146,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
         cast_linear_weights_once: bool = False,
-        prefer_cudnn_attention: bool = False,
     ):
         """Initialize the training module.
 
@@ -187,8 +178,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
             cast_linear_weights_once: Cast Linear weights to the autocast dtype once
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
-            prefer_cudnn_attention: Try SDPA's cuDNN backend first in every
-                attention layer (see ``LatentMIMTrainModuleConfig``).
         """
         super().__init__(
             model=model,
@@ -252,11 +241,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.weight_caster = LinearWeightCaster(
                 self.model, dtype=self.autocast_precision
             )
-
-        if prefer_cudnn_attention:
-            for module in self.model.modules():
-                if isinstance(module, Attention):
-                    module.prefer_cudnn_attention = True
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""

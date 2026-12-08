@@ -1,6 +1,5 @@
 """Attention Components for OlmoEarth Pretrain."""
 
-import contextlib
 from logging import getLogger
 from typing import Any
 
@@ -10,7 +9,6 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch.distributed.fsdp import fully_shard
 from torch.jit import Final
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
@@ -32,17 +30,6 @@ except ImportError:
     flash_attn = None
 
 logger = getLogger(__name__)
-
-# SDPA backends in the order tried when ``Attention.prefer_cudnn_attention`` is set.
-# Our key-padding masks otherwise send SDPA to its memory-efficient kernel; cuDNN runs
-# the same masked attention ~2x faster at our shapes (same math, bf16 rounding
-# differences). The others keep today's behaviour for any call cuDNN can't run.
-_CUDNN_FIRST = [
-    SDPBackend.CUDNN_ATTENTION,
-    SDPBackend.FLASH_ATTENTION,
-    SDPBackend.EFFICIENT_ATTENTION,
-    SDPBackend.MATH,
-]
 
 
 @torch._dynamo.disable()
@@ -205,8 +192,6 @@ class Attention(nn.Module):
 
         self.cross_attn = cross_attn
         self.use_flash_attn = use_flash_attn
-        # Set by the train module (``prefer_cudnn_attention``); see _CUDNN_FIRST.
-        self.prefer_cudnn_attention = False
         self.position_encoding = position_encoding
         self.rope_base = rope_base
         self.rope_mixed_base = rope_mixed_base
@@ -301,19 +286,14 @@ class Attention(nn.Module):
                 attn_mask = attn_mask[:, None, None]
             # A precomputed (B, 1, Nq, Nk) / (B, H, Nq, Nk) mask is passed straight
             # through and broadcast over heads.
-            with (
-                sdpa_kernel(_CUDNN_FIRST, set_priority=True)
-                if self.prefer_cudnn_attention
-                else contextlib.nullcontext()
-            ):
-                x = F.scaled_dot_product_attention(
-                    q,
-                    k,
-                    v,
-                    # a value of True indicates that the element should take part in attention
-                    attn_mask=attn_mask,
-                    dropout_p=self.attn_drop.p,
-                )
+            x = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                # a value of True indicates that the element should take part in attention
+                attn_mask=attn_mask,
+                dropout_p=self.attn_drop.p,
+            )
         else:
             # Backward Compatible for older PyTorch versions
             if attn_mask is not None:
