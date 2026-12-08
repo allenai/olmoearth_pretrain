@@ -462,7 +462,8 @@ class MaskedOlmoEarthSample(NamedTuple):
             val = getattr(self, name)
             if val is not None:
                 updates[name] = val * (val == MaskValue.MISSING.value)
-        return self._replace(**updates)
+        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+        return type(self)(**{**self._asdict(), **updates})
 
     @classmethod
     def from_olmoearthsample(
