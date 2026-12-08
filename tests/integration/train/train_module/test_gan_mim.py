@@ -260,6 +260,34 @@ def test_discriminator_loss_trains_encoder(
     assert model.decoder.to_output_embed.weight.grad is None
 
 
+def test_detached_discriminator_loss_trains_only_discriminator(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    set_random_seeds: None,
+) -> None:
+    """disc_trains_encoder=False: the D loss reaches D but not the encoder."""
+    model, tm, batch, patch_size, so, pixels = _forward_parts(
+        samples_without_missing_modalities
+    )
+    logits, mask = tm._disc_logits(
+        batch,
+        patch_size,
+        so["register_grid"].detach(),
+        so["register_positions"],
+        frozen=False,
+        frozen_embeddings=True,
+    )
+    torch.nn.functional.softplus(-logits[mask]).mean().backward()
+    missing = [
+        n
+        for n, p in model.discriminator.named_parameters()
+        if p.requires_grad and p.grad is None and n != "mask_token"
+    ]
+    assert not missing, missing
+    for name, p in model.encoder.named_parameters():
+        assert p.grad is None, name
+    assert model.decoder.to_output_embed.weight.grad is None
+
+
 def test_composite_sample_replaces_only_decoder_pixels(
     samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
     set_random_seeds: None,

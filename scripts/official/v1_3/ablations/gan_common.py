@@ -159,7 +159,12 @@ def build_model_config(
 
 
 def build_train_module_config(
-    common: CommonComponents, *, with_maps: bool, adversarial: bool
+    common: CommonComponents,
+    *,
+    with_maps: bool,
+    adversarial: bool,
+    disc_trains_encoder: bool = True,
+    disc_loss_weight: float = DISC_LOSS_WEIGHT,
 ) -> GANMIMTrainModuleConfig:
     """v1.3 optimizer/precision/DP settings with the GAN (or L1-only) objective."""
     base = _v1_3_build_train_module_config(common)
@@ -198,7 +203,8 @@ def build_train_module_config(
         adversarial=adversarial,
         adv_warmup_start_step=ADV_WARMUP_START_STEP,
         adv_warmup_end_step=ADV_WARMUP_END_STEP,
-        disc_loss_weight=DISC_LOSS_WEIGHT,
+        disc_loss_weight=disc_loss_weight,
+        disc_trains_encoder=disc_trains_encoder,
     )
 
 

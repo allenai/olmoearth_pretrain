@@ -14,7 +14,9 @@ Gradient routing (one optimizer, one backward):
 * Discriminator loss: non-saturating BCE on real (label 1) and generated (label 0)
   tokens. The generated pixels are detached; the registers are NOT, so this loss
   trains the discriminator decoder and also the encoder + Perceiver (and the patch
-  embeddings it reuses).
+  embeddings it reuses). With ``disc_trains_encoder=False`` the registers and the
+  patch embeddings' parameters are detached for this loss too, so it trains only the
+  discriminator decoder.
 * Generator adversarial loss: ``softplus(-logit)`` on the generated tokens through a
   discriminator whose parameters (and the patch embeddings') are detached
   (``torch.func.functional_call``), with detached registers. Its gradient reaches only
@@ -77,6 +79,9 @@ class GANMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         adv_warmup_start_step / adv_warmup_end_step: The adversarial term ramps
             linearly from 0 to 1 between these steps.
         disc_loss_weight: Weight of the discriminator loss.
+        disc_trains_encoder: Let the discriminator loss train the shared encoder,
+            Perceiver and patch embeddings (True) or only the discriminator decoder
+            (False: detached registers and patch-embedding parameters).
         disc_max_grad_norm: Separate gradient clipping for the discriminator
             decoder (``max_grad_norm`` clips everything else).
     """
@@ -97,6 +102,7 @@ class GANMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     adv_warmup_start_step: int = 10_000
     adv_warmup_end_step: int = 20_000
     disc_loss_weight: float = 1.0
+    disc_trains_encoder: bool = True
     disc_max_grad_norm: float | None = 1.0
 
     def build(
@@ -131,6 +137,7 @@ class GANMIMTrainModule(LatentMIMTrainModule):
         adv_warmup_start_step: int = 10_000,
         adv_warmup_end_step: int = 20_000,
         disc_loss_weight: float = 1.0,
+        disc_trains_encoder: bool = True,
         # None-valued config fields are dropped by prepare_kwargs, so None here.
         disc_max_grad_norm: float | None = None,
         **kwargs: Any,
@@ -162,6 +169,7 @@ class GANMIMTrainModule(LatentMIMTrainModule):
         self.adv_warmup_start_step = adv_warmup_start_step
         self.adv_warmup_end_step = adv_warmup_end_step
         self.disc_loss_weight = disc_loss_weight
+        self.disc_trains_encoder = disc_trains_encoder
         self.disc_max_grad_norm = disc_max_grad_norm
         self.total_loss_name = "l1+adv+disc" if adversarial else "l1"
         if self.model.supervision_head is not None:
@@ -237,12 +245,17 @@ class GANMIMTrainModule(LatentMIMTrainModule):
         registers: torch.Tensor,
         register_positions: torch.Tensor | None,
         frozen: bool,
+        frozen_embeddings: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-token logits and DECODER mask, flattened over all pixel modalities.
 
         ``frozen`` runs the patch embeddings and the discriminator with detached
         parameters, so gradients flow only to the inputs (the generated pixels).
+        ``frozen_embeddings`` (default: ``frozen``) detaches only the patch embeddings'
+        parameters.
         """
+        if frozen_embeddings is None:
+            frozen_embeddings = frozen
         patch_embeddings = self.model.encoder.patch_embeddings
         discriminator = self.model.discriminator
         assert discriminator is not None
@@ -250,7 +263,7 @@ class GANMIMTrainModule(LatentMIMTrainModule):
         was_training = patch_embeddings.training
         patch_embeddings.train(False)  # no band dropout on the discriminator input
         try:
-            if frozen:
+            if frozen_embeddings:
                 pe_params = {
                     n: p.detach() for n, p in patch_embeddings.named_parameters()
                 }
@@ -335,6 +348,10 @@ class GANMIMTrainModule(LatentMIMTrainModule):
                 assert student_outputs is not None
                 grid = student_outputs["register_grid"]
                 grid_positions = student_outputs["register_positions"]
+                # Registers seen by the discriminator loss (detached unless it also
+                # trains the encoder).
+                d_grid = grid if self.disc_trains_encoder else grid.detach()
+                d_frozen_embeddings = not self.disc_trains_encoder
                 tok_cfg = self.model.encoder.patch_embeddings.tokenization_config
                 detached_pixels = TokensAndMasks(
                     **{
@@ -343,16 +360,22 @@ class GANMIMTrainModule(LatentMIMTrainModule):
                     }
                 )
                 real_logits, real_mask = self._disc_logits(
-                    batch, patch_size, grid, grid_positions, frozen=False
+                    batch,
+                    patch_size,
+                    d_grid,
+                    grid_positions,
+                    frozen=False,
+                    frozen_embeddings=d_frozen_embeddings,
                 )
                 fake_logits, fake_mask = self._disc_logits(
                     composite_sample(
                         batch, detached_pixels, self.pixel_modalities, tok_cfg
                     ),
                     patch_size,
-                    grid,
+                    d_grid,
                     grid_positions,
                     frozen=False,
+                    frozen_embeddings=d_frozen_embeddings,
                 )
                 if ramp > 0.0:
                     gen_logits, gen_mask = self._disc_logits(
