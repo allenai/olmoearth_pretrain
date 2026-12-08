@@ -1,12 +1,19 @@
 """Unit tests for the LatentMIM model wrapper."""
 
+import numpy as np
 import pytest
 import torch
 
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
-from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.nn.flexi_vit import EncoderConfig, PredictorConfig
+from olmoearth_pretrain.datatypes import MaskValue
+from olmoearth_pretrain.nn.flexi_vit import (
+    Encoder,
+    EncoderConfig,
+    PredictorBase,
+    PredictorConfig,
+)
 from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
@@ -75,7 +82,7 @@ def test_projection_target_matches_exit0_target_encoder(
 ) -> None:
     """FrozenTargetProjection must reproduce the full target encoder at exit 0."""
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    patch_size, masked_batch = collate_single_masked_batched(
+    patch_size, masked_batch, _ = collate_single_masked_batched(
         samples_without_missing_modalities,
         transform=None,
         masking_strategy=masking_strategy,
@@ -146,7 +153,7 @@ def test_projection_target_rejects_nonzero_exits(
 ) -> None:
     """Non-zero token exit depths are not representable by the projection target."""
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    patch_size, masked_batch = collate_single_masked_batched(
+    patch_size, masked_batch, _ = collate_single_masked_batched(
         samples_without_missing_modalities,
         transform=None,
         masking_strategy=masking_strategy,
@@ -173,3 +180,94 @@ def test_projection_only_target_build(
         model.target_encoder.patch_embeddings.state_dict(),
         model.encoder.patch_embeddings.state_dict(),
     )
+
+
+@pytest.mark.parametrize("patch_size", [1, 2, 8])
+@pytest.mark.parametrize(
+    "strategy_config",
+    [
+        {"type": "random"},
+        {
+            "type": "random_time_with_decode",
+            "only_decode_modalities": [Modality.WORLDCOVER.name],
+        },
+    ],
+)
+@pytest.mark.parametrize(
+    "samples_fixture",
+    ["samples_with_missing_modalities", "samples_without_missing_modalities"],
+)
+def test_collated_seq_lengths_match_model(
+    latent_mim_model: LatentMIM,
+    request: pytest.FixtureRequest,
+    samples_fixture: str,
+    strategy_config: dict,
+    patch_size: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The collator's per-sample token counts give the maxima the model reads from its masks."""
+    rng = np.random.default_rng(0)
+    samples = []
+    for _, sample in request.getfixturevalue(samples_fixture):
+        # Missing pixels inside patches: the token mask is the first pixel's.
+        sentinel2_l2a = sample.sentinel2_l2a.copy()
+        sentinel2_l2a[rng.random(sentinel2_l2a.shape[:3]) < 0.2] = MISSING_VALUE
+        # naip_10 is not a modality of the model.
+        samples.append(
+            (patch_size, sample._replace(sentinel2_l2a=sentinel2_l2a, naip_10=None))
+        )
+    masking_strategy = MaskingConfig(strategy_config=strategy_config).build()
+    only_decode_modalities = strategy_config.get("only_decode_modalities", [])
+    _, masked_batch, seq_lengths = collate_single_masked_batched(
+        samples, transform=None, masking_strategy=masking_strategy
+    )
+    max_length_of_unmasked_tokens, max_length_of_decoded_tokens = seq_lengths.amax(
+        dim=0
+    ).tolist()
+
+    computed: dict[str, list[int]] = {"encoder": [], "decoded": [], "unmasked": []}
+    remove_masked_tokens = Encoder.remove_masked_tokens
+    split_x_y = PredictorBase.split_x_y
+
+    def recording_remove_masked_tokens(x, mask, max_length=None):  # type: ignore[no-untyped-def]
+        computed["encoder"].append(int(mask.sum(-1).max()))
+        return remove_masked_tokens(x, mask, max_length)
+
+    def recording_split_x_y(tokens, mask, *max_lengths):  # type: ignore[no-untyped-def]
+        computed["decoded"].append(int((mask == MaskValue.DECODER.value).sum(-1).max()))
+        computed["unmasked"].append(
+            int((mask == MaskValue.ONLINE_ENCODER.value).sum(-1).max())
+        )
+        return split_x_y(tokens, mask, *max_lengths)
+
+    monkeypatch.setattr(
+        Encoder, "remove_masked_tokens", staticmethod(recording_remove_masked_tokens)
+    )
+    monkeypatch.setattr(PredictorBase, "split_x_y", staticmethod(recording_split_x_y))
+
+    outputs = []
+    for max_lengths in [
+        {},
+        {
+            "max_length_of_unmasked_tokens": max_length_of_unmasked_tokens,
+            "max_length_of_decoded_tokens": max_length_of_decoded_tokens,
+        },
+    ]:
+        torch.manual_seed(0)
+        outputs.append(
+            latent_mim_model(
+                masked_batch,
+                patch_size,
+                only_decode_modalities=only_decode_modalities,
+                **max_lengths,
+            )[1]
+        )
+
+    assert computed["encoder"] and computed["decoded"]
+    assert set(computed["encoder"]) == {max_length_of_unmasked_tokens}
+    assert set(computed["unmasked"]) == {max_length_of_unmasked_tokens}
+    assert set(computed["decoded"]) == {max_length_of_decoded_tokens}
+    for modality in outputs[0].modalities:
+        torch.testing.assert_close(
+            getattr(outputs[1], modality), getattr(outputs[0], modality), rtol=0, atol=0
+        )
