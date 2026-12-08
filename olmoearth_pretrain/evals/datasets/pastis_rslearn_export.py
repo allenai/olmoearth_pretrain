@@ -204,12 +204,49 @@ def patch_grid_from_geometry(
     return bounds, Projection(utm_crs, resolution, -resolution)
 
 
+def metadata_crs(meta_data: dict[str, Any]) -> CRS:
+    """CRS of the footprint geometries in PASTIS metadata.geojson."""
+    crs_name = meta_data.get("crs", {}).get("properties", {}).get("name")
+    return (
+        CRS.from_user_input(crs_name) if crs_name is not None else CRS.from_epsg(4326)
+    )
+
+
+def load_label(pastis_dir: UPath | Path, patch_id: int | str) -> np.ndarray:
+    """A patch's PASTIS semantic label: classes 0-18 + void 19, as uint8."""
+    # First channel of TARGET_*.npy is the semantic map, stored raw (the void
+    # label is masked via the task's nodata_value).
+    labels = np.load(pastis_dir / f"ANNOTATIONS/TARGET_{patch_id}.npy")[0]
+    if labels.shape != (PATCH_SIZE_PX, PATCH_SIZE_PX):
+        raise ValueError(
+            f"patch {patch_id}: expected "
+            f"({PATCH_SIZE_PX}, {PATCH_SIZE_PX}) labels, got {labels.shape}"
+        )
+    return labels.astype(np.uint8)
+
+
+def write_label_layer(window: Window, layer: str, labels: np.ndarray) -> None:
+    """Write a single-band "label" raster to a window layer and mark it completed."""
+    GeotiffRasterFormat().encode_raster(
+        window.get_raster_dir(layer, ["label"]),
+        window.projection,
+        window.bounds,
+        RasterArray(
+            chw_array=labels[None],
+            time_range=window.time_range,
+            metadata=RasterMetadata(),
+        ),
+    )
+    window.mark_layer_completed(layer)
+
+
 def create_window_with_label(
     dataset: RslearnDataset,
     pastis_dir: UPath,
     meta_crs: CRS,
     patch: dict[str, Any],
     split_tag: str,
+    extra_options: dict[str, Any] | None = None,
 ) -> Window:
     """Create the rslearn window for one PASTIS patch and write its label layer."""
     bounds, projection = patch_grid_from_geometry(
@@ -222,31 +259,10 @@ def create_window_with_label(
         projection=projection,
         bounds=bounds,
         time_range=WINDOW_TIME_RANGE,
-        options={"split": split_tag},
+        options={"split": split_tag, **(extra_options or {})},
     )
     window.save()
-
-    # First channel of TARGET_*.npy is the semantic map: classes 0-18 + void
-    # 19, stored raw (the void label is masked via the task's nodata_value).
-    target_path = pastis_dir / f"ANNOTATIONS/TARGET_{patch['patch_id']}.npy"
-    labels = np.load(target_path)[0].astype(np.uint8)
-    if labels.shape != (PATCH_SIZE_PX, PATCH_SIZE_PX):
-        raise ValueError(
-            f"patch {patch['patch_id']}: expected "
-            f"({PATCH_SIZE_PX}, {PATCH_SIZE_PX}) labels, got {labels.shape}"
-        )
-    raster_dir = window.get_raster_dir("label", ["label"])
-    GeotiffRasterFormat().encode_raster(
-        raster_dir,
-        window.projection,
-        window.bounds,
-        RasterArray(
-            chw_array=labels[None],
-            time_range=window.time_range,
-            metadata=RasterMetadata(),
-        ),
-    )
-    window.mark_layer_completed("label")
+    write_label_layer(window, "label", load_label(pastis_dir, patch["patch_id"]))
     return window
 
 
@@ -295,10 +311,7 @@ def main() -> None:
 
     with (pastis_dir / "metadata.geojson").open() as f:
         meta_data = json.load(f)
-    crs_name = meta_data.get("crs", {}).get("properties", {}).get("name")
-    meta_crs = (
-        CRS.from_user_input(crs_name) if crs_name is not None else CRS.from_epsg(4326)
-    )
+    meta_crs = metadata_crs(meta_data)
     split_patches = replay_split_patches(meta_data)
 
     for split, patches in split_patches.items():

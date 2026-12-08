@@ -16,7 +16,8 @@ an absolute path for the rslearn commands; built with rslearn 0.1.11):
     python $S scoring  --work-dir $WORK --out $DS
 
 Windows follow the PASTIS-R patches (metadata.geojson), keeping those with 12 months of S2,
-on each patch's native 10 m UTM grid:
+on each patch's native 10 m UTM grid, as in pastis_rslearn
+(olmoearth_pretrain/evals/datasets/pastis_rslearn_export.py):
   windows/pastis/<id>       2019 (Sep 2018 - Aug 2019), official PASTIS label; folds 1-3
                             train, 4 val, 5 test. Test-fold windows are the in-year reference
                             (options.bench = ref2019).
@@ -57,39 +58,29 @@ from rasterio.crs import CRS
 from rasterio.transform import from_origin
 from rasterio.warp import transform as warp_transform
 from rslearn.dataset import Dataset, Window
-from rslearn.utils.geometry import Projection
-from rslearn.utils.raster_array import RasterArray, RasterMetadata
-from rslearn.utils.raster_format import GeotiffRasterFormat
 from shapely.geometry import box
 from upath import UPath
 
+from olmoearth_pretrain.evals.datasets.pastis_rslearn_export import (
+    DEFAULT_DATASET_CONFIG,
+    FOLD_TO_SPLIT_TAG,
+    PATCH_SIZE_PX,
+    create_window_with_label,
+    load_label,
+    metadata_crs,
+    patch_grid_from_geometry,
+    replay_split_patches,
+    write_label_layer,
+)
+
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[2]
 CLASS_MAP = json.loads((HERE / "rpg_class_map.json").read_text())["code_to_class"]
-BASE_CONFIG = REPO / "data/rslearn_dataset_configs/config_pastis_rslearn.json"
 
 YEARS = [y for y in range(2016, 2026) if y != 2019]
 S2_LAYERS = [f"sentinel2_l2a_mo{m:02d}" for m in range(1, 13)]
-SIZE = 128
+SIZE = PATCH_SIZE_PX
 RES = 10.0
 NUM_CLASSES = 19  # background + 18 crops; 19 is void
-FOLD_SPLIT = {1: "train", 2: "train", 3: "train", 4: "val", 5: "test"}
-PASTIS_MONTHS = [
-    "201809",
-    "201810",
-    "201811",
-    "201812",
-    "201901",
-    "201902",
-    "201903",
-    "201904",
-    "201905",
-    "201906",
-    "201907",
-    "201908",
-    "201909",
-    "201910",
-]
 
 RPG_API = "https://data.geopf.fr/telechargement/resource/RPG"
 UA = {"User-Agent": "Mozilla/5.0"}
@@ -258,53 +249,37 @@ def clip(work: Path, jobs: int) -> None:
 # ---------------------------------------------------------------- windows
 
 
-def patch_grid(geometry: dict[str, Any], src_crs: CRS) -> tuple[tuple, Projection]:
-    """A PASTIS patch's 128x128 grid on its tile's 10 m UTM grid."""
-    ring = geometry["coordinates"][0]
-    if geometry["type"] == "MultiPolygon":
-        ring = ring[0]
-    xs, ys = [float(p[0]) for p in ring], [float(p[1]) for p in ring]
-    lon, _ = warp_transform(src_crs, CRS.from_epsg(4326), [np.mean(xs)], [np.mean(ys)])
-    utm = CRS.from_epsg(32600 + int((lon[0] + 180) // 6) + 1)
-    ux, uy = warp_transform(src_crs, utm, xs, ys)
-    x0, y0 = round(min(ux) / RES), round(-max(uy) / RES)
-    return (x0, y0, x0 + SIZE, y0 + SIZE), Projection(utm, RES, -RES)
-
-
 def pastis_patches(pastis_dir: Path) -> list[dict[str, Any]]:
-    """PASTIS-R patches with 12 months of S2, with split, grid and area."""
+    """PASTIS-R patches with 12 months of S2 (as in pastis_rslearn), with split, grid and area."""
     meta = json.loads((pastis_dir / "metadata.geojson").read_text())
-    crs_name = meta.get("crs", {}).get("properties", {}).get("name")
-    src_crs = CRS.from_user_input(crs_name) if crs_name else CRS.from_epsg(4326)
+    src_crs = metadata_crs(meta)
     out = []
-    for f in meta["features"]:
-        p = f["properties"]
-        months = {str(d)[:6] for d in p["dates-S2"].values()}
-        if sum(m in months for m in PASTIS_MONTHS) < 12:
-            continue
-        bounds, proj = patch_grid(f["geometry"], src_crs)
-        x, y = warp_transform(
-            proj.crs,
-            CRS.from_epsg(4326),
-            [(bounds[0] + SIZE / 2) * RES],
-            [-(bounds[1] + SIZE / 2) * RES],
-        )
-        area = next(
-            a
-            for a, (bb, epsg, _) in AREAS.items()
-            if proj.crs.to_epsg() == epsg
-            and bb[0] < x[0] < bb[2]
-            and bb[1] < y[0] < bb[3]
-        )
-        out.append(
-            dict(
-                id=str(p["ID_PATCH"]),
-                split=FOLD_SPLIT[int(p["Fold"])],
-                bounds=bounds,
-                projection=proj,
-                area=area,
+    for fold, patches in replay_split_patches(meta).items():
+        for p in patches:
+            bounds, proj = patch_grid_from_geometry(p["geometry"], src_crs)
+            x, y = warp_transform(
+                proj.crs,
+                CRS.from_epsg(4326),
+                [(bounds[0] + SIZE / 2) * RES],
+                [-(bounds[1] + SIZE / 2) * RES],
             )
-        )
+            area = next(
+                a
+                for a, (bb, epsg, _) in AREAS.items()
+                if proj.crs.to_epsg() == epsg
+                and bb[0] < x[0] < bb[2]
+                and bb[1] < y[0] < bb[3]
+            )
+            out.append(
+                dict(
+                    id=str(p["patch_id"]),
+                    split=FOLD_TO_SPLIT_TAG[fold],
+                    bounds=bounds,
+                    projection=proj,
+                    area=area,
+                    patch=p,
+                )
+            )
     return out
 
 
@@ -431,23 +406,9 @@ def select(work: Path, pastis_dir: Path, min_changed: float, jobs: int) -> pd.Da
     return sel
 
 
-def _write_label(window: Window, layer: str, label: np.ndarray) -> None:
-    GeotiffRasterFormat().encode_raster(
-        window.get_raster_dir(layer, ["label"]),
-        window.projection,
-        window.bounds,
-        RasterArray(
-            chw_array=label[None],
-            time_range=window.time_range,
-            metadata=RasterMetadata(),
-        ),
-    )
-    window.mark_layer_completed(layer)
-
-
 def windows(work: Path, pastis_dir: Path, out: Path) -> None:
     """Create the rslearn dataset: config, windows and label layers (no imagery)."""
-    cfg = json.loads(BASE_CONFIG.read_text())
+    cfg = json.loads(DEFAULT_DATASET_CONFIG.read_text())
     cfg["layers"] = {
         k: v for k, v in cfg["layers"].items() if k in S2_LAYERS + ["label"]
     }
@@ -455,51 +416,44 @@ def windows(work: Path, pastis_dir: Path, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     ds = Dataset(UPath(out))
+    meta_crs = metadata_crs(json.loads((pastis_dir / "metadata.geojson").read_text()))
     patches = {p["id"]: p for p in pastis_patches(pastis_dir)}
     sel = pd.read_csv(work / "selection.csv", dtype={"window": str})
     rpg = {y: dict(np.load(work / "rpg_labels" / f"{y}.npz")) for y in set(sel.year)}
 
-    def official(w: str) -> np.ndarray:
-        return np.load(pastis_dir / "ANNOTATIONS" / f"TARGET_{w}.npy")[0].astype(
-            np.uint8
+    def pastis_window(w: str) -> None:
+        split = patches[w]["split"]
+        options = {"eval_split": split}
+        if split == "test":
+            options["bench"] = "ref2019"
+        create_window_with_label(
+            ds, UPath(pastis_dir), meta_crs, patches[w]["patch"], split, options
         )
 
-    def make(w: str, group: str, name: str, year: int, options: dict) -> Window:
+    def changed_window(row: Any) -> None:
+        w, year = row.window, int(row.year)
         p = patches[w]
         window = Window(
             storage=ds.storage,
-            group=group,
-            name=name,
+            group="changed",
+            name=f"{w}_{year}",
             projection=p["projection"],
             bounds=p["bounds"],
             time_range=(
                 datetime(year - 1, 9, 1, tzinfo=UTC),
                 datetime(year, 8, 27, tzinfo=UTC),
             ),
-            options=options,
+            options={
+                "split": "test",
+                "eval_split": "test",
+                "bench": f"changed_{row.split}loc",
+                "year": str(year),
+                "pastis_window": w,
+            },
         )
         window.save()
-        return window
-
-    def pastis_window(w: str) -> None:
-        split = patches[w]["split"]
-        options = {"split": split, "eval_split": split}
-        if split == "test":
-            options["bench"] = "ref2019"
-        _write_label(make(w, "pastis", w, 2019, options), "label", official(w))
-
-    def changed_window(row: Any) -> None:
-        w, year = row.window, int(row.year)
-        options = {
-            "split": "test",
-            "eval_split": "test",
-            "bench": f"changed_{row.split}loc",
-            "year": str(year),
-            "pastis_window": w,
-        }
-        window = make(w, "changed", f"{w}_{year}", year, options)
-        _write_label(window, "label", rpg[year][w])
-        _write_label(window, "label_2019", official(w))
+        write_label_layer(window, "label", rpg[year][w])
+        write_label_layer(window, "label_2019", load_label(pastis_dir, w))
 
     with ThreadPoolExecutor(16) as ex:
         list(ex.map(pastis_window, patches))
