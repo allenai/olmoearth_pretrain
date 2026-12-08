@@ -128,6 +128,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         query_pixel_shift: torch.Tensor | None = None,
         location_query_patch_size: int | None = None,
         only_decode_modalities: list[str] = [],
+        max_length_of_unmasked_tokens: int | None = None,
+        max_length_of_decoded_tokens: int | None = None,
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -150,6 +152,12 @@ class LatentMIM(nn.Module, DistributedMixins):
                 ``Encoder.forward``). None = one location query per token.
             only_decode_modalities: Modalities the masking never shows the encoder
                 (see ``Encoder.forward``).
+            max_length_of_unmasked_tokens: The most ``MaskValue.ONLINE_ENCODER`` tokens
+                in a sample of ``x``, if known on the CPU (see
+                ``collate_single_masked_batched``): the encoder and decoder then cut
+                their sequences to it without reading it from the masks (a host
+                sync, and a graph break under torch.compile).
+            max_length_of_decoded_tokens: The same for ``MaskValue.DECODER`` tokens.
 
         Returns:
             latent: embeddings from encoder
@@ -171,6 +179,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
             only_decode_modalities=only_decode_modalities,
+            max_length=max_length_of_unmasked_tokens,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
@@ -187,6 +196,14 @@ class LatentMIM(nn.Module, DistributedMixins):
             reconstructed = self.reconstructor(latent, x.timestamps, patch_size)
         if query_pixel_shift is not None:
             decoder_kwargs["query_pixel_shift"] = query_pixel_shift
+        if max_length_of_unmasked_tokens is not None:
+            decoder_kwargs["max_length_of_unmasked_tokens"] = (
+                max_length_of_unmasked_tokens
+            )
+        if max_length_of_decoded_tokens is not None:
+            decoder_kwargs["max_length_of_decoded_tokens"] = (
+                max_length_of_decoded_tokens
+            )
         decoded = self.decoder(
             latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
         )
