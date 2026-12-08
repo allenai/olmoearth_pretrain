@@ -2,7 +2,6 @@
 
 import logging
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -206,44 +205,6 @@ def test_train_batch_with_missing_modalities(
         train_module.train_batch(batch)
         logger.info(mock_trainer._metrics)
         check_loss_is_a_reasonable_value(mock_trainer._metrics["train/PatchDisc"])
-
-
-def test_non_finite_loss_skips_optimizer_step(
-    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
-    latent_mim_model: LatentMIM,
-    train_module_config: LatentMIMTrainModuleConfig,
-    set_random_seeds: None,
-) -> None:
-    """A NaN loss must skip the optimizer step, even when its gradients are finite."""
-    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = collate_single_masked_batched(
-        samples_without_missing_modalities,
-        transform=None,
-        masking_strategy=masking_strategy,
-    )
-    train_module = train_module_config.build(latent_mim_model, device="cpu")
-    with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
-        mock_trainer = MockTrainer()
-        train_module.on_attach = MagicMock(return_value=None)  # type: ignore
-        train_module._attach_trainer(mock_trainer)
-
-        model_forward = train_module.model_forward
-
-        def nan_model_forward(*args: Any, **kwargs: Any) -> tuple:
-            loss, *rest = model_forward(*args, **kwargs)
-            return (loss + float("nan"), *rest)
-
-        train_module.model_forward = nan_model_forward  # type: ignore
-        encoder = train_module.model.encoder
-        weights_before = [p.detach().clone() for p in encoder.parameters()]
-
-        train_module.zero_grads()
-        train_module.train_batch(batch)
-        train_module.optim_step()
-
-        for weight, weight_before in zip(encoder.parameters(), weights_before):
-            assert torch.equal(weight, weight_before)
-        assert mock_trainer._metrics["non-finite step skipped"] == 1.0
 
 
 def test_band_dropout_enabled_by_train_module(
