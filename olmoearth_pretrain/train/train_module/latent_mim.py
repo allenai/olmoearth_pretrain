@@ -382,7 +382,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 device=self.device,
             )
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
-        with self._model_forward_context():
+        # The autocast of _model_forward_context, written out: torch.compile (Dynamo)
+        # cannot trace its contextlib generator and ExitStack.
+        with torch.autocast(
+            torch.device(self.device).type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
             (
                 latent,
                 decoded,
