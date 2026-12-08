@@ -15,8 +15,12 @@ patch-size-4 tokens ("split where complex", ``olmoearth_pretrain/nn/mixres.py``)
   centres in one RoPE frame; the AttentionPooler reads the mixed set onto the
   patch-size-8 location-query grid, so the decoder, targets and losses are arm A's.
 
-Everything else is arm A, except that every permanent checkpoint (20k) is kept
-(``max_checkpoints=None``; olmo_core otherwise prunes to the last 3).
+Everything else is arm A, except:
+
+* every permanent checkpoint (20k) is kept (``max_checkpoints=None``; olmo_core
+  otherwise prunes to the last 3);
+* rank micro-batch 32 instead of 64 (same global batch 512 and gradients): up to
+  2.5x the encoder tokens at k = 0.5 ran out of memory at micro-batch 64 (smoke2).
 """
 
 import sys
@@ -25,19 +29,33 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ps8 import build_model_config as _ps8_build_model_config  # noqa: E402
+from ps8 import (
+    build_train_module_config as _ps8_build_train_module_config,  # noqa: E402
+)
 from ps8 import build_trainer_config as _ps8_build_trainer_config  # noqa: E402
 from ps8 import run  # noqa: E402
 
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
+from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
+    LatentMIMTrainModuleConfig,
+)
 
 MIXRES_FRACTION_RANGE = [0.0, 0.5]
+RANK_MICROBATCH_SIZE = 32
 
 
 def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     """Arm A model with mixed ps8/ps4 encoder tokens in training."""
     config = _ps8_build_model_config(common)
     config.encoder_config.mixres_fraction_range = list(MIXRES_FRACTION_RANGE)
+    return config
+
+
+def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleConfig:
+    """Arm A train module at a smaller rank micro-batch (more encoder tokens)."""
+    config = _ps8_build_train_module_config(common)
+    config.rank_microbatch_size = RANK_MICROBATCH_SIZE
     return config
 
 
@@ -52,4 +70,7 @@ if __name__ == "__main__":
     import ps8
 
     ps8.build_trainer_config = build_trainer_config
-    run(model_config_builder=build_model_config)
+    run(
+        model_config_builder=build_model_config,
+        train_module_config_builder=build_train_module_config,
+    )
