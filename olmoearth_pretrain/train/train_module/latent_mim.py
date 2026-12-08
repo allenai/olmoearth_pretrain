@@ -256,6 +256,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             torch._dynamo.config.recompile_limit = max(
                 torch._dynamo.config.recompile_limit, 64
             )
+            # A batch with one timestep (or any size-1 dim) would otherwise get its
+            # own graphs: dynamic shapes specialize sizes 0 and 1.
+            torch.fx.experimental._config.backed_size_oblivious = True
             self.model_forward = torch.compile(  # type: ignore[method-assign]
                 self.model_forward, dynamic=True
             )
