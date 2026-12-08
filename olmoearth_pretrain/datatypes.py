@@ -55,7 +55,11 @@ def _as_dict(obj: NamedTuple, include_nones: bool = False) -> dict[str, Any]:
 
 
 def _modalities(obj: NamedTuple) -> list[str]:
-    """Get present modalities (excludes masks and timestamps)."""
+    """Get present modalities (excludes masks and timestamps).
+
+    Code that torch.compile traces calls this instead of the ``modalities`` property:
+    Dynamo cannot read properties of a NamedTuple.
+    """
     return [
         name
         for name in obj._fields
@@ -628,7 +632,7 @@ class TokensAndMasks(NamedTuple):
     ) -> tuple[list[Tensor], list[Tensor]]:
         """Flatten tokens and masks per modality (not concatenated)."""
         flattened_x, flattened_masks = [], []
-        for attr_name in self.modalities:
+        for attr_name in _modalities(self):
             mask_attr_name = self.get_masked_modality_name(attr_name)
             attr = getattr(self, attr_name)
             masked_attr = getattr(self, mask_attr_name)
