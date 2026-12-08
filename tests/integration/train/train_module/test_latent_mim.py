@@ -301,3 +301,25 @@ def test_cast_linear_weights_once_matches_autocast(
     assert grads_ref.keys() == grads_test.keys()
     mismatched = [n for n in grads_ref if not torch.equal(grads_ref[n], grads_test[n])]
     assert not mismatched, mismatched
+
+
+def test_prefer_cudnn_attention_reaches_every_attention_layer(
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """The train-module flag sets every Attention layer, and is off by default."""
+    import copy
+
+    from olmoearth_pretrain.nn.attention import Attention
+
+    for prefer in (False, True):
+        config = copy.deepcopy(train_module_config)
+        config.prefer_cudnn_attention = prefer
+        model = copy.deepcopy(latent_mim_model)
+        with patch(
+            "olmoearth_pretrain.train.train_module.train_module.build_world_mesh"
+        ):
+            config.build(model, device=torch.device("cpu"))
+        layers = [m for m in model.modules() if isinstance(m, Attention)]
+        assert layers
+        assert all(m.prefer_cudnn_attention is prefer for m in layers)
