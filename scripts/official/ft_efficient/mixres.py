@@ -9,10 +9,8 @@ patch-size-4 tokens ("split where complex", ``olmoearth_pretrain/nn/mixres.py``)
   normalized per modality and summed); the top fraction ``k`` of the encoder-visible
   cells are split;
 * ``k`` is drawn uniformly from ``MIXRES_FRACTION_RANGE`` for every training forward
-  (per micro-batch and rank), so the model sees everything from pure ps8 to 40% of
-  the cells at ps4; fine-tuning then picks a fixed ``k`` (e.g. 0.25). The range is
-  0-0.4 rather than 0-0.5 for the 5-day budget: the 0-0.5 smoke ran 1.8x arm A's
-  model time per step (0.448 vs 0.249 s), about 0.64 s/step wall = 4.9 days;
+  (per micro-batch and rank), so the model sees everything from pure ps8 to half the
+  cells at ps4; fine-tuning then picks a fixed ``k`` (e.g. 0.25);
 * both token sizes come from the FlexiViT patch embedding and sit at their own
   centres in one RoPE frame; the AttentionPooler reads the mixed set onto the
   patch-size-8 location-query grid, so the decoder, targets and losses are arm A's.
@@ -22,7 +20,7 @@ Everything else is arm A, except:
 * every permanent checkpoint (20k) is kept (``max_checkpoints=None``; olmo_core
   otherwise prunes to the last 3);
 * rank micro-batch 32 instead of 64 (same global batch 512 and gradients): up to
-  2.5x the encoder tokens (k = 0.5) ran out of memory at micro-batch 64 (smoke2).
+  2.5x the encoder tokens at k = 0.5 ran out of memory at micro-batch 64 (smoke2).
 """
 
 import sys
@@ -43,7 +41,7 @@ from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
 )
 
-MIXRES_FRACTION_RANGE = [0.0, 0.4]
+MIXRES_FRACTION_RANGE = [0.0, 0.5]
 RANK_MICROBATCH_SIZE = 32
 
 
