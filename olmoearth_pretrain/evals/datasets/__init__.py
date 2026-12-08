@@ -114,21 +114,20 @@ def get_eval_dataset(
             norm_method=norm_method,
         )
     elif eval_dataset in ("pastis", "pastis128"):
-        pastis_kwargs = {
+        kwargs = {
             "split": split,
             "label_fraction": label_fraction,
             "norm_stats_from_pretrained": norm_stats_from_pretrained,
             "input_modalities": input_modalities,
             "norm_method": norm_method,
             "dir_partition": paths.PASTIS_DIR_PARTITION,
-            "window_size": kwargs.get("window_size"),
         }
         if "128" in eval_dataset:
             # "pastis128"
-            pastis_kwargs["path_to_splits"] = paths.PASTIS_DIR_ORIG
+            kwargs["path_to_splits"] = paths.PASTIS_DIR_ORIG
         else:
-            pastis_kwargs["path_to_splits"] = paths.PASTIS_DIR
-        return PASTISRDataset(**pastis_kwargs)  # type: ignore
+            kwargs["path_to_splits"] = paths.PASTIS_DIR
+        return PASTISRDataset(**kwargs)  # type: ignore
     elif eval_dataset.startswith("fifty_cities"):
         # Split mode is encoded in the dataset-name suffix; "fifty_cities" alone
         # is the random split.
@@ -175,4 +174,5 @@ def get_eval_dataset(
             window_size=kwargs.get("window_size"),
             label_at_center_pixel=kwargs.get("label_at_center_pixel", False),
             tile_samples=kwargs.get("tile_samples", False),
+            label_at_point_pair=kwargs.get("label_at_point_pair", False),
         )

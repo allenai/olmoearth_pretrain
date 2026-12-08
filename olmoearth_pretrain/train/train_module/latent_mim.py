@@ -321,14 +321,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
 
-                # Skip bad batches
-                if torch.isnan(loss).any() or torch.isinf(loss).any():
-                    logger.warning(
-                        f"NaN or Inf detected in loss at microbatch {microbatch_idx}, stopping training for this batch."
-                    )
-                    print(f"rank {get_local_rank()} has nan or inf")
-
-                loss.backward()
+                self._backward(loss, microbatch_idx)
                 if self.weight_caster is not None:
                     self.weight_caster.collect_grads()
 

@@ -6,12 +6,12 @@ from typing import Any
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.evals.studio_ingest import get_dataset_entry
-from olmoearth_pretrain.evals.task_types import TaskType
+from olmoearth_pretrain.evals.task_types import CLASSIFICATION_TASK_TYPES, TaskType
 
 
 def get_eval_mode(task_type: TaskType) -> str:
     """Get the eval mode for a given task type."""
-    if task_type == TaskType.CLASSIFICATION:
+    if task_type in CLASSIFICATION_TASK_TYPES:
         return "knn"
     if task_type in (
         TaskType.SEGMENTATION,

@@ -32,6 +32,10 @@ from olmoearth_pretrain.data.constants import (
     ModalitySpec,
 )
 from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.precomputed import (
+    PrecomputedModality,
+    PrecomputedModalityConfig,
+)
 from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
 from olmoearth_pretrain.datatypes import (
     OlmoEarthSample,
@@ -488,6 +492,7 @@ class OlmoEarthDataset(Dataset):
         seed: int = 0,
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
+        precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None,
     ):
         """Initialize the dataset.
 
@@ -513,6 +518,8 @@ class OlmoEarthDataset(Dataset):
             seed: For selecting the dataset percentage.
             apply_cutmix: Whether or not to apply CutMix augmentation during subsetting.
             filter_idx_file: If not None, filters indices by the values in this numpy array
+            precomputed_modalities: Static modalities read from arrays outside the H5
+                files, by modality name. Only used for training modalities.
 
         Returns:
             None
@@ -552,6 +559,11 @@ class OlmoEarthDataset(Dataset):
             )
         else:
             self.indices_to_filter = None
+        self.precomputed_modalities = {
+            name: PrecomputedModality(name, cfg)
+            for name, cfg in (precomputed_modalities or {}).items()
+            if name in training_modalities
+        }
 
     @property
     def fingerprint_version(self) -> str:
@@ -998,6 +1010,14 @@ class OlmoEarthDataset(Dataset):
         )
         sample_dict["timestamps"] = timestamps
         sample_dict, current_length = self._pad_timestamps(sample_dict)
+        # Samples without precomputed values leave the modality out, which marks it missing.
+        if self.precomputed_modalities:
+            height, width, _ = self.extract_hwt_from_sample_dict(sample_dict)
+            for name, precomputed in self.precomputed_modalities.items():
+                factor = precomputed.spec.image_tile_size_factor
+                values = precomputed.get(index, height * factor, width * factor)
+                if values is not None:
+                    sample_dict[name] = values.astype(self.dtype)
         if not self.apply_cutmix and args.token_budget is not None:
             # The fill works along time only, so cropping space first gives the same
             # sample while only the crop is cast and filled.
@@ -1110,6 +1130,7 @@ class OlmoEarthDatasetConfig(Config):
     seed: int = 0
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
+    precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

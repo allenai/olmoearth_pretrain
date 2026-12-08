@@ -332,6 +332,34 @@ class TestEncoder:
         assert torch.allclose(outputs[0]["sentinel2_l2a"], outputs[1]["sentinel2_l2a"])
         assert torch.allclose(outputs[0]["latlon"], outputs[1]["latlon"])
 
+    @torch.inference_mode()
+    def test_eval_output_independent_of_batch_composition(
+        self, encoder: Encoder
+    ) -> None:
+        """Test that eval output does not depend on the rest of the batch."""
+        H, W, T, patch_size = 8, 8, 2, 4
+        images = torch.randn(2, H, W, T, Modality.SENTINEL2_L2A.num_bands)
+        masks = torch.full(
+            (2, H, W, T, Modality.SENTINEL2_L2A.num_band_sets),
+            float(MaskValue.ONLINE_ENCODER.value),
+        )
+        masks[1, :, :, 1] = MaskValue.MISSING.value
+        timestamps = torch.tensor([[[15, 5, 2024], [15, 6, 2024]]]).repeat(2, 1, 1)
+
+        def encode(rows: slice) -> Tensor:
+            sample = MaskedOlmoEarthSample(
+                sentinel2_l2a=images[rows],
+                sentinel2_l2a_mask=masks[rows],
+                timestamps=timestamps[rows],
+            )
+            output = encoder(sample, patch_size=patch_size, fast_pass=False)
+            return output["tokens_and_masks"].sentinel2_l2a
+
+        encoder.eval()
+        alone = encode(slice(1, 2))[0]
+        mixed = encode(slice(0, 2))[1]
+        assert torch.allclose(alone[:, :, 0], mixed[:, :, 0], atol=1e-5)
+
     def test_forward_exit_config_none(
         self,
         encoder: Encoder,

@@ -71,7 +71,8 @@ def test_all_reduce_grads_matches_in_place_mean(
             if p.grad is not None:
                 assert torch.equal(p.grad, rp.grad)
 
-        norm = tm._clip_grad_norm(0.01)
+        norm = tm._total_grad_norm()
+        nn.utils.clip_grads_with_norm_(tm._params, 0.01, norm)
         ref_norm = nn.utils.get_total_norm([p.grad for p in ref_params])
         nn.utils.clip_grads_with_norm_(ref_params, 0.01, ref_norm)
         assert torch.equal(norm, ref_norm)

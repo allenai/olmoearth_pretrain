@@ -151,17 +151,14 @@ class DownstreamTaskConfig:
     label_fraction: float = 1.0
     # Fix the spatial context every embedding is computed from to
     # window_size x window_size at load time. None keeps the dataset's native
-    # sample size. For pastis datasets each sample (and its labels) is tiled
-    # into non-overlapping windows (e.g. 16 -> each 64x64 sample becomes
-    # sixteen 16x16 windows); for registry (rslearn) datasets each sample is
-    # center-cropped to a single window instead, since those carry one labeled
-    # pixel — unless tile_samples is set. Not supported for other dataset
-    # families.
+    # sample size. Each sample is center-cropped to a single window, unless
+    # tile_samples is set. Only supported for registry (rslearn) datasets.
     window_size: int | None = None
     # For registry (rslearn) datasets with dense labels (e.g. pastis_rslearn):
     # tile every stored sample into non-overlapping window_size x window_size
-    # windows (the pastis convention above) instead of center-cropping one
-    # window per sample. Mutually exclusive with label_at_center_pixel.
+    # windows (e.g. 16 -> each 128x128 sample becomes sixty-four 16x16
+    # windows) instead of center-cropping one window per sample. Mutually
+    # exclusive with label_at_center_pixel.
     tile_samples: bool = False
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
@@ -170,6 +167,11 @@ class DownstreamTaskConfig:
     # labeled pixel; pair with use_center_token=True (and patch_size=1) so the
     # probe reads exactly that token.
     label_at_center_pixel: bool = False
+    # For registry (rslearn) segmentation datasets whose label raster marks two
+    # query points with the sample's class (GeoPathfinder): run the task as
+    # POINT_PAIR_CLASSIFICATION, which the eval wrapper reduces to
+    # [token at point 0, token at point 1, pooled grid].
+    label_at_point_pair: bool = False
     # Default to 2std no clip - this matches what our model sees in pretraining,
     # so when using dataset stats (e.g. for MADOS) consistency is important.
     norm_method: NormMethod = field(
@@ -275,6 +277,7 @@ class DownstreamEvaluator:
         self._is_registry_dataset = task.dataset not in DATASET_TO_CONFIG
         self.window_size = task.window_size
         self.label_at_center_pixel = task.label_at_center_pixel
+        self.label_at_point_pair = task.label_at_point_pair
         self.tile_samples = task.tile_samples
         if self.tile_samples:
             if not self._is_registry_dataset:
@@ -289,12 +292,10 @@ class DownstreamEvaluator:
                     "tile_samples and label_at_center_pixel are mutually exclusive"
                 )
         if self.window_size is not None:
-            if not (
-                task.dataset in ("pastis", "pastis128") or self._is_registry_dataset
-            ):
+            if not self._is_registry_dataset:
                 raise ValueError(
-                    f"window_size is only supported for pastis and registry "
-                    f"datasets, got dataset '{task.dataset}'"
+                    f"window_size is only supported for registry datasets, "
+                    f"got dataset '{task.dataset}'"
                 )
             # The probe's spatial geometry must follow the tiled/cropped
             # sample size.
@@ -316,6 +317,22 @@ class DownstreamEvaluator:
             # task is a classification task over per-sample embeddings.
             self.config = dataclasses.replace(
                 self.config, task_type=TaskType.CLASSIFICATION, height_width=None
+            )
+        if self.label_at_point_pair:
+            if not self._is_registry_dataset:
+                raise ValueError(
+                    f"label_at_point_pair is only supported for registry "
+                    f"datasets, got dataset '{task.dataset}'"
+                )
+            if self.config.task_type != TaskType.SEGMENTATION:
+                raise ValueError(
+                    "label_at_point_pair requires a segmentation dataset, "
+                    f"got task type '{self.config.task_type.value}'"
+                )
+            self.config = dataclasses.replace(
+                self.config,
+                task_type=TaskType.POINT_PAIR_CLASSIFICATION,
+                height_width=None,
             )
         self.trainer = trainer
         self.device = device
@@ -526,13 +543,13 @@ class DownstreamEvaluator:
             worker_init_fn = partial(_seed_worker, base_seed=split_seed)
 
         extra_kwargs: dict[str, Any] = {}
-        if self.dataset in ("pastis", "pastis128") and self.window_size is not None:
-            extra_kwargs["window_size"] = self.window_size
         if self._is_registry_dataset:
             if self.window_size is not None:
                 extra_kwargs["window_size"] = self.window_size
             if self.label_at_center_pixel:
                 extra_kwargs["label_at_center_pixel"] = True
+            if self.label_at_point_pair:
+                extra_kwargs["label_at_point_pair"] = True
             if self.tile_samples:
                 extra_kwargs["tile_samples"] = True
         if self.dataset.startswith("pretrain_subset") and self.h5py_dir is not None:
