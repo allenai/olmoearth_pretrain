@@ -333,9 +333,8 @@ class RslearnToOlmoEarthDataset(Dataset):
                 center is used).
             tile_samples: If set (with window_size), every stored sample (and
                 its label raster) is tiled into non-overlapping
-                window_size x window_size windows at load time — the PASTIS
-                dense-label convention — instead of center-cropping one window
-                per sample. Requires sample_size, a dense (segmentation or
+                window_size x window_size windows at load time instead of
+                center-cropping one window per sample. Requires sample_size, a dense (segmentation or
                 per-pixel regression) target, and is mutually exclusive with
                 label_at_center_pixel.
             sample_size: Stored sample height/width in pixels (required with
