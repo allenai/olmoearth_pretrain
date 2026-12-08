@@ -10,6 +10,7 @@ from typing import Any
 from olmo_core.config import Config
 from olmo_core.train.callbacks import (
     BeakerCallback,
+    CheckpointerCallback,
     ConfigSaverCallback,
     GarbageCollectorCallback,
     GPUMemoryMonitorCallback,
@@ -1696,6 +1697,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             checkpointer=checkpointer_config,
         )
         .with_callback("wandb", wandb_callback)
+        .with_callback("checkpointer", CheckpointerCallback(enabled=False))
         .with_callback("gpu_memory_monitor", GPUMemoryMonitorCallback())
         .with_callback("config_saver", ConfigSaverCallback())
         .with_callback(
