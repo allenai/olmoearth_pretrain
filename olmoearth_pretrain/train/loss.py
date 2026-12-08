@@ -14,6 +14,7 @@ from einops import rearrange, repeat
 from torch import Tensor
 
 from olmoearth_pretrain.config import Config
+from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.datatypes import _modalities
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
@@ -668,9 +669,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
     ) -> Tensor:
         """Compute patch discrimination loss with masked same-target negatives (vectorized).
 
-        Modalities with the same token count, width, dtype and negative masking are
+        Modalities with the same token layout, width, dtype and negative masking are
         scored in one batched pass (the decode-only map modalities share a shape), which
         cuts the number of kernels launched without changing any per-sample math.
+        The layout is keyed on what the modality fixes (spatial, multitemporal, tile
+        size factor, band sets), not on the token count, so that torch.compile with
+        dynamic shapes does not specialize on the count.
         """
         modality_preds, modality_masks = (
             predictions.flatten_tokens_and_masks_per_modality()
@@ -686,7 +690,10 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                 (i,)
                 if self.pred2unit
                 else (
-                    tuple(preds.shape[1:]),
+                    Modality.get(modality).is_spatial,
+                    Modality.get(modality).is_multitemporal,
+                    Modality.get(modality).image_tile_size_factor,
+                    tuple(getattr(predictions, modality).shape[-2:]),
                     preds.dtype,
                     modality_targets[i].dtype,
                     self._should_mask(modality),
