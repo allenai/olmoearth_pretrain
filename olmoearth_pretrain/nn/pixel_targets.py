@@ -65,12 +65,14 @@ def sample_pixel_offsets(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Draw one pixel per token cell, uniformly: ``[B, h_p, w_p, 2]`` int64 (row, col)."""
+    # Pass generator only when given: under torch.compile with dynamic shapes,
+    # randint(..., generator=None) fails on the symbolic size.
     return torch.randint(
         0,
         patch_size,
         (batch_size, grid[0], grid[1], 2),
         device=device,
-        generator=generator,
+        **({} if generator is None else {"generator": generator}),
     )
 
 
