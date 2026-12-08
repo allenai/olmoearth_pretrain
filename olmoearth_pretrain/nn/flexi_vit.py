@@ -23,6 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskedOlmoEarthSample,
     MaskValue,
     TokensAndMasks,
+    _modalities,
 )
 from olmoearth_pretrain.nn.attention import Block
 from olmoearth_pretrain.nn.encodings import (
@@ -476,7 +477,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
-            input_data.modalities, self.supported_modality_names
+            _modalities(input_data), self.supported_modality_names
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
@@ -3329,7 +3330,7 @@ class Predictor(PredictorBase):
         """
         decoder_emedded_dict = x.as_dict()
         # Apply Input Norms and encoder to decoder embeds to each modality
-        available_modalities = x.modalities
+        available_modalities = _modalities(x)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
         )

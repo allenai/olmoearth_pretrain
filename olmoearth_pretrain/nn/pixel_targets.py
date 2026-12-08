@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, _modalities
 
 
 def spatial_token_grid(
@@ -31,7 +31,7 @@ def spatial_token_grid(
     (``image_tile_size_factor != 1``) or if the spatial modalities disagree.
     """
     grid: tuple[int, int] | None = None
-    for name in sample.modalities:
+    for name in _modalities(sample):
         spec = Modality.get(name)
         if not spec.is_spatial:
             continue
@@ -107,7 +107,7 @@ def gather_pixels(
     )
     batch_index = torch.arange(batch_size, device=device).view(batch_size, 1, 1)
     updates = {}
-    for name in sample.modalities:
+    for name in _modalities(sample):
         if not Modality.get(name).is_spatial:
             continue
         mask_name = sample.get_masked_modality_name(name)
