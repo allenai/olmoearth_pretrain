@@ -23,6 +23,7 @@ from olmo_core.optim import AdamWConfig
 from olmo_core.optim.scheduler import CosWithWarmup
 from olmo_core.train.callbacks import (
     BeakerCallback,
+    CheckpointerCallback,
     ConfigSaverCallback,
     GarbageCollectorCallback,
     GPUMemoryMonitorCallback,
@@ -57,7 +58,6 @@ from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig
 from olmoearth_pretrain.nn.tokenization import ModalityTokenization, TokenizationConfig
 from olmoearth_pretrain.train.callbacks import (
     DownstreamEvaluatorCallbackConfig,
-    OlmoEarthCheckpointerCallback,
     OlmoEarthSpeedMonitorCallback,
     OlmoEarthWandBCallback,
 )
@@ -380,7 +380,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         .with_callback("beaker", BeakerCallback())
         .with_callback(
             "checkpointer",
-            OlmoEarthCheckpointerCallback(
+            CheckpointerCallback(
                 save_interval=PERMANENT_SAVE_INTERVAL,
                 ephemeral_save_interval=EPHERMERAL_SAVE_INTERVAL,
             ),
