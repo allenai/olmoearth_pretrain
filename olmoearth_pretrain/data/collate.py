@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import torch
 
+from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import Transform
 from olmoearth_pretrain.datatypes import (
     MaskedOlmoEarthSample,
+    MaskValue,
     OlmoEarthSample,
 )
 from olmoearth_pretrain.train.masking import MaskingStrategy
@@ -41,7 +43,7 @@ def collate_single_masked_batched(
     batch: list[tuple[int, OlmoEarthSample]],
     transform: Transform | None,
     masking_strategy: MaskingStrategy,
-) -> tuple[int, MaskedOlmoEarthSample]:
+) -> tuple[int, MaskedOlmoEarthSample, torch.Tensor]:
     """Collate function that applies transform and masking to the full batch.
 
     This function first collates raw OlmoEarthSamples into a batched tensor,
@@ -54,7 +56,11 @@ def collate_single_masked_batched(
         masking_strategy: Masking strategy to apply to the batch.
 
     Returns:
-        A tuple of (patch_size, MaskedOlmoEarthSample).
+        A tuple of (patch_size, MaskedOlmoEarthSample, seq_lengths). ``seq_lengths``
+        is ``[B, 2]``: each sample's number of ``MaskValue.ONLINE_ENCODER`` and of
+        ``MaskValue.DECODER`` tokens, read from the token masks as the encoder's patch
+        embeddings take them (the first pixel of each patch). Their per-microbatch
+        maxima let the model cut its token sequences without reading GPU tensors.
     """
     # First, collate raw samples into a batched OlmoEarthSample
     patch_size, stacked_sample = collate_olmoearth_pretrain(batch)
@@ -66,7 +72,18 @@ def collate_single_masked_batched(
     # Apply masking to the batch
     masked_sample = masking_strategy.apply_mask(stacked_sample, patch_size)
 
-    return patch_size, masked_sample
+    seq_lengths = torch.zeros((masked_sample.batch_size, 2), dtype=torch.long)
+    for modality in masked_sample.modalities:
+        mask = getattr(masked_sample, masked_sample.get_masked_modality_name(modality))
+        modality_spec = Modality.get(modality)
+        if modality_spec.is_spatial:
+            stride = patch_size * modality_spec.image_tile_size_factor
+            mask = mask[:, ::stride, ::stride]
+        mask = mask.flatten(1)
+        seq_lengths[:, 0] += (mask == MaskValue.ONLINE_ENCODER.value).sum(-1)
+        seq_lengths[:, 1] += (mask == MaskValue.DECODER.value).sum(-1)
+
+    return patch_size, masked_sample, seq_lengths
 
 
 def collate_double_masked_batched(
