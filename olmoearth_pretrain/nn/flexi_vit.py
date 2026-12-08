@@ -436,11 +436,12 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         # If no bands are kept, randomly select one band to keep
         no_bands_kept = ~keep_mask.any(dim=1)
-        if no_bands_kept.any():
-            rand_idx = torch.randint(
-                num_bands, (no_bands_kept.sum(),), device=keep_mask.device
-            )
-            keep_mask[no_bands_kept, rand_idx] = True
+        # Drawn for every sample (no host sync on no_bands_kept.any() under compile),
+        # so this consumes different random numbers than drawing only for those rows.
+        rand_idx = torch.randint(num_bands, (batch_size,), device=keep_mask.device)
+        keep_mask = keep_mask | (
+            no_bands_kept[:, None] & F.one_hot(rand_idx, num_bands).bool()
+        )
         # Broadcast: [B, 1, 1, ..., num_bands]
         view_shape = [batch_size] + [1] * (patchified_data.dim() - 2) + [num_bands]
         return patchified_data * keep_mask.view(*view_shape).to(patchified_data.dtype)
