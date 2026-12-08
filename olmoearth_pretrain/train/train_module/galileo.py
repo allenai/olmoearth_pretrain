@@ -301,7 +301,7 @@ class GalileoTrainModule(OlmoEarthTrainModule):
                 loss = loss / num_microbatches
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
-                loss.backward()
+                self._backward(loss, microbatch_idx)
 
         if dry_run:
             return

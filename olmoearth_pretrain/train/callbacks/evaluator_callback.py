@@ -141,17 +141,14 @@ class DownstreamTaskConfig:
     label_fraction: float = 1.0
     # Fix the spatial context every embedding is computed from to
     # window_size x window_size at load time. None keeps the dataset's native
-    # sample size. For pastis datasets each sample (and its labels) is tiled
-    # into non-overlapping windows (e.g. 16 -> each 64x64 sample becomes
-    # sixteen 16x16 windows); for registry (rslearn) datasets each sample is
-    # center-cropped to a single window instead, since those carry one labeled
-    # pixel — unless tile_samples is set. Not supported for other dataset
-    # families.
+    # sample size. Each sample is center-cropped to a single window, unless
+    # tile_samples is set. Only supported for registry (rslearn) datasets.
     window_size: int | None = None
     # For registry (rslearn) datasets with dense labels (e.g. pastis_rslearn):
     # tile every stored sample into non-overlapping window_size x window_size
-    # windows (the pastis convention above) instead of center-cropping one
-    # window per sample. Mutually exclusive with label_at_center_pixel.
+    # windows (e.g. 16 -> each 128x128 sample becomes sixty-four 16x16
+    # windows) instead of center-cropping one window per sample. Mutually
+    # exclusive with label_at_center_pixel.
     tile_samples: bool = False
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
@@ -265,12 +262,10 @@ class DownstreamEvaluator:
                     "tile_samples and label_at_center_pixel are mutually exclusive"
                 )
         if self.window_size is not None:
-            if not (
-                task.dataset in ("pastis", "pastis128") or self._is_registry_dataset
-            ):
+            if not self._is_registry_dataset:
                 raise ValueError(
-                    f"window_size is only supported for pastis and registry "
-                    f"datasets, got dataset '{task.dataset}'"
+                    f"window_size is only supported for registry datasets, "
+                    f"got dataset '{task.dataset}'"
                 )
             # The probe's spatial geometry must follow the tiled/cropped
             # sample size.
@@ -472,8 +467,6 @@ class DownstreamEvaluator:
             worker_init_fn = partial(_seed_worker, base_seed=split_seed)
 
         extra_kwargs: dict[str, Any] = {}
-        if self.dataset in ("pastis", "pastis128") and self.window_size is not None:
-            extra_kwargs["window_size"] = self.window_size
         if self._is_registry_dataset:
             if self.window_size is not None:
                 extra_kwargs["window_size"] = self.window_size
