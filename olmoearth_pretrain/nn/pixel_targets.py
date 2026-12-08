@@ -115,4 +115,5 @@ def gather_pixels(
         mask = getattr(sample, mask_name)
         if mask is not None:
             updates[mask_name] = mask[batch_index, rows, cols]
-    return sample._replace(**updates)
+    # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+    return type(sample)(**{**sample._asdict(), **updates})
