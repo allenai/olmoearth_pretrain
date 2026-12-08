@@ -14,6 +14,7 @@ from einops import rearrange, repeat
 from torch import Tensor
 
 from olmoearth_pretrain.config import Config
+from olmoearth_pretrain.datatypes import _modalities
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
@@ -675,7 +676,7 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             predictions.flatten_tokens_and_masks_per_modality()
         )
         modality_targets = targets.flatten_tokens_and_masks_per_modality()[0]
-        modalities = list(targets.modalities)
+        modalities = list(_modalities(targets))
 
         # pred2unit standardizes with statistics pooled over a modality's batch, so
         # stacking modalities would mix them; score those one modality at a time.
