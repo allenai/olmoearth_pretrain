@@ -700,9 +700,10 @@ class TestGetMockBatch:
 
         mock_batch = dataloader.get_mock_batch()
 
-        # Should return (patch_size, MaskedOlmoEarthSample, location_query_patch_size)
-        assert len(mock_batch) == 3
-        patch_size, sample, location_query_patch_size = mock_batch
+        # Should return (patch_size, MaskedOlmoEarthSample, seq_lengths,
+        # location_query_patch_size)
+        assert len(mock_batch) == 4
+        patch_size, sample, _, location_query_patch_size = mock_batch
         assert location_query_patch_size is None
         assert patch_size == 1
         assert isinstance(sample, MaskedOlmoEarthSample)
@@ -781,7 +782,7 @@ class TestCollateSingleMaskedBatched:
         masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
 
         batch = [(1, sample1), (1, sample2)]
-        patch_size, collated = collate_single_masked_batched(
+        patch_size, collated, _ = collate_single_masked_batched(
             batch, transform=None, masking_strategy=masking_strategy
         )
 
@@ -814,7 +815,7 @@ class TestCollateSingleMaskedBatched:
         masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
 
         batch = [(1, sample1), (1, sample2)]
-        patch_size, collated = collate_single_masked_batched(
+        patch_size, collated, _ = collate_single_masked_batched(
             batch, transform=transform, masking_strategy=masking_strategy
         )
 
@@ -964,6 +965,8 @@ def _assert_batches_equal(batch_a: tuple, batch_b: tuple) -> None:
                     assert torch.equal(
                         torch.as_tensor(field_a), torch.as_tensor(field_b)
                     )
+        elif isinstance(item_a, torch.Tensor):
+            assert torch.equal(item_a, item_b)
         else:
             assert item_a == item_b
 

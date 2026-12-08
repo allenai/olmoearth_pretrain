@@ -160,10 +160,13 @@ def test_train_batch_without_missing_modalities(
     """Test train batch without missing modalities."""
     # Create a fresh masking strategy for collation (MaskingConfig.build() mutates the config)
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = collate_single_masked_batched(
-        samples_without_missing_modalities,
-        transform=None,
-        masking_strategy=masking_strategy,
+    batch = (
+        *collate_single_masked_batched(
+            samples_without_missing_modalities,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        None,
     )
     train_module = train_module_config.build(latent_mim_model, device="cpu")
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
@@ -188,10 +191,13 @@ def test_train_batch_with_missing_modalities(
     """Test train batch with missing modalities."""
     # Create a collated batch with masking (using fresh MaskingConfig since build() mutates)
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = collate_single_masked_batched(
-        samples_with_missing_modalities,
-        transform=None,
-        masking_strategy=masking_strategy,
+    batch = (
+        *collate_single_masked_batched(
+            samples_with_missing_modalities,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        None,
     )
     train_module = train_module_config.build(latent_mim_model, device="cpu")
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
@@ -270,10 +276,13 @@ def test_cast_linear_weights_once_matches_autocast(
     from olmo_core.config import DType
 
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = collate_single_masked_batched(
-        samples_without_missing_modalities,
-        transform=None,
-        masking_strategy=masking_strategy,
+    batch = (
+        *collate_single_masked_batched(
+            samples_without_missing_modalities,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        None,
     )
     results = []
     for cast_once in (False, True):
