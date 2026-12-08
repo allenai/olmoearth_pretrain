@@ -1,6 +1,9 @@
 """Highres pretraining hr_c_rgb (card t-yqqszk, 2026-12-03).
 
 R5: no highres_nir (RGB highres only).
+
+2026-12-08 relaunch (resumes the same run): rgb slowed to ~2K steps/h with the same rank-sync
+stalls as mix2, so it gets mix2's fix: node-local H5 cache and 24 loader workers per rank.
 """
 
 import sys
@@ -20,8 +23,8 @@ build_common_components = hc.build_common_components_fn([HIGHRES])
 
 
 def build_dataset_config(common):
-    """Set A + highres sets."""
-    return hc.build_dataset_config(common)
+    """Set A + highres sets, read through the node-local H5 cache."""
+    return hc.build_dataset_config(common, local_cache=True)
 
 
 def build_train_module_config(common):
@@ -31,7 +34,7 @@ def build_train_module_config(common):
 
 def build_dataloader_config(common):
     """Run C's loader, one sub-dataset per global batch."""
-    return hc.build_dataloader_config(common)
+    return hc.build_dataloader_config(common, num_workers=24)
 
 
 def build_trainer_config(common):
