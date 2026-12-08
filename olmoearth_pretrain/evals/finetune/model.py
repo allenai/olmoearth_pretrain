@@ -10,6 +10,7 @@ import torch.nn as nn
 from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.eval_wrapper import get_eval_wrapper
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
+from olmoearth_pretrain.evals.task_types import CLASSIFICATION_TASK_TYPES
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 HeadType = Literal["linear", "unet"]
@@ -72,7 +73,10 @@ class BackboneWithHead(nn.Module):
                 num_classes=self.num_classes,
                 patch_size=self.patch_size,
             )
-        elif self.task_type in (TaskType.CLASSIFICATION, TaskType.PER_PIXEL_REGRESSION):
+        elif self.task_type in (
+            *CLASSIFICATION_TASK_TYPES,
+            TaskType.PER_PIXEL_REGRESSION,
+        ):
             self._head = nn.Linear(emb_dim, self.num_classes, bias=True)
         else:
             logits_per_patch = int(self.num_classes * self.patch_size * self.patch_size)

@@ -1,0 +1,113 @@
+"""Unit tests for precomputed modalities."""
+
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from olmoearth_pretrain.data.constants import MISSING_VALUE
+from olmoearth_pretrain.data.precomputed import (
+    PrecomputedModality,
+    PrecomputedModalityConfig,
+)
+
+
+def write_arrays(root: Path, idx: np.ndarray, values: np.ndarray) -> str:
+    """Write idx.npy and values.npy under root."""
+    root.mkdir(exist_ok=True)
+    np.save(root / "idx.npy", idx)
+    np.save(root / "values.npy", values)
+    return str(root)
+
+
+@pytest.fixture
+def bluetopo(tmp_path: Path) -> PrecomputedModality:
+    """Depth in decimetres for samples 3 (top half labelled) and 7 (unlabelled)."""
+    values = np.full((2, 4, 4), -1, dtype=np.int16)
+    values[0, :2] = 25
+    path = write_arrays(tmp_path / "bluetopo", np.array([3, 7]), values)
+    return PrecomputedModality(
+        "bluetopo", PrecomputedModalityConfig(path=path, scale=0.1, nodata=-1)
+    )
+
+
+def test_labelled_sample(bluetopo: PrecomputedModality) -> None:
+    """Values are scaled, with MISSING_VALUE where unlabelled."""
+    depth = bluetopo.get(3, 4, 4)
+    assert depth is not None
+    assert depth.shape == (4, 4, 1, 1)
+    assert np.allclose(depth[:2], 2.5)
+    assert np.all(depth[2:] == MISSING_VALUE)
+
+
+def test_fill_value(bluetopo: PrecomputedModality) -> None:
+    """Unlabelled pixels take fill_value when it is set."""
+    bluetopo.config.fill_value = -5.0
+    depth = bluetopo.get(3, 4, 4)
+    assert depth is not None
+    assert np.all(depth[2:] == -5.0)
+
+
+def test_unlisted_sample_is_missing(bluetopo: PrecomputedModality) -> None:
+    """Samples not in idx.npy have no values."""
+    assert bluetopo.get(5, 4, 4) is None
+    assert bluetopo.get(100, 4, 4) is None
+
+
+def test_unlabelled_sample_is_missing(bluetopo: PrecomputedModality) -> None:
+    """A listed sample with no labelled pixels has no values."""
+    assert bluetopo.get(7, 4, 4) is None
+
+
+def test_min_valid_fraction(bluetopo: PrecomputedModality) -> None:
+    """Samples under min_valid_fraction labelled pixels have no values."""
+    bluetopo.config.min_valid_fraction = 0.6
+    assert bluetopo.get(3, 4, 4) is None
+
+
+def test_multiband(tmp_path: Path) -> None:
+    """[M, H, W, C] values keep their bands."""
+    values = np.random.default_rng(0).random((1, 4, 4, 64), dtype=np.float32)
+    path = write_arrays(tmp_path / "gse", np.array([0]), values)
+    out = PrecomputedModality("gse", PrecomputedModalityConfig(path=path)).get(0, 4, 4)
+    assert out is not None
+    assert np.array_equal(out[:, :, 0], values[0])
+
+
+def test_wrong_band_count(bluetopo: PrecomputedModality) -> None:
+    """Values whose band count doesn't match the modality are rejected."""
+    gse = PrecomputedModality("gse", bluetopo.config)
+    with pytest.raises(ValueError, match="expected"):
+        gse.get(3, 4, 4)
+
+
+def test_multitemporal_rejected(bluetopo: PrecomputedModality) -> None:
+    """Only static spatial modalities can be precomputed."""
+    with pytest.raises(ValueError, match="static"):
+        PrecomputedModality("sentinel1", bluetopo.config)
+
+
+def test_shape_mismatch(bluetopo: PrecomputedModality) -> None:
+    """Values on the wrong grid raise instead of failing later in subsetting."""
+    with pytest.raises(ValueError, match="expected"):
+        bluetopo.get(3, 8, 8)
+
+
+def test_unsorted_index(tmp_path: Path) -> None:
+    """An unsorted idx.npy is rejected rather than giving wrong lookups."""
+    path = write_arrays(
+        tmp_path / "bluetopo", np.array([7, 3]), np.zeros((2, 4, 4), np.int16)
+    )
+    modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+    with pytest.raises(ValueError, match="sorted"):
+        modality.get(3, 4, 4)
+
+
+def test_pickle_drops_arrays(bluetopo: PrecomputedModality) -> None:
+    """Pickling for dataloader workers leaves the arrays to be reopened."""
+    bluetopo.get(3, 4, 4)
+    assert bluetopo._arrays is not None
+    restored = pickle.loads(pickle.dumps(bluetopo))
+    assert restored._arrays is None
+    assert restored.get(3, 4, 4) is not None
