@@ -14,7 +14,8 @@ data/rslearn_dataset_configs/config_pastis_rslearn.json:
   5 test) so studio_ingest keeps the official splits;
 - a "label" raster layer written from the PASTIS annotations, storing raw
   classes 0-18 plus the void label 19 (masked to invalid by
-  SegmentationTask(nodata_value=19) in the dataset's model.yaml);
+  SegmentationTask(nodata_value=19) in the dataset's model.yaml).
+
 After running this script (on a machine with Weka access), materialize the
 satellite layers and ingest:
 
