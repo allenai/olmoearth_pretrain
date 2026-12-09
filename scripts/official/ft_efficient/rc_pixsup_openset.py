@@ -38,8 +38,8 @@ The canonical classes / exclusions are the curated files (copied into
 ``data/open_set_segmentation_data/ft_eff_O/``, sha256-pinned) once they exist; until
 then ``CANONICAL_CLASSES_PATH = None`` selects the placeholder mapping (smoke only).
 
-Usage (from the repo root; the H5 cache dir is set here because the concatenated
-dataset config has no top-level ``cache_dir``)::
+Usage (from the repo root; the H5 cache dirs are set here, one per sub-dataset, because
+the concatenated dataset config has no top-level ``cache_dir``)::
 
     python scripts/official/ft_efficient/rc_pixsup_openset.py launch \
         ft_eff_O_rc_pixsup_openset ai2/jupiter --launch.num_gpus=8 ...
@@ -105,7 +105,11 @@ OPEN_SET_FILTER_IDX_FILE = (
     "/weka/dfive-default/agent/favyen/2026-12-05-favyen-ft-efficient-model/"
     "open_set/filters/open_set_ft_clean_1448494.npy"
 )
+# One cache dir per sub-dataset: both H5 builds name their files sample_<idx>.h5, so a
+# shared dir would mix the two datasets' samples.
 H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"
+OSM_CACHE_DIR = f"{H5_CACHE_DIR}/osm_sampling_1138828"
+OPEN_SET_CACHE_DIR = f"{H5_CACHE_DIR}/open_set_1448494"
 NUM_STEPS = 667_200
 
 SUP_LOSS_WEIGHT = 0.1
@@ -179,13 +183,13 @@ def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConf
 
 
 def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConfig:
-    """osm_sampling (M's H5) + the FT-clean open-set H5, both cached on local NVMe."""
+    """osm_sampling (M's H5) + the FT-clean open-set H5, each cached in its own NVMe dir."""
     osm = _m_build_dataset_config(common)
-    osm.cache_dir = H5_CACHE_DIR
+    osm.cache_dir = OSM_CACHE_DIR
     open_set = OlmoEarthDatasetConfig(
         h5py_dir=OPEN_SET_H5_DIR,
         training_modalities=common.training_modalities,
-        cache_dir=H5_CACHE_DIR,
+        cache_dir=OPEN_SET_CACHE_DIR,
         filter_idx_file=OPEN_SET_FILTER_IDX_FILE,
     )
     return OlmoEarthConcatDatasetConfig(dataset_configs=[osm, open_set])
