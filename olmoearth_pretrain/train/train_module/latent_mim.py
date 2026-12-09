@@ -708,7 +708,14 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         logger.info(
             f"Chunked model forward: {len(chunks)} chunks of <= {chunk_size} samples"
         )
-        return chunked_forward(run_chunk, len(chunks), self.device)
+        return chunked_forward(
+            run_chunk,
+            len(chunks),
+            self.device,
+            after_chunk_backward=(
+                self.weight_caster.collect_grads if self.weight_caster else None
+            ),
+        )
 
     def model_forward(
         self,

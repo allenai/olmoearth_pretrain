@@ -11,6 +11,11 @@ equal the full-batch ones (up to floating-point summation order) because each sa
 outputs depend only on that sample.
 
 The cost is one extra forward pass on the chunked steps.
+
+With ``cast_linear_weights_once`` the Linear weight gradients land on bf16 copies;
+pass the caster's ``collect_grads`` as ``after_chunk_backward`` so each chunk's bf16
+gradient is moved onto the fp32 masters before the next chunk adds to it (as across
+microbatches), instead of the chunks being summed in bf16 (~3e-3 relative error).
 """
 
 from collections.abc import Callable
@@ -33,9 +38,11 @@ class _ChunkedForward(torch.autograd.Function):
         num_chunks: int,
         device: torch.device,
         holder: dict[str, Any],
+        after_chunk_backward: Callable[[], None] | None,
         _dummy: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         ctx.run_chunk = run_chunk
+        ctx.after_chunk_backward = after_chunk_backward
         ctx.num_chunks = num_chunks
         ctx.device = device
         ctx.autocast = (
@@ -118,11 +125,16 @@ class _ChunkedForward(torch.autograd.Function):
             if roots:
                 torch.autograd.backward(roots, root_grads)
             del leaves, roots, root_grads
-        return (None, None, None, None, None)
+            if ctx.after_chunk_backward is not None:
+                ctx.after_chunk_backward()
+        return (None, None, None, None, None, None)
 
 
 def chunked_forward(
-    run_chunk: Callable[[int], Any], num_chunks: int, device: torch.device
+    run_chunk: Callable[[int], Any],
+    num_chunks: int,
+    device: torch.device,
+    after_chunk_backward: Callable[[], None] | None = None,
 ) -> Any:
     """``run_chunk(i)`` for every chunk, concatenated, with chunk-wise recompute in backward.
 
@@ -133,6 +145,8 @@ def chunked_forward(
             backward replays each chunk's RNG state).
         num_chunks: Number of chunks (1 still works, at the cost of the recompute).
         device: Device the model runs on (its CUDA RNG state is replayed).
+        after_chunk_backward: Called after each chunk's backward (e.g. the cast-once
+            caster's ``collect_grads``).
 
     Returns:
         The pytree of one full-batch forward: each tensor is the concatenation of its
@@ -140,7 +154,9 @@ def chunked_forward(
     """
     holder: dict[str, Any] = {}
     dummy = torch.empty(0, requires_grad=True)
-    outputs = _ChunkedForward.apply(run_chunk, num_chunks, device, holder, dummy)
+    outputs = _ChunkedForward.apply(
+        run_chunk, num_chunks, device, holder, after_chunk_backward, dummy
+    )
     leaves = list(holder["leaves"])
     for k, j in enumerate(holder["tensor_positions"]):
         leaves[j] = outputs[k]
