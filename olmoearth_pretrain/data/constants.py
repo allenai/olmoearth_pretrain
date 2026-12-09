@@ -569,6 +569,48 @@ class Modality:
         ignore_when_parsing=False,
     )
 
+    # Open-set segmentation label layer: a single band of globally-unique class ids
+    # (uint16; nodata = 65535). Categorical, so normalization is skipped. 10 m/pixel.
+    # Supervision target only (ported from favyen/20260712-open-set).
+    OPEN_SET = ModalitySpec(
+        name="open_set",
+        tile_resolution_factor=16,
+        band_sets=[BandSet(["class"], 16)],
+        is_multitemporal=False,
+        ignore_when_parsing=False,
+        skip_normalization=True,
+    )
+
+    # Open-set regression label layer: two bands (dataset_id, value) as uint16. band 0 is
+    # the 1-based regression dataset id (0 = no label); band 1 is the value linearly
+    # remapped into [1, 65535] (0 = nodata). Values are pre-normalized, so normalization
+    # is skipped. 10 m/pixel.
+    OPEN_SET_REGRESSION = ModalitySpec(
+        name="open_set_regression",
+        tile_resolution_factor=16,
+        band_sets=[BandSet(["dataset_id", "value"], 16)],
+        is_multitemporal=False,
+        ignore_when_parsing=False,
+        skip_normalization=True,
+    )
+
+    # Open-set change boundary: for paired pre/post change samples, the date that
+    # separates the "before" timesteps from the "after" timesteps, stored in the same
+    # [day, month (0-based), year] convention as ``timestamps`` so a timestep is
+    # post-change iff its timestamp >= this boundary. Static in space and time (one
+    # 3-vector per sample, materialized as a 1x1 pixel raster like era5_10);
+    # missing-filled for non-change samples. Not an encoder input.
+    OPEN_SET_CHANGE_BOUNDARY = ModalitySpec(
+        name="open_set_change_boundary",
+        tile_resolution_factor=16,
+        # 128 px window at 10 m -> one 1280 m pixel (resolution factor 2048).
+        band_sets=[BandSet(["day", "month", "year"], 2048)],
+        is_multitemporal=False,
+        ignore_when_parsing=False,
+        image_tile_size_factor=-256,
+        skip_normalization=True,
+    )
+
     @classmethod
     def get(self, name: str) -> ModalitySpec:
         """Get the ModalitySpec with the specified name."""

@@ -1,0 +1,312 @@
+"""Tests for the per-pixel open-set supervision head (ft_eff run O)."""
+
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+import torch.nn.functional as F
+
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
+from olmoearth_pretrain.nn.open_set_pixel_head import (
+    OpenSetPixelHead,
+    OpenSetPixelHeadConfig,
+    cell_interp_weights,
+    curated_canonical_mapping,
+    is_residual_class_name,
+    placeholder_canonical_mapping,
+)
+from olmoearth_pretrain.nn.supervision_head import (
+    SupervisionHead,
+    SupervisionModalityConfig,
+)
+
+D, E, MPS = 12, 6, 8
+
+
+def _head(
+    g2c: list[int], allowed: torch.Tensor, max_pixels: int = 10_000, reg: int = 2
+) -> OpenSetPixelHead:
+    return OpenSetPixelHead(
+        embedding_dim=D,
+        max_patch_size=MPS,
+        pixel_embedding_dim=E,
+        global_to_canonical=torch.tensor(g2c),
+        allowed=allowed,
+        valid_regression_datasets=torch.tensor([True, False][:reg]),
+        max_pixels_per_sample=max_pixels,
+        loss_weight=1.0,
+    )
+
+
+def _batch(open_set: torch.Tensor | None, reg: torch.Tensor | None = None):
+    b, h, w = (open_set if open_set is not None else reg).shape[:3]
+    fields = {
+        "timestamps": torch.zeros(b, 2, 3, dtype=torch.long),
+        "sentinel2_l2a": torch.zeros(b, h, w, 2, 12),
+        "sentinel2_l2a_mask": torch.zeros(b, h, w, 2, 3),
+    }
+    if open_set is not None:
+        fields["open_set"] = open_set
+        fields["open_set_mask"] = torch.full_like(open_set, MaskValue.DECODER.value)
+    if reg is not None:
+        fields["open_set_regression"] = reg
+        fields["open_set_regression_mask"] = torch.full_like(
+            reg[..., :1], MaskValue.DECODER.value
+        )
+    return MaskedOlmoEarthSample(**fields)
+
+
+def test_masked_softmax_matches_manual_ce() -> None:
+    """CE over the allowed classes only; removed global ids and nodata are unlabeled."""
+    torch.manual_seed(0)
+    # global 0..4 -> canonical [0, 1, -1 (removed), 2, 3]
+    g2c = [0, 1, -1, 2, 3]
+    allowed = torch.ones(4, 4, dtype=torch.bool)
+    allowed[0, 1] = allowed[1, 0] = False  # 0 and 1 exclude each other
+    head = _head(g2c, allowed)
+    b, n, k = 3, 2, 2
+    labels = torch.randint(0, 5, (b, n * k, n * k)).float()
+    labels[0, 0, 0] = 65535  # nodata
+    labels[1, 1, 1] = MISSING_VALUE
+    labels[2] = 2  # sample 2: only the removed class -> unlabeled
+    tokens = torch.randn(b, n, n, D)
+    loss, metrics = head(tokens, _batch(labels[..., None, None]))
+
+    emb = head.pixel_embeddings(tokens, k, k).flatten(1, 2)
+    ids = labels.flatten(1).long()
+    expected = []
+    for s in range(b):
+        per = []
+        for p in range(ids.shape[1]):
+            g = int(ids[s, p])
+            if not 0 <= g < 5 or g2c[g] < 0:
+                continue
+            c = g2c[g]
+            logits = head.cls_head(emb[s, p]).masked_fill(~allowed[c], float("-inf"))
+            per.append(F.cross_entropy(logits[None], torch.tensor([c])))
+        if per:
+            expected.append(torch.stack(per).mean())
+    assert len(expected) == 2
+    torch.testing.assert_close(loss, torch.stack(expected).mean())
+    assert metrics["open_set/ce_samples"] == 2
+
+
+def test_excluded_and_removed_classes_get_no_gradient() -> None:
+    """An excluded class's logit never enters its target's softmax."""
+    g2c = [0, 1, -1, 2]
+    allowed = torch.ones(3, 3, dtype=torch.bool)
+    allowed[0, 1] = False
+    head = _head(g2c, allowed)
+    labels = torch.zeros(1, 4, 4)  # all class 0 (excludes canonical 1)
+    labels[0, 0] = 2  # removed -> unlabeled
+    loss, _ = head(torch.randn(1, 2, 2, D), _batch(labels[..., None, None]))
+    loss.backward()
+    assert head.cls_head.bias.grad[1] == 0
+    assert head.cls_head.bias.grad[2] != 0 and head.cls_head.bias.grad[0] != 0
+
+
+def test_only_removed_labels_gives_zero_loss_with_grads() -> None:
+    """No usable label: loss 0, but every head parameter still gets a gradient."""
+    head = _head([-1, -1, 0], torch.ones(1, 1, dtype=torch.bool))
+    labels = torch.zeros(2, 4, 4)
+    loss, metrics = head(torch.randn(2, 2, 2, D), _batch(labels[..., None, None]))
+    assert float(loss) == 0 and "open_set/ce" not in metrics
+    loss.backward()
+    assert all(p.grad is not None for p in head.parameters())
+
+
+def test_regression_mse_and_invalid_datasets() -> None:
+    """Regression: value in [1, 65535] -> [0, 1]; invalid datasets are ignored."""
+    head = _head([0], torch.ones(1, 1, dtype=torch.bool))
+    reg = torch.zeros(1, 4, 4, 1, 2)
+    reg[0, :2, :, 0, 0] = 1  # dataset 1 (valid)
+    reg[0, :2, :, 0, 1] = 65535  # -> 1.0
+    reg[0, 2:, :, 0, 0] = 2  # dataset 2 (invalid value_range)
+    reg[0, 2:, :, 0, 1] = 100
+    tokens = torch.randn(1, 2, 2, D)
+    loss, metrics = head(tokens, _batch(None, reg))
+    emb = head.pixel_embeddings(tokens, 2, 2)[0, :2].reshape(-1, E)
+    pred = head.reg_head(emb)[:, 0]
+    torch.testing.assert_close(loss, ((pred - 1.0) ** 2).mean())
+    assert metrics["open_set/mse_samples"] == 1
+
+
+@pytest.mark.parametrize("k", [1, 2, 4, 8])
+def test_pixel_embeddings_match_supervision_head_k_path(k: int) -> None:
+    """Same values as SupervisionHead's exact per-cell path (k divides max_ps)."""
+    torch.manual_seed(0)
+    sup = SupervisionHead(
+        {"worldcover": SupervisionModalityConfig("regression", E)}, D, MPS
+    )
+    head = _head([0], torch.ones(1, 1, dtype=torch.bool))
+    w = sup.heads["worldcover"].weight.view(E, MPS, MPS, D)
+    bias = sup.heads["worldcover"].bias.view(E, MPS, MPS)
+    with torch.no_grad():
+        head.pixel_proj.weight.copy_(w.permute(1, 2, 0, 3).reshape(-1, D))
+        head.pixel_proj.bias.copy_(bias.permute(1, 2, 0).reshape(-1))
+    tokens = torch.randn(2, 3, 2, D)
+    ref = sup._predict_at_target(sup.heads["worldcover"], tokens, E, k, k)[:, :, :, 0]
+    torch.testing.assert_close(head.pixel_embeddings(tokens, k, k), ref)
+
+
+@pytest.mark.parametrize("k", [3, 5, 6, 7])
+def test_pixel_embeddings_non_divisor_stay_in_cell(k: int) -> None:
+    """For k not dividing max_ps: convex sub-cell weights, no neighbour leakage."""
+    weights = cell_interp_weights(k, MPS)
+    torch.testing.assert_close(weights.sum(1), torch.ones(k))
+    assert (weights >= 0).all()
+    head = _head([0], torch.ones(1, 1, dtype=torch.bool))
+    tokens = torch.randn(1, 2, 2, D)
+    out = head.pixel_embeddings(tokens, k, k)
+    tokens2 = tokens.clone()
+    tokens2[0, 1, 1] += 1.0
+    out2 = head.pixel_embeddings(tokens2, k, k)
+    torch.testing.assert_close(out[0, :k, :], out2[0, :k, :])
+    torch.testing.assert_close(out[0, :, :k], out2[0, :, :k])
+    assert not torch.allclose(out[0, k:, k:], out2[0, k:, k:])
+
+
+def test_class_balanced_sampling() -> None:
+    """A rare class gets about half of the draws, never padding or unlabeled pixels."""
+    torch.manual_seed(0)
+    head = _head([0, 1], torch.ones(2, 2, dtype=torch.bool), max_pixels=20)
+    labels = torch.full((64, 1000), -1)
+    labels[:, :900] = 0
+    labels[:, 900:910] = 1
+    idx, keep = head.sample_pixels(labels, 2)
+    assert keep.all() and idx.shape == (64, 20)
+    drawn = labels.gather(1, idx)
+    assert (drawn >= 0).all()
+    assert 7 <= (drawn == 1).sum(1).float().mean() <= 10
+    # Fewer labeled pixels than P: all of them, the rest padding.
+    labels = torch.full((1, 100), -1)
+    labels[0, :5] = 0
+    idx, keep = head.sample_pixels(labels, 2)
+    assert keep.sum() == 5 and set(idx[keep].tolist()) == set(range(5))
+
+
+def test_change_sample_needs_pre_and_post_encoded() -> None:
+    """Change samples whose post side was masked out are not supervised."""
+    head = _head([0], torch.ones(1, 1, dtype=torch.bool))
+    labels = torch.zeros(2, 4, 4, 1, 1)
+    batch = _batch(labels)
+    ts = torch.tensor([[1, 0, 2020], [1, 6, 2021]])  # day, month (0-based), year
+    mask = torch.full((2, 4, 4, 2, 3), MaskValue.ONLINE_ENCODER.value)
+    mask[1, :, :, 1] = MaskValue.DECODER.value  # sample 1: post timestep hidden
+    batch = MaskedOlmoEarthSample(
+        **{
+            **batch.as_dict(),
+            "timestamps": ts[None].repeat(2, 1, 1),
+            "sentinel2_l2a_mask": mask,
+            "open_set_change_boundary": torch.tensor([[1, 1, 2021]] * 2).float(),
+        }
+    )
+    valid = head.change_sample_valid(batch)
+    assert valid.tolist() == [True, False]
+
+
+def test_placeholder_and_curated_mappings(tmp_path: Path) -> None:
+    """Placeholder drops residual names and keeps group-local exclusions."""
+    assert is_residual_class_name("Background") and is_residual_class_name("non-crop")
+    assert is_residual_class_name("no_building") and not is_residual_class_name(
+        "Nonnative forest"
+    )
+    mapping = {
+        "open_set": {
+            "num_classes": 4,
+            "classes": [
+                {"global_id": 0, "name": "Wheat"},
+                {"global_id": 1, "name": "Other"},
+                {"global_id": 2, "name": "Building"},
+                {"global_id": 3, "name": "Road"},
+            ],
+            "training_datasets": [{"global_ids": [0, 1]}, {"global_ids": [2, 3]}],
+        },
+        "open_set_regression": {"datasets": [{"value_range": [0.0, 1.0]}]},
+    }
+    g2c, allowed = placeholder_canonical_mapping(mapping)
+    assert g2c.tolist() == [0, -1, 1, 2]
+    assert allowed.tolist() == [[1, 0, 0], [0, 1, 1], [0, 1, 1]]
+    g2c, allowed = curated_canonical_mapping(
+        {"global_to_canonical": [0, -1, 1, 1], "classes": ["wheat", "built"]},
+        {"exclusions": {"0": [1], "1": [0]}},
+        4,
+    )
+    assert allowed.tolist() == [[True, False], [False, True]]
+    # Config round trip with sha256 pinning.
+    for name, obj in [
+        ("cm.json", mapping),
+        ("cc.json", {"global_to_canonical": [0, -1, 1, 1], "classes": ["a", "b"]}),
+        ("ex.json", {"exclusions": {}}),
+    ]:
+        (tmp_path / name).write_text(json.dumps(obj))
+    config = OpenSetPixelHeadConfig(
+        class_mapping_path=str(tmp_path / "cm.json"),
+        canonical_classes_path=str(tmp_path / "cc.json"),
+        exclusions_path=str(tmp_path / "ex.json"),
+        exclusions_sha256="0" * 64,
+    )
+    with pytest.raises(ValueError, match="sha256"):
+        config.build(D, MPS)
+    config.exclusions_sha256 = None
+    head = config.build(D, MPS)
+    assert head.num_canonical == 2 and head.num_reg_datasets == 1
+
+
+def _load_filter_module():
+    path = (
+        Path(__file__).resolve().parents[3]
+        / "scripts/official/ft_efficient/select_ft_clean_indices.py"
+    )
+    spec = importlib.util.spec_from_file_location("select_ft_clean_indices", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ft_clean_filter_collisions(tmp_path: Path) -> None:
+    """Square-footprint intersection in the window's UTM CRS; split tags unioned."""
+    from pyproj import Transformer
+
+    mod = _load_filter_module()
+    crs = "EPSG:32610"
+    cx, cy, half = 550_000.0, 5_270_000.0, 160.0
+    to_ll = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    offsets = [(0, 0), (790, 0), (0, -790), (810, 0), (0, 810), (5000, 5000)]
+    lon, lat = to_ll.transform(
+        [cx + dx for dx, _ in offsets], [cy + dy for _, dy in offsets]
+    )
+    latlon = np.stack([lat, lon], 1)
+    windows = pd.DataFrame(
+        [dict(crs=crs, cx=cx, cy=cy, half=half, task="t", heldout=True)]
+    )
+    pairs = mod.find_collisions(latlon, windows, 640.0)
+    assert sorted(pairs.sample_idx.tolist()) == [0, 1, 2]
+
+    # Split tags: any val/test tag makes the window held out.
+    window = tmp_path / "w"
+    window.mkdir()
+    meta = {
+        "projection": {"crs": crs, "x_resolution": 10, "y_resolution": -10},
+        "bounds": [55000, -527016, 55032, -526984],
+        "options": {"split": "train", "olmoearth_evals_split": "val"},
+    }
+    (window / "metadata.json").write_text(json.dumps(meta))
+    row = mod._read_window(str(window))
+    assert row["heldout"] and row["half"] == 160
+    assert row["cx"] == pytest.approx(550_160) and row["cy"] == pytest.approx(5_270_000)
+
+
+def test_open_set_modalities_are_registered() -> None:
+    """The label layers parse and are excluded from normalization."""
+    for m in (
+        Modality.OPEN_SET,
+        Modality.OPEN_SET_REGRESSION,
+        Modality.OPEN_SET_CHANGE_BOUNDARY,
+    ):
+        assert Modality.get(m.name).skip_normalization

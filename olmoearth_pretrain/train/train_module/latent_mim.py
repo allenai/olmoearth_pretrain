@@ -21,6 +21,7 @@ from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
 )
+from olmoearth_pretrain.nn.open_set_pixel_head import OPEN_SET_LOSS_KEY
 from olmoearth_pretrain.nn.pixel_targets import (
     gather_pixels,
     offsets_to_query_shift,
@@ -288,6 +289,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
             self.total_loss_name = f"{self.total_loss_name}+supervision"
 
+        if getattr(self.model, "open_set_head", None) is not None:
+            self.total_loss_name = f"{self.total_loss_name}+open_set"
         if self.model.location_token_distillation_head is not None:
             self.total_loss_name = f"{self.total_loss_name}+student"
         self.pixel_targets = pixel_targets
@@ -648,6 +651,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
+            open_set_out = (
+                extra_metrics.pop(OPEN_SET_LOSS_KEY, None) if extra_metrics else None
+            )
             ema_target = None
             if self.model.ema_target_encoder is not None:
                 ema_target = self.ema_target_forward(batch, patch_size)
@@ -721,6 +727,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         if extra_metrics is None:
                             extra_metrics = {}
                         extra_metrics[f"supervision/{mod_name}"] = mod_loss
+
+                if open_set_out is not None:
+                    # Already weighted, computed in fp32 inside the head.
+                    open_set_loss, open_set_metrics = open_set_out
+                    loss = loss + open_set_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics.update(open_set_metrics)
+                    extra_metrics["open_set/loss"] = open_set_loss.detach()
 
                 if (
                     self.model.location_token_distillation_head is not None

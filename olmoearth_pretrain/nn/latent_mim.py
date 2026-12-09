@@ -23,6 +23,11 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
 )
+from olmoearth_pretrain.nn.open_set_pixel_head import (
+    OPEN_SET_LOSS_KEY,
+    OpenSetPixelHead,
+    OpenSetPixelHeadConfig,
+)
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHead,
     SupervisionHeadConfig,
@@ -96,6 +101,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         projection_only_target: bool = False,
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
+        open_set_head: OpenSetPixelHead | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -120,12 +126,16 @@ class LatentMIM(nn.Module, DistributedMixins):
                 full copy of the encoder that the train module EMA-updates and runs
                 to full depth for a second latent target, predicted by the
                 decoder's aux output head (in addition to ``target_encoder``).
+            open_set_head: Optional per-pixel open-set supervision head on the
+                location-token grid (training-only; its ``(loss, metrics)`` is returned
+                in ``extra_metrics`` under ``OPEN_SET_LOSS_KEY``).
         """
         super().__init__()
         self.encoder = encoder
         self.decoder = decoder
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
+        self.open_set_head = open_set_head
         self.location_token_distillation_head = location_token_distillation_head
         # Pixel reconstruction from the decoded tokens (one pixel per cell with pixel
         # targets); its output is returned as ``reconstructed``.
@@ -249,6 +259,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             if location_tokens is None:
                 raise ValueError("the supervision head requires an AttentionPooler")
             supervision_preds = self.supervision_head(location_tokens, x)
+        if self.open_set_head is not None:
+            if location_tokens is None:
+                raise ValueError("the open-set head requires an AttentionPooler")
+            extra_metrics[OPEN_SET_LOSS_KEY] = self.open_set_head(location_tokens, x)
 
         student_outputs: dict | None = None
         if location_tokens is not None:
@@ -306,6 +320,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.pixel_recon_head, **fsdp_config)
         if self.supervision_head is not None:
             fully_shard(self.supervision_head, **fsdp_config)
+        if self.open_set_head is not None:
+            fully_shard(self.open_set_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
             fully_shard(self.location_token_distillation_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
@@ -349,6 +365,9 @@ class LatentMIMConfig(Config):
     # Second latent target from an EMA copy of the encoder at full depth (predicted by
     # the decoder's aux output head, which this requires); see LatentMIM.
     ema_target_encoder: bool = False
+    # Per-pixel open-set supervision on the location-token grid (ft_eff run O). The FT
+    # harness strips unknown config fields, so checkpoints with it load without it.
+    open_set_head_config: OpenSetPixelHeadConfig | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -406,6 +425,10 @@ class LatentMIMConfig(Config):
                 "the supervision heads read the location-token grid, so "
                 "supervision_head_config requires the encoder AttentionPooler"
             )
+        if self.open_set_head_config is not None and not encoder_uses_location_tokens:
+            raise ValueError(
+                "open_set_head_config requires the encoder AttentionPooler"
+            )
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
             if (
@@ -433,6 +456,13 @@ class LatentMIMConfig(Config):
             # shipped at: the bottleneck's pooler_dim.
             assert self.encoder_config.attention_pooler_config is not None
             supervision_head = self.supervision_head_config.build(
+                embedding_dim=self.encoder_config.attention_pooler_config.pooler_dim,
+                max_patch_size=self.encoder_config.max_patch_size,
+            )
+        open_set_head = None
+        if self.open_set_head_config is not None:
+            assert self.encoder_config.attention_pooler_config is not None
+            open_set_head = self.open_set_head_config.build(
                 embedding_dim=self.encoder_config.attention_pooler_config.pooler_dim,
                 max_patch_size=self.encoder_config.max_patch_size,
             )
@@ -467,4 +497,5 @@ class LatentMIMConfig(Config):
             projection_only_target=self.projection_only_target,
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
+            open_set_head=open_set_head,
         )
