@@ -445,7 +445,7 @@ def main() -> None:
         default=None,
         help=(
             "Cap the balanced trials' fold count (default: AEF's "
-            "k = 1000 / (2 * log10(least class)), which is 200-500)"
+            "k = 1000 / (2 * log10(n_per_class)), which is 200-500)"
         ),
     )
     parser.add_argument(

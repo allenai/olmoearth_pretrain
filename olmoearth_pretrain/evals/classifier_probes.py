@@ -272,7 +272,7 @@ def _training_rows(
                 indices.numel(), size=config.max_train_samples, replace=False
             )
             indices = indices[torch.from_numpy(np.sort(chosen))]
-    return _to_numpy(features[indices]), labels[indices].long().numpy()
+    return _to_numpy(features[indices]), labels[indices].long().cpu().numpy()
 
 
 def run_classifier_probes(

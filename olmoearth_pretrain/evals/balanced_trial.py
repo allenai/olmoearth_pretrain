@@ -548,14 +548,16 @@ def run_balanced_trials(
                 scores=knn_scores,
             )
 
+        eval_features_np = pool_embeddings_np[held_out.numpy()]
+        train_indices_np = train_indices.numpy()
+        train_features = pool_embeddings_np[train_indices_np]
+        train_labels = pool_labels_np[train_indices_np]
         for name in classifier_names:
-            train_indices_np = train_indices.numpy()
-            eval_features_np = pool_embeddings_np[held_out.numpy()]
             clf_scores = classifier_scores(
                 name,
                 trial_config.classifiers,
-                pool_embeddings_np[train_indices_np],
-                pool_labels_np[train_indices_np],
+                train_features,
+                train_labels,
                 eval_features_np,
                 num_classes,
             )
