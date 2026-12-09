@@ -313,3 +313,17 @@ def test_chunk_count_rule() -> None:
     assert train_module.num_forward_chunks(batch, 2, 2) == 1  # 6 x 16 = 96
     train_module.max_forward_location_queries = 1
     assert train_module.num_forward_chunks(batch, 2, 1) == 6
+
+
+def test_chunk_count_pixel_rule() -> None:
+    """With a pixel limit too, chunks = the larger of the two rules."""
+    train_module = _train_module(None)
+    batch = _batch(b=6, hw=8)  # 6 x 8 x 8 = 384 pixels
+    train_module.max_forward_pixels = 100
+    assert train_module.num_forward_chunks(batch, 2, 2) == 4  # ceil(384 / 100)
+    train_module.max_forward_location_queries = 1000
+    assert train_module.num_forward_chunks(batch, 8, 8) == 4
+    train_module.max_forward_pixels = 1000
+    assert train_module.num_forward_chunks(batch, 2, 1) == 1
+    train_module.max_forward_location_queries = 100
+    assert train_module.num_forward_chunks(batch, 2, 1) == 4  # queries: ceil(384 / 100)
