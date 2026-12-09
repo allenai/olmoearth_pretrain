@@ -7,9 +7,10 @@ the all-reduce (float64 sum and sum of squares over every parameter's gradient),
 SHA-256 of each rank's parameters after the last step. Launch
 the same run name twice and diff the ``REPRO`` lines.
 
-A run name ending in ``_det`` also turns on ``torch.use_deterministic_algorithms(True,
-warn_only=True)`` with ``CUBLAS_WORKSPACE_CONFIG=:4096:8``: each op with no
-deterministic CUDA kernel warns once and runs anyway.
+A run name ending in ``_det`` also turns on ``torch.use_deterministic_algorithms(True)``
+with ``CUBLAS_WORKSPACE_CONFIG=:4096:8``. Without ``warn_only`` this switches SDPA's
+Flash and Memory-Efficient backward to their deterministic kernels (with ``warn_only``
+they stay non-deterministic), and any op with no deterministic CUDA kernel raises.
 """
 
 import hashlib
@@ -86,7 +87,7 @@ def build_common_components(*args, **kwargs) -> CommonComponents:
     common = _rc_build_common_components(*args, **kwargs)
     if common.run_name.endswith("_det"):
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
-        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.use_deterministic_algorithms(True)
     return common
 
 
