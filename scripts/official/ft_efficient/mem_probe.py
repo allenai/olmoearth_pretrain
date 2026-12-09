@@ -56,18 +56,14 @@ SAMPLES_FILE = (
 # modalities' default band sets, as data_loader.tokenization_config is None), plus a
 # light control.
 SHAPES = [
-    (8, 16, 2, 2),  # 4096 queries, 128 px crop
-    (4, 16, 2, 1),  # 4096 queries, 64 px crop
-    (8, 8, 8, 1),  # 4096 queries, 64 px crop, 8 timesteps
-    (6, 20, 1, 2),  # 3600 queries, 120 px crop, most decoded map tokens
-    (8, 15, 2, 2),  # 3600 queries, 120 px crop
-    (8, 6, 12, 1),  # 2304 queries, 12 timesteps
-    (6, 15, 2, 2),  # 2025 queries, 90 px crop: largest unchunked at 64 x 2048
-    (4, 11, 4, 1),  # 1936 queries, 4 timesteps
-    (8, 16, 2, 4),  # 1024 queries, 128 px crop
-    (8, 16, 2, 8),  # 256 queries, 128 px crop
-    (8, 8, 8, 2),  # 1024 queries, 64 px crop, 8 timesteps: unchunked under O's rules
-    (4, 16, 2, 2),  # 1024 queries, 64 px crop
+    (4, 16, 2, 2),  # 16 x 16 grid, 64 px, 1024 queries: chunked by the spatial rule
+    (8, 16, 2, 8),  # 16 x 16 grid, 128 px, 256 queries
+    (6, 20, 1, 2),  # 20 x 20 grid, 3600 queries
+    (6, 12, 3, 2),  # 12 x 12 grid (largest unchunked), 72 px, 1296 queries
+    (3, 12, 3, 1),  # 12 x 12 grid, 36 px, 1296 queries
+    (8, 12, 3, 4),  # 12 x 12 grid, 96 px, 576 queries
+    (4, 11, 4, 1),  # 11 x 11 grid, 1936 queries
+    (8, 8, 8, 2),  # 8 x 8 grid, 1024 queries, 8 timesteps
     (8, 8, 8, 8),  # control: 64 queries
 ]
 REPEATS = 3
