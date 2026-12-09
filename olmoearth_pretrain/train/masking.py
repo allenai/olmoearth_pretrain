@@ -2055,6 +2055,79 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         return mask
 
 
+def group_mask_cells(
+    mask: torch.Tensor, token_px: int, cell_factor: int
+) -> torch.Tensor:
+    """Make a token mask constant over every ``cell_factor`` x ``cell_factor`` token cell.
+
+    ``mask`` is a pixel-resolution ``[B, H, W, T, S]`` mask whose tokens are
+    ``token_px`` pixels wide (the patch embedding reads each token's top-left pixel).
+    Every cell (anchored at the top-left; partial cells at odd edges) takes the value of
+    its first non-missing child in row-major order, and every non-missing child gets
+    that value; ``MISSING`` pixels stay missing. The expected encode / decode / target
+    fractions are unchanged. Used by the sandwich encoder (``nn/sandwich.py``).
+    """
+    b, h, w = mask.shape[:3]
+    rest = mask.shape[3:]
+    tok = mask[:, ::token_px, ::token_px]  # [B, h, w, ...]
+    th, tw = tok.shape[1], tok.shape[2]
+    f = cell_factor
+    hc, wc = math.ceil(th / f), math.ceil(tw / f)
+    missing = MaskValue.MISSING.value
+    # pad to whole cells with MISSING, then pick the first non-missing child per cell
+    padded = tok.new_full((b, hc * f, wc * f, *rest), missing)
+    padded[:, :th, :tw] = tok
+    cells = padded.view(b, hc, f, wc, f, *rest).movedim(3, 2)  # [B, hc, wc, f, f, ...]
+    cells = cells.reshape(b, hc, wc, f * f, *rest)
+    present = cells != missing
+    first = present.to(torch.uint8).argmax(dim=3, keepdim=True)
+    value = torch.gather(cells, 3, first)  # [B, hc, wc, 1, ...]
+    grouped = torch.where(present, value.expand_as(cells), cells)
+    grouped = grouped.view(b, hc, wc, f, f, *rest).movedim(2, 3)
+    grouped = grouped.reshape(b, hc * f, wc * f, *rest)[:, :th, :tw]
+    up = repeat(grouped, "b h w ... -> b (h hp) (w wp) ...", hp=token_px, wp=token_px)[
+        :, :h, :w
+    ]
+    return torch.where(mask == missing, mask, up)
+
+
+@MASKING_STRATEGY_REGISTRY.register("random_time_with_decode_cells")
+class RandomTimeWithDecodeCellsMaskingStrategy(RandomTimeWithDecodeMaskingStrategy):
+    """``random_time_with_decode`` with masks constant over 2x2 token cells.
+
+    For the sandwich encoder (``nn/sandwich.py``), whose coarse blocks merge each 2x2
+    cell of tokens: the cells are fully visible or fully masked, as in fine-tuning.
+    """
+
+    def __init__(self, *args: Any, cell_factor: int = 2, **kwargs: Any):
+        """Same arguments as ``random_time_with_decode`` plus ``cell_factor``."""
+        super().__init__(*args, **kwargs)
+        if cell_factor < 1:
+            raise ValueError(f"cell_factor must be >= 1, got {cell_factor}")
+        self.cell_factor = cell_factor
+
+    def apply_mask(
+        self, batch: OlmoEarthSample, patch_size: int | None = None, **kwargs: Any
+    ) -> MaskedOlmoEarthSample:
+        """Apply the parent masking, then group every spatial mask into cells."""
+        masked = super().apply_mask(batch, patch_size, **kwargs)
+        if self.cell_factor == 1:
+            return masked
+        assert patch_size is not None
+        updates = {}
+        for modality_name in masked.modalities:
+            if modality_name == "timestamps":
+                continue
+            modality = Modality.get(modality_name)
+            mask_name = MaskedOlmoEarthSample.get_masked_modality_name(modality_name)
+            mask = getattr(masked, mask_name, None)
+            if mask is None or not modality.is_spatial:
+                continue
+            token_px = patch_size * modality.image_tile_size_factor
+            updates[mask_name] = group_mask_cells(mask, token_px, self.cell_factor)
+        return masked._replace(**updates) if updates else masked
+
+
 def propagate_tokenization_config(
     masking_strategy: MaskingStrategy,
     tokenization_config: "TokenizationConfig",

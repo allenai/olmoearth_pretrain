@@ -40,6 +40,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchReconstruction,
 )
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
+from olmoearth_pretrain.nn.sandwich import Sandwich, SandwichConfig
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
 
@@ -2086,6 +2087,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
+        sandwich_config: SandwichConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2154,6 +2156,8 @@ class Encoder(FlexiVitBase):
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
             conv_skip_config: If set, add a pixel-resolution conv skip path
                 (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
+            sandwich_config: If set, run some blocks on a 2x2-merged coarse grid
+                (``self.sandwich``, see ``nn/sandwich.py``).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2264,6 +2268,16 @@ class Encoder(FlexiVitBase):
         )
 
         self._warned_searchlight_without_rope = False
+
+        # Optional fine/coarse block schedule (nn/sandwich.py); built before
+        # _init_weights so its linear layers get the encoder's xavier init.
+        self.sandwich: Sandwich | None = None
+        if sandwich_config is not None:
+            if num_register_tokens > 0 or use_flash_attn:
+                raise NotImplementedError(
+                    "sandwich blocks support neither register tokens nor flash attention"
+                )
+            self.sandwich = sandwich_config.build(embedding_size, depth)
 
         self.apply(self._init_weights)
 
@@ -2534,6 +2548,94 @@ class Encoder(FlexiVitBase):
             tokens, _ = self.add_removed_tokens(tokens, indices, mask)
         return tokens
 
+    def _run_blocks(
+        self,
+        tokens: Tensor,
+        visible: Tensor | None,
+        positions: Tensor | None,
+        block_ids: list[int],
+        fast_pass: bool,
+    ) -> Tensor:
+        """Run ``self.blocks[block_ids]`` on the visible tokens of ``tokens [B, N, D]``.
+
+        Same masked-token removal and attention mask as the standard forward; the
+        removed (invisible) tokens come back as zeros. ``visible`` is None in the
+        inference fast pass (every token attends, nothing is removed).
+        """
+        indices = new_mask = max_seqlen = None
+        if visible is not None:
+            tokens, indices, new_mask, _, max_seqlen = self.remove_masked_tokens(
+                tokens, visible
+            )
+            if positions is not None:
+                positions, _, _, _, _ = self.remove_masked_tokens(positions, visible)
+        attn_mask = (
+            None
+            if new_mask is None
+            else self._maybe_get_attn_mask(new_mask, fast_pass=fast_pass)
+        )
+        for i_blk in block_ids:
+            tokens = self.blocks[i_blk](
+                x=tokens,
+                cu_seqlens=None,
+                max_seqlen=max_seqlen,
+                attn_mask=attn_mask,
+                rope_positions=positions,
+            )
+        if visible is not None:
+            assert indices is not None and new_mask is not None
+            tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
+        return tokens
+
+    def _apply_sandwich_blocks(
+        self,
+        tokens: Tensor,
+        mask: Tensor,
+        positions: Tensor | None,
+        modalities_to_dims_dict: dict[str, tuple],
+        fast_pass: bool,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Fine/coarse block schedule (``nn/sandwich.py``); returns normed fine tokens.
+
+        Returns ``(tokens [B, N, D], bool_mask)`` like the standard path: invisible
+        tokens are zero and ``bool_mask`` is the fine visibility (None in the fast pass).
+        """
+        sw = self.sandwich
+        assert sw is not None
+        p = sw.plan(modalities_to_dims_dict, tokens.device)
+        fast = fast_pass and not self.use_flash_attn
+        visible = mask == MaskValue.ONLINE_ENCODER.value
+        bool_mask = None if fast else visible
+        coarse_visible = sw.coarse_visibility(visible, p)
+        coarse_positions = (
+            sw.coarse_positions(positions, p) if positions is not None else None
+        )
+        run = 0
+        for kind, block_ids in sw.schedule:
+            if kind == "fine":
+                tokens = self._run_blocks(
+                    tokens, bool_mask, positions, block_ids, fast_pass
+                )
+            else:
+                coarse_in = sw.merge(run, tokens, visible, p)
+                coarse_out = self._run_blocks(
+                    coarse_in,
+                    None if fast else coarse_visible,
+                    coarse_positions,
+                    block_ids,
+                    fast_pass,
+                )
+                update = coarse_out - coarse_in
+                if not fast:
+                    # removed coarse tokens come back as zeros: no update for them
+                    update = update * coarse_visible.unsqueeze(-1).to(update.dtype)
+                tokens = sw.expand(run, tokens, update, p)
+                run += 1
+        tokens = self.norm(tokens)
+        if bool_mask is not None:
+            tokens = tokens * bool_mask.unsqueeze(-1).to(tokens.dtype)
+        return tokens, bool_mask
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -2603,135 +2705,151 @@ class Encoder(FlexiVitBase):
 
         tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
 
-        if searchlight is not None and positions is None:
-            # Searchlight's neighborhoods follow RoPE positions; absolute encodings have none.
-            if not self._warned_searchlight_without_rope:
-                self._warned_searchlight_without_rope = True
-                logger.warning(
-                    f"Searchlight needs a RoPE position encoding, not {self.position_encoding!r}; "
-                    "running the standard forward"
+        if self.sandwich is not None:
+            if searchlight is not None:
+                raise NotImplementedError("sandwich blocks do not support searchlight")
+            if exit_ids_seq is not None:
+                raise NotImplementedError(
+                    "sandwich blocks do not support token exits > 0"
                 )
-            searchlight = None
-
-        if searchlight is not None:
-            from olmoearth_pretrain.nn.searchlight import encoder_searchlight
-
-            # Searchlight replaces batching with one large domain per forward: the
-            # sample is a whole area ([1, H, W, T, C], H and W any multiple of the
-            # patch size), and the parallelism comes from its millions of tokens.
-            # Larger areas are run in pieces by searchlight.embed_domain.
-            if tokens.shape[0] != 1:
-                raise ValueError(
-                    "Searchlight runs one domain per forward (batch size 1), "
-                    f"got batch size {tokens.shape[0]}"
-                )
-
-            return encoder_searchlight(
-                self,
-                searchlight,
-                tokens,
-                mask,
-                positions,
-                tokens_only_dict,
-                original_masks_dict,
-                modalities_to_dims_dict,
-                patch_size,
-                input_res,
-                location_query_patch_size,
+            tokens, bool_mask = self._apply_sandwich_blocks(
+                tokens, mask, positions, modalities_to_dims_dict, fast_pass
             )
-
-        tokens, indices, new_mask, seq_lengths, max_seqlen, bool_mask = (
-            self._maybe_remove_masked_tokens(tokens, mask, fast_pass)
-        )
-        if positions is not None and bool_mask is not None:
-            positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
-
-        if exit_ids_seq is not None:
-            exit_ids_seq, _, _, _, _ = self.remove_masked_tokens(
-                exit_ids_seq, bool_mask
-            )
-            # still linear projections
-            exited_tokens, _, _, _, _ = self.remove_masked_tokens(
-                exited_tokens, bool_mask
-            )
-
-        # Pack x tokens
-        if self.use_flash_attn:
-            cu_seqlens = get_cumulative_sequence_lengths(seq_lengths)
-            og_shape = tokens.shape
-            tokens = self.pack_tokens(tokens, new_mask)
-            if positions is not None:
-                positions = self.pack_tokens(positions, new_mask)
+            token_norm_stats = None
         else:
-            cu_seqlens = None
+            if searchlight is not None and positions is None:
+                # Searchlight's neighborhoods follow RoPE positions; absolute encodings have none.
+                if not self._warned_searchlight_without_rope:
+                    self._warned_searchlight_without_rope = True
+                    logger.warning(
+                        f"Searchlight needs a RoPE position encoding, not {self.position_encoding!r}; "
+                        "running the standard forward"
+                    )
+                searchlight = None
 
-        attn_mask = self._maybe_get_attn_mask(
-            new_mask,
-            fast_pass=fast_pass,
-        )
+            if searchlight is not None:
+                from olmoearth_pretrain.nn.searchlight import encoder_searchlight
 
-        if self.has_register_tokens:
-            tokens, attn_mask = self.add_register_tokens_and_masks(tokens, attn_mask)
-            if positions is not None:
-                positions = self.add_register_positions(positions)
+                # Searchlight replaces batching with one large domain per forward: the
+                # sample is a whole area ([1, H, W, T, C], H and W any multiple of the
+                # patch size), and the parallelism comes from its millions of tokens.
+                # Larger areas are run in pieces by searchlight.embed_domain.
+                if tokens.shape[0] != 1:
+                    raise ValueError(
+                        "Searchlight runs one domain per forward (batch size 1), "
+                        f"got batch size {tokens.shape[0]}"
+                    )
 
-        # Apply attn with varying encoder depths
-        for i_blk, blk in enumerate(self.blocks):
-            # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
-            if (exit_ids_seq is not None) and (i_blk > 0):
+                return encoder_searchlight(
+                    self,
+                    searchlight,
+                    tokens,
+                    mask,
+                    positions,
+                    tokens_only_dict,
+                    original_masks_dict,
+                    modalities_to_dims_dict,
+                    patch_size,
+                    input_res,
+                    location_query_patch_size,
+                )
+
+            tokens, indices, new_mask, seq_lengths, max_seqlen, bool_mask = (
+                self._maybe_remove_masked_tokens(tokens, mask, fast_pass)
+            )
+            if positions is not None and bool_mask is not None:
+                positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+
+            if exit_ids_seq is not None:
+                exit_ids_seq, _, _, _, _ = self.remove_masked_tokens(
+                    exit_ids_seq, bool_mask
+                )
+                # still linear projections
+                exited_tokens, _, _, _, _ = self.remove_masked_tokens(
+                    exited_tokens, bool_mask
+                )
+
+            # Pack x tokens
+            if self.use_flash_attn:
+                cu_seqlens = get_cumulative_sequence_lengths(seq_lengths)
+                og_shape = tokens.shape
+                tokens = self.pack_tokens(tokens, new_mask)
+                if positions is not None:
+                    positions = self.pack_tokens(positions, new_mask)
+            else:
+                cu_seqlens = None
+
+            attn_mask = self._maybe_get_attn_mask(
+                new_mask,
+                fast_pass=fast_pass,
+            )
+
+            if self.has_register_tokens:
+                tokens, attn_mask = self.add_register_tokens_and_masks(
+                    tokens, attn_mask
+                )
+                if positions is not None:
+                    positions = self.add_register_positions(positions)
+
+            # Apply attn with varying encoder depths
+            for i_blk, blk in enumerate(self.blocks):
+                # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
+                if (exit_ids_seq is not None) and (i_blk > 0):
+                    # this should only ever be called by the target encoder,
+                    # in a torch.no_grad context
+                    assert exited_tokens is not None
+                    # If a token should exit, then we update the exit token with the current token at the same position
+                    exited_tokens = torch.where(
+                        condition=(exit_ids_seq == i_blk),
+                        input=tokens,
+                        other=exited_tokens,
+                    )
+                # we take the inverse of the mask because a value
+                # of True indicates the value *should* take part in
+                # attention
+                # WARNING: THIS MAY CHANGE DEPENDING ON THE ATTENTION IMPLEMENTATION
+
+                tokens = blk(
+                    x=tokens,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    # we will have to specify k and q lens for cross attention
+                    attn_mask=attn_mask,
+                    rope_positions=positions,
+                )
+
+            if self.has_register_tokens:
+                tokens, register_tokens = self.pop_register_tokens(tokens)
+                token_norm_stats = (
+                    self.get_token_norm_stats(tokens, register_tokens)
+                    if self.log_token_norm_stats
+                    else None
+                )
+            else:
+                token_norm_stats = None
+
+            if self.use_flash_attn:
+                tokens = self.unpack_tokens(tokens, new_mask, og_shape)
+
+            if exit_ids_seq is not None:
                 # this should only ever be called by the target encoder,
                 # in a torch.no_grad context
                 assert exited_tokens is not None
-                # If a token should exit, then we update the exit token with the current token at the same position
-                exited_tokens = torch.where(
-                    condition=(exit_ids_seq == i_blk),
+                # full depth
+                # IMPORTANT: write this to x
+                tokens = torch.where(
+                    condition=(exit_ids_seq == (i_blk + 1)),  # 2 for full depth
                     input=tokens,
                     other=exited_tokens,
                 )
-            # we take the inverse of the mask because a value
-            # of True indicates the value *should* take part in
-            # attention
-            # WARNING: THIS MAY CHANGE DEPENDING ON THE ATTENTION IMPLEMENTATION
-
-            tokens = blk(
-                x=tokens,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                # we will have to specify k and q lens for cross attention
-                attn_mask=attn_mask,
-                rope_positions=positions,
+            # we apply the norm before we add the removed tokens,
+            # so that the norm is only computed against "real" tokens
+            tokens = self.norm(tokens)
+            # we don't care about the mask returned by add_removed_tokens, since we will
+            # just use the original, unclipped mask here
+            tokens = self._maybe_add_removed_tokens(
+                tokens, indices, new_mask, fast_pass
             )
-
-        if self.has_register_tokens:
-            tokens, register_tokens = self.pop_register_tokens(tokens)
-            token_norm_stats = (
-                self.get_token_norm_stats(tokens, register_tokens)
-                if self.log_token_norm_stats
-                else None
-            )
-        else:
-            token_norm_stats = None
-
-        if self.use_flash_attn:
-            tokens = self.unpack_tokens(tokens, new_mask, og_shape)
-
-        if exit_ids_seq is not None:
-            # this should only ever be called by the target encoder,
-            # in a torch.no_grad context
-            assert exited_tokens is not None
-            # full depth
-            # IMPORTANT: write this to x
-            tokens = torch.where(
-                condition=(exit_ids_seq == (i_blk + 1)),  # 2 for full depth
-                input=tokens,
-                other=exited_tokens,
-            )
-        # we apply the norm before we add the removed tokens,
-        # so that the norm is only computed against "real" tokens
-        tokens = self.norm(tokens)
-        # we don't care about the mask returned by add_removed_tokens, since we will
-        # just use the original, unclipped mask here
-        tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
 
         location_token_output = None
         if self.attention_pooler is not None and not skip_attention_pooler:
@@ -3574,9 +3692,19 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
     conv_skip_config: ConvSkipConfig | None = None
+    # Fine/coarse ("sandwich") block schedule (nn/sandwich.py); None -> all fine.
+    sandwich_config: SandwichConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
+        if isinstance(self.sandwich_config, dict):
+            self.sandwich_config = SandwichConfig(
+                **{
+                    k: v
+                    for k, v in self.sandwich_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
         if isinstance(self.tokenization_config, dict):
             self.tokenization_config = TokenizationConfig(**self.tokenization_config)
         if isinstance(self.conv_skip_config, dict):
