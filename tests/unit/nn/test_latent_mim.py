@@ -110,6 +110,36 @@ def test_projection_target_matches_exit0_target_encoder(
         )
 
 
+def test_target_encoder_stays_in_eval_mode(
+    latent_mim_model: LatentMIM,
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+) -> None:
+    """model.train() must leave the target encoder deterministic."""
+    latent_mim_model.train()
+    assert latent_mim_model.encoder.training
+    assert not latent_mim_model.target_encoder.training
+
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    patch_size, masked_batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
+    )
+    unmasked = masked_batch.unmask()
+    # Exit at full depth so the targets pass through the drop-path blocks.
+    token_exit_cfg = {modality: 2 for modality in Modality.names()}
+
+    with torch.no_grad():
+        first, second = (
+            latent_mim_model.target_encoder.forward(
+                unmasked, patch_size=patch_size, token_exit_cfg=token_exit_cfg
+            )["tokens_and_masks"]
+            for _ in range(2)
+        )
+    for modality in first.modalities:
+        torch.testing.assert_close(getattr(first, modality), getattr(second, modality))
+
+
 def test_projection_target_rejects_nonzero_exits(
     latent_mim_model: LatentMIM,
     samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
