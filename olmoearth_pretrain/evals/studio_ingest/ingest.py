@@ -1225,6 +1225,17 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
         else:
             modality_max_timesteps[mod_name] = max(prev, query_config.max_matches)
 
+    # A modality left at 0 has dataset layers but none a model.yaml input reads
+    # (a layer-name mismatch, or a modality the model doesn't use yet).
+    unread = [m for m, n in modality_max_timesteps.items() if n == 0]
+    if unread:
+        logger.warning(
+            f"[Step 0c] Modalities {unread} have dataset layers but no model.yaml "
+            f"input reads any of them; leaving them out of the registry"
+        )
+        for m in unread:
+            del modality_max_timesteps[m]
+
     modalities = list(modality_max_timesteps.keys())
     num_timesteps = max([1, *modality_max_timesteps.values()])
     timeseries = num_timesteps > 1
