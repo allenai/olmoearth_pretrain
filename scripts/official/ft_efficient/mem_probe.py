@@ -18,6 +18,7 @@ global batch of 64 (= one 64-sample rank batch, as on 8 GPUs at 512):
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -49,18 +50,20 @@ SAMPLES_FILE = (
 )
 # (patch_size, sampled_hw_p, target_t, location_query_patch_size): the shapes with the
 # most location queries per sample at the 4096 budget, each at the largest t the
-# 3072-token budget allows (3 encoder band sets per timestep), plus a light control.
+# 3072-token budget allows (the loader counts 6 encoder band sets per timestep: the
+# modalities' default band sets, as data_loader.tokenization_config is None), plus a
+# light control.
 SHAPES = [
-    (4, 32, 1, 2),  # 4096 queries, 128 px crop, 9216 decoded tokens
-    (2, 32, 1, 1),  # 4096 queries, 64 px crop, 9216 decoded tokens
-    (8, 16, 4, 2),  # 4096 queries, 128 px crop, 4608 decoded tokens
-    (4, 16, 4, 1),  # 4096 queries, 64 px crop
-    (8, 8, 12, 1),  # 4096 queries, 36 pooler keys each (most pooler work)
-    (7, 9, 12, 1),  # 3969 queries
-    (6, 20, 2, 2),  # 3600 queries, 4800 decoded tokens
-    (6, 10, 10, 1),  # 3600 queries, 30 keys
-    (4, 28, 1, 2),  # 3136 queries, 7056 decoded tokens
-    (8, 8, 12, 8),  # control: 64 queries
+    (8, 16, 2, 2),  # 4096 queries, 128 px crop
+    (4, 16, 2, 1),  # 4096 queries, 64 px crop
+    (8, 8, 8, 1),  # 4096 queries, 64 px crop, 8 timesteps
+    (7, 9, 6, 1),  # 3969 queries
+    (6, 20, 1, 2),  # 3600 queries, 120 px crop, most decoded map tokens
+    (8, 15, 2, 2),  # 3600 queries, 120 px crop
+    (6, 10, 5, 1),  # 3600 queries
+    (8, 7, 10, 1),  # 3136 queries, 10 timesteps
+    (8, 6, 12, 1),  # 2304 queries, 12 timesteps
+    (8, 8, 8, 8),  # control: 64 queries
 ]
 REPEATS = 3
 
@@ -118,15 +121,18 @@ class PeakMemoryCallback(Callback):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         self._desc = _describe(batch)
+        self._start = time.perf_counter()
 
     def post_train_batch(self):
         """Log the step's peaks (forward + backward, before the optimizer step)."""
         torch.cuda.synchronize()
+        seconds = time.perf_counter() - self._start
         alloc = torch.cuda.max_memory_allocated() / 2**30
         reserved = torch.cuda.max_memory_reserved() / 2**30
         logger.info(
             f"MEMPROBE step={self.step} {self._desc} "
-            f"peak_alloc_gib={alloc:.2f} peak_reserved_gib={reserved:.2f}"
+            f"peak_alloc_gib={alloc:.2f} peak_reserved_gib={reserved:.2f} "
+            f"train_batch_s={seconds:.3f}"
         )
 
 
