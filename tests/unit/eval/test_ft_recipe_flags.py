@@ -131,3 +131,25 @@ def test_backbone_with_head_allows_center_convskip(
         use_center_token=True,
     )
     assert not ft.pixel_space_output
+
+
+def test_summary_stem_ignores_missing_timesteps() -> None:
+    """SummaryConvStem: (B, out_dim, H, W); values at missing timesteps do not matter."""
+    from olmoearth_pretrain.datatypes import MaskValue
+    from olmoearth_pretrain.evals.finetune.conv_skip_head import SummaryConvStem
+    from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+
+    torch.manual_seed(0)
+    b, h, w, t, c = 2, 6, 6, 4, 3
+    x = torch.randn(b, h, w, t, c)
+    mask = torch.full((b, h, w, t, 1), MaskValue.ONLINE_ENCODER.value)
+    mask[:, :, :, -1] = MaskValue.MISSING.value
+    ts = torch.zeros(b, t, 3, dtype=torch.long)
+    stem = SummaryConvStem(out_dim=16, hidden=8).eval()
+    s1 = MaskedOlmoEarthSample(timestamps=ts, sentinel2_l2a=x, sentinel2_l2a_mask=mask)
+    out1 = stem(s1)
+    assert out1.shape == (b, 16, h, w)
+    x2 = x.clone()
+    x2[:, :, :, -1] = 100.0
+    s2 = MaskedOlmoEarthSample(timestamps=ts, sentinel2_l2a=x2, sentinel2_l2a_mask=mask)
+    torch.testing.assert_close(stem(s2), out1)

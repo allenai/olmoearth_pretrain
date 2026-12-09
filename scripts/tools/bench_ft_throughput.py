@@ -43,6 +43,7 @@ CONFIGS = {
     "ps4": (4, 1, "linear"),
     "ps8": (8, 1, "linear"),
     "ps8skip": (8, 1, "convskip"),
+    "ps8skipsum": (8, 1, "convskipsum"),
     "ps8q8": (8, 8, "linear"),
     "ps8skipq8": (8, 8, "convskip"),
 }

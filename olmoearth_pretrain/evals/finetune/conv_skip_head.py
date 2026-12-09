@@ -104,6 +104,62 @@ class RandomInitConvStem(nn.Module):
         return self.proj(torch.cat(feats, dim=1))
 
 
+class SummaryConvStem(nn.Module):
+    """Temporal-summary stem: one conv pass per modality instead of one per timestep.
+
+    Per modality and pixel: the masked mean and standard deviation of every band over the
+    valid timesteps plus the valid-time fraction (2C + 1 channels), then the same 2-layer
+    3x3 conv as RandomInitConvStem; concatenated across modalities and projected to
+    ``out_dim``. Lazily built like RandomInitConvStem.
+    """
+
+    def __init__(self, out_dim: int = 128, hidden: int = 64) -> None:
+        """Initialize (lazily) with output and per-modality hidden widths."""
+        super().__init__()
+        self.out_dim = out_dim
+        self.hidden = hidden
+        self.per_modality = nn.ModuleDict()
+        self.proj: nn.Module | None = None
+
+    def forward(self, batch: MaskedOlmoEarthSample) -> torch.Tensor:
+        """Return (B, out_dim, H, W) per-pixel features."""
+        mods = [
+            m
+            for m in sorted(batch.modalities)
+            if isinstance(getattr(batch, m), torch.Tensor)
+            and getattr(batch, m).dim() == 5
+        ]
+        feats = []
+        for m in mods:
+            x = getattr(batch, m).float()  # (B, H, W, T, C)
+            mask = getattr(batch, MaskedOlmoEarthSample.get_masked_modality_name(m))
+            b, h, w, t, c = x.shape
+            valid = (
+                (mask != MaskValue.MISSING.value).any(-1)
+                if mask is not None
+                else torch.ones(b, h, w, t, dtype=torch.bool, device=x.device)
+            )
+            v = valid.unsqueeze(-1).to(x.dtype)  # (B, H, W, T, 1)
+            n = v.sum(3).clamp(min=1.0)  # (B, H, W, 1)
+            mean = (x * v).sum(3) / n
+            var = ((x - mean.unsqueeze(3)) ** 2 * v).sum(3) / n
+            frac = v.sum(3) / t
+            summ = torch.cat([mean, var.clamp(min=0).sqrt(), frac], dim=-1)
+            if m not in self.per_modality:
+                self.per_modality[m] = nn.Sequential(
+                    *_conv_block(2 * c + 1, self.hidden),
+                    *_conv_block(self.hidden, self.hidden),
+                ).to(x.device)
+            conv = self.per_modality[m]
+            dtype = next(conv.parameters()).dtype
+            feats.append(conv(summ.permute(0, 3, 1, 2).contiguous().to(dtype)))
+        if self.proj is None:
+            self.proj = nn.Sequential(
+                *_conv_block(self.hidden * len(feats), self.out_dim, k=1)
+            ).to(feats[0].device)
+        return self.proj(torch.cat(feats, dim=1))
+
+
 class _PretrainedConvSkip(nn.Module):
     """Adapter: encoder.conv_skip(...)["mean"] [B, H, W, C] -> [B, C, H, W] (no own params)."""
 
@@ -136,14 +192,20 @@ class ConvSkipHead(nn.Module):
         token_dim: int = 256,
         stem_dim: int = 128,
         fuse_dim: int = 256,
+        summary_stem: bool = False,
     ) -> None:
-        """Initialize; the stem and the fuse input width are resolved on first forward."""
+        """Initialize; the stem and the fuse input width are resolved on first forward.
+
+        summary_stem: the random-init stem is SummaryConvStem (temporal mean/std, one
+        conv pass per modality) instead of RandomInitConvStem (one per timestep).
+        """
         super().__init__()
         self.token_proj = nn.Conv2d(in_dim, token_dim, kernel_size=1)
         self.token_dim = token_dim
         self.stem_dim = stem_dim
         self.fuse_dim = fuse_dim
         self.num_classes = num_classes
+        self.summary_stem = summary_stem
         self.stem: nn.Module | None = None
         self.fuse: nn.Module | None = None
 
@@ -161,11 +223,17 @@ class ConvSkipHead(nn.Module):
         if self.fuse is None:
             logger.info(
                 "ConvSkipHead stem: "
-                + ("pretrained encoder.conv_skip" if stem is not None else "random init")
+                + (
+                    "pretrained encoder.conv_skip"
+                    if stem is not None
+                    else "random init"
+                    + (" (temporal summary)" if self.summary_stem else " (per timestep)")
+                )
             )
         if stem is None:
             if self.stem is None:
-                self.stem = RandomInitConvStem(out_dim=self.stem_dim).to(emb.device)
+                stem_cls = SummaryConvStem if self.summary_stem else RandomInitConvStem
+                self.stem = stem_cls(out_dim=self.stem_dim).to(emb.device)
             stem = self.stem
         skip = stem(batch)  # (B, C_s, H, W)
         if emb.dim() == 2:
