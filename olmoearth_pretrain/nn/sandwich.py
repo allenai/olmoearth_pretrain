@@ -48,6 +48,20 @@ class _Plan:
     single_src: Tensor  # [P] fine index of every pass-through token
     present: Tensor  # [G, S] bool, slot holds a child
     num_children: Tensor  # [G] number of children per group
+    # every spatial modality has whole cells and nothing passes through: merge and
+    # expand are plain reshapes; per modality (num tokens, h, w, t, band sets)
+    even: bool = False
+    mod_dims: list = field(default_factory=list)
+
+
+@dataclass
+class _WindowPlan:
+    """Fine-block attention windows: ``fine_window`` x ``fine_window`` token squares."""
+
+    idx: Tensor  # [nW, L] fine index of every window slot (N = padding)
+    valid: Tensor  # [nW, L] bool, slot holds a token
+    inv: Tensor  # [N] flat window slot (w * L + r) of every fine token
+    full: bool  # no padding slots
 
 
 class SandwichMerge(nn.Module):
@@ -71,8 +85,14 @@ class Sandwich(nn.Module):
         depth: int,
         coarse_block_ids: list[int],
         factor: int = 2,
+        fine_window: int | None = None,
     ):
-        """Split ``depth`` blocks into fine blocks and runs of coarse blocks."""
+        """Split ``depth`` blocks into fine blocks and runs of coarse blocks.
+
+        ``fine_window``: if set, the fine blocks attend only within square windows of
+        ``fine_window`` x ``fine_window`` fine tokens (all timesteps and modalities of
+        those cells); the coarse blocks stay global.
+        """
         super().__init__()
         ids = sorted(set(coarse_block_ids))
         if not ids or ids[0] < 0 or ids[-1] >= depth:
@@ -89,12 +109,16 @@ class Sandwich(nn.Module):
                 schedule.append((kind, [i]))
         self.schedule = schedule
         self.factor = factor
+        if fine_window is not None and fine_window < 1:
+            raise ValueError(f"fine_window must be >= 1, got {fine_window}")
+        self.fine_window = fine_window
         self.embedding_size = embedding_size
         n_runs = sum(1 for k, _ in schedule if k == "coarse")
         self.merges = nn.ModuleList(
             [SandwichMerge(embedding_size, factor) for _ in range(n_runs)]
         )
         self._plans: dict = {}
+        self._window_plans: dict = {}
 
     # ------------------------------------------------------------------ planning
     def _build_plan(self, dims: dict[str, tuple], device: torch.device) -> _Plan:
@@ -105,6 +129,8 @@ class Sandwich(nn.Module):
         child_dst: list[Tensor] = []
         single: list[Tensor] = []
         g_count = 0
+        even = True
+        mod_dims = []
         for _, shape in dims.items():
             n = math.prod(shape[1:-1])
             if len(shape) == 6:
@@ -121,8 +147,11 @@ class Sandwich(nn.Module):
                 child_src.append(idx.reshape(-1))
                 child_dst.append((gid * s + slot).reshape(-1))
                 g_count += hc * wc * t * bs
+                even = even and h % f == 0 and w % f == 0
+                mod_dims.append((n, h, w, t, bs))
             else:
                 single.append(torch.arange(n) + offset)
+                even = False
             offset += n
         src = torch.cat(child_src) if child_src else torch.zeros(0, dtype=torch.long)
         dst = torch.cat(child_dst) if child_dst else torch.zeros(0, dtype=torch.long)
@@ -138,6 +167,8 @@ class Sandwich(nn.Module):
             ).to(device),
             present=present.to(device),
             num_children=present.sum(-1).to(device),
+            even=even,
+            mod_dims=mod_dims,
         )
 
     def plan(self, dims: dict[str, tuple], device: torch.device) -> _Plan:
@@ -149,6 +180,73 @@ class Sandwich(nn.Module):
             self._plans[key] = p
         return p
 
+    def window_plan(
+        self, dims: dict[str, tuple], device: torch.device
+    ) -> _WindowPlan | None:
+        """Cached fine-block attention windows (None if ``fine_window`` is unset)."""
+        if self.fine_window is None:
+            return None
+        key = (tuple((k, tuple(v[1:-1])) for k, v in dims.items()), str(device))
+        wp = self._window_plans.get(key)
+        if wp is None:
+            wp = self._build_window_plan(dims, device)
+            self._window_plans[key] = wp
+        return wp
+
+    def _build_window_plan(
+        self, dims: dict[str, tuple], device: torch.device
+    ) -> _WindowPlan:
+        k = self.fine_window
+        assert k is not None
+        grids = {(sh[1], sh[2]) for sh in dims.values() if len(sh) == 6}
+        if len(grids) != 1 or any(len(sh) != 6 for sh in dims.values()):
+            raise NotImplementedError(
+                "fine_window needs every modality on one spatial token grid"
+            )
+        h, w = grids.pop()
+        nww = math.ceil(w / k)
+        nw = math.ceil(h / k) * nww
+        wids = []
+        for _, shape in dims.items():
+            _, _, _, t, bs, _ = shape
+            ii = torch.arange(h).view(h, 1, 1, 1).expand(h, w, t, bs)
+            jj = torch.arange(w).view(1, w, 1, 1).expand(h, w, t, bs)
+            wids.append(((ii // k) * nww + jj // k).reshape(-1))
+        wid = torch.cat(wids)
+        n = wid.numel()
+        order = torch.sort(wid, stable=True).indices
+        counts = torch.bincount(wid, minlength=nw)
+        length = int(counts.max())
+        start = torch.cumsum(counts, 0) - counts
+        rank = torch.arange(n) - start[wid[order]]
+        flat = wid[order] * length + rank
+        idx = torch.full((nw * length,), n, dtype=torch.long)
+        idx[flat] = order
+        inv = torch.empty(n, dtype=torch.long)
+        inv[order] = flat
+        valid = idx < n
+        return _WindowPlan(
+            idx=idx.view(nw, length).to(device),
+            valid=valid.view(nw, length).to(device),
+            inv=inv.to(device),
+            full=bool(valid.all()),
+        )
+
+    @staticmethod
+    def to_windows(x: Tensor, wp: _WindowPlan) -> Tensor:
+        """``[B, N, ...]`` -> ``[B * nW, L, ...]`` (padding slots zero / False)."""
+        b, n = x.shape[:2]
+        ext = torch.cat([x, x.new_zeros(b, 1, *x.shape[2:])], dim=1)
+        nw, length = wp.idx.shape
+        out = ext.index_select(1, wp.idx.reshape(-1))
+        return out.reshape(b * nw, length, *x.shape[2:])
+
+    @staticmethod
+    def from_windows(xw: Tensor, wp: _WindowPlan, b: int) -> Tensor:
+        """``[B * nW, L, D]`` -> ``[B, N, D]``."""
+        nw, length = wp.idx.shape
+        return xw.reshape(b, nw * length, *xw.shape[2:]).index_select(1, wp.inv)
+
     # ------------------------------------------------------------------ helpers
     def _to_slots(self, x: Tensor, p: _Plan) -> Tensor:
         """``[B, N, ...]`` fine values -> ``[B, G, S, ...]`` (empty slots zero)."""
@@ -157,6 +255,35 @@ class Sandwich(nn.Module):
         out = x.new_zeros(b, p.num_groups * s, *x.shape[2:])
         out = out.index_copy(1, p.child_dst, x.index_select(1, p.child_src))
         return out.view(b, p.num_groups, s, *x.shape[2:])
+
+    def _children_by_reshape(self, tokens: Tensor, p: _Plan) -> Tensor:
+        """Whole-cell fast path of :meth:`_to_slots`: ``[B, N, D]`` -> ``[B, G, S * D]``."""
+        f = self.factor
+        b, _, d = tokens.shape
+        outs = []
+        offset = 0
+        for n, h, w, t, bs in p.mod_dims:
+            x = tokens[:, offset : offset + n].view(b, h // f, f, w // f, f, t, bs, d)
+            x = x.permute(0, 1, 3, 5, 6, 2, 4, 7)  # b hc wc t bs fi fj d
+            outs.append(x.reshape(b, -1, f * f * d))
+            offset += n
+        return torch.cat(outs, dim=1)
+
+    def _fine_by_reshape(self, per_child: Tensor, p: _Plan) -> Tensor:
+        """Inverse of :meth:`_children_by_reshape`: ``[B, G, S * D]`` -> ``[B, N, D]``."""
+        f = self.factor
+        b = per_child.shape[0]
+        d = per_child.shape[-1] // (f * f)
+        outs = []
+        offset = 0
+        for n, h, w, t, bs in p.mod_dims:
+            g = n // (f * f)
+            x = per_child[:, offset : offset + g]
+            x = x.view(b, h // f, w // f, t, bs, f, f, d)
+            x = x.permute(0, 1, 5, 2, 6, 3, 4, 7)  # b hc fi wc fj t bs d
+            outs.append(x.reshape(b, n, d))
+            offset += g
+        return torch.cat(outs, dim=1)
 
     def coarse_visibility(self, visible: Tensor, p: _Plan) -> Tensor:
         """``[B, N]`` fine visibility -> ``[B, G + P]`` coarse (any child visible)."""
@@ -178,7 +305,10 @@ class Sandwich(nn.Module):
             tokens = tokens * visible.unsqueeze(-1).to(tokens.dtype)
         m = self.merges[run]
         b, _, d = tokens.shape
-        children = self._to_slots(tokens, p).reshape(b, p.num_groups, -1)
+        if p.even:
+            children = self._children_by_reshape(tokens, p)
+        else:
+            children = self._to_slots(tokens, p).reshape(b, p.num_groups, -1)
         # autocast runs the linear layers in bf16; keep the residual stream's dtype
         coarse = m.down(m.norm(children)).to(tokens.dtype)
         return torch.cat([coarse, tokens.index_select(1, p.single_src)], dim=1)
@@ -189,7 +319,10 @@ class Sandwich(nn.Module):
         b, n, d = fine.shape
         s = self.factor * self.factor
         g = p.num_groups
-        per_child = m.up(update[:, :g]).to(fine.dtype).view(b, g * s, d)
+        per_child = m.up(update[:, :g]).to(fine.dtype)
+        if p.even:
+            return fine + self._fine_by_reshape(per_child, p)
+        per_child = per_child.view(b, g * s, d)
         add = fine.new_zeros(b, n, d)
         add = add.index_copy(1, p.child_src, per_child.index_select(1, p.child_dst))
         if p.single_src.numel() > 0:
@@ -205,6 +338,8 @@ class SandwichConfig(Config):
         default_factory=lambda: [1, 2, 3, 5, 6, 7, 9, 10, 11]
     )
     factor: int = 2
+    # fine blocks attend within fine_window x fine_window token windows; None = global
+    fine_window: int | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -221,6 +356,7 @@ class SandwichConfig(Config):
             depth=depth,
             coarse_block_ids=self.coarse_block_ids,
             factor=self.factor,
+            fine_window=self.fine_window,
         )
 
 
