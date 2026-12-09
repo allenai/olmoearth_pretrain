@@ -35,9 +35,9 @@ target mapping, the change-sample rule. New: per-pixel embeddings instead of
 majority-voted register cells, a single canonical softmax with exclusions instead of
 per-dataset softmaxes, residual classes removed, the FT-suite filter.
 
-The canonical classes / exclusions are the curated files (copied into
-``data/open_set_segmentation_data/ft_eff_O/``, sha256-pinned) once they exist; until
-then ``CANONICAL_CLASSES_PATH = None`` selects the placeholder mapping (smoke only).
+The canonical classes / exclusions are the LABELS agent's curated files, frozen under
+``FROZEN_LABELS_DIR`` with pinned sha256; ``CANONICAL_CLASSES_PATH = None`` selects the
+placeholder mapping (smoke only).
 
 Usage (from the repo root; the H5 cache dirs are set here, one per sub-dataset, because
 the concatenated dataset config has no top-level ``cache_dir``)::
@@ -125,9 +125,20 @@ NUM_STEPS = 667_200
 SUP_LOSS_WEIGHT = 0.1
 PIXEL_EMBEDDING_DIM = 256
 MAX_PIXELS_PER_SAMPLE = 256
-# Curated label files (repo-relative); None = placeholder mapping (smoke tests only).
-CANONICAL_CLASSES_PATH: str | None = None
-EXCLUSIONS_PATH: str | None = None
+# Curated canonical classes / exclusions from the LABELS agent (open_set/labels/, READY
+# 2026-12-09T04:35Z: 2814 canonical classes, 103 residual classes removed, 52% of pairs
+# excluded), frozen copies with pinned sha256 (exclusions.json is 71 MB, too big for git).
+# Set both paths to None for the placeholder mapping (smoke tests only).
+FROZEN_LABELS_DIR = (
+    "/weka/dfive-default/agent/favyen/2026-12-05-favyen-ft-efficient-model/"
+    "open_set/frozen_labels"
+)
+CANONICAL_CLASSES_PATH: str | None = f"{FROZEN_LABELS_DIR}/canonical_classes.json"
+CANONICAL_CLASSES_SHA256 = (
+    "6dea78bef08982e38be396acea3a014330aed1190cac82c7fe94b24b436177a2"
+)
+EXCLUSIONS_PATH: str | None = f"{FROZEN_LABELS_DIR}/exclusions.json"
+EXCLUSIONS_SHA256 = "c40aceeccd7695528921ea8dd3921ba11b639fac4a6ffceb2dc73b79a664083e"
 
 
 def _sha256(path: str | None) -> str | None:
@@ -169,9 +180,11 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
         class_mapping_path=DEFAULT_CLASS_MAPPING,
         class_mapping_sha256=_sha256(DEFAULT_CLASS_MAPPING),
         canonical_classes_path=CANONICAL_CLASSES_PATH,
-        canonical_classes_sha256=_sha256(CANONICAL_CLASSES_PATH),
+        canonical_classes_sha256=(
+            CANONICAL_CLASSES_SHA256 if CANONICAL_CLASSES_PATH else None
+        ),
         exclusions_path=EXCLUSIONS_PATH,
-        exclusions_sha256=_sha256(EXCLUSIONS_PATH),
+        exclusions_sha256=EXCLUSIONS_SHA256 if EXCLUSIONS_PATH else None,
     )
     return config
 
