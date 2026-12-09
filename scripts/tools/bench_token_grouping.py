@@ -11,7 +11,9 @@ inputs, at the largest power-of-two batch that fits. Random init: speed only.
 Configs: ``v13_ps4`` / ``v13_ps8`` = the released v1.3 model at patch size 4 / 8;
 ``A_ps8`` = arm A's model (regbtl recipe, pooler depth 4) at 8; ``J`` / ``K`` / ``L``
 = the released model at a native patch size 4 with ``tstack`` / ``txattn`` /
-``modfuse`` token grouping (group size 4).
+``modfuse`` token grouping (group size 4). A ``_pd<N>`` suffix overrides the attention
+pooler depth (e.g. ``A_ps8_pd1``). Each row also reports ``pooler_frac``, the share of
+forward time spent in the attention pooler (CUDA events around it, separate timed pass).
 """
 
 from __future__ import annotations
@@ -36,10 +38,14 @@ PRESETS = {
 GROUPING = {"J": "tstack", "K": "txattn", "L": "modfuse"}
 
 
-def build_encoder(model_cfg: dict, patch_size: int, mode: str | None):
+def build_encoder(
+    model_cfg: dict, patch_size: int, mode: str | None, pooler_depth: int | None = None
+):
     """Encoder of ``model_cfg`` at a native patch size, optionally with grouping."""
     cfg = copy.deepcopy(model_cfg)
     enc = cfg["encoder_config"]
+    if pooler_depth is not None:
+        enc["attention_pooler_config"]["pooler_depth"] = pooler_depth
     enc["max_patch_size"] = patch_size
     enc["min_patch_size"] = patch_size
     if mode is not None:
@@ -84,6 +90,41 @@ def timed(fn, iters: int) -> float:
     return (time.time() - t0) / iters
 
 
+def pooler_fraction(enc, fn, iters: int) -> float:
+    """Share of ``fn``'s GPU time spent inside ``enc.attention_pooler``."""
+    events: list = []
+
+    def pre(*_):
+        events.append(torch.cuda.Event(enable_timing=True))
+        events[-1].record()
+
+    def post(*_):
+        events.append(torch.cuda.Event(enable_timing=True))
+        events[-1].record()
+
+    hooks = [
+        enc.attention_pooler.register_forward_pre_hook(pre),
+        enc.attention_pooler.register_forward_hook(post),
+    ]
+    try:
+        fn()
+        events.clear()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(iters):
+            fn()
+        end.record()
+        torch.cuda.synchronize()
+    finally:
+        for h in hooks:
+            h.remove()
+    pooled = sum(
+        events[i].elapsed_time(events[i + 1]) for i in range(0, len(events), 2)
+    )
+    return pooled / start.elapsed_time(end)
+
+
 def main() -> None:
     """Run the grid and write JSON."""
     ap = argparse.ArgumentParser()
@@ -101,15 +142,17 @@ def main() -> None:
     a_model = json.load(open(a.a_config))["model"] if a.a_config else None
     results = []
     for cname in a.configs.split(","):
-        if cname == "A_ps8":
+        base, _, pd = cname.partition("_pd")
+        pdepth = int(pd) if pd else None
+        if base == "A_ps8":
             if a_model is None:
                 continue
-            enc, ps = build_encoder(a_model, 8, None), 8
-        elif cname in ("v13_ps4", "v13_ps8"):
-            ps = int(cname[-1])
-            enc = build_encoder(rc_model, ps, None)
+            enc, ps = build_encoder(a_model, 8, None, pdepth), 8
+        elif base in ("v13_ps4", "v13_ps8"):
+            ps = int(base[-1])
+            enc = build_encoder(rc_model, ps, None, pdepth)
         else:
-            enc, ps = build_encoder(rc_model, 4, GROUPING[cname]), 4
+            enc, ps = build_encoder(rc_model, 4, GROUPING[base], pdepth), 4
         enc = enc.to(device).eval()
         for pname in a.presets.split(","):
             size, t, mods = PRESETS[pname]
@@ -149,6 +192,8 @@ def main() -> None:
                     s=dt,
                     kpx_s=b * size * size / dt / 1e3,
                     mem_gb=torch.cuda.max_memory_allocated() / 1e9,
+                    pooler_depth=enc.attention_pooler_config.pooler_depth,
+                    pooler_frac=pooler_fraction(enc, infer, a.iters),
                 )
                 del best, infer
                 torch.cuda.empty_cache()
