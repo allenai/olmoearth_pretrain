@@ -189,10 +189,18 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     return config
 
 
+# On top of M's chunk rule (location queries), O also chunks the forward of rank
+# batches with crops over 64 px: at 1 GPU with every modality and label present, O's
+# unchunked 128 px crops peak at 64-66 GiB even at 256-1024 queries/sample (M: 45-49),
+# and 20 GiB when chunked. Both rules together chunk ~16% of rank batches.
+MAX_FORWARD_PIXELS = 64 * 64 * 64
+
+
 def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleConfig:
     """M's train module (imagery-only), labels decode-only, imagery-only token exits."""
     imagery = _imagery_common(common)
     config = _m_build_train_module_config(imagery)
+    config.max_forward_pixels = MAX_FORWARD_PIXELS
     config.token_exit_cfg = {m: 0 for m in imagery.training_modalities}
     config.masking_config.strategy_config["only_decode_modalities"] = _only_decode()
     return config

@@ -66,6 +66,8 @@ SHAPES = [
     (4, 11, 4, 1),  # 1936 queries, 4 timesteps
     (8, 16, 2, 4),  # 1024 queries, 128 px crop
     (8, 16, 2, 8),  # 256 queries, 128 px crop
+    (8, 8, 8, 2),  # 1024 queries, 64 px crop, 8 timesteps: unchunked under O's rules
+    (4, 16, 2, 2),  # 1024 queries, 64 px crop
     (8, 8, 8, 8),  # control: 64 queries
 ]
 REPEATS = 3
@@ -166,6 +168,10 @@ def _gradcheck(self, batch) -> None:
     full_a = _grads_once(self, batch, None, states)
     full_b = _grads_once(self, batch, None, states)
     chunked = _grads_once(self, batch, limit, states)
+    # The same unchunked step from another RNG state: how far apart two draws of the
+    # stochastic regularizers (drop path, band dropout) put the gradients.
+    torch.manual_seed(12345)
+    reseed = _grads_once(self, batch, None, _rng_states())
     _set_rng_states(states)
     desc = _describe(batch)
     if full_a is None or full_b is None or chunked is None:
@@ -176,10 +182,12 @@ def _gradcheck(self, batch) -> None:
         return
     floor = _rel(full_b, full_a)
     err = _rel(chunked, full_a)
+    other = _rel(reseed, full_a) if reseed is not None else (float("nan"), 0.0, "")
     logger.info(
         f"MEMPROBE GRADCHECK {desc} limit={limit} same_keys={chunked.keys() == full_a.keys()} "
         f"noise_floor_rel={floor[0]:.2e} (worst {floor[1]:.2e} {floor[2]}) "
-        f"chunked_rel={err[0]:.2e} (worst {err[1]:.2e} {err[2]})"
+        f"chunked_rel={err[0]:.2e} (worst {err[1]:.2e} {err[2]}) "
+        f"reseed_rel={other[0]:.2e}"
     )
 
 

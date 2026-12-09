@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from olmo_core.config import DType
 from olmo_core.optim.adamw import AdamWConfig
 
 from olmoearth_pretrain.data.constants import Modality
@@ -137,8 +138,11 @@ def _model_config(open_set_dir: Path | None = None) -> LatentMIMConfig:
 
 
 def _train_module(
-    max_forward_location_queries: int | None, open_set_dir: Path | None = None
+    max_forward_location_queries: int | None,
+    open_set_dir: Path | None = None,
+    cast_once: bool | None = None,
 ) -> LatentMIMTrainModule:
+    """``cast_once`` None: fp32; False: bf16 autocast; True: bf16 autocast + cast-once."""
     torch.manual_seed(0)
     model = _model_config(open_set_dir).build()
     config = LatentMIMTrainModuleConfig(
@@ -157,6 +161,8 @@ def _train_module(
         pixel_targets=True,
         ema_decay=(1.0, 1.0),
         max_forward_location_queries=max_forward_location_queries,
+        autocast_precision=None if cast_once is None else DType.bfloat16,
+        cast_linear_weights_once=bool(cast_once),
     )
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
         train_module = config.build(model, device=torch.device("cpu"))
@@ -313,3 +319,46 @@ def test_chunk_count_rule() -> None:
     assert train_module.num_forward_chunks(batch, 2, 2) == 1  # 6 x 16 = 96
     train_module.max_forward_location_queries = 1
     assert train_module.num_forward_chunks(batch, 2, 1) == 6
+
+
+def test_chunk_count_pixel_rule() -> None:
+    """With a pixel limit too, chunks = the larger of the two rules."""
+    train_module = _train_module(None)
+    batch = _batch(b=6, hw=8)  # 6 x 8 x 8 = 384 pixels
+    train_module.max_forward_pixels = 100
+    assert train_module.num_forward_chunks(batch, 2, 2) == 4  # ceil(384 / 100)
+    train_module.max_forward_location_queries = 1000
+    assert train_module.num_forward_chunks(batch, 8, 8) == 4
+    train_module.max_forward_pixels = 1000
+    assert train_module.num_forward_chunks(batch, 2, 1) == 1
+    train_module.max_forward_location_queries = 100
+    assert train_module.num_forward_chunks(batch, 2, 1) == 4  # queries: ceil(384 / 100)
+
+
+def _train_batch_grads(limit: int | None, cast_once: bool) -> dict[str, torch.Tensor]:
+    train_module = _train_module(limit, cast_once=cast_once)
+    torch.manual_seed(3)
+    train_module.train_batch((2, _batch(b=8), 1), dry_run=True)
+    return {
+        n: p.grad.clone()
+        for n, p in train_module.model.named_parameters()
+        if p.grad is not None
+    }
+
+
+def test_cast_once_chunked_matches_plain_autocast() -> None:
+    """Under bf16 autocast, cast-once chunking gives plain autocast's chunked gradients.
+
+    Each chunk's bf16 Linear weight gradients go onto the fp32 masters before the next
+    chunk (``after_chunk_backward``), as plain autocast accumulates them, rather than
+    being summed in bf16. (Chunked vs unchunked bf16 gradients differ by bf16 kernel
+    rounding at the smaller batch, ~1e-3 relative here, against ~3e-2 between the bf16
+    and fp32 gradients themselves.)
+    """
+    limit = 8 * 64 // 2  # 2 chunks
+    assert _train_module(limit, cast_once=True).weight_caster is not None
+    plain = _train_batch_grads(limit, cast_once=False)
+    cast_once = _train_batch_grads(limit, cast_once=True)
+    assert cast_once.keys() == plain.keys()
+    for name, g in plain.items():
+        torch.testing.assert_close(cast_once[name], g, rtol=0, atol=0, msg=name)
