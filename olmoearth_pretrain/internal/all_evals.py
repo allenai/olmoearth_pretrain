@@ -1373,7 +1373,7 @@ AEF_SUPPLEMENTAL_DATASETS = (
 # parents feed OlmoEarth a trailing year from the observation date (canada,
 # ethiopia, us_trees) or a fixed Sep-Aug year (pastis), so the published
 # comparisons were not input-matched. See
-# scripts/year_aligned_evals/reanchor_year_aligned_dataset.py.
+# scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py.
 AEF_SUPPLEMENTAL_YEAR_ALIGNED = (
     "ethiopia_crops_year_aligned",  # 2 530 windows
     "africa_crop_mask_year_aligned",  # 2 556

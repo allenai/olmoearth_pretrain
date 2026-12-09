@@ -35,7 +35,7 @@ dataset:
         --retry-backoff-seconds 2
     rslearn dataset materialize ... (same flags, --retry-backoff-seconds 60)
 
-   For the *_year_aligned datasets, ``scripts/year_aligned_evals/setup_year_aligned_layers.py
+   For the *_year_aligned datasets, ``scripts/archived/year_aligned_evals/setup_year_aligned_layers.py
    --layer_set tessera_v2`` runs these steps as host-pinned Beaker CPU jobs.
 4. ``infer``: per eval window, assemble the per-pixel year of observations in
    exactly the d-pixel form their pipeline produces (S2 uint16 DN in their
@@ -153,7 +153,7 @@ class DatasetSpec:
 # (Jan 1 Y, Jan 1 Y+1) by reanchor_year_aligned_dataset.py, so their own range
 # is already the product year and is read per window -- which is what a
 # multi-year dataset needs, since no single --year would be right for it.
-# scripts/year_aligned_evals/setup_year_aligned_layers.py --layer_set tessera_v2
+# scripts/archived/year_aligned_evals/setup_year_aligned_layers.py --layer_set tessera_v2
 # orchestrates the pipeline across all of YEAR_ALIGNED_DATASETS.
 YEAR_ALIGNED_DATASETS = (
     "africa_crop_mask",
@@ -636,7 +636,7 @@ def create_windows(ds_path: str, spec: DatasetSpec) -> None:
         raise SystemExit(
             f"{len(bad)} of {len(windows)} windows have no usable product year, "
             f"e.g. {list(bad.items())[:3]}. Re-anchor the dataset first "
-            "(scripts/year_aligned_evals/reanchor_year_aligned_dataset.py) or pass --year."
+            "(scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py) or pass --year."
         )
 
     years: dict[int, int] = {}

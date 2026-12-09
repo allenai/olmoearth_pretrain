@@ -54,10 +54,10 @@ Commands (all per dataset, ``--only`` to restrict to one):
 
 Usage, from the helios repo root on a weka-mounted machine::
 
-    python scripts/year_aligned_evals/setup_year_aligned_layers.py plan --layer_set landsat
-    python scripts/year_aligned_evals/setup_year_aligned_layers.py run --layer_set landsat \
+    python scripts/archived/year_aligned_evals/setup_year_aligned_layers.py plan --layer_set landsat
+    python scripts/archived/year_aligned_evals/setup_year_aligned_layers.py run --layer_set landsat \
         --hosts jupiter-cs-aus-134.reviz.ai2.in,jupiter-cs-aus-137.reviz.ai2.in --go
-    python scripts/year_aligned_evals/setup_year_aligned_layers.py run --layer_set tessera_v2 \
+    python scripts/archived/year_aligned_evals/setup_year_aligned_layers.py run --layer_set tessera_v2 \
         --only us_trees --jobs_per_dataset 4 --hosts ... --go
 
 Beaker jobs. Submitted with beaker-py from this repo's environment (Beaker
@@ -137,7 +137,7 @@ from olmoearth_pretrain.evals.studio_ingest.registry import Registry
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_ROOT = REPO_ROOT / "data" / "rslearn_dataset_configs"
 
 MONTHS = 12

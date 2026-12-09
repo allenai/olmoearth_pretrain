@@ -39,12 +39,12 @@ at once (most scripts take `--only` / `ONLY=`).
 Optional layer sets, after the dataset exists:
 
 - **Landsat** (input parity with AEF): `setup_year_aligned_layers.py run --layer_set landsat`,
-  then `../tools/backfill_eval_registry_provenance.py` (the edited `config.json`
+  then `../../tools/backfill_eval_registry_provenance.py` (the edited `config.json`
   has a new hash) and step 7 again. The eval tasks are the
   `*_sentinel1_sentinel2_landsat` ones in `olmoearth_pretrain/internal/all_evals.py`.
 - **Tessera v2** (our own run of the released student): `setup_year_aligned_layers.py run --layer_set tessera_v2`
   for the year-of-scenes fetch. It then prints the GPU `infer` command and the
-  `../tools/register_embedding_products.py` command to run. If a few fetch
+  `../../tools/register_embedding_products.py` command to run. If a few fetch
   windows never materialize because of a scene that 404s at the source,
   `repair_tessera_v2_stragglers.sh` drops the dead scenes and re-materializes
   just those windows.

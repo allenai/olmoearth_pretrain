@@ -42,9 +42,9 @@ Runbook, per dataset::
     # REQUIRED to re-run after changing a dataset's year rule: apply overwrites
     # the observation dates the rule needs, so re-reading them off the staging
     # copy would shift every window by a year. Passing it always is safe.
-    python scripts/year_aligned_evals/reanchor_year_aligned_dataset.py plan \
+    python scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py plan \
         --ds_path "$DST" --seed_path "$SEED"
-    python scripts/year_aligned_evals/reanchor_year_aligned_dataset.py apply \
+    python scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py apply \
         --ds_path "$DST" --seed_path "$SEED"
 
     # 3. fetch the new imagery
@@ -84,7 +84,7 @@ from upath import UPath
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_ROOT = REPO_ROOT / "data" / "rslearn_dataset_configs"
 
 # The pretraining layer definitions. Copied verbatim so the eval imagery is
