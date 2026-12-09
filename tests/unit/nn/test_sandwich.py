@@ -216,6 +216,36 @@ def test_fast_pass_matches_masked_path(hw: int, sandwich: bool) -> None:
     )
 
 
+def test_autocast_bf16() -> None:
+    """bf16 autocast (as in training and FT): train and fast-pass forwards run."""
+    enc = _encoder()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        enc.train()
+        out = enc(_sample(20, t=2), patch_size=PATCH_SIZE, location_query_patch_size=1)
+        out["location_tokens"].float().mean().backward()
+        enc.eval()
+        with torch.no_grad():
+            enc(
+                _sample(16, t=2, all_visible=True),
+                patch_size=PATCH_SIZE,
+                location_query_patch_size=1,
+                fast_pass=True,
+            )
+
+
+def test_merge_expand_keep_dtype_under_autocast() -> None:
+    """Under bf16 autocast the float32 residual stream stays float32."""
+    sw = _encoder().sandwich
+    dims = {"sentinel2_l2a": (B, 3, 3, 2, 1, 32)}
+    p = sw.plan(dims, torch.device("cpu"))
+    fine = torch.randn(B, 18, 32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        coarse = sw.merge(0, fine, None, p)
+        assert coarse.dtype == torch.float32
+        out = sw.expand(0, fine, coarse, p)
+    assert out.dtype == torch.float32
+
+
 def test_gradients_reach_all_layers() -> None:
     """Merge / expand layers and every block get gradients."""
     enc = _encoder().train()
