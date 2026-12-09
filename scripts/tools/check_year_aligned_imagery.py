@@ -5,7 +5,7 @@ Checks, over a sample of windows, everything the re-export was supposed to fix:
 1. windows are anchored to a calendar year -- (Jan 1 Y, Jan 1 Y+1)
 2. all monthly layers are present (i.e. prepare finished): 12 each for S1 and
    S2, plus 12 Landsat when the dataset config defines ``landsat_mo*`` layers
-   (added by setup_extra_layers.py; datasets without them skip Landsat)
+   (added by setup_year_aligned_layers.py; datasets without them skip Landsat)
 3. how many timesteps matched no scene, per sensor -- "prepared" counts windows
    that were *attempted*, so a clean prepare summary does not prove S1 landed
 4. acquisition dates ASCEND from mo01 to mo12 -- the original export stored them

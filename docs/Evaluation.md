@@ -337,8 +337,9 @@ Landsat input needs the `landsat_mo*` layers **and** `landsat` in the registry
 entry's `modalities` on the **registered** tree (`registry weka_path`).
 
 **Setup** (once per dataset; see the script's docstring for the full runbook):
-`scripts/tools/setup_extra_layers.py` adds the Landsat layers to the dataset
-config and prepares/materializes them via Beaker jobs. **Mind the two trees**:
+`scripts/tools/setup_year_aligned_layers.py --layer_set landsat` adds the
+Landsat layers to the dataset config and prepares/materializes them via Beaker
+jobs. **Mind the two trees**:
 materialization typically runs on the staging tree
 (`rslearn-eai/datasets/olmoearth_evals`), but evals read the registered tree
 (`olmoearth/eval_datasets`) — rasters must be copied across, and

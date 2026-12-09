@@ -60,7 +60,7 @@ MONTHLY_LAYERS = {
     "sentinel1": [f"sentinel1_mo{i:02d}" for i in range(1, 13)],
 }
 
-# Landsat monthlies, added on weka by setup_extra_layers.py (input parity
+# Landsat monthlies, added on weka by setup_year_aligned_layers.py (input parity
 # with AEF, which ingests Landsat). required stays False: a required input
 # shrinks the evaluated window set for EVERY model on the dataset, which would
 # detach it from the published year-aligned numbers -- so windows with Landsat

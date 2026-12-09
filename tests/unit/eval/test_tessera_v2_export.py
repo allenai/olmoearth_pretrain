@@ -205,7 +205,7 @@ def test_shard_hash_partitions_windows_completely_and_disjointly() -> None:
 def test_every_year_aligned_dataset_has_a_per_window_year_preset() -> None:
     """All eight supplemental datasets resolve with per-window years.
 
-    setup_tessera_v2.py iterates YEAR_ALIGNED_DATASETS, so a dataset missing
+    setup_year_aligned_layers.py iterates YEAR_ALIGNED_DATASETS, so a dataset missing
     here silently falls out of the export sweep.
     """
     assert len(tessera_v2_export.YEAR_ALIGNED_DATASETS) == 8
