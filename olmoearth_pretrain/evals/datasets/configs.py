@@ -6,12 +6,12 @@ from typing import Any
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.evals.studio_ingest import get_dataset_entry
-from olmoearth_pretrain.evals.task_types import TaskType
+from olmoearth_pretrain.evals.task_types import CLASSIFICATION_TASK_TYPES, TaskType
 
 
 def get_eval_mode(task_type: TaskType) -> str:
     """Get the eval mode for a given task type."""
-    if task_type == TaskType.CLASSIFICATION:
+    if task_type in CLASSIFICATION_TASK_TYPES:
         return "knn"
     if task_type in (
         TaskType.SEGMENTATION,
@@ -223,6 +223,9 @@ DATASET_TO_CONFIG = {
         # Verified against the original EuroSAT tifs (EuroSAT100, 100 files):
         # channel 13 is the NIR plateau (corr 0.98 with B08) and channel 10 is
         # cirrus (mean ~12). Upstream fix for reference: torchgeo PR #2480.
+        # Results are NOT comparable with runs from before this correction or
+        # with published GeoBench numbers (same for m-brick-kiln); see
+        # "GeoBench Band-Name Corrections" in docs/Evaluation.md.
         band_name_corrections={
             "08A - Vegetation Red Edge": "09 - Water vapour",
             "09 - Water vapour": "10 - SWIR - Cirrus",

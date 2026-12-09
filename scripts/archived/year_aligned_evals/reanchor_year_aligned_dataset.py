@@ -42,9 +42,9 @@ Runbook, per dataset::
     # REQUIRED to re-run after changing a dataset's year rule: apply overwrites
     # the observation dates the rule needs, so re-reading them off the staging
     # copy would shift every window by a year. Passing it always is safe.
-    python scripts/tools/reanchor_year_aligned_dataset.py plan \
+    python scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py plan \
         --ds_path "$DST" --seed_path "$SEED"
-    python scripts/tools/reanchor_year_aligned_dataset.py apply \
+    python scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py apply \
         --ds_path "$DST" --seed_path "$SEED"
 
     # 3. fetch the new imagery
@@ -84,7 +84,7 @@ from upath import UPath
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_ROOT = REPO_ROOT / "data" / "rslearn_dataset_configs"
 
 # The pretraining layer definitions. Copied verbatim so the eval imagery is
@@ -303,6 +303,14 @@ def apply(ds_path: UPath, rule: str, seed_path: UPath | None) -> None:
     config_path = ds_path / "config.json"
     config = json.loads(config_path.read_text())
 
+    # Pair every window with its source range BEFORE writing anything:
+    # source_ranges aborts on an already-applied staging copy or a window
+    # missing from the seed, and must not leave a half-applied dataset. It only
+    # reads window metadata, which the config rewrite below does not change.
+    dataset = Dataset(ds_path)
+    seed = seed_time_ranges(seed_path) if seed_path else None
+    pairs = source_ranges(dataset, seed)
+
     layers = {
         name: layer
         for name, layer in config.get("layers", {}).items()
@@ -314,10 +322,8 @@ def apply(ds_path: UPath, rule: str, seed_path: UPath | None) -> None:
         json.dump(config, f, indent=2)
     logger.info(f"wrote {config_path} with {len(layers)} layers")
 
-    dataset = Dataset(ds_path)
-    seed = seed_time_ranges(seed_path) if seed_path else None
     moved = skipped = differs = 0
-    for window, time_range in source_ranges(dataset, seed):
+    for window, time_range in pairs:
         if time_range is None:
             skipped += 1
             continue

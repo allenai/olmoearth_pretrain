@@ -15,11 +15,13 @@ from olmoearth_pretrain.data.constants import (
     Modality,
 )
 from olmoearth_pretrain.data.dataset import (
+    GetItemArgs,
     OlmoEarthDataset,
     OlmoEarthSample,
     get_valid_start_ts,
     subset_sample_default,
 )
+from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
 
 logger = getLogger(__name__)
 
@@ -435,3 +437,86 @@ def test_helios_dataset_config_deprecation_warning(tmp_path: Path) -> None:
             h5py_dir=str(tmp_path),
             training_modalities=[Modality.SENTINEL2_L2A.name],
         )
+
+
+class TestPrecomputedModality:
+    """End-to-end __getitem__ with a precomputed modality."""
+
+    def dataset(
+        self,
+        h5py_dir: UPath,
+        tmp_path: Path,
+        idx: list[int],
+        values: np.ndarray,
+        normalize: bool = False,
+        **config: float,
+    ) -> OlmoEarthDataset:
+        """A dataset with worldcover from the H5 files and bluetopo from values."""
+        root = tmp_path / "bluetopo"
+        root.mkdir()
+        np.save(root / "idx.npy", np.array(idx))
+        np.save(root / "values.npy", values)
+        dataset = OlmoEarthDataset(
+            h5py_dir=h5py_dir,
+            training_modalities=[Modality.WORLDCOVER.name, Modality.BLUETOPO.name],
+            dtype=np.float32,
+            normalize=normalize,
+            precomputed_modalities={
+                Modality.BLUETOPO.name: PrecomputedModalityConfig(
+                    path=str(root), **config
+                )
+            },
+        )
+        dataset.prepare()
+        return dataset
+
+    def test_cropped_with_sample(self, setup_h5py_dir: UPath, tmp_path: Path) -> None:
+        """Precomputed values are cropped to the same window as H5 modalities."""
+        # Each pixel's value is its flat position, so the crop offset is recoverable.
+        positions = np.arange(256 * 256, dtype=np.float32).reshape(1, 256, 256)
+        dataset = self.dataset(setup_h5py_dir, tmp_path, [0], positions)
+        full = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)][1]
+        args = GetItemArgs(idx=0, patch_size=1, sampled_hw_p=16, token_budget=1500)
+        _, item = dataset[args]
+        assert item.bluetopo.shape == (16, 16, 1, 1)  # type: ignore
+        r0, c0 = divmod(int(item.bluetopo[0, 0, 0, 0]), 256)  # type: ignore
+        window = (slice(r0, r0 + 16), slice(c0, c0 + 16))
+        assert np.array_equal(item.bluetopo, full.bluetopo[window])  # type: ignore
+        assert np.array_equal(item.worldcover, full.worldcover[window])  # type: ignore
+
+    @pytest.mark.parametrize(
+        "fill_value, normalized_fill", [(-5.0, -0.125), (MISSING_VALUE, MISSING_VALUE)]
+    )
+    def test_fill_value_normalization(
+        self,
+        setup_h5py_dir: UPath,
+        tmp_path: Path,
+        fill_value: float,
+        normalized_fill: float,
+    ) -> None:
+        """A decode fill value is normalized with the depths; MISSING_VALUE is kept."""
+        values = np.full((1, 256, 256), -1, dtype=np.int16)
+        values[0, :128] = 100
+        dataset = self.dataset(
+            setup_h5py_dir,
+            tmp_path,
+            [0],
+            values,
+            normalize=True,
+            scale=0.1,
+            nodata=-1,
+            fill_value=fill_value,
+        )
+        _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
+        # 10 m on the predefined 0-40 m range.
+        assert np.allclose(item.bluetopo[:128], 0.25)  # type: ignore
+        assert np.allclose(item.bluetopo[128:], normalized_fill)  # type: ignore
+
+    def test_unlisted_sample_is_missing(
+        self, setup_h5py_dir: UPath, tmp_path: Path
+    ) -> None:
+        """A sample without precomputed values gets an all-MISSING_VALUE modality."""
+        values = np.ones((1, 256, 256), dtype=np.int16)
+        dataset = self.dataset(setup_h5py_dir, tmp_path, [5], values, normalize=True)
+        _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
+        assert np.all(item.bluetopo == MISSING_VALUE)  # type: ignore

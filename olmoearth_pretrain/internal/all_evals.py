@@ -11,6 +11,7 @@ from typing import Any
 from olmo_core.config import Config
 from olmo_core.train.callbacks import (
     BeakerCallback,
+    CheckpointerCallback,
     ConfigSaverCallback,
     GarbageCollectorCallback,
     GPUMemoryMonitorCallback,
@@ -385,6 +386,67 @@ EVAL_TASKS = {
         )
         for name in PLANTEUR_LOIO_DATASETS
     },
+    # PANGAEA-bench datasets exported with their original imagery
+    # (evals/datasets/pangaea_rslearn_export.py).
+    "pangaea_ai4smallfarms": DownstreamTaskConfig(
+        dataset="pangaea_ai4smallfarms",
+        embedding_batch_size=32,
+        probe_batch_size=8,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=True,
+        probe_lr=0.1,
+        eval_interval=Duration.epochs(50),
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.MIOU,
+        window_size=128,
+        tile_samples=True,
+    ),
+    **{
+        f"pangaea_croptypemapping_{suffix}": DownstreamTaskConfig(
+            dataset="pangaea_croptypemapping",
+            embedding_batch_size=32,
+            probe_batch_size=8,
+            num_workers=2,
+            pooling_type=PoolingType.MEAN,
+            norm_stats_from_pretrained=True,
+            probe_lr=0.1,
+            eval_interval=Duration.epochs(50),
+            input_modalities=modalities,
+            epochs=50,
+            eval_mode=EvalMode.LINEAR_PROBE,
+            primary_metric=EvalMetric.MIOU,
+        )
+        for suffix, modalities in {
+            "sentinel2": [Modality.SENTINEL2_L2A.name],
+            "sentinel1": [Modality.SENTINEL1.name],
+            "sentinel1_sentinel2": [
+                Modality.SENTINEL1.name,
+                Modality.SENTINEL2_L2A.name,
+            ],
+        }.items()
+    },
+    # GeoPathfinder: are two dots on a Landsat patch connected by land? The
+    # probe sees the tokens under both dots plus the pooled patch. The imagery
+    # is Level-2 surface reflectance while pretraining saw Level-1, so it is
+    # normalized with the dataset's own stats.
+    "geopathfinder": DownstreamTaskConfig(
+        dataset="geopathfinder",
+        embedding_batch_size=32,
+        probe_batch_size=32,
+        num_workers=4,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=False,
+        probe_lr=0.01,
+        eval_interval=Duration.epochs(50),
+        input_modalities=[Modality.LANDSAT.name],
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.ACCURACY,
+        label_at_point_pair=True,
+    ),
     # 50Cities: single-timestep S2+S1 land-cover segmentation, 64x64 tiles.
     # Three split modes (random / by_city / by_continent), each with an S2-only,
     # an S1-only, and an S1+S2 task. The split mode is carried by the dataset
@@ -1373,7 +1435,7 @@ AEF_SUPPLEMENTAL_DATASETS = (
 # parents feed OlmoEarth a trailing year from the observation date (canada,
 # ethiopia, us_trees) or a fixed Sep-Aug year (pastis), so the published
 # comparisons were not input-matched. See
-# scripts/tools/reanchor_year_aligned_dataset.py.
+# scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py.
 AEF_SUPPLEMENTAL_YEAR_ALIGNED = (
     "ethiopia_crops_year_aligned",  # 2 530 windows
     "africa_crop_mask_year_aligned",  # 2 556
@@ -1990,6 +2052,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             checkpointer=checkpointer_config,
         )
         .with_callback("wandb", wandb_callback)
+        .with_callback("checkpointer", CheckpointerCallback(enabled=False))
         .with_callback("gpu_memory_monitor", GPUMemoryMonitorCallback())
         .with_callback("config_saver", ConfigSaverCallback())
         .with_callback(

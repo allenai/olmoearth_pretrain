@@ -1174,11 +1174,19 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
     # Modalities whose model.yaml input stacks all of its layers on the time
     # dimension (load_all_layers): distinct layers each contribute their
     # timesteps (sum), instead of being alternatives (max).
+    # Only layers a model.yaml input reads count towards a modality's
+    # timesteps: a dataset config can also hold layers no input loads (e.g.
+    # the every-capture *_all fetch layers), which would otherwise inflate it.
     load_all_layer_modalities: set[str] = set()
+    model_input_layers: set[str] = set()
     for input_cfg in model_config["data"]["init_args"].get("inputs", {}).values():
-        if input_cfg.get("is_target") or not input_cfg.get("load_all_layers"):
+        if input_cfg.get("is_target"):
             continue
-        for input_layer in input_cfg.get("layers", []):
+        input_layers = input_cfg.get("layers", [])
+        model_input_layers.update(input_layers)
+        if not input_cfg.get("load_all_layers"):
+            continue
+        for input_layer in input_layers:
             try:
                 load_all_layer_modalities.add(rslearn_to_olmoearth(input_layer).name)
             except KeyError:
@@ -1189,15 +1197,21 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
     for layer_name, layer_config in dataset_config.layers.items():
         if layer_config.data_source is None:
             # Directly-written layers (no data source): precomputed embedding
-            # products baked in by an export script are real input modalities
-            # (single-timestep); anything else (e.g. label rasters) is not.
+            # products baked in by an export script are single-timestep input
+            # modalities, and imagery written by an export script (e.g.
+            # pangaea_rslearn_export.py) holds one timestep per layer. Anything
+            # without a modality mapping (e.g. label rasters) is not an input.
             try:
                 mod_name = rslearn_to_olmoearth(layer_name).name
             except KeyError:
                 continue
+            modality_layer_names.append(layer_name)
             if mod_name in EMBEDDING_PRODUCT_MODALITIES:
-                modality_layer_names.append(layer_name)
                 modality_max_timesteps.setdefault(mod_name, 1)
+            else:
+                modality_max_timesteps[mod_name] = (
+                    modality_max_timesteps.get(mod_name, 0) + 1
+                )
             continue
         try:
             olmoearth_modality = rslearn_to_olmoearth(layer_name)
@@ -1207,18 +1221,29 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
             )
             continue
         modality_layer_names.append(layer_name)
-        query_config = layer_config.data_source.query_config
         mod_name = olmoearth_modality.name
-        prev = modality_max_timesteps.get(mod_name, 0)
+        prev = modality_max_timesteps.setdefault(mod_name, 0)
+        if layer_name not in model_input_layers:
+            continue
+        query_config = layer_config.data_source.query_config
         if mod_name in load_all_layer_modalities:
             modality_max_timesteps[mod_name] = prev + query_config.max_matches
         else:
             modality_max_timesteps[mod_name] = max(prev, query_config.max_matches)
 
+    # A modality left at 0 has dataset layers but none a model.yaml input reads
+    # (a layer-name mismatch, or a modality the model doesn't use yet).
+    unread = [m for m, n in modality_max_timesteps.items() if n == 0]
+    if unread:
+        logger.warning(
+            f"[Step 0c] Modalities {unread} have dataset layers but no model.yaml "
+            f"input reads any of them; leaving them out of the registry"
+        )
+        for m in unread:
+            del modality_max_timesteps[m]
+
     modalities = list(modality_max_timesteps.keys())
-    num_timesteps = (
-        max(modality_max_timesteps.values()) if modality_max_timesteps else 1
-    )
+    num_timesteps = max([1, *modality_max_timesteps.values()])
     timeseries = num_timesteps > 1
     logger.info(
         f"[Step 0c] Modalities: {modalities}, timeseries: {timeseries}, num_timesteps: {num_timesteps}"

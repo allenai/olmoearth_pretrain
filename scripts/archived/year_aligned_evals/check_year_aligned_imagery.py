@@ -3,28 +3,30 @@
 Checks, over a sample of windows, everything the re-export was supposed to fix:
 
 1. windows are anchored to a calendar year -- (Jan 1 Y, Jan 1 Y+1)
-2. all 24 monthly layers are present (i.e. prepare finished)
+2. all monthly layers are present (i.e. prepare finished): 12 each for S1 and
+   S2, plus 12 Landsat when the dataset config defines ``landsat_mo*`` layers
+   (added by setup_year_aligned_layers.py; datasets without them skip Landsat)
 3. how many timesteps matched no scene, per sensor -- "prepared" counts windows
    that were *attempted*, so a clean prepare summary does not prove S1 landed
 4. acquisition dates ASCEND from mo01 to mo12 -- the original export stored them
    descending (per_period_mosaic_reverse_time_order defaults to True), which is
    the defect the monthly layer scheme removes structurally
 5. dates fall inside the window's own calendar year
-6. S1 and S2 timestep i cover the same 30-day period, since both use identical
-   time_offsets
+6. S1 (and Landsat) timestep i covers the same 30-day period as S2's, since
+   all monthly layers use identical time_offsets
 
 Dates come from each item's ``geometry.time_range`` rather than from parsing
 scene names, so it does not depend on a sensor's naming convention.
 
 Usage::
 
-    python scripts/tools/check_year_aligned_imagery.py \
+    python scripts/archived/year_aligned_evals/check_year_aligned_imagery.py \
         --ds_path /weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/pastis_year_aligned
 
     # every dataset at once
     for n in africa_crop_mask canada_crops_coarse canada_crops_fine descals \
              ethiopia_crops glance lcmap_lu us_trees pastis; do
-        python scripts/tools/check_year_aligned_imagery.py --ds_path \
+        python scripts/archived/year_aligned_evals/check_year_aligned_imagery.py --ds_path \
             /weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/${n}_year_aligned
     done
 """
@@ -37,11 +39,13 @@ from datetime import datetime
 from pathlib import Path
 
 MONTHS = 12
-SENSORS = {"sentinel2_l2a_mo": "s2", "sentinel1_mo": "s1"}
+SENSORS = {"sentinel2_l2a_mo": "s2", "sentinel1_mo": "s1", "landsat_mo": "landsat"}
+# Checked only when the dataset config defines its layers.
+OPTIONAL_SENSORS = {"landsat"}
 
 
 def sensor_of(layer_name: str) -> str | None:
-    """Map a layer name to 's2'/'s1', or None if it is not monthly imagery."""
+    """Map a layer name to 's2'/'s1'/'landsat', or None if not monthly imagery."""
     for prefix, sensor in SENSORS.items():
         if layer_name.startswith(prefix):
             return sensor
@@ -74,6 +78,13 @@ def main() -> int:
         return 1
     random.seed(args.seed)
     sample = random.sample(window_dirs, min(args.sample, len(window_dirs)))
+
+    config_layers = json.loads((root / "config.json").read_text()).get("layers", {})
+    configured = {sensor_of(name) for name in config_layers} - {None}
+    sensors = [
+        s for s in SENSORS.values() if s not in OPTIONAL_SENSORS or s in configured
+    ]
+    prefixes = [p for p, s in SENSORS.items() if s in sensors]
 
     empty: Counter = Counter()
     total: Counter = Counter()
@@ -109,10 +120,10 @@ def main() -> int:
                     )
 
         # layer -> date, per sensor, indexed by month number
-        dates: dict[str, dict[int, datetime | None]] = {"s1": {}, "s2": {}}
+        dates: dict[str, dict[int, datetime | None]] = {s: {} for s in sensors}
         for entry in json.loads(items_path.read_text()):
             sensor = sensor_of(entry["layer_name"])
-            if sensor is None:
+            if sensor not in dates:
                 continue
             month = int(entry["layer_name"][-2:])
             date = first_date(entry)
@@ -121,7 +132,7 @@ def main() -> int:
             if date is None:
                 empty[sensor] += 1
 
-        for sensor in ("s2", "s1"):
+        for sensor in sensors:
             got = dates[sensor]
             if len(got) != MONTHS:
                 note(
@@ -143,33 +154,36 @@ def main() -> int:
         # Materialize progress: it writes a "completed" marker inside each layer
         # directory (storage/file.py:mark_layer_completed), so disk state is the
         # progress signal. Layers whose period matched no scene never get one,
-        # so a window can legitimately top out just below 24.
+        # so a window can legitimately top out just below the full count.
         done = sum(
             1
-            for prefix in SENSORS
+            for prefix in prefixes
             for m in range(1, MONTHS + 1)
             if (window_dir / "layers" / f"{prefix}{m:02d}" / "completed").exists()
         )
         materialized_layers += done
-        if done == 2 * MONTHS:
+        if done == len(sensors) * MONTHS:
             fully_materialized += 1
 
         # co-registration: same month index should sit in the same 30-day period
-        for month in range(1, MONTHS + 1):
-            d1, d2 = dates["s1"].get(month), dates["s2"].get(month)
-            if d1 is None or d2 is None:
-                continue
-            if abs((d1 - d2).days) > 31:
-                note(
-                    "s1/s2 timestep misaligned",
-                    f"{window_dir.name} mo{month:02d}: s1={d1.date()} s2={d2.date()}",
-                )
+        for other in (s for s in sensors if s != "s2"):
+            for month in range(1, MONTHS + 1):
+                d1, d2 = dates[other].get(month), dates["s2"].get(month)
+                if d1 is None or d2 is None:
+                    continue
+                if abs((d1 - d2).days) > 31:
+                    note(
+                        f"{other}/s2 timestep misaligned",
+                        f"{window_dir.name} mo{month:02d}: "
+                        f"{other}={d1.date()} s2={d2.date()}",
+                    )
 
     print(f"dataset: {root.name}")
+    print(f"sensors checked: {', '.join(sensors)}")
     print(f"windows sampled: {checked}/{len(sample)} (of {len(window_dirs)} total)\n")
 
     if checked:
-        expected = checked * 2 * MONTHS
+        expected = checked * len(sensors) * MONTHS
         print("materialize progress:")
         print(
             f"  windows fully materialized: {fully_materialized}/{checked} "
@@ -182,7 +196,7 @@ def main() -> int:
         print()
 
     print("empty timesteps (matched no scene):")
-    for sensor in ("s2", "s1"):
+    for sensor in sensors:
         if total[sensor]:
             pct = empty[sensor] / total[sensor]
             flag = "  <-- LOOK" if pct > 0.25 else ""
@@ -194,8 +208,11 @@ def main() -> int:
     print()
 
     if not problems:
-        print("all structural checks passed: calendar-anchored, 24 layers, dates")
-        print("ascending within the window's year, S1/S2 timesteps co-registered")
+        print(
+            f"all structural checks passed: calendar-anchored, "
+            f"{len(sensors) * MONTHS} layers, dates"
+        )
+        print("ascending within the window's year, timesteps co-registered with S2")
         return 0
 
     print("PROBLEMS:")
