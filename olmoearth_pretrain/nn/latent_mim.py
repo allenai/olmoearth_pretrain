@@ -121,6 +121,15 @@ class LatentMIM(nn.Module, DistributedMixins):
         for p in self.target_encoder.parameters():
             p.requires_grad = False
 
+    def train(self, mode: bool = True) -> "LatentMIM":
+        """Set the training mode, keeping the target encoder in eval mode.
+
+        The target encoder only produces targets, so drop-path stays off for it.
+        """
+        super().train(mode)
+        self.target_encoder.eval()
+        return self
+
     def forward(
         self,
         x: MaskedOlmoEarthSample,
