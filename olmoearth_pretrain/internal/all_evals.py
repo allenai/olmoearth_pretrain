@@ -1947,6 +1947,43 @@ FT_EVAL_TASKS = {
     ),
 }
 
+# PASTIS changed-year benchmark: train on the PASTIS 2019 train/val folds, test on the
+# same places re-imaged in a year when their crop changed (plus the 2019 test fold as
+# reference). Per-set scores are logged as cy_* test metrics (see
+# evals/datasets/changed_year.py).
+EVAL_TASKS["pastis_changed_probe_sentinel2"] = DownstreamTaskConfig(
+    dataset="pastis_changed_s2",
+    # 16 tiles per embedding batch: 64 runs out of memory on an 80GB GPU with v1.2.
+    embedding_batch_size=16,
+    probe_batch_size=8,
+    num_workers=2,
+    pooling_type=PoolingType.MEAN,
+    norm_stats_from_pretrained=True,
+    probe_lr=0.1,
+    eval_interval=Duration.epochs(50),
+    input_modalities=[Modality.SENTINEL2_L2A.name],
+    epochs=50,
+    eval_mode=EvalMode.LINEAR_PROBE,
+    primary_metric=EvalMetric.MIOU,
+    window_size=16,
+    patch_size=1,
+    tile_samples=True,
+    quantize_embeddings=True,
+)
+FT_EVAL_TASKS["pastis_changed_ft_sentinel2"] = DownstreamTaskConfig(
+    dataset="pastis_changed_s2",
+    ft_batch_size=16,
+    num_workers=8,
+    pooling_type=PoolingType.MEAN,
+    norm_stats_from_pretrained=True,
+    input_modalities=[Modality.SENTINEL2_L2A.name],
+    epochs=50,
+    primary_metric=EvalMetric.MIOU,
+    window_size=128,
+    patch_size=4,
+    tile_samples=True,
+)
+
 
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     """Build the trainer config for an experiment."""
