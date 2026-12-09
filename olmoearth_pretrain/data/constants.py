@@ -27,6 +27,10 @@ MAX_SEQUENCE_LENGTH = 12
 BASE_GSD = 10
 # Default nodata value for Sentinel-1 data.
 SENTINEL1_NODATA = -32768
+# Sentinel-1 values (in dB) below this are not backscatter: GRD border noise in products
+# processed before ESA IPF 2.90 (March 2018) sits around -60 to -40 dB, and
+# convert_to_db maps zeros to -100 dB.
+SENTINEL1_MIN_VALID_DB = -37.0
 
 # Number of timesteps for YEAR data.
 YEAR_NUM_TIMESTEPS = 12
