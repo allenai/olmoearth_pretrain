@@ -299,8 +299,10 @@ class OpenSetPixelHead(nn.Module):
     # ------------------------------------------------------------------
     # Per-pixel embeddings
     # ------------------------------------------------------------------
-    def pixel_embeddings(self, location_tokens: Tensor, k_h: int, k_w: int) -> Tensor:
-        """``[B, n_h, n_w, D]`` tokens -> ``[B, n_h * k_h, n_w * k_w, E]`` embeddings."""
+    def _cell_params(
+        self, location_tokens: Tensor, k_h: int, k_w: int
+    ) -> tuple[Tensor, Tensor | None]:
+        """Per sub-pixel weights ``[k_h * k_w, E, D]`` and biases ``[k_h * k_w, E]``."""
         mps, e = self.max_patch_size, self.pixel_embedding_dim
         weight, bias = SupervisionHead._linear_params(self.pixel_proj, location_tokens)
         device = location_tokens.device
@@ -312,13 +314,51 @@ class OpenSetPixelHead(nn.Module):
         # pixel_proj rows are ordered (i, j, e): sub-cell row, sub-cell col, channel.
         weight = torch.einsum(
             "yxij,ijed->yxed", mix, weight.view(mps, mps, e, -1)
-        ).reshape(k_h * k_w * e, -1)
+        ).reshape(k_h * k_w, e, -1)
         if bias is not None:
             bias = torch.einsum("yxij,ije->yxe", mix, bias.view(mps, mps, e)).reshape(
-                -1
+                k_h * k_w, e
             )
-        raw = F.linear(location_tokens, weight, bias)
+        return weight, bias
+
+    def pixel_embeddings(self, location_tokens: Tensor, k_h: int, k_w: int) -> Tensor:
+        """``[B, n_h, n_w, D]`` tokens -> dense ``[B, n_h * k_h, n_w * k_w, E]`` embeddings."""
+        weight, bias = self._cell_params(location_tokens, k_h, k_w)
+        e = self.pixel_embedding_dim
+        raw = F.linear(
+            location_tokens,
+            weight.flatten(0, 1),
+            None if bias is None else bias.flatten(),
+        )
         return rearrange(raw, "b ph pw (i j e) -> b (ph i) (pw j) e", i=k_h, j=k_w, e=e)
+
+    def pixel_embeddings_at(
+        self, location_tokens: Tensor, k_h: int, k_w: int, pix: Tensor
+    ) -> Tensor:
+        """Embeddings ``[L, P, E]`` of only the pixels ``pix`` (``[L, P]`` flat indices).
+
+        Same values as gathering ``pixel_embeddings`` at ``pix``, without the dense
+        ``[L, H, W, E]`` map: each pixel is its cell token times its sub-pixel's
+        weights, one matmul per sub-pixel position (at most ``k_h * k_w``).
+        """
+        n_l, n_p = pix.shape
+        n_w, d = location_tokens.shape[2], location_tokens.shape[3]
+        weight, bias = self._cell_params(location_tokens, k_h, k_w)
+        width = n_w * k_w
+        y, x = pix // width, pix % width
+        cell = (y // k_h) * n_w + x // k_w
+        sub = ((y % k_h) * k_w + x % k_w).flatten()
+        tokens = location_tokens.flatten(1, 2).gather(
+            1, cell.unsqueeze(-1).expand(-1, -1, d)
+        )
+        order = sub.argsort()
+        counts = torch.bincount(sub, minlength=k_h * k_w).tolist()
+        parts = [
+            F.linear(chunk, weight[s], None if bias is None else bias[s])
+            for s, chunk in enumerate(tokens.flatten(0, 1)[order].split(counts))
+            if chunk.shape[0]
+        ]
+        return torch.cat(parts)[order.argsort()].view(n_l, n_p, -1)
 
     # ------------------------------------------------------------------
     # Labels
@@ -462,37 +502,42 @@ class OpenSetPixelHead(nn.Module):
             return loss, metrics
 
         cls, reg_ds, reg_target = cls[idx], reg_ds[idx], reg_target[idx]
-        emb = self.pixel_embeddings(location_tokens[idx], h // n_h, w // n_w)
-        emb = emb.flatten(1, 2)  # [L, H * W, E]
+        tokens = location_tokens[idx]
+        k_h, k_w = h // n_h, w // n_w
+        has_cls, has_reg = bool((cls >= 0).any()), bool((reg_ds >= 0).any())
+        # Embeddings of only the drawn pixels (under the caller's autocast).
+        if has_cls:
+            cls_pix, cls_keep = self.sample_pixels(cls, self.num_canonical)
+            cls_feats = self.pixel_embeddings_at(tokens, k_h, k_w, cls_pix)
+        if has_reg:
+            reg_pix, reg_keep = self.sample_pixels(reg_ds, None)
+            reg_feats = self.pixel_embeddings_at(tokens, k_h, k_w, reg_pix)
         with torch.autocast(device.type, enabled=False):
             total = torch.zeros((), device=device)
-            if bool((cls >= 0).any()):
-                pix, keep = self.sample_pixels(cls, self.num_canonical)
-                target = cls.gather(1, pix).clamp(min=0)  # [L, P]
-                feats = emb.gather(
-                    1, pix.unsqueeze(-1).expand(-1, -1, emb.shape[-1])
-                ).float()
+            if has_cls:
+                keep = cls_keep
+                # Logits only for real draws (not the padding of sparse samples).
+                target = cls.gather(1, cls_pix)[keep]  # [N]
+                feats = cls_feats[keep].float()
                 logits = F.linear(feats, self.cls_head.weight, self.cls_head.bias)
                 logits = logits.masked_fill(~self.allowed[target], float("-inf"))
-                per_pixel = F.cross_entropy(
-                    logits.flatten(0, 1), target.flatten(), reduction="none"
-                ).view_as(target)
+                per_pixel = torch.zeros(keep.shape, device=device).masked_scatter(
+                    keep, F.cross_entropy(logits, target, reduction="none")
+                )
                 ce, n_ce = self._sample_mean(per_pixel, keep)
                 total = total + self.seg_loss_weight * ce
-                correct = (logits.argmax(-1) == target) & keep
+                correct = logits.argmax(-1) == target
                 metrics["open_set/ce"] = ce.detach()
                 metrics["open_set/acc"] = (
-                    (correct.sum() / keep.sum().clamp(min=1)).detach().float()
+                    (correct.sum() / correct.numel()).detach().float()
                 )
                 metrics["open_set/ce_samples"] = n_ce.detach().float()
                 metrics["open_set/ce_pixels"] = keep.sum().detach().float()
-            if bool((reg_ds >= 0).any()):
-                pix, keep = self.sample_pixels(reg_ds, None)
-                ds = reg_ds.gather(1, pix).clamp(min=0)
-                target = reg_target.gather(1, pix)
-                feats = emb.gather(
-                    1, pix.unsqueeze(-1).expand(-1, -1, emb.shape[-1])
-                ).float()
+            if has_reg:
+                keep = reg_keep
+                ds = reg_ds.gather(1, reg_pix).clamp(min=0)
+                target = reg_target.gather(1, reg_pix)
+                feats = reg_feats.float()
                 preds = F.linear(feats, self.reg_head.weight, self.reg_head.bias)
                 pred = preds.gather(2, ds.unsqueeze(-1)).squeeze(-1)
                 per_pixel = (pred - target) ** 2

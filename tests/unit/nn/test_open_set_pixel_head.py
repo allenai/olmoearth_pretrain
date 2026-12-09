@@ -310,3 +310,22 @@ def test_open_set_modalities_are_registered() -> None:
         Modality.OPEN_SET_CHANGE_BOUNDARY,
     ):
         assert Modality.get(m.name).skip_normalization
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 8])
+def test_sparse_pixel_embeddings_match_dense(k: int) -> None:
+    """pixel_embeddings_at == the dense map gathered at the same pixels (+ grads)."""
+    torch.manual_seed(0)
+    head = _head([0], torch.ones(1, 1, dtype=torch.bool))
+    tokens = torch.randn(3, 2, 3, D, requires_grad=True)
+    h, w = 2 * k, 3 * k
+    pix = torch.randint(0, h * w, (3, 7))
+    sparse = head.pixel_embeddings_at(tokens, k, k, pix)
+    dense = head.pixel_embeddings(tokens, k, k).flatten(1, 2)
+    ref = dense.gather(1, pix.unsqueeze(-1).expand(-1, -1, E))
+    torch.testing.assert_close(sparse, ref)
+    probe = torch.randn_like(ref)
+    g1 = torch.autograd.grad((sparse * probe).sum(), [tokens, head.pixel_proj.weight])
+    g2 = torch.autograd.grad((ref * probe).sum(), [tokens, head.pixel_proj.weight])
+    for a, b in zip(g1, g2):
+        torch.testing.assert_close(a, b)

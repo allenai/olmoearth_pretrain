@@ -21,7 +21,8 @@ Everything of arm M (``rc_pixsup.py``: the released v1.3 recipe, random patch si
   read, at the drawn location-query patch size, per-pixel 256-d embeddings (the
   per-cell path of ``SupervisionHead``), one shared canonical class matrix scored on up
   to 256 class-balanced labeled pixels per sample, masked-softmax CE with the target's
-  exclusions at -inf, plus the regression-layer MSE; per-sample averages, total weight
+  exclusions at -inf, plus the regression-layer MSE (embeddings computed only at the
+  drawn pixels); per-sample averages, total weight
   0.1 (``SUP_LOSS_WEIGHT`` of ``open_set_base.py``; seg / reg weights 1.0).
 * Schedule: 667,200 steps (M's 300 epochs of osm_sampling at batch 512), fixed in
   steps because the concatenated dataset is ~2.2x larger.
@@ -47,8 +48,14 @@ the concatenated dataset config has no top-level ``cache_dir``)::
 
 import dataclasses
 import hashlib
+import os
 import sys
 from pathlib import Path
+
+# The placeholder smoke OOMed at step 131 with ~7.5 GiB reserved-but-unallocated
+# (fragmentation from variable batch shapes); as distill_ps2.py (arm F). Set before CUDA
+# initializes in each rank; the launcher also propagates it to the Beaker job.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
