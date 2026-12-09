@@ -170,6 +170,8 @@ class BalancedTrialConfig:
         """Validates the config."""
         if (self.n_folds is not None) and (self.n_folds < 1):
             raise ValueError(f"n_folds cannot be < 1, got {self.n_folds}")
+        if (self.max_folds is not None) and (self.max_folds < 1):
+            raise ValueError(f"max_folds cannot be < 1, got {self.max_folds}")
 
 
 @dataclass
