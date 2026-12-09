@@ -21,10 +21,7 @@ from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
 )
-from olmoearth_pretrain.nn.open_set_pixel_head import (
-    OPEN_SET_LOSS_KEY,
-    finalize_open_set_metrics,
-)
+from olmoearth_pretrain.nn.open_set_pixel_head import finalize_open_set_metrics
 from olmoearth_pretrain.nn.pixel_targets import (
     gather_pixels,
     offsets_to_query_shift,
@@ -34,6 +31,7 @@ from olmoearth_pretrain.nn.pixel_targets import (
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
 from olmoearth_pretrain.train.cast_once import LinearWeightCaster
+from olmoearth_pretrain.train.chunked_forward import chunked_forward
 from olmoearth_pretrain.train.fine_patch_distill import (
     crop_pixel_window,
     fine_patch_distill_loss,
@@ -99,6 +97,12 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         distill_max_teacher_timesteps: If set, the teacher sees only the first this
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
+        max_forward_location_queries: If set, a microbatch with more location queries
+            than this (samples x queries per sample) runs the model forward in
+            ``ceil(total / max_forward_location_queries)`` batch chunks
+            (``olmoearth_pretrain.train.chunked_forward``): the losses still see the
+            whole microbatch, so the loss and gradients are unchanged; only the peak
+            activation memory drops, for one extra forward pass on those steps.
     """
 
     loss_config: LossConfig = field(
@@ -126,6 +130,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_loss_weight: float = 1.0
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
+    max_forward_location_queries: int | None = None
 
     def build(
         self,
@@ -144,6 +149,23 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             device=device,
             **kwargs,
         )
+
+
+def location_token_grid(
+    student_outputs: dict[str, Any] | None,
+    batch: MaskedOlmoEarthSample,
+    patch_size: int,
+    location_query_patch_size: int | None,
+) -> torch.Tensor:
+    """``[B, n_h, n_w, D]`` location tokens from the model's flattened ``[B, N, D]`` ones."""
+    if student_outputs is None:
+        raise ValueError("the open-set head requires an AttentionPooler")
+    tokens = student_outputs["location_tokens"]
+    h_p, w_p = spatial_token_grid(batch, patch_size)
+    per_token = patch_size // (location_query_patch_size or patch_size)
+    return tokens.reshape(
+        tokens.shape[0], h_p * per_token, w_p * per_token, tokens.shape[-1]
+    )
 
 
 class LatentMIMTrainModule(OlmoEarthTrainModule):
@@ -207,6 +229,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_loss_weight: float = 1.0,
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
+        max_forward_location_queries: int | None = None,
     ):
         """Initialize the training module.
 
@@ -252,6 +275,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_loss_weight: Weight on the distillation loss.
             distill_max_teacher_timesteps: Cap on the teacher's timesteps.
             distill_modalities: Modalities the teacher sees.
+            max_forward_location_queries: Location queries above which a microbatch's
+                model forward runs in batch chunks (same loss, less memory).
         """
         super().__init__(
             model=model,
@@ -344,6 +369,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 f"Loaded distillation teacher from {distill_teacher_checkpoint}"
             )
             self.total_loss_name = f"{self.total_loss_name}+fine_patch_distill"
+
+        if (
+            max_forward_location_queries is not None
+            and max_forward_location_queries < 1
+        ):
+            raise ValueError("max_forward_location_queries must be positive")
+        self.max_forward_location_queries = max_forward_location_queries
 
         self.weight_caster: LinearWeightCaster | None = None
         if cast_linear_weights_once:
@@ -595,6 +627,72 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
         return output_dict["location_tokens"]
 
+    def num_forward_chunks(
+        self,
+        batch: MaskedOlmoEarthSample,
+        patch_size: int,
+        location_query_patch_size: int | None,
+    ) -> int:
+        """Batch chunks for this microbatch's model forward (1 = one ordinary forward)."""
+        if self.max_forward_location_queries is None:
+            return 1
+        h_p, w_p = spatial_token_grid(batch, patch_size)
+        per_token = patch_size // (location_query_patch_size or patch_size)
+        total = batch.batch_size * h_p * per_token * w_p * per_token
+        chunks = -(-total // self.max_forward_location_queries)
+        return max(1, min(chunks, batch.batch_size))
+
+    def _run_model(
+        self,
+        batch: MaskedOlmoEarthSample,
+        patch_size: int,
+        query_pixel_shift: torch.Tensor | None,
+        location_query_patch_size: int | None,
+        pixel_offsets: torch.Tensor | None,
+        pixel_window: tuple[torch.Tensor, torch.Tensor, int] | None,
+    ) -> tuple[Any, ...]:
+        """``self.model(...)``, in batch chunks when the microbatch is too large.
+
+        Chunked, the outputs are still the whole microbatch's (concatenated), so the
+        losses computed from them are exactly the unchunked ones; see
+        ``olmoearth_pretrain.train.chunked_forward``.
+        """
+        num_chunks = self.num_forward_chunks(
+            batch, patch_size, location_query_patch_size
+        )
+        if num_chunks == 1:
+            return self.model(
+                batch,
+                patch_size,
+                query_pixel_shift=query_pixel_shift,
+                location_query_patch_size=location_query_patch_size,
+                pixel_offsets=pixel_offsets,
+                pixel_window=pixel_window,
+            )
+        if pixel_window is not None:
+            raise NotImplementedError(
+                "chunked model forward with the fine-patch teacher window"
+            )
+        chunk_size = -(-batch.batch_size // num_chunks)
+        chunks = split_masked_batch(batch, chunk_size)
+
+        def _slice(t: torch.Tensor | None, i: int) -> torch.Tensor | None:
+            return None if t is None else t[i * chunk_size : (i + 1) * chunk_size]
+
+        def run_chunk(i: int) -> tuple[Any, ...]:
+            return self.model(
+                chunks[i],
+                patch_size,
+                query_pixel_shift=_slice(query_pixel_shift, i),
+                location_query_patch_size=location_query_patch_size,
+                pixel_offsets=_slice(pixel_offsets, i),
+            )
+
+        logger.info(
+            f"Chunked model forward: {len(chunks)} chunks of <= {chunk_size} samples"
+        )
+        return chunked_forward(run_chunk, len(chunks), self.device)
+
     def model_forward(
         self,
         batch: MaskedOlmoEarthSample,
@@ -644,7 +742,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 extra_metrics,
                 supervision_preds,
                 student_outputs,
-            ) = self.model(
+            ) = self._run_model(
                 batch,
                 patch_size,
                 query_pixel_shift=query_pixel_shift,
@@ -655,9 +753,16 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
-            open_set_out = (
-                extra_metrics.pop(OPEN_SET_LOSS_KEY, None) if extra_metrics else None
-            )
+            open_set_out = None
+            if self.model.open_set_head is not None:
+                # Under autocast like the model forward, on the whole microbatch's
+                # location tokens (its loss averages over the microbatch's samples).
+                open_set_out = self.model.open_set_head(
+                    location_token_grid(
+                        student_outputs, batch, patch_size, location_query_patch_size
+                    ),
+                    batch,
+                )
             ema_target = None
             if self.model.ema_target_encoder is not None:
                 ema_target = self.ema_target_forward(batch, patch_size)

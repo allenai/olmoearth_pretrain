@@ -66,11 +66,11 @@ from rc_pixsup import (
     build_dataloader_config as _m_build_dataloader_config,  # noqa: E402
 )
 from rc_pixsup import build_model_config as _m_build_model_config  # noqa: E402
-from rc_ps8 import build_common_components as _m_build_common_components  # noqa: E402
-from rc_ps8 import build_dataset_config as _m_build_dataset_config  # noqa: E402
-from rc_ps8 import (  # noqa: E402
+from rc_pixsup import (  # noqa: E402
     build_train_module_config as _m_build_train_module_config,
 )
+from rc_ps8 import build_common_components as _m_build_common_components  # noqa: E402
+from rc_ps8 import build_dataset_config as _m_build_dataset_config  # noqa: E402
 from rc_ps8 import build_trainer_config as _m_build_trainer_config  # noqa: E402
 from rc_ps8 import build_visualize_config  # noqa: E402
 from v1_2.base import ONLY_DECODE_MODALITIES  # noqa: E402
