@@ -129,6 +129,15 @@ class SupervisionHead(nn.Module):
       3. Unfold to ``[B, n_h * max_ps, n_w * max_ps, 1, C]``.
       4. Bilinearly resize to the target's pixel resolution.
 
+    When each cell covers a whole number ``k`` of target pixels per side and ``k``
+    divides max_ps (per-pixel location queries: k = the location-query patch size), the
+    resize is an integer-factor bilinear downsample that never crosses a cell: target
+    pixel ``j`` of a cell reads that cell's sub-cells around ``s * j + (s - 1) / 2``
+    (``s = max_ps / k``). Steps 2-4 are then computed exactly (same values up to bf16
+    rounding) as one Linear with those averaged weight rows, predicting ``k^2 * C``
+    values per cell instead of ``max_ps^2 * C`` (64x fewer at k = 1, where the
+    unfolded grid of a 64 x 64-query sample would hold 64 * 64 * 64 * C values).
+
     Non-spatial modalities read the mean-location-token grid and predict ``[B, C]``.
     """
 
@@ -190,6 +199,72 @@ class SupervisionHead(nn.Module):
         ).to(orig_dtype)
         return rearrange(output, "(b t) c h w -> b h w t c", b=b, t=t)
 
+    def _subcell_average(self, k: int, device: torch.device) -> Tensor:
+        """``[k, max_ps]``: the bilinear weights of each of a cell's k target pixels.
+
+        Bilinear downsampling by the integer factor ``s = max_ps / k`` (align_corners
+        False) samples sub-cell position ``s * j + (s - 1) / 2`` for target pixel j:
+        one sub-cell when s is odd, the mean of two neighbours when s is even.
+        """
+        mps = self.max_patch_size
+        s = mps // k
+        weights = torch.zeros(k, mps, device=device)
+        for j in range(k):
+            if s % 2:
+                weights[j, s * j + (s - 1) // 2] = 1.0
+            else:
+                weights[j, s * j + s // 2 - 1] = 0.5
+                weights[j, s * j + s // 2] = 0.5
+        return weights
+
+    @staticmethod
+    def _linear_params(linear: nn.Linear, x: Tensor) -> tuple[Tensor, Tensor | None]:
+        """The weight and bias ``linear(x)`` would use (cast-once bf16 copies if active).
+
+        Mirrors ``olmoearth_pretrain.train.cast_once._cast_once_linear_forward`` so the
+        gradient lands where the cast-once caster collects it.
+        """
+        state = getattr(linear, "_oe_cast_once", None)
+        if state is not None and state[0].active:
+            device_type = x.device.type
+            if (
+                torch.is_autocast_enabled(device_type)
+                and torch.get_autocast_dtype(device_type) == state[0].dtype
+            ):
+                return state[1], state[2]
+        return linear.weight, linear.bias
+
+    def _predict_at_target(
+        self,
+        head: nn.Linear,
+        location_tokens: Tensor,
+        num_channels: int,
+        k_h: int,
+        k_w: int,
+    ) -> Tensor:
+        """Unfold + bilinear resize as one Linear when cells cover k_h x k_w pixels."""
+        mps = self.max_patch_size
+        weight, bias = self._linear_params(head, location_tokens)
+        a_h = self._subcell_average(k_h, location_tokens.device)
+        a_w = self._subcell_average(k_w, location_tokens.device)
+        # [k_h, k_w, mps, mps] -> applied to the (i j) sub-cells of every channel
+        mix = torch.einsum("yi,xj->yxij", a_h, a_w).to(weight.dtype)
+        weight = torch.einsum(
+            "yxij,cijd->cyxd", mix, weight.view(num_channels, mps, mps, -1)
+        ).reshape(num_channels * k_h * k_w, -1)
+        if bias is not None:
+            bias = torch.einsum(
+                "yxij,cij->cyx", mix, bias.view(num_channels, mps, mps)
+            ).reshape(-1)
+        raw = F.linear(location_tokens.unsqueeze(3), weight, bias)
+        return rearrange(
+            raw,
+            "b ph pw t (c i j) -> b (ph i) (pw j) t c",
+            c=num_channels,
+            i=k_h,
+            j=k_w,
+        )
+
     def forward(
         self, location_tokens: Tensor, batch: MaskedOlmoEarthSample
     ) -> dict[str, Tensor]:
@@ -213,6 +288,21 @@ class SupervisionHead(nn.Module):
                 output = head(location_tokens.mean(dim=(1, 2)))  # [B, C]
             else:
                 num_channels = self.modality_configs[sup_name].num_output_channels
+                raw_target = getattr(batch, sup_name, None)
+                n_h, n_w = location_tokens.shape[1], location_tokens.shape[2]
+                if raw_target is not None:
+                    t_h, t_w = raw_target.shape[1], raw_target.shape[2]
+                    k_h, k_w = t_h // n_h, t_w // n_w
+                    if (
+                        k_h * n_h == t_h
+                        and k_w * n_w == t_w
+                        and mps % k_h == 0
+                        and mps % k_w == 0
+                    ):
+                        predictions[sup_name] = self._predict_at_target(
+                            head, location_tokens, num_channels, k_h, k_w
+                        )
+                        continue
                 raw = head(location_tokens.unsqueeze(3))  # [B, n_h, n_w, 1, mps^2 * C]
                 output = rearrange(
                     raw,
