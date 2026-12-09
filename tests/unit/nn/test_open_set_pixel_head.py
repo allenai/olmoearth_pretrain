@@ -329,3 +329,24 @@ def test_sparse_pixel_embeddings_match_dense(k: int) -> None:
     g2 = torch.autograd.grad((ref * probe).sum(), [tokens, head.pixel_proj.weight])
     for a, b in zip(g1, g2):
         torch.testing.assert_close(a, b)
+
+
+def test_h5_cache_free_space_guard(tmp_path: Path, monkeypatch) -> None:
+    """The H5 cache stops growing below cache_min_free_gb (run O's two caches)."""
+    import shutil
+    from collections import namedtuple
+
+    from upath import UPath
+
+    from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+
+    ds = object.__new__(OlmoEarthDataset)
+    ds.cache_dir = UPath(tmp_path)
+    ds.cache_min_free_gb = 0.0
+    assert ds._cache_has_room()
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10, 9, 400e9))
+    ds.cache_min_free_gb = 500.0
+    assert not ds._cache_has_room()
+    ds.cache_min_free_gb = 300.0
+    assert ds._cache_has_room()

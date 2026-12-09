@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -430,6 +431,7 @@ class OlmoEarthDataset(Dataset):
         seed: int = 0,
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
+        cache_min_free_gb: float = 0.0,
     ):
         """Initialize the dataset.
 
@@ -455,6 +457,9 @@ class OlmoEarthDataset(Dataset):
             seed: For selecting the dataset percentage.
             apply_cutmix: Whether or not to apply CutMix augmentation during subsetting.
             filter_idx_file: If not None, filters indices by the values in this numpy array
+            cache_min_free_gb: With cache_dir, stop adding files to the cache once the
+                cache filesystem has less than this much free space (GB); uncached
+                files are then read from h5py_dir. 0 = no limit.
 
         Returns:
             None
@@ -465,6 +470,7 @@ class OlmoEarthDataset(Dataset):
         self.cache_dir = cache_dir
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_min_free_gb = cache_min_free_gb
 
         self.training_modalities = training_modalities
 
@@ -836,6 +842,13 @@ class OlmoEarthDataset(Dataset):
             return
         time.sleep(time_to_sleep)
 
+    def _cache_has_room(self) -> bool:
+        """Whether the cache filesystem still has ``cache_min_free_gb`` free."""
+        if self.cache_min_free_gb <= 0:
+            return True
+        free = shutil.disk_usage(os.fspath(self.cache_dir)).free
+        return free >= self.cache_min_free_gb * 1e9
+
     def read_h5_file(
         self, h5_file_path: UPath
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -843,15 +856,22 @@ class OlmoEarthDataset(Dataset):
         if self.cache_dir is not None:
             cache_file_path = self.cache_dir / h5_file_path.name
             logger.debug(f"Caching H5 file {h5_file_path} to {cache_file_path}")
-            if not cache_file_path.exists():
+            if cache_file_path.exists():
+                h5_file_path = cache_file_path
+            elif self._cache_has_room():
                 self._apply_throttling()
                 # Copy to a temp file first and then atomically rename it to avoid
-                # concurrency issues.
-                tmp_file_path = self.cache_dir / (h5_file_path.name + ".tmp")
+                # concurrency issues (per-process name: two workers may fetch the
+                # same file; the second rename just replaces identical bytes).
+                tmp_file_path = self.cache_dir / (
+                    f"{h5_file_path.name}.{os.getpid()}.tmp"
+                )
                 with h5_file_path.open("rb") as src, tmp_file_path.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
                 tmp_file_path.rename(cache_file_path)
-            h5_file_path = cache_file_path
+                h5_file_path = cache_file_path
+            else:
+                self._apply_throttling()
 
         else:
             self._apply_throttling()
@@ -1020,6 +1040,7 @@ class OlmoEarthDatasetConfig(Config):
     seed: int = 0
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
+    cache_min_free_gb: float = 0.0
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""

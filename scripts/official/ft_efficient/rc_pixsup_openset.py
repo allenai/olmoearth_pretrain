@@ -117,6 +117,9 @@ OPEN_SET_FILTER_IDX_FILE = (
 H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"
 OSM_CACHE_DIR = f"{H5_CACHE_DIR}/osm_sampling_1138828"
 OPEN_SET_CACHE_DIR = f"{H5_CACHE_DIR}/open_set_1448494"
+# Both caches need ~11.1 TB (osm 5.5 + open-set keep-list 5.6) of the ~12 TB free on the
+# jupiter/ceres /tmp NVMe; stop caching at 500 GB free and read the rest from WEKA.
+CACHE_MIN_FREE_GB = 500.0
 NUM_STEPS = 667_200
 
 SUP_LOSS_WEIGHT = 0.1
@@ -193,10 +196,12 @@ def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConf
     """osm_sampling (M's H5) + the FT-clean open-set H5, each cached in its own NVMe dir."""
     osm = _m_build_dataset_config(common)
     osm.cache_dir = OSM_CACHE_DIR
+    osm.cache_min_free_gb = CACHE_MIN_FREE_GB
     open_set = OlmoEarthDatasetConfig(
         h5py_dir=OPEN_SET_H5_DIR,
         training_modalities=common.training_modalities,
         cache_dir=OPEN_SET_CACHE_DIR,
+        cache_min_free_gb=CACHE_MIN_FREE_GB,
         filter_idx_file=OPEN_SET_FILTER_IDX_FILE,
     )
     return OlmoEarthConcatDatasetConfig(dataset_configs=[osm, open_set])
