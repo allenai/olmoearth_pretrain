@@ -7,6 +7,7 @@ by https://github.com/bwconrad/flexivit/
 import logging
 from collections.abc import Iterable
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -26,6 +27,59 @@ def _to_2tuple(x: int | tuple[int, ...]) -> tuple[int, int]:
         assert len(values) == 2, "x must be a 2-tuple"
         return (int(values[0]), int(values[1]))
     raise TypeError(f"Expected int or tuple[int, int], got {type(x)}")
+
+
+class StridedConvStem(nn.Module):
+    """Overlapping strided conv stem on channels-last pixels, as im2col + ``nn.Linear``.
+
+    Each layer is a 3x3, stride-2, padding-1 convolution followed by ReLU, then a final
+    1x1 convolution to ``out_dim`` that is initialized to zero (so the stem starts as a
+    no-op). The convolutions are computed as im2col (nine strided slices of the padded
+    input, concatenated over channels) and an ``nn.Linear`` (cuBLAS GEMM): cuDNN builds
+    a new execution plan for every new input shape, and pretraining draws a new
+    (timesteps, crop size) shape nearly every step, which made cuDNN convolutions
+    ~0.35 s/step slower. Layer ``i``'s Linear weight, viewed as ``[out, 3, 3, in]``, is
+    the conv kernel ``[out, in, 3, 3]`` permuted.
+    """
+
+    def __init__(
+        self, in_chans: int, channels: list[int], out_dim: int, bias: bool = True
+    ) -> None:
+        """Build the stem: ``len(channels)`` stride-2 layers, then a zero 1x1 layer."""
+        super().__init__()
+        self.layers = nn.ModuleList()
+        prev = in_chans
+        for ch in channels:
+            # Default nn.Linear init = Conv2d's default init (fan_in = 9 * prev).
+            layer = nn.Linear(9 * prev, ch, bias=bias)
+            layer._skip_custom_init = True
+            self.layers.append(layer)
+            prev = ch
+        self.out = nn.Linear(prev, out_dim, bias=bias)
+        nn.init.zeros_(self.out.weight)
+        if self.out.bias is not None:
+            nn.init.zeros_(self.out.bias)
+        self.out._skip_custom_init = True
+
+    @staticmethod
+    def _im2col(x: Tensor) -> Tensor:
+        """``[n, H, W, c]`` -> ``[n, H/2, W/2, 9c]``: 3x3 stride-2 patches (zero padding 1)."""
+        h, w = x.shape[1], x.shape[2]
+        xp = F.pad(x, (0, 0, 1, 1, 1, 1))
+        return torch.cat(
+            [
+                xp[:, dy : dy + h : 2, dx : dx + w : 2]
+                for dy in range(3)
+                for dx in range(3)
+            ],
+            dim=-1,
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """``[n, H, W, c]`` -> ``[n, H / 2^L, W / 2^L, out_dim]``."""
+        for layer in self.layers:
+            x = F.relu(layer(self._im2col(x)))
+        return self.out(x)
 
 
 class FlexiPatchEmbed(nn.Module):
@@ -154,27 +208,16 @@ class FlexiPatchEmbed(nn.Module):
                 stride=self.base_patch_size,
                 bias=bias,
             )
-        self.conv_stem: nn.Sequential | None = None
+        self.conv_stem: StridedConvStem | None = None
         if conv_stem_channels:
             if p_h != p_w or 2 ** len(conv_stem_channels) != p_h:
                 raise ValueError(
                     f"conv_stem_channels {conv_stem_channels}: {len(conv_stem_channels)} "
                     f"stride-2 convs do not reach the patch size {self.base_patch_size}"
                 )
-            stem_layers: list[nn.Module] = []
-            prev = in_chans
-            for ch in conv_stem_channels:
-                stem_layers.append(
-                    nn.Conv2d(prev, ch, kernel_size=3, stride=2, padding=1, bias=bias)
-                )
-                stem_layers.append(nn.ReLU(inplace=True))
-                prev = ch
-            stem_out = nn.Conv2d(prev, embedding_size, kernel_size=1, bias=bias)
-            nn.init.zeros_(stem_out.weight)
-            if stem_out.bias is not None:
-                nn.init.zeros_(stem_out.bias)
-            stem_layers.append(stem_out)
-            self.conv_stem = nn.Sequential(*stem_layers)
+            self.conv_stem = StridedConvStem(
+                in_chans, conv_stem_channels, embedding_size, bias=bias
+            )
         self.norm = norm_layer(embedding_size) if norm_layer else nn.Identity()
         self.interpolation = interpolation
         self.antialias = antialias
@@ -272,12 +315,12 @@ class FlexiPatchEmbed(nn.Module):
             if vis.shape[-2:] != x.shape[-2:]:
                 vis = F.interpolate(vis, size=x.shape[-2:], mode="nearest")
             x = x * vis
-        x = self.conv_stem(x)
+        x = self.conv_stem(rearrange(x, "n c h w -> n h w c"))
         if has_time_dim:
             return rearrange(
-                x, "(b t) d h w -> b h w t d", b=batch_size, t=num_timesteps
+                x, "(b t) h w d -> b h w t d", b=batch_size, t=num_timesteps
             )
-        return rearrange(x, "b d h w -> b h w d")
+        return x
 
     def forward(
         self,
