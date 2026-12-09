@@ -941,7 +941,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         several provide times the first ``input_modalities`` entry whose axis
         length matches wins (co-registered modalities share their period
         boundaries by construction; see the monthly layer scheme in
-        scripts/tools/build_year_aligned_eval_configs.py).
+        scripts/year_aligned_evals/build_year_aligned_eval_configs.py).
 
         Falls back to synthesizing monthly timestamps over
         [start_time, end_time] only when the imagery carries no times at all

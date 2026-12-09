@@ -20,13 +20,13 @@ scene names, so it does not depend on a sensor's naming convention.
 
 Usage::
 
-    python scripts/tools/check_year_aligned_imagery.py \
+    python scripts/year_aligned_evals/check_year_aligned_imagery.py \
         --ds_path /weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/pastis_year_aligned
 
     # every dataset at once
     for n in africa_crop_mask canada_crops_coarse canada_crops_fine descals \
              ethiopia_crops glance lcmap_lu us_trees pastis; do
-        python scripts/tools/check_year_aligned_imagery.py --ds_path \
+        python scripts/year_aligned_evals/check_year_aligned_imagery.py --ds_path \
             /weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/${n}_year_aligned
     done
 """

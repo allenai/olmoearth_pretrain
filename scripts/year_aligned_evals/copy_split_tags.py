@@ -18,7 +18,7 @@ Run BEFORE ingest -- afterwards means redoing a multi-hour copy.
 Usage::
 
     NAME=canada_crops_coarse
-    python scripts/tools/copy_split_tags.py \
+    python scripts/year_aligned_evals/copy_split_tags.py \
         --source_path /weka/dfive-default/olmoearth/eval_datasets/$NAME \
         --ds_path /weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/${NAME}_year_aligned
     # add --write once the dry-run summary looks right

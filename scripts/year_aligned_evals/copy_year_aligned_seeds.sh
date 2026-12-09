@@ -8,12 +8,12 @@
 # tar rather than rsync -- the same reason studio_ingest's _tar_copy_cmd does.
 #
 # Usage:
-#   nohup scripts/tools/copy_year_aligned_seeds.sh > copy_seeds.log 2>&1 &
+#   nohup scripts/year_aligned_evals/copy_year_aligned_seeds.sh > copy_seeds.log 2>&1 &
 #   tail -f copy_seeds.log
 #
-#   JOBS=4 scripts/tools/copy_year_aligned_seeds.sh        # parallelism (default 3)
-#   ONLY=us_trees scripts/tools/copy_year_aligned_seeds.sh # single dataset
-#   FORCE=1 scripts/tools/copy_year_aligned_seeds.sh       # redo completed ones
+#   JOBS=4 scripts/year_aligned_evals/copy_year_aligned_seeds.sh        # parallelism (default 3)
+#   ONLY=us_trees scripts/year_aligned_evals/copy_year_aligned_seeds.sh # single dataset
+#   FORCE=1 scripts/year_aligned_evals/copy_year_aligned_seeds.sh       # redo completed ones
 #
 # Existing non-empty destinations are skipped, so a re-run resumes rather than
 # restarting. Each copy is verified for gse and for the absence of the dropped

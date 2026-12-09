@@ -42,9 +42,9 @@ Runbook, per dataset::
     # REQUIRED to re-run after changing a dataset's year rule: apply overwrites
     # the observation dates the rule needs, so re-reading them off the staging
     # copy would shift every window by a year. Passing it always is safe.
-    python scripts/tools/reanchor_year_aligned_dataset.py plan \
+    python scripts/year_aligned_evals/reanchor_year_aligned_dataset.py plan \
         --ds_path "$DST" --seed_path "$SEED"
-    python scripts/tools/reanchor_year_aligned_dataset.py apply \
+    python scripts/year_aligned_evals/reanchor_year_aligned_dataset.py apply \
         --ds_path "$DST" --seed_path "$SEED"
 
     # 3. fetch the new imagery
