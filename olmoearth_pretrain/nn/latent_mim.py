@@ -24,7 +24,6 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHeadConfig,
 )
 from olmoearth_pretrain.nn.open_set_pixel_head import (
-    OPEN_SET_LOSS_KEY,
     OpenSetPixelHead,
     OpenSetPixelHeadConfig,
 )
@@ -127,8 +126,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 to full depth for a second latent target, predicted by the
                 decoder's aux output head (in addition to ``target_encoder``).
             open_set_head: Optional per-pixel open-set supervision head on the
-                location-token grid (training-only; its ``(loss, metrics)`` is returned
-                in ``extra_metrics`` under ``OPEN_SET_LOSS_KEY``).
+                location-token grid (training-only). The train module calls it on the
+                forward's location tokens: its loss normalizes over the whole
+                microbatch, so it stays outside the (possibly chunked) model forward.
         """
         super().__init__()
         self.encoder = encoder
@@ -259,10 +259,6 @@ class LatentMIM(nn.Module, DistributedMixins):
             if location_tokens is None:
                 raise ValueError("the supervision head requires an AttentionPooler")
             supervision_preds = self.supervision_head(location_tokens, x)
-        if self.open_set_head is not None:
-            if location_tokens is None:
-                raise ValueError("the open-set head requires an AttentionPooler")
-            extra_metrics[OPEN_SET_LOSS_KEY] = self.open_set_head(location_tokens, x)
 
         student_outputs: dict | None = None
         if location_tokens is not None:

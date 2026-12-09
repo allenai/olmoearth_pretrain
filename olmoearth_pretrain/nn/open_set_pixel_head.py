@@ -58,10 +58,6 @@ from olmoearth_pretrain.nn.supervision_head import SupervisionHead
 
 logger = logging.getLogger(__name__)
 
-# ``extra_metrics`` key carrying ``(loss, metrics)`` from ``LatentMIM.forward`` to the
-# train module, which pops it (not a metric).
-OPEN_SET_LOSS_KEY = "_open_set_loss"
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CLASS_MAPPING = "data/open_set_segmentation_data/class_mapping.json"
 
