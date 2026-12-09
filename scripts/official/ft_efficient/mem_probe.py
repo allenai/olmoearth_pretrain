@@ -47,19 +47,20 @@ SAMPLES_FILE = (
     "/weka/dfive-default/agent/favyen/2026-12-05-favyen-ft-efficient-model/memfix/"
     f"full_samples_{ARM}.json"
 )
-# (patch_size, sampled_hw_p, target_t, location_query_patch_size). The first eight are
-# the shapes with the most location queries / pooler keys at the 4096 budget (t = the
-# largest the 3072-token budget allows); the last is a light control.
+# (patch_size, sampled_hw_p, target_t, location_query_patch_size): the shapes with the
+# most location queries per sample at the 4096 budget, each at the largest t the
+# 3072-token budget allows (3 encoder band sets per timestep), plus a light control.
 SHAPES = [
-    (8, 8, 8, 1),  # 4096 queries, 48 keys each (most pooler work)
-    (8, 16, 2, 2),  # 4096 queries, 128 px crop, most decoded tokens at 4096 queries
-    (4, 16, 2, 1),  # 4096 queries, 64 px crop
-    (7, 9, 6, 1),  # 3969 queries
-    (8, 7, 10, 1),  # 3136 queries, 60 keys
-    (6, 20, 1, 2),  # 3600 queries, 4800 decoded tokens
-    (6, 10, 5, 1),  # 3600 queries
-    (8, 6, 12, 1),  # 2304 queries, 72 keys
-    (8, 8, 8, 8),  # control: 64 queries
+    (4, 32, 1, 2),  # 4096 queries, 128 px crop, 9216 decoded tokens
+    (2, 32, 1, 1),  # 4096 queries, 64 px crop, 9216 decoded tokens
+    (8, 16, 4, 2),  # 4096 queries, 128 px crop, 4608 decoded tokens
+    (4, 16, 4, 1),  # 4096 queries, 64 px crop
+    (8, 8, 12, 1),  # 4096 queries, 36 pooler keys each (most pooler work)
+    (7, 9, 12, 1),  # 3969 queries
+    (6, 20, 2, 2),  # 3600 queries, 4800 decoded tokens
+    (6, 10, 10, 1),  # 3600 queries, 30 keys
+    (4, 28, 1, 2),  # 3136 queries, 7056 decoded tokens
+    (8, 8, 12, 8),  # control: 64 queries
 ]
 REPEATS = 3
 
