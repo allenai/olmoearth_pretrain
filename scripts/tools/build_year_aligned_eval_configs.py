@@ -64,8 +64,9 @@ MONTHLY_LAYERS = {
 # with AEF, which ingests Landsat). required stays False: a required input
 # shrinks the evaluated window set for EVERY model on the dataset, which would
 # detach it from the published year-aligned numbers -- so windows with Landsat
-# coverage gaps lack the input entirely: measure per-dataset completeness
-# before registering any landsat eval task.
+# coverage gaps lack the input entirely. The *_sentinel1_sentinel2_landsat
+# tasks in all_evals.py read it: measure per-dataset completeness before
+# reading their numbers as Landsat-informed.
 LANDSAT_LAYERS = [f"landsat_mo{i:02d}" for i in range(1, 13)]
 
 # Band order must match Modality.LANDSAT.band_order (B8 first: its band sets

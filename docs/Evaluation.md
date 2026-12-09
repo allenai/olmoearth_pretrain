@@ -311,6 +311,22 @@ python -m olmoearth_pretrain.internal.full_eval_sweep_finetune \
 - **W&B logging:** Both scripts default to `EVAL_WANDB_PROJECT`. Override with `--project_name` or disable W&B via `--trainer.callbacks.wandb.enabled=False`.
 - **Inspecting results:** Use [`scripts/tools/get_max_eval_metrics_from_wandb.py`](../scripts/tools/get_max_eval_metrics_from_wandb.py) to pull the best metric per task across runs.
 
+### GeoBench Band-Name Corrections
+
+GeoBench-1.0 names the Sentinel-2 channels of **m-eurosat** and
+**m-brick-kiln** wrongly, so several of the bands fed to the model were not the
+bands their names claimed. `band_name_corrections` in
+[`evals/datasets/configs.py`](../olmoearth_pretrain/evals/datasets/configs.py)
+now remaps them (see the comments there for the measured mapping).
+
+**This breaks comparability.** m-eurosat and m-brick-kiln numbers from runs
+before the correction (introduced with the year-aligned evals, PR #614),
+and all published GeoBench numbers, were measured on the mislabelled bands. The
+task names and metric keys did not change, so W&B cannot tell the two apart:
+do not aggregate pre- and post-correction runs together (e.g. in one
+`get_max_eval_metrics_from_wandb.py` query), and re-run these two tasks rather
+than reuse older results.
+
 ---
 
 ## Landsat Eval Variants (Year-Aligned, Internal)

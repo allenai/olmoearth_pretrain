@@ -303,6 +303,14 @@ def apply(ds_path: UPath, rule: str, seed_path: UPath | None) -> None:
     config_path = ds_path / "config.json"
     config = json.loads(config_path.read_text())
 
+    # Pair every window with its source range BEFORE writing anything:
+    # source_ranges aborts on an already-applied staging copy or a window
+    # missing from the seed, and must not leave a half-applied dataset. It only
+    # reads window metadata, which the config rewrite below does not change.
+    dataset = Dataset(ds_path)
+    seed = seed_time_ranges(seed_path) if seed_path else None
+    pairs = source_ranges(dataset, seed)
+
     layers = {
         name: layer
         for name, layer in config.get("layers", {}).items()
@@ -314,10 +322,8 @@ def apply(ds_path: UPath, rule: str, seed_path: UPath | None) -> None:
         json.dump(config, f, indent=2)
     logger.info(f"wrote {config_path} with {len(layers)} layers")
 
-    dataset = Dataset(ds_path)
-    seed = seed_time_ranges(seed_path) if seed_path else None
     moved = skipped = differs = 0
-    for window, time_range in source_ranges(dataset, seed):
+    for window, time_range in pairs:
         if time_range is None:
             skipped += 1
             continue

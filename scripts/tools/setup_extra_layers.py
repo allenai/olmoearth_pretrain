@@ -53,11 +53,12 @@ After materialize completes (re-run ``plan`` until progress is ~100%):
 2. Regenerate the packaged model.yaml (build_year_aligned_eval_configs.py
    adds the optional ``landsat`` input) and commit it.
 
-Landsat eval tasks are deliberately NOT registered yet: the landsat input is
+The Landsat eval tasks (``*_ws16_ps1_sentinel1_sentinel2_landsat`` and their
+``_knn`` twins in all_evals.py) read this layer, but the landsat input stays
 ``required: false`` (a required input would shrink the evaluated window set
-for every model and detach the published numbers), which means windows with
-Landsat coverage gaps simply lack the input -- measure per-dataset
-completeness first and register tasks with eyes open.
+for every model and detach the published numbers). Windows with Landsat
+coverage gaps therefore simply lack the input, so measure per-dataset
+completeness before reading those tasks' numbers as Landsat-informed.
 
 The config.json edits change its hash, which invalidates
 ``.rslearn_dataset_index`` on their own -- no manual index deletion needed.

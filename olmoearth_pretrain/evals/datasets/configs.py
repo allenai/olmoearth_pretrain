@@ -223,6 +223,9 @@ DATASET_TO_CONFIG = {
         # Verified against the original EuroSAT tifs (EuroSAT100, 100 files):
         # channel 13 is the NIR plateau (corr 0.98 with B08) and channel 10 is
         # cirrus (mean ~12). Upstream fix for reference: torchgeo PR #2480.
+        # Results are NOT comparable with runs from before this correction or
+        # with published GeoBench numbers (same for m-brick-kiln); see
+        # "GeoBench Band-Name Corrections" in docs/Evaluation.md.
         band_name_corrections={
             "08A - Vegetation Red Edge": "09 - Water vapour",
             "09 - Water vapour": "10 - SWIR - Cirrus",
