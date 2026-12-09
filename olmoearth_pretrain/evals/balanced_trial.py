@@ -166,6 +166,11 @@ class BalancedTrialConfig:
     # ("rf", "logreg", "mlp").
     classifiers: ClassifierProbeConfig = field(default_factory=ClassifierProbeConfig)
 
+    def __post_init__(self) -> None:
+        """Validates the config."""
+        if (self.n_folds is not None) and (self.n_folds < 1):
+            raise ValueError(f"n_folds cannot be < 1, got {self.n_folds}")
+
 
 @dataclass
 class BalancedTrialResult:
