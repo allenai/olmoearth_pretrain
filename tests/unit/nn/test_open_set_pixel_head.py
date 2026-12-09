@@ -17,6 +17,7 @@ from olmoearth_pretrain.nn.open_set_pixel_head import (
     OpenSetPixelHeadConfig,
     cell_interp_weights,
     curated_canonical_mapping,
+    finalize_open_set_metrics,
     is_residual_class_name,
     placeholder_canonical_mapping,
 )
@@ -115,7 +116,7 @@ def test_only_removed_labels_gives_zero_loss_with_grads() -> None:
     head = _head([-1, -1, 0], torch.ones(1, 1, dtype=torch.bool))
     labels = torch.zeros(2, 4, 4)
     loss, metrics = head(torch.randn(2, 2, 2, D), _batch(labels[..., None, None]))
-    assert float(loss) == 0 and "open_set/ce" not in metrics
+    assert float(loss) == 0 and metrics["open_set/ce_samples"] == 0
     loss.backward()
     assert all(p.grad is not None for p in head.parameters())
 
@@ -350,3 +351,45 @@ def test_h5_cache_free_space_guard(tmp_path: Path, monkeypatch) -> None:
     assert not ds._cache_has_room()
     ds.cache_min_free_gb = 300.0
     assert ds._cache_has_room()
+
+
+def test_forward_has_no_host_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No data-dependent host reads (bool / item / tolist / nonzero) in forward."""
+    torch.manual_seed(0)
+    head = _head([0, 1, -1, 2], torch.ones(3, 3, dtype=torch.bool))
+    labels = torch.randint(0, 4, (3, 4, 4)).float()
+    labels[2] = 2  # unusable sample
+    reg = torch.zeros(3, 4, 4, 1, 2)
+    reg[0, :2, :, 0, 0] = 1
+    reg[0, :2, :, 0, 1] = 1000
+    batch = _batch(labels[..., None, None], reg)
+    tokens = torch.randn(3, 2, 2, D)
+    head(tokens, batch)  # warm the mixing-weight cache
+
+    def _no_sync(*args: object, **kwargs: object) -> None:
+        raise AssertionError("host sync in OpenSetPixelHead.forward")
+
+    for name in ("__bool__", "item", "tolist", "nonzero"):
+        monkeypatch.setattr(torch.Tensor, name, _no_sync)
+    loss, metrics = head(tokens, batch)
+    monkeypatch.undo()
+    assert float(loss) > 0 and metrics["open_set/labeled_samples"] == 2
+
+
+def test_finalize_open_set_metrics_ratios_and_gaps() -> None:
+    """Step-level ratios over microbatches; NaN (not 0) when nothing was labeled."""
+    acc = {
+        "open_set/ce_sum": torch.tensor(6.0),  # e.g. microbatches with 3 + 0 samples
+        "open_set/ce_samples": torch.tensor(3.0),
+        "open_set/ce_correct": torch.tensor(5.0),
+        "open_set/ce_pixels": torch.tensor(20.0),
+        "open_set/mse_sum": torch.tensor(0.0),
+        "open_set/mse_samples": torch.tensor(0.0),
+    }
+    counts = dict.fromkeys(acc, 2)
+    finalize_open_set_metrics(acc, counts)
+    averaged = {k: v / counts[k] for k, v in acc.items()}
+    assert "open_set/ce_sum" not in averaged
+    torch.testing.assert_close(averaged["open_set/ce"], torch.tensor(2.0))
+    torch.testing.assert_close(averaged["open_set/acc"], torch.tensor(0.25))
+    assert torch.isnan(averaged["open_set/mse"])

@@ -21,7 +21,10 @@ from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
 )
-from olmoearth_pretrain.nn.open_set_pixel_head import OPEN_SET_LOSS_KEY
+from olmoearth_pretrain.nn.open_set_pixel_head import (
+    OPEN_SET_LOSS_KEY,
+    finalize_open_set_metrics,
+)
 from olmoearth_pretrain.nn.pixel_targets import (
     gather_pixels,
     offsets_to_query_shift,
@@ -457,6 +460,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             total_batch_loss,
             ReduceType.mean,
         )
+        finalize_open_set_metrics(accumulated_extra_metrics, extra_metric_counts)
         self.log_accumulated_extra_metrics(
             accumulated_extra_metrics, extra_metric_counts
         )

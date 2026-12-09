@@ -286,6 +286,8 @@ class OpenSetPixelHead(nn.Module):
             "global_to_canonical", global_to_canonical, persistent=False
         )
         self.register_buffer("allowed", allowed, persistent=False)
+        # (k_h, k_w, device, dtype) -> sub-cell mixing weights; constants, not state.
+        self._mix_cache: dict[tuple, Tensor] = {}
         self.register_buffer(
             "valid_regression_datasets", valid_regression_datasets, persistent=False
         )
@@ -305,12 +307,16 @@ class OpenSetPixelHead(nn.Module):
         """Per sub-pixel weights ``[k_h * k_w, E, D]`` and biases ``[k_h * k_w, E]``."""
         mps, e = self.max_patch_size, self.pixel_embedding_dim
         weight, bias = SupervisionHead._linear_params(self.pixel_proj, location_tokens)
-        device = location_tokens.device
-        mix = torch.einsum(
-            "yi,xj->yxij",
-            cell_interp_weights(k_h, mps, device),
-            cell_interp_weights(k_w, mps, device),
-        ).to(weight.dtype)
+        key = (k_h, k_w, location_tokens.device, weight.dtype)
+        mix = self._mix_cache.get(key)
+        if mix is None:
+            device = location_tokens.device
+            mix = torch.einsum(
+                "yi,xj->yxij",
+                cell_interp_weights(k_h, mps, device),
+                cell_interp_weights(k_w, mps, device),
+            ).to(weight.dtype)
+            self._mix_cache[key] = mix
         # pixel_proj rows are ordered (i, j, e): sub-cell row, sub-cell col, channel.
         weight = torch.einsum(
             "yxij,ijed->yxed", mix, weight.view(mps, mps, e, -1)
@@ -339,26 +345,24 @@ class OpenSetPixelHead(nn.Module):
 
         Same values as gathering ``pixel_embeddings`` at ``pix``, without the dense
         ``[L, H, W, E]`` map: each pixel is its cell token times its sub-pixel's
-        weights, one matmul per sub-pixel position (at most ``k_h * k_w``).
+        weights. Fixed shapes and no host sync: one matmul per sub-pixel position
+        (``k_h * k_w``) over all drawn pixels, each pixel keeping its own position's.
         """
-        n_l, n_p = pix.shape
-        n_w, d = location_tokens.shape[2], location_tokens.shape[3]
+        d = location_tokens.shape[3]
+        n_w = location_tokens.shape[2]
         weight, bias = self._cell_params(location_tokens, k_h, k_w)
         width = n_w * k_w
         y, x = pix // width, pix % width
         cell = (y // k_h) * n_w + x // k_w
-        sub = ((y % k_h) * k_w + x % k_w).flatten()
+        sub = ((y % k_h) * k_w + x % k_w).unsqueeze(-1)
         tokens = location_tokens.flatten(1, 2).gather(
             1, cell.unsqueeze(-1).expand(-1, -1, d)
         )
-        order = sub.argsort()
-        counts = torch.bincount(sub, minlength=k_h * k_w).tolist()
-        parts = [
-            F.linear(chunk, weight[s], None if bias is None else bias[s])
-            for s, chunk in enumerate(tokens.flatten(0, 1)[order].split(counts))
-            if chunk.shape[0]
-        ]
-        return torch.cat(parts)[order.argsort()].view(n_l, n_p, -1)
+        out = F.linear(tokens, weight[0], None if bias is None else bias[0])
+        for s in range(1, k_h * k_w):
+            emb = F.linear(tokens, weight[s], None if bias is None else bias[s])
+            out = torch.where(sub == s, emb, out)
+        return out
 
     # ------------------------------------------------------------------
     # Labels
@@ -431,8 +435,6 @@ class OpenSetPixelHead(nn.Module):
         if boundary is None or timestamps is None:
             return None
         is_change = has_change_boundary(boundary).to(timestamps.device)
-        if not bool(is_change.any()):
-            return None
         visible_t = torch.zeros(
             timestamps.shape[:2], dtype=torch.bool, device=timestamps.device
         )
@@ -494,46 +496,46 @@ class OpenSetPixelHead(nn.Module):
         change_ok = self.change_sample_valid(batch)
         if change_ok is not None:
             sample_ok &= change_ok.to(device)
-        idx = sample_ok.nonzero().squeeze(1)
-        metrics["open_set/labeled_samples"] = idx.numel() * torch.ones(
-            (), device=device
-        )
-        if idx.numel() == 0:
-            return loss, metrics
-
-        cls, reg_ds, reg_target = cls[idx], reg_ds[idx], reg_target[idx]
-        tokens = location_tokens[idx]
+        metrics["open_set/labeled_samples"] = sample_ok.sum().float()
+        # No host syncs: every sample keeps its row (fixed shapes); unusable samples
+        # are simply unlabeled, so they draw no pixels and drop out of the means.
+        unusable = ~sample_ok.unsqueeze(1)
+        cls = cls.masked_fill(unusable, -1)
+        reg_ds = reg_ds.masked_fill(unusable, -1)
         k_h, k_w = h // n_h, w // n_w
-        has_cls, has_reg = bool((cls >= 0).any()), bool((reg_ds >= 0).any())
         # Embeddings of only the drawn pixels (under the caller's autocast).
-        if has_cls:
+        if open_set is not None:
             cls_pix, cls_keep = self.sample_pixels(cls, self.num_canonical)
-            cls_feats = self.pixel_embeddings_at(tokens, k_h, k_w, cls_pix)
-        if has_reg:
+            cls_feats = self.pixel_embeddings_at(location_tokens, k_h, k_w, cls_pix)
+        if open_set_reg is not None:
             reg_pix, reg_keep = self.sample_pixels(reg_ds, None)
-            reg_feats = self.pixel_embeddings_at(tokens, k_h, k_w, reg_pix)
+            reg_feats = self.pixel_embeddings_at(location_tokens, k_h, k_w, reg_pix)
         with torch.autocast(device.type, enabled=False):
             total = torch.zeros((), device=device)
-            if has_cls:
+            if open_set is not None:
                 keep = cls_keep
-                # Logits only for real draws (not the padding of sparse samples).
-                target = cls.gather(1, cls_pix)[keep]  # [N]
-                feats = cls_feats[keep].float()
-                logits = F.linear(feats, self.cls_head.weight, self.cls_head.bias)
-                logits = logits.masked_fill(~self.allowed[target], float("-inf"))
-                per_pixel = torch.zeros(keep.shape, device=device).masked_scatter(
-                    keep, F.cross_entropy(logits, target, reduction="none")
+                target = cls.gather(1, cls_pix)  # [L, P], -1 on padding draws
+                safe = target.clamp(min=0)
+                logits = F.linear(
+                    cls_feats.float(), self.cls_head.weight, self.cls_head.bias
                 )
+                logits = logits.masked_fill(~self.allowed[safe], float("-inf"))
+                per_pixel = F.cross_entropy(
+                    logits.flatten(0, 1),
+                    target.flatten(),
+                    ignore_index=-1,
+                    reduction="none",
+                ).view(keep.shape)
                 ce, n_ce = self._sample_mean(per_pixel, keep)
                 total = total + self.seg_loss_weight * ce
-                correct = logits.argmax(-1) == target
-                metrics["open_set/ce"] = ce.detach()
-                metrics["open_set/acc"] = (
-                    (correct.sum() / correct.numel()).detach().float()
-                )
+                correct = (logits.argmax(-1) == target) & keep
+                # Sums, turned into ratios once per step by finalize_open_set_metrics
+                # (a microbatch without labels must not count as ce = 0).
+                metrics["open_set/ce_sum"] = (ce * n_ce).detach()
                 metrics["open_set/ce_samples"] = n_ce.detach().float()
-                metrics["open_set/ce_pixels"] = keep.sum().detach().float()
-            if has_reg:
+                metrics["open_set/ce_correct"] = correct.sum().float()
+                metrics["open_set/ce_pixels"] = keep.sum().float()
+            if open_set_reg is not None:
                 keep = reg_keep
                 ds = reg_ds.gather(1, reg_pix).clamp(min=0)
                 target = reg_target.gather(1, reg_pix)
@@ -543,7 +545,34 @@ class OpenSetPixelHead(nn.Module):
                 per_pixel = (pred - target) ** 2
                 mse, n_mse = self._sample_mean(per_pixel, keep)
                 total = total + self.reg_loss_weight * mse
-                metrics["open_set/mse"] = mse.detach()
+                metrics["open_set/mse_sum"] = (mse * n_mse).detach()
                 metrics["open_set/mse_samples"] = n_mse.detach().float()
             loss = loss + self.loss_weight * total
         return loss, metrics
+
+
+# (ratio name, numerator sum, denominator) of the per-step open-set metrics.
+_OPEN_SET_RATIOS = (
+    ("open_set/ce", "open_set/ce_sum", "open_set/ce_samples"),
+    ("open_set/acc", "open_set/ce_correct", "open_set/ce_pixels"),
+    ("open_set/mse", "open_set/mse_sum", "open_set/mse_samples"),
+)
+
+
+def finalize_open_set_metrics(
+    accumulator: dict[str, Any], counts: dict[str, int]
+) -> None:
+    """Replace accumulated open-set sums by step-level ratios, in place.
+
+    ``ce`` = per-sample CE averaged over the step's labeled samples, ``acc`` over its
+    drawn pixels, ``mse`` over its regression samples. NaN (a gap in W&B) when the
+    step had none on this rank, instead of a misleading 0. No host sync.
+    """
+    for name, num, den in _OPEN_SET_RATIOS:
+        if num not in accumulator or den not in accumulator:
+            continue
+        n = counts.pop(num)
+        ratio = accumulator.pop(num) / accumulator[den]
+        # log_accumulated_extra_metrics divides by the count again.
+        accumulator[name] = ratio * n
+        counts[name] = n
