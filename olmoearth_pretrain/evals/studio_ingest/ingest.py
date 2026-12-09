@@ -1174,11 +1174,19 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
     # Modalities whose model.yaml input stacks all of its layers on the time
     # dimension (load_all_layers): distinct layers each contribute their
     # timesteps (sum), instead of being alternatives (max).
+    # Only layers a model.yaml input reads count towards a modality's
+    # timesteps: a dataset config can also hold layers no input loads (e.g.
+    # the every-capture *_all fetch layers), which would otherwise inflate it.
     load_all_layer_modalities: set[str] = set()
+    model_input_layers: set[str] = set()
     for input_cfg in model_config["data"]["init_args"].get("inputs", {}).values():
-        if input_cfg.get("is_target") or not input_cfg.get("load_all_layers"):
+        if input_cfg.get("is_target"):
             continue
-        for input_layer in input_cfg.get("layers", []):
+        input_layers = input_cfg.get("layers", [])
+        model_input_layers.update(input_layers)
+        if not input_cfg.get("load_all_layers"):
+            continue
+        for input_layer in input_layers:
             try:
                 load_all_layer_modalities.add(rslearn_to_olmoearth(input_layer).name)
             except KeyError:
@@ -1207,18 +1215,18 @@ def ingest_dataset(config: IngestConfig) -> EvalDatasetEntry:
             )
             continue
         modality_layer_names.append(layer_name)
-        query_config = layer_config.data_source.query_config
         mod_name = olmoearth_modality.name
-        prev = modality_max_timesteps.get(mod_name, 0)
+        prev = modality_max_timesteps.setdefault(mod_name, 0)
+        if layer_name not in model_input_layers:
+            continue
+        query_config = layer_config.data_source.query_config
         if mod_name in load_all_layer_modalities:
             modality_max_timesteps[mod_name] = prev + query_config.max_matches
         else:
             modality_max_timesteps[mod_name] = max(prev, query_config.max_matches)
 
     modalities = list(modality_max_timesteps.keys())
-    num_timesteps = (
-        max(modality_max_timesteps.values()) if modality_max_timesteps else 1
-    )
+    num_timesteps = max([1, *modality_max_timesteps.values()])
     timeseries = num_timesteps > 1
     logger.info(
         f"[Step 0c] Modalities: {modalities}, timeseries: {timeseries}, num_timesteps: {num_timesteps}"
