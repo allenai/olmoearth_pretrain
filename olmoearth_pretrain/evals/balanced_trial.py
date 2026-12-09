@@ -472,6 +472,7 @@ def run_balanced_trials(
         # a fold's rows off the device every time.
         pool_embeddings_np = pool_embeddings.detach().cpu().float().numpy()
         pool_labels_np = pool_labels.detach().cpu().long().numpy()
+
     per_fold: dict[str, dict[str, list[float]]] = {
         name: {metric: [] for metric in AGGREGATED_METRICS} for name in predictors
     }
@@ -548,10 +549,11 @@ def run_balanced_trials(
                 scores=knn_scores,
             )
 
-        eval_features_np = pool_embeddings_np[held_out.numpy()]
-        train_indices_np = train_indices.numpy()
-        train_features = pool_embeddings_np[train_indices_np]
-        train_labels = pool_labels_np[train_indices_np]
+        if classifier_names:
+            eval_features_np = pool_embeddings_np[held_out.numpy()]
+            train_indices_np = train_indices.numpy()
+            train_features = pool_embeddings_np[train_indices_np]
+            train_labels = pool_labels_np[train_indices_np]
         for name in classifier_names:
             clf_scores = classifier_scores(
                 name,
