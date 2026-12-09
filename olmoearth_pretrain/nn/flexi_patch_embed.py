@@ -44,6 +44,7 @@ class FlexiPatchEmbed(nn.Module):
         use_linear_patch_embed: bool = True,
         patch_embed_hidden_sizes: list[int] | None = None,
         post_proj_hidden_sizes: list[int] | None = None,
+        conv_stem_channels: list[int] | None = None,
     ) -> None:
         """2D image to patch embedding w/ flexible patch sizes.
 
@@ -75,6 +76,14 @@ class FlexiPatchEmbed(nn.Module):
                 applied AFTER the patch projection (``self.proj``). Each entry adds a
                 ReLU -> Linear(prev, h) layer. Applied before the norm layer.
                 Only supported when use_linear_patch_embed=True.
+            conv_stem_channels: Optional widths of an overlapping strided conv stem
+                added to the patch projection: one 3x3 stride-2 conv (padding 1) + ReLU
+                per entry, then a 1x1 conv to ``embedding_size`` that is initialized to
+                zero (so the stem starts as a no-op). The strides must multiply to the
+                base patch size (e.g. 3 entries for patch size 8), so the stem lands on
+                the token grid; its receptive field (15 px for 3 layers) overlaps the
+                neighbouring patches. The caller passes ``pixel_visible`` to keep pixels
+                of tokens the encoder may not see out of the stem.
         """
         super().__init__()
 
@@ -145,6 +154,27 @@ class FlexiPatchEmbed(nn.Module):
                 stride=self.base_patch_size,
                 bias=bias,
             )
+        self.conv_stem: nn.Sequential | None = None
+        if conv_stem_channels:
+            if p_h != p_w or 2 ** len(conv_stem_channels) != p_h:
+                raise ValueError(
+                    f"conv_stem_channels {conv_stem_channels}: {len(conv_stem_channels)} "
+                    f"stride-2 convs do not reach the patch size {self.base_patch_size}"
+                )
+            stem_layers: list[nn.Module] = []
+            prev = in_chans
+            for ch in conv_stem_channels:
+                stem_layers.append(
+                    nn.Conv2d(prev, ch, kernel_size=3, stride=2, padding=1, bias=bias)
+                )
+                stem_layers.append(nn.ReLU(inplace=True))
+                prev = ch
+            stem_out = nn.Conv2d(prev, embedding_size, kernel_size=1, bias=bias)
+            nn.init.zeros_(stem_out.weight)
+            if stem_out.bias is not None:
+                nn.init.zeros_(stem_out.bias)
+            stem_layers.append(stem_out)
+            self.conv_stem = nn.Sequential(*stem_layers)
         self.norm = norm_layer(embedding_size) if norm_layer else nn.Identity()
         self.interpolation = interpolation
         self.antialias = antialias
@@ -221,16 +251,49 @@ class FlexiPatchEmbed(nn.Module):
             )
         return rearrange(x, "b d h w -> b h w d")
 
+    def _apply_conv_stem(
+        self,
+        x: Tensor,
+        pixel_visible: Tensor | None,
+        batch_size: int,
+        has_time_dim: bool,
+        num_timesteps: int,
+    ) -> Tensor:
+        """Run the conv stem on ``[b', c, H, W]`` pixels, zeroing those not visible.
+
+        ``pixel_visible`` is ``[b', h, w]`` on the input's original pixel grid (``h``
+        may differ from ``H`` after a patch-size resize; nearest resizing keeps the
+        token-aligned mask exact). Returns the stem features in the token layout of
+        the patch projection.
+        """
+        assert self.conv_stem is not None
+        if pixel_visible is not None:
+            vis = pixel_visible.to(x.dtype)[:, None]
+            if vis.shape[-2:] != x.shape[-2:]:
+                vis = F.interpolate(vis, size=x.shape[-2:], mode="nearest")
+            x = x * vis
+        x = self.conv_stem(x)
+        if has_time_dim:
+            return rearrange(
+                x, "(b t) d h w -> b h w t d", b=batch_size, t=num_timesteps
+            )
+        return rearrange(x, "b d h w -> b h w d")
+
     def forward(
         self,
         x: Tensor,
         patch_size: int | tuple[int, int] | None = None,
+        pixel_visible: Tensor | None = None,
     ) -> Tensor:
         """Forward pass for the FlexiPatchEmbed module.
 
         Args:
             x: Input tensor with shape [b, h, w, (t), c]
             patch_size: Requested patch size to use for the embedding. If None, uses the base patch size.
+            pixel_visible: Optional boolean [b, h, w, (t)]: the pixels whose token the
+                encoder sees. Only used by the conv stem, whose receptive field crosses
+                patch borders: pixels outside it are zeroed before the stem so masked
+                tokens cannot leak into visible ones. None = every pixel visible.
         """
         batch_size = x.shape[0]
         has_time_dim = len(x.shape) == 5
@@ -238,6 +301,8 @@ class FlexiPatchEmbed(nn.Module):
 
         if has_time_dim:
             x = rearrange(x, "b h w t c -> (b t) c h w")
+            if pixel_visible is not None:
+                pixel_visible = rearrange(pixel_visible, "b h w t -> (b t) h w")
         else:
             x = rearrange(x, "b h w c -> b c h w")
 
@@ -256,12 +321,21 @@ class FlexiPatchEmbed(nn.Module):
         p_h, p_w = self.base_patch_size
         h_patches, w_patches = x.shape[-2] // p_h, x.shape[-1] // p_w
 
+        stem = None
+        if self.conv_stem is not None:
+            stem = self._apply_conv_stem(
+                x, pixel_visible, batch_size, has_time_dim, num_timesteps
+            )
+
         if self.use_linear_patch_embed:
             x = self._project_linear(
                 x, h_patches, w_patches, batch_size, has_time_dim, num_timesteps
             )
         else:
             x = self._project_conv(x, batch_size, has_time_dim, num_timesteps)
+
+        if stem is not None:
+            x = x + stem
 
         return self.norm(x)
 
