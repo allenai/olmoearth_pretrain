@@ -404,3 +404,140 @@ def test_train_module_forward_pixel_targets(hw: int) -> None:
     grads = [p.grad for p in model.encoder.sandwich.parameters()]
     assert all(g is not None and torch.isfinite(g).all() for g in grads)
     assert all(g.abs().sum() > 0 for g in grads)
+
+
+def _windowed_encoder(window: int, seed: int = 0):
+    torch.manual_seed(seed)
+    cfg = EncoderConfig(
+        supported_modality_names=MODALITIES,
+        embedding_size=32,
+        num_heads=2,
+        depth=6,
+        mlp_ratio=2.0,
+        max_patch_size=PATCH_SIZE,
+        min_patch_size=PATCH_SIZE,
+        max_sequence_length=12,
+        drop_path=0.0,
+        position_encoding="rope_3d_mixed",
+        rope_mixed_base=10000.0,
+        tokenization_config=TOKENIZATION,
+        attention_pooler_config=AttentionPoolerConfig(pooler_dim=16, pooler_depth=1),
+        sandwich_config=SandwichConfig(coarse_block_ids=COARSE, fine_window=window),
+    )
+    return cfg.build()
+
+
+@pytest.mark.parametrize("hw", [16, 20])
+def test_reshape_path_matches_index_path(hw: int) -> None:
+    """Whole-cell reshape merge / expand == the general index path."""
+    sw = _encoder().sandwich
+    h_p = hw // PATCH_SIZE
+    dims = {
+        "sentinel2_l2a": (B, h_p, h_p, 3, 1, 32),
+        "sentinel1": (B, h_p, h_p, 3, 1, 32),
+    }
+    p = sw.plan(dims, torch.device("cpu"))
+    assert p.even == (h_p % 2 == 0)
+    if not p.even:
+        return
+    fine = torch.randn(B, 2 * h_p * h_p * 3, 32)
+    torch.testing.assert_close(
+        sw._children_by_reshape(fine, p),
+        sw._to_slots(fine, p).reshape(B, p.num_groups, -1),
+    )
+    coarse = torch.randn(B, p.num_groups, 32)
+    a = sw.expand(0, fine, coarse, p)
+    p.even = False
+    b = sw.expand(0, fine, coarse, p)
+    p.even = True
+    torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("hw,window", [(16, 2), (20, 2), (20, 3)])
+def test_window_plan_roundtrip(hw: int, window: int) -> None:
+    """Every fine token sits in exactly one window slot of its spatial window."""
+    sw = _windowed_encoder(window).sandwich
+    h_p = hw // PATCH_SIZE
+    dims = {
+        "sentinel2_l2a": (B, h_p, h_p, 3, 1, 32),
+        "sentinel1": (B, h_p, h_p, 3, 1, 32),
+        "worldcover": (B, h_p, h_p, 1, 1, 32),
+    }
+    wp = sw.window_plan(dims, torch.device("cpu"))
+    n = h_p * h_p * 7
+    x = torch.randn(B, n, 5)
+    xw = sw.to_windows(x, wp)
+    torch.testing.assert_close(sw.from_windows(xw, wp, B), x)
+    assert int(wp.valid.sum()) == n
+    assert wp.full == (h_p % window == 0)
+
+
+@pytest.mark.parametrize("hw", [16, 20])
+def test_window_covering_grid_equals_global(hw: int) -> None:
+    """A window as large as the grid gives the global encoder's output."""
+    s = _sample(hw, t=2, seed=3)
+    with torch.no_grad():
+        a = _encoder(seed=4).train()(
+            s, patch_size=PATCH_SIZE, location_query_patch_size=1
+        )
+        b = _windowed_encoder(8, seed=4).train()(
+            s, patch_size=PATCH_SIZE, location_query_patch_size=1
+        )
+    torch.testing.assert_close(a["location_tokens"], b["location_tokens"])
+
+
+@pytest.mark.parametrize("hw", [16, 20])
+def test_window_no_leakage_and_fast_pass(hw: int) -> None:
+    """Windows keep hidden inputs out and the fast pass equals the masked path."""
+    enc = _windowed_encoder(2).train()
+    s = _sample(hw, t=3, seed=5)
+    with torch.no_grad():
+        base = enc(s, patch_size=PATCH_SIZE, location_query_patch_size=1)
+        changed = {}
+        for name in SPATIAL_TIME:
+            x = getattr(s, name).clone()
+            hidden = getattr(s, f"{name}_mask") != MaskValue.ONLINE_ENCODER.value
+            x[hidden.expand_as(x)] += 100.0
+            changed[name] = x
+        out = enc(
+            s._replace(**changed), patch_size=PATCH_SIZE, location_query_patch_size=1
+        )
+        torch.testing.assert_close(out["location_tokens"], base["location_tokens"])
+        assert torch.isfinite(base["location_tokens"]).all()
+        v = _sample(hw, t=2, all_visible=True)
+        a = enc(v, patch_size=PATCH_SIZE, location_query_patch_size=1)
+        enc.eval()
+        f = enc(v, patch_size=PATCH_SIZE, location_query_patch_size=1, fast_pass=True)
+    torch.testing.assert_close(
+        a["location_tokens"], f["location_tokens"], atol=1e-5, rtol=1e-4
+    )
+
+
+def test_fine_block_is_local() -> None:
+    """A windowed fine block mixes tokens only within each window."""
+    enc = _windowed_encoder(2).eval()
+    sw = enc.sandwich
+    h_p, t, d = 4, 2, 32
+    dims = {"sentinel2_l2a": (1, h_p, h_p, t, 1, d)}
+    wp = sw.window_plan(dims, torch.device("cpu"))
+    x = torch.randn(1, h_p * h_p * t, d)
+    pos = torch.randn(1, h_p * h_p * t, 3)
+    with torch.no_grad():
+        a = enc._run_blocks(x, None, pos, [0], True, wp)
+        x2 = x.clone()
+        x2[0, 0] += 10.0  # token (0, 0, t=0): window 0
+        b = enc._run_blocks(x2, None, pos, [0], True, wp)
+    changed = (a - b).abs().sum(-1)[0].view(h_p, h_p, t) > 0
+    assert changed[:2, :2].any()
+    assert not changed[2:].any() and not changed[:, 2:].any()
+
+
+def test_windowed_gradients_with_empty_windows() -> None:
+    """Training step with windows that have no visible token: finite gradients."""
+    enc = _windowed_encoder(1).train()
+    s = _sample(16, t=2, seed=6)
+    out = enc(s, patch_size=PATCH_SIZE, location_query_patch_size=1)
+    out["location_tokens"].float().pow(2).mean().backward()
+    for prm in enc.parameters():
+        if prm.grad is not None:
+            assert torch.isfinite(prm.grad).all()

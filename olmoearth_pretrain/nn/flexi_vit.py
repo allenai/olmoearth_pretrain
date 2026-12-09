@@ -2555,13 +2555,31 @@ class Encoder(FlexiVitBase):
         positions: Tensor | None,
         block_ids: list[int],
         fast_pass: bool,
+        windows: Any = None,
     ) -> Tensor:
         """Run ``self.blocks[block_ids]`` on the visible tokens of ``tokens [B, N, D]``.
 
         Same masked-token removal and attention mask as the standard forward; the
         removed (invisible) tokens come back as zeros. ``visible`` is None in the
-        inference fast pass (every token attends, nothing is removed).
+        inference fast pass (every token attends, nothing is removed). ``windows``
+        (a sandwich window plan) restricts attention to windows of tokens, run as
+        separate rows of the batch; they always use an attention mask over their
+        padding and invisible tokens.
         """
+        b = tokens.shape[0]
+        force_mask = False
+        if windows is not None:
+            sw = self.sandwich
+            assert sw is not None
+            tokens = sw.to_windows(tokens, windows)
+            if positions is not None:
+                positions = sw.to_windows(positions, windows)
+            valid = windows.valid.repeat(b, 1)
+            if visible is not None:
+                visible = sw.to_windows(visible, windows) & valid
+            elif not windows.full:
+                visible = valid
+            force_mask = True
         indices = new_mask = max_seqlen = None
         if visible is not None:
             tokens, indices, new_mask, _, max_seqlen = self.remove_masked_tokens(
@@ -2569,11 +2587,15 @@ class Encoder(FlexiVitBase):
             )
             if positions is not None:
                 positions, _, _, _, _ = self.remove_masked_tokens(positions, visible)
-        attn_mask = (
-            None
-            if new_mask is None
-            else self._maybe_get_attn_mask(new_mask, fast_pass=fast_pass)
-        )
+        if new_mask is None:
+            attn_mask = None
+        elif force_mask:
+            # a window with no visible token attends to one zero token (its output is
+            # dropped below), which keeps the softmax finite
+            attn_mask = new_mask.clone()
+            attn_mask[:, 0] |= ~new_mask.any(1)
+        else:
+            attn_mask = self._maybe_get_attn_mask(new_mask, fast_pass=fast_pass)
         for i_blk in block_ids:
             tokens = self.blocks[i_blk](
                 x=tokens,
@@ -2585,6 +2607,8 @@ class Encoder(FlexiVitBase):
         if visible is not None:
             assert indices is not None and new_mask is not None
             tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
+        if windows is not None:
+            tokens = self.sandwich.from_windows(tokens, windows, b)
         return tokens
 
     def _apply_sandwich_blocks(
@@ -2603,6 +2627,7 @@ class Encoder(FlexiVitBase):
         sw = self.sandwich
         assert sw is not None
         p = sw.plan(modalities_to_dims_dict, tokens.device)
+        windows = sw.window_plan(modalities_to_dims_dict, tokens.device)
         fast = fast_pass and not self.use_flash_attn
         visible = mask == MaskValue.ONLINE_ENCODER.value
         bool_mask = None if fast else visible
@@ -2614,7 +2639,7 @@ class Encoder(FlexiVitBase):
         for kind, block_ids in sw.schedule:
             if kind == "fine":
                 tokens = self._run_blocks(
-                    tokens, bool_mask, positions, block_ids, fast_pass
+                    tokens, bool_mask, positions, block_ids, fast_pass, windows
                 )
             else:
                 coarse_in = sw.merge(run, tokens, visible, p)

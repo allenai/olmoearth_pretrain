@@ -11,7 +11,8 @@ inputs, at the largest power-of-two batch that fits. Random init: speed only.
 Configs: ``v13_ps4`` / ``v13_ps8`` = the released v1.3 model at patch size 4 / 8;
 ``S`` = the released model at a native patch size 4 with the sandwich block schedule
 (blocks 1-3, 5-7, 9-11 on the 2x2-merged grid, ``nn/sandwich.py``); ``S<ids>`` takes
-other coarse blocks, e.g. ``S1-2-3-4-5-6-7-9-10-11`` (dash-separated ids). A ``_pd<N>`` suffix overrides the attention
+other coarse blocks, e.g. ``S1-2-3-4-5-6-7-9-10-11`` (dash-separated ids), and a
+``_w<k>`` suffix windows the fine blocks' attention to k x k tokens (``S_w4``). A ``_pd<N>`` suffix overrides the attention
 pooler depth (e.g. ``A_ps8_pd1``). Each row also reports ``pooler_frac``, the share of
 forward time spent in the attention pooler (CUDA events around it, separate timed pass).
 """
@@ -43,6 +44,7 @@ def build_encoder(
     patch_size: int,
     coarse: list[int] | None,
     pooler_depth: int | None = None,
+    window: int | None = None,
 ):
     """Encoder of ``model_cfg`` at a native patch size, optionally a sandwich."""
     cfg = copy.deepcopy(model_cfg)
@@ -56,6 +58,7 @@ def build_encoder(
             "_CLASS_": "olmoearth_pretrain.nn.sandwich.SandwichConfig",
             "coarse_block_ids": coarse,
             "factor": 2,
+            "fine_window": window,
         }
     for k in ("max_patch_size", "min_patch_size"):
         if k in cfg.get("decoder_config", {}):
@@ -154,8 +157,10 @@ def main() -> None:
             ps = int(base[-1])
             enc = build_encoder(rc_model, ps, None, pdepth)
         else:
+            base, _, win = base.partition("_w")
             ids = [int(v) for v in base[1:].split("-")] if base[1:] else DEFAULT_COARSE
-            enc, ps = build_encoder(rc_model, 4, ids, pdepth), 4
+            window = int(win) if win else None
+            enc, ps = build_encoder(rc_model, 4, ids, pdepth, window), 4
         enc = enc.to(device).eval()
         for pname in a.presets.split(","):
             size, t, mods = PRESETS[pname]
