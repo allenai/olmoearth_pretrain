@@ -179,7 +179,8 @@ class Sandwich(nn.Module):
         m = self.merges[run]
         b, _, d = tokens.shape
         children = self._to_slots(tokens, p).reshape(b, p.num_groups, -1)
-        coarse = m.down(m.norm(children))
+        # autocast runs the linear layers in bf16; keep the residual stream's dtype
+        coarse = m.down(m.norm(children)).to(tokens.dtype)
         return torch.cat([coarse, tokens.index_select(1, p.single_src)], dim=1)
 
     def expand(self, run: int, fine: Tensor, update: Tensor, p: _Plan) -> Tensor:
@@ -188,11 +189,11 @@ class Sandwich(nn.Module):
         b, n, d = fine.shape
         s = self.factor * self.factor
         g = p.num_groups
-        per_child = m.up(update[:, :g]).view(b, g * s, d)
+        per_child = m.up(update[:, :g]).to(fine.dtype).view(b, g * s, d)
         add = fine.new_zeros(b, n, d)
         add = add.index_copy(1, p.child_src, per_child.index_select(1, p.child_dst))
         if p.single_src.numel() > 0:
-            add = add.index_copy(1, p.single_src, update[:, g:])
+            add = add.index_copy(1, p.single_src, update[:, g:].to(fine.dtype))
         return fine + add
 
 
