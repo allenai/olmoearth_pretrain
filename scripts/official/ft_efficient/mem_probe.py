@@ -17,10 +17,12 @@ global batch of 64 (= one 64-sample rank batch, as on 8 GPUs at 512):
 
 import json
 import logging
+import random
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,12 +59,13 @@ SHAPES = [
     (8, 16, 2, 2),  # 4096 queries, 128 px crop
     (4, 16, 2, 1),  # 4096 queries, 64 px crop
     (8, 8, 8, 1),  # 4096 queries, 64 px crop, 8 timesteps
-    (7, 9, 6, 1),  # 3969 queries
     (6, 20, 1, 2),  # 3600 queries, 120 px crop, most decoded map tokens
     (8, 15, 2, 2),  # 3600 queries, 120 px crop
-    (6, 10, 5, 1),  # 3600 queries
-    (8, 7, 10, 1),  # 3136 queries, 10 timesteps
     (8, 6, 12, 1),  # 2304 queries, 12 timesteps
+    (6, 15, 2, 2),  # 2025 queries, 90 px crop: largest unchunked at 64 x 2048
+    (4, 11, 4, 1),  # 1936 queries, 4 timesteps
+    (8, 16, 2, 4),  # 1024 queries, 128 px crop
+    (8, 16, 2, 8),  # 256 queries, 128 px crop
     (8, 8, 8, 8),  # control: 64 queries
 ]
 REPEATS = 3
@@ -86,9 +89,104 @@ dataloader_module._IterableDatasetWrapper._get_batch_item_params_iterator = (
 )
 
 _train_batch = LatentMIMTrainModule.train_batch
+# A run name containing "_gc": on the first rank batch of each shape, before the real step,
+# compute the gradients unchunked twice (the run-to-run noise floor of the bf16 kernels)
+# and chunked once (at least 2 chunks), from the same RNG state, and log the relative
+# differences. The step's MEMPROBE peak then includes these extra passes; read peaks and
+# timings from the other repeats.
+GRADCHECK = len(sys.argv) > 2 and "_gc" in sys.argv[2]
+_calls = [0]
+
+
+def _rng_states():
+    return (
+        random.getstate(),
+        np.random.get_state(),
+        torch.get_rng_state(),
+        torch.cuda.get_rng_state(),
+    )
+
+
+def _set_rng_states(states) -> None:
+    random.setstate(states[0])
+    np.random.set_state(states[1])
+    torch.set_rng_state(states[2])
+    torch.cuda.set_rng_state(states[3])
+
+
+def _grads_once(self, batch, limit, states):
+    """Gradients of one train_batch at chunk limit ``limit`` (None if it OOMs)."""
+    saved_limit = self.max_forward_location_queries
+    self.max_forward_location_queries = limit
+    _set_rng_states(states)
+    try:
+        _train_batch(self, batch, dry_run=True)
+        grads = {
+            n: p.grad.detach().clone()
+            for n, p in self.model.named_parameters()
+            if p.grad is not None
+        }
+    except torch.OutOfMemoryError:
+        if self.weight_caster is not None:
+            self.weight_caster.end_step()
+        grads = None
+    finally:
+        self.max_forward_location_queries = saved_limit
+        self.zero_grads()
+        torch.cuda.empty_cache()
+    return grads
+
+
+def _rel(got, want) -> tuple[float, float, str]:
+    """Global relative L2 error and the worst per-tensor one (with its name)."""
+    num = sum(((got[n] - want[n]).float().norm() ** 2) for n in want).sqrt()
+    den = sum((want[n].float().norm() ** 2) for n in want).sqrt()
+    worst = max(
+        (
+            (
+                (got[n] - want[n]).float().norm()
+                / want[n].float().norm().clamp(min=1e-12)
+            ).item(),
+            n,
+        )
+        for n in want
+    )
+    return (num / den).item(), worst[0], worst[1]
+
+
+def _gradcheck(self, batch) -> None:
+    patch_size, sample = batch[0], batch[1]
+    lqps = batch[-1] if len(batch) > 2 else None
+    h = sample.sentinel2_l2a.shape[1]
+    queries = sample.batch_size * (h // (lqps or patch_size)) ** 2
+    limit = self.max_forward_location_queries
+    if not limit or self.num_forward_chunks(sample, patch_size, lqps) < 2:
+        limit = -(-queries // 2)  # force 2 chunks
+    states = _rng_states()
+    full_a = _grads_once(self, batch, None, states)
+    full_b = _grads_once(self, batch, None, states)
+    chunked = _grads_once(self, batch, limit, states)
+    _set_rng_states(states)
+    desc = _describe(batch)
+    if full_a is None or full_b is None or chunked is None:
+        logger.info(
+            f"MEMPROBE GRADCHECK {desc} limit={limit} OOM: full_a={full_a is None} "
+            f"full_b={full_b is None} chunked={chunked is None}"
+        )
+        return
+    floor = _rel(full_b, full_a)
+    err = _rel(chunked, full_a)
+    logger.info(
+        f"MEMPROBE GRADCHECK {desc} limit={limit} same_keys={chunked.keys() == full_a.keys()} "
+        f"noise_floor_rel={floor[0]:.2e} (worst {floor[1]:.2e} {floor[2]}) "
+        f"chunked_rel={err[0]:.2e} (worst {err[1]:.2e} {err[2]})"
+    )
 
 
 def _train_batch_oom_tolerant(self, batch, dry_run: bool = False):
+    if GRADCHECK and _calls[0] % REPEATS == 0:
+        _gradcheck(self, batch)
+    _calls[0] += 1
     try:
         return _train_batch(self, batch, dry_run=dry_run)
     except torch.OutOfMemoryError as e:
