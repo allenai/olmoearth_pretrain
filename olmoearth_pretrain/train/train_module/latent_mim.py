@@ -103,9 +103,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             (``olmoearth_pretrain.train.chunked_forward``): the losses still see the
             whole microbatch, so the loss and gradients are unchanged; only the peak
             activation memory drops, for one extra forward pass on those steps.
-        max_forward_pixels: Same, for the crop: a microbatch with more pixels than
-            this (samples x crop height x crop width) also runs in chunks; the chunk
-            count is the larger of the two rules.
+        max_forward_spatial_tokens: Same, for the token grid: a microbatch with more
+            spatial tokens than this (samples x token rows x token columns, which sets
+            the token count of every space-only and static modality) also runs in
+            chunks; the chunk count is the larger of the two rules.
     """
 
     loss_config: LossConfig = field(
@@ -134,7 +135,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
-    max_forward_pixels: int | None = None
+    max_forward_spatial_tokens: int | None = None
 
     def build(
         self,
@@ -234,7 +235,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
-        max_forward_pixels: int | None = None,
+        max_forward_spatial_tokens: int | None = None,
     ):
         """Initialize the training module.
 
@@ -282,7 +283,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
-            max_forward_pixels: Crop pixels above which it does too.
+            max_forward_spatial_tokens: Spatial tokens above which it does too.
         """
         super().__init__(
             model=model,
@@ -381,10 +382,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             and max_forward_location_queries < 1
         ):
             raise ValueError("max_forward_location_queries must be positive")
-        if max_forward_pixels is not None and max_forward_pixels < 1:
-            raise ValueError("max_forward_pixels must be positive")
+        if max_forward_spatial_tokens is not None and max_forward_spatial_tokens < 1:
+            raise ValueError("max_forward_spatial_tokens must be positive")
         self.max_forward_location_queries = max_forward_location_queries
-        self.max_forward_pixels = max_forward_pixels
+        self.max_forward_spatial_tokens = max_forward_spatial_tokens
 
         self.weight_caster: LinearWeightCaster | None = None
         if cast_linear_weights_once:
@@ -645,7 +646,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         """Batch chunks for this microbatch's model forward (1 = one ordinary forward)."""
         if (
             self.max_forward_location_queries is None
-            and self.max_forward_pixels is None
+            and self.max_forward_spatial_tokens is None
         ):
             return 1
         h_p, w_p = spatial_token_grid(batch, patch_size)
@@ -654,9 +655,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             per_token = patch_size // (location_query_patch_size or patch_size)
             total = batch.batch_size * h_p * per_token * w_p * per_token
             chunks = -(-total // self.max_forward_location_queries)
-        if self.max_forward_pixels is not None:
-            pixels = batch.batch_size * h_p * patch_size * w_p * patch_size
-            chunks = max(chunks, -(-pixels // self.max_forward_pixels))
+        if self.max_forward_spatial_tokens is not None:
+            spatial = batch.batch_size * h_p * w_p
+            chunks = max(chunks, -(-spatial // self.max_forward_spatial_tokens))
         return max(1, min(chunks, batch.batch_size))
 
     def _run_model(
