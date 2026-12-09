@@ -269,3 +269,56 @@ def test_encoder_config_all_modalities_patch_embed_init_equivalence() -> None:
             )
 
     assert compared_modules > 0, "Expected at least one spatial FlexiPatchEmbed module"
+
+
+def _make_conv_stem_embed() -> FlexiPatchEmbed:
+    torch.manual_seed(0)
+    return FlexiPatchEmbed(
+        modality_spec=Modality.SENTINEL2_L2A,
+        base_patch_size_at_16=8,
+        in_chans=4,
+        embedding_size=32,
+        patch_embed_hidden_sizes=[16],
+        conv_stem_channels=[8, 8, 8],
+    )
+
+
+def test_conv_stem_starts_as_no_op() -> None:
+    """The zero-initialized conv stem leaves the patch embedding unchanged."""
+    embed = _make_conv_stem_embed()
+    x = torch.randn(2, 24, 16, 3, 4)
+    with_stem = embed(x, patch_size=8)
+    embed.conv_stem = None
+    assert torch.equal(with_stem, embed(x, patch_size=8))
+    assert with_stem.shape == (2, 3, 2, 3, 32)
+
+
+def test_conv_stem_ignores_invisible_pixels() -> None:
+    """Pixels of tokens outside ``pixel_visible`` never reach visible tokens."""
+    embed = _make_conv_stem_embed()
+    torch.nn.init.normal_(embed.conv_stem[-1].weight)
+    x = torch.randn(1, 24, 24, 2, 4)
+    token_visible = torch.rand(1, 3, 3, 2) > 0.5
+    token_visible[0, 1, 1, :] = True
+    token_visible[0, 0, 1, :] = False
+    visible = token_visible.repeat_interleave(8, 1).repeat_interleave(8, 2)
+    x_perturbed = torch.where(visible[..., None], x, torch.randn_like(x) * 10)
+    a = embed(x, patch_size=8, pixel_visible=visible)
+    b = embed(x_perturbed, patch_size=8, pixel_visible=visible)
+    assert torch.equal(a[token_visible], b[token_visible])
+    # Without the visibility mask the overlapping stem does read the neighbours.
+    a = embed(x, patch_size=8)
+    b = embed(x_perturbed, patch_size=8)
+    assert not torch.allclose(a[0, 1, 1], b[0, 1, 1])
+
+
+def test_conv_stem_strides_must_reach_patch_size() -> None:
+    """Two stride-2 convs cannot tile a patch size of 8."""
+    with pytest.raises(ValueError):
+        FlexiPatchEmbed(
+            modality_spec=Modality.SENTINEL2_L2A,
+            base_patch_size_at_16=8,
+            in_chans=4,
+            embedding_size=32,
+            conv_stem_channels=[8, 8],
+        )

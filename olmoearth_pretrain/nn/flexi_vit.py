@@ -228,6 +228,8 @@ class MultiModalPatchEmbeddings(nn.Module):
         band_dropout_modalities: list[str] | None = None,
         patch_embed_hidden_sizes: list[int] | None = None,
         post_proj_hidden_sizes: list[int] | None = None,
+        conv_stem_channels: list[int] | None = None,
+        conv_stem_modalities: list[str] | None = None,
     ):
         """Initialize the patch embeddings.
 
@@ -261,6 +263,12 @@ class MultiModalPatchEmbeddings(nn.Module):
                 applied AFTER the patch projection. Each entry adds a
                 ReLU -> Linear(prev, h) layer, applied before the norm. Only applies
                 to the spatial branch (FlexiPatchEmbed).
+            conv_stem_channels: Optional widths of an overlapping strided conv stem
+                added to the spatial patch projection (see ``FlexiPatchEmbed``). Its
+                input pixels are restricted to tokens the encoder sees (mask value
+                ``ONLINE_ENCODER``), so it never reads masked or missing tokens.
+            conv_stem_modalities: Modalities that get the conv stem (None = every
+                spatial modality).
         """
         super().__init__()
         self.max_patch_size = max_patch_size
@@ -273,6 +281,8 @@ class MultiModalPatchEmbeddings(nn.Module):
         self.band_dropout_modalities = band_dropout_modalities
         self.patch_embed_hidden_sizes = patch_embed_hidden_sizes
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
+        self.conv_stem_channels = conv_stem_channels
+        self.conv_stem_modalities = conv_stem_modalities
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
 
@@ -328,6 +338,10 @@ class MultiModalPatchEmbeddings(nn.Module):
                 }
             )
         else:
+            use_conv_stem = (
+                self.conv_stem_modalities is None
+                or modality in self.conv_stem_modalities
+            )
             return nn.ModuleDict(
                 {
                     self._get_embedding_module_name(modality, idx): FlexiPatchEmbed(
@@ -338,6 +352,9 @@ class MultiModalPatchEmbeddings(nn.Module):
                         use_linear_patch_embed=self.use_linear_patch_embed,
                         patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
                         post_proj_hidden_sizes=self.post_proj_hidden_sizes,
+                        conv_stem_channels=(
+                            self.conv_stem_channels if use_conv_stem else None
+                        ),
                     )
                     for idx, channel_set_idxs in enumerate(bandset_indices)
                 }
@@ -398,6 +415,12 @@ class MultiModalPatchEmbeddings(nn.Module):
             embedding_module = self.per_modality_embeddings[modality][
                 self._get_embedding_module_name(modality, idx)
             ]
+            if getattr(embedding_module, "conv_stem", None) is not None:
+                # The stem's receptive field crosses patch borders: feed it only the
+                # pixels of tokens the encoder sees.
+                modality_specific_kwargs["pixel_visible"] = (
+                    modality_mask[..., idx] == MaskValue.ONLINE_ENCODER.value
+                )
             patchified_data = embedding_module(inp_data, **modality_specific_kwargs)
 
             modality_tokens.append(patchified_data)
@@ -1977,6 +2000,8 @@ class Encoder(FlexiVitBase):
         band_dropout_modalities: list[str] | None = None,
         patch_embed_hidden_sizes: list[int] | None = None,
         post_proj_hidden_sizes: list[int] | None = None,
+        conv_stem_channels: list[int] | None = None,
+        conv_stem_modalities: list[str] | None = None,
         position_encoding: str = "absolute",
         rope_base: float = 10000.0,
         rope_coordinate_scale: float = 1.0,
@@ -2031,6 +2056,11 @@ class Encoder(FlexiVitBase):
             post_proj_hidden_sizes: Optional list of hidden layer widths for an MLP
                 applied AFTER the patch projection. Each entry adds a
                 ReLU -> Linear(prev, h) layer, applied before the norm.
+            conv_stem_channels: Optional widths of an overlapping strided conv stem
+                added (zero-initialized) to the spatial patch projection; see
+                ``FlexiPatchEmbed``.
+            conv_stem_modalities: Modalities that get the conv stem (None = every
+                spatial modality).
             position_encoding: Position encoding mode; one of the
                 ``PositionEncoding`` values.
             rope_base: Frequency base for axial RoPE.
@@ -2093,6 +2123,8 @@ class Encoder(FlexiVitBase):
         self.band_dropout_modalities = band_dropout_modalities
         self.patch_embed_hidden_sizes = patch_embed_hidden_sizes
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
+        self.conv_stem_channels = conv_stem_channels
+        self.conv_stem_modalities = conv_stem_modalities
         self.patch_embeddings = MultiModalPatchEmbeddings(
             self.supported_modality_names,
             self.max_patch_size,
@@ -2104,6 +2136,8 @@ class Encoder(FlexiVitBase):
             band_dropout_modalities=self.band_dropout_modalities,
             patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
             post_proj_hidden_sizes=self.post_proj_hidden_sizes,
+            conv_stem_channels=self.conv_stem_channels,
+            conv_stem_modalities=self.conv_stem_modalities,
         )
         self.output_embedding_size = output_embedding_size
         # If output_embedding_size is set, project tokens to that size after attention
@@ -3395,6 +3429,10 @@ class EncoderConfig(Config):
     band_dropout_modalities: list[str] | None = None
     patch_embed_hidden_sizes: list[int] | None = None
     post_proj_hidden_sizes: list[int] | None = None
+    # Overlapping strided conv stem added to the spatial patch projection (see
+    # FlexiPatchEmbed); None -> none. conv_stem_modalities None -> every spatial modality.
+    conv_stem_channels: list[int] | None = None
+    conv_stem_modalities: list[str] | None = None
     position_encoding: str = "absolute"
     rope_base: float = 10000.0
     rope_coordinate_scale: float = 1.0
