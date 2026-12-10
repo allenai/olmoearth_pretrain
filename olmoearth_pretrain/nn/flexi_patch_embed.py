@@ -249,9 +249,12 @@ class FlexiPatchEmbed(nn.Module):
                 shape[0] // req_patch_size[0] * self.base_patch_size[0],
                 shape[1] // req_patch_size[1] * self.base_patch_size[1],
             )
-            x = F.interpolate(
-                x, size=new_shape, mode=self.interpolation, antialias=self.antialias
-            )
+            if x.numel():
+                x = F.interpolate(
+                    x, size=new_shape, mode=self.interpolation, antialias=self.antialias
+                )
+            else:  # interpolate's CUDA kernels cannot launch on an empty batch
+                x = x.new_empty(*x.shape[:-2], *new_shape)
 
         p_h, p_w = self.base_patch_size
         h_patches, w_patches = x.shape[-2] // p_h, x.shape[-1] // p_w
