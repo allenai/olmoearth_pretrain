@@ -2525,6 +2525,7 @@ class Encoder(FlexiVitBase):
                 exit_ids_seq, bool_mask
             )
             # still linear projections
+            assert exited_tokens is not None
             exited_tokens, _, _, _, _ = self.remove_masked_tokens(
                 exited_tokens, bool_mask
             )
