@@ -1,5 +1,6 @@
 """Training and optimizer abstraction for OlmoEarth Pretrain."""
 
+import os
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any
@@ -15,6 +16,7 @@ from olmo_core.train.common import ReduceType
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.evals.hang_watchdog import HangWatchdog
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
 from olmoearth_pretrain.nn.pixel_targets import (
@@ -34,6 +36,25 @@ from olmoearth_pretrain.train.train_module.train_module import (
 from olmoearth_pretrain.train.utils import split_masked_batch
 
 logger = getLogger(__name__)
+
+# Per-rank stall diagnostics: when a rank makes no train_batch progress for this many
+# seconds, dump its Python stacks and its dataloader workers' (SIGUSR1) to stderr.
+# 0 disables. Ranks stuck before "start" vs after "end" tell a loader wait from a
+# compute/collective wait.
+_TRAIN_HANG_WATCHDOG_S = float(os.environ.get("OLMOEARTH_TRAIN_HANG_WATCHDOG_S", "300"))
+_train_watchdog: HangWatchdog | None = None
+_train_batches = 0
+
+
+def _beat(label: str) -> None:
+    global _train_watchdog
+    if _TRAIN_HANG_WATCHDOG_S <= 0:
+        return
+    if _train_watchdog is None:
+        _train_watchdog = HangWatchdog(
+            f"train rank{get_local_rank()}", timeout_s=_TRAIN_HANG_WATCHDOG_S
+        ).start()
+    _train_watchdog.beat(f"{label} of local batch {_train_batches}")
 
 
 @dataclass
@@ -236,6 +257,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 per token; a 2-tuple is read the same way).
             dry_run: If True, skip metric recording and just run forward/backward.
         """
+        global _train_batches
+        _train_batches += 1
+        _beat("start")
         if not dry_run:
             self.update_target_encoder()
         # Set the model to train mode
@@ -293,6 +317,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
                 loss.backward()
 
+        _beat("end")
         if dry_run:
             return
 
