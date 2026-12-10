@@ -260,14 +260,22 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             torch._dynamo.config.recompile_limit = max(
                 torch._dynamo.config.recompile_limit, 64
             )
+            # Inductor's tiling analysis asks sympy whether index expressions are
+            # constant; sympy substitutes random values for the symbols, and on some
+            # dynamic shapes torch 2.9 then fails `assert p >= 0` in a random compile.
+            # Inductor's config notes the analysis does not yet apply to dynamic
+            # shapes.
+            options = {"triton.coalesce_tiling_analysis": False}
             self.model_forward = torch.compile(  # type: ignore[method-assign]
-                self.model_forward, dynamic=True
+                self.model_forward, dynamic=True, options=options
             )
             # Its own graph, called eagerly from model_forward: inlined, the token
             # count's side of gram_max_tokens would double the variants of the graph
             # it sits in.
             if self.model.location_token_distillation_head is not None:
-                self.model.location_token_distillation_head.compile(dynamic=True)
+                self.model.location_token_distillation_head.compile(
+                    dynamic=True, options=options
+                )
 
     def pre_train(self) -> None:
         """Under ``compile_model_forward``, compile the graphs before the first step.
