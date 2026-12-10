@@ -1470,7 +1470,7 @@ class FlexiVitBase(nn.Module):
         tokens_new = tokens.new_zeros(og_shape[0] * og_shape[1], og_shape[2])
         mask = torch.flatten(mask)
         tokens_new[mask] = tokens
-        tokens = tokens_new.reshape(og_shape[0], og_shape[1], -1)
+        tokens = tokens_new.reshape(og_shape)
         return tokens
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
