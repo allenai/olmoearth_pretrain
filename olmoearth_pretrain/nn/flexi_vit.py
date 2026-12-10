@@ -23,6 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskedOlmoEarthSample,
     MaskValue,
     TokensAndMasks,
+    _modalities,
 )
 from olmoearth_pretrain.nn.attention import Block
 from olmoearth_pretrain.nn.encodings import (
@@ -348,7 +349,6 @@ class MultiModalPatchEmbeddings(nn.Module):
         only_decode: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Apply embedding to a modality."""
-        logger.debug(f"applying embedding to modality:{modality}")
         masked_modality_name = input_data.get_masked_modality_name(modality)
         modality_mask = getattr(input_data, masked_modality_name)
         modality_data = getattr(input_data, modality)
@@ -436,11 +436,12 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         # If no bands are kept, randomly select one band to keep
         no_bands_kept = ~keep_mask.any(dim=1)
-        if no_bands_kept.any():
-            rand_idx = torch.randint(
-                num_bands, (no_bands_kept.sum(),), device=keep_mask.device
-            )
-            keep_mask[no_bands_kept, rand_idx] = True
+        # Drawn for every sample (no host sync on no_bands_kept.any() under compile),
+        # so this consumes different random numbers than drawing only for those rows.
+        rand_idx = torch.randint(num_bands, (batch_size,), device=keep_mask.device)
+        keep_mask = keep_mask | (
+            no_bands_kept[:, None] & F.one_hot(rand_idx, num_bands).bool()
+        )
         # Broadcast: [B, 1, 1, ..., num_bands]
         view_shape = [batch_size] + [1] * (patchified_data.dim() - 2) + [num_bands]
         return patchified_data * keep_mask.view(*view_shape).to(patchified_data.dtype)
@@ -476,7 +477,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
-            input_data.modalities, self.supported_modality_names
+            _modalities(input_data), self.supported_modality_names
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
@@ -819,13 +820,9 @@ class CompositeEncodings(nn.Module):
         Returns:
             Tensor with encodings applied based on modality type
         """
-        logger.debug(
-            f"use_modality_encodings: {use_modality_encodings}, use_temporal_encodings: {use_temporal_encodings}"
-        )
         # TODO: Improve this implementation it is quite bad
 
         modality = Modality.get(modality_name)
-        logger.debug(f"Applying encodings to modality {modality}")
         if not use_modality_encodings and use_temporal_encodings:
             b, h, w, t, _ = modality_tokens.shape
             ein_string, ein_dict = (
@@ -3329,7 +3326,7 @@ class Predictor(PredictorBase):
         """
         decoder_emedded_dict = x.as_dict()
         # Apply Input Norms and encoder to decoder embeds to each modality
-        available_modalities = x.modalities
+        available_modalities = _modalities(x)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
         )

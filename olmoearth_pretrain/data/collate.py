@@ -36,6 +36,11 @@ def collate_olmoearth_pretrain(
 
     # Create a dictionary of stacked tensors for each field
     collated_dict = {field: stack_or_none(field) for field in sample_fields}
+    # One timestamps dtype for every batch (the h5 files store int32, the mock batch
+    # int64): torch.compile guards on input dtypes.
+    timestamps = collated_dict.get("timestamps")
+    if timestamps is not None:
+        collated_dict["timestamps"] = timestamps.to(torch.int32)
     return patch_size, OlmoEarthSample(**collated_dict)
 
 
