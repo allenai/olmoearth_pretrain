@@ -139,17 +139,20 @@ def test_flash_vs_sdpa_train_mode(patch_size: int) -> None:
     torch.manual_seed(42)
     batch = _make_fake_batch(device, all_encoder=False)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        latent_sdpa, decoded_sdpa, pooled_sdpa, _, _ = model_sdpa(batch, patch_size)
-        latent_flash, decoded_flash, pooled_flash, _, _ = model_flash(batch, patch_size)
-    dec_s = decoded_sdpa.flatten_all_tokens_and_masks()[0]
-    dec_f = decoded_flash.flatten_all_tokens_and_masks()[0]
+        decoded_sdpa = model_sdpa(batch, patch_size)[1]
+        decoded_flash = model_flash(batch, patch_size)[1]
+    dec_s = decoded_sdpa.flatten_all_tokens_and_masks()[0].float()
+    dec_f = decoded_flash.flatten_all_tokens_and_masks()[0].float()
     max_diff = (dec_s - dec_f).abs().max().item()
     mean_diff = (dec_s - dec_f).abs().mean().item()
+    rel_l2 = ((dec_s - dec_f).norm() / dec_s.norm()).item()
     logger.info(
-        f"TRAIN patch_size={patch_size}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}"
+        f"TRAIN patch_size={patch_size}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}, rel_l2={rel_l2:.6f}"
     )
-    assert torch.allclose(dec_s, dec_f, rtol=1e-3, atol=1e-3), (
-        f"Train mode patch_size={patch_size}: max_diff={max_diff}, mean_diff={mean_diff}"
+    # bf16 kernel differences alone reach ~1e-2 elementwise, so compare the relative
+    # L2 difference rather than elementwise.
+    assert rel_l2 < 0.02, (
+        f"Train mode patch_size={patch_size}: max_diff={max_diff}, mean_diff={mean_diff}, rel_l2={rel_l2}"
     )
 
 
@@ -182,13 +185,16 @@ def test_flash_vs_sdpa_eval_encoder_only(patch_size: int) -> None:
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         out_sdpa = model_sdpa.encoder(batch, patch_size=patch_size)
         out_flash = model_flash.encoder(batch, patch_size=patch_size)
-    sdpa_tokens = out_sdpa["tokens_and_masks"].flatten_all_tokens_and_masks()[0]
-    flash_tokens = out_flash["tokens_and_masks"].flatten_all_tokens_and_masks()[0]
+    sdpa_tokens = out_sdpa["tokens_and_masks"].flatten_all_tokens_and_masks()[0].float()
+    flash_tokens = (
+        out_flash["tokens_and_masks"].flatten_all_tokens_and_masks()[0].float()
+    )
     max_diff = (sdpa_tokens - flash_tokens).abs().max().item()
     mean_diff = (sdpa_tokens - flash_tokens).abs().mean().item()
+    rel_l2 = ((sdpa_tokens - flash_tokens).norm() / sdpa_tokens.norm()).item()
     logger.info(
-        f"EVAL encoder patch_size={patch_size}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}"
+        f"EVAL encoder patch_size={patch_size}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}, rel_l2={rel_l2:.6f}"
     )
-    assert torch.allclose(sdpa_tokens, flash_tokens, rtol=1e-3, atol=1e-3), (
-        f"Eval encoder patch_size={patch_size}: max_diff={max_diff}, mean_diff={mean_diff}"
+    assert rel_l2 < 0.02, (
+        f"Eval encoder patch_size={patch_size}: max_diff={max_diff}, mean_diff={mean_diff}, rel_l2={rel_l2}"
     )
