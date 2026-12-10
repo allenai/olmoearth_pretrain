@@ -13,7 +13,6 @@ from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.common import ReduceType
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
@@ -96,7 +95,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
     Args:
         model: The transformer model to train.
         optim: The corresponding optimizer config.
-        transform_config: The transform configuration for the model.
         masking_config: The masking configuration for the model.
         loss_config: The loss configuration for the model.
         mae_loss_config: Optional loss config for masked auto-encoding.
@@ -118,7 +116,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self,
         model: LatentMIM,
         optim_config: OptimConfig,
-        transform_config: TransformConfig,
         masking_config: MaskingConfig,
         loss_config: LossConfig,
         rank_microbatch_size: int,
@@ -144,7 +141,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         Args:
             model: The transformer model to train.
             optim_config: The corresponding optimizer config.
-            transform_config: The transform configuration for the model.
             masking_config: The masking configuration for the model.
             loss_config: The loss configuration for the model.
             rank_microbatch_size: The rank microbatch size in instances.
@@ -172,7 +168,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         super().__init__(
             model=model,
             optim_config=optim_config,
-            transform_config=transform_config,
             rank_microbatch_size=rank_microbatch_size,
             compile_model=compile_model,
             dp_config=dp_config,
