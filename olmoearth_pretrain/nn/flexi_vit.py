@@ -1158,7 +1158,6 @@ class FlexiVitBase(nn.Module):
     def build_rope_positions(
         self,
         tokens_only_dict: dict[str, Tensor],
-        original_masks_dict: dict[str, Tensor],
         patch_size: int,
         input_res: int,
         timestamps: Tensor | None = None,
@@ -1234,9 +1233,7 @@ class FlexiVitBase(nn.Module):
                 )
             position_dict[modality_name] = positions
 
-        position_dict.update(original_masks_dict)
-        positions, _ = self.collapse_and_combine_hwtc(position_dict, layout)
-        return positions
+        return layout.collapse(position_dict)
 
     def _patch_grid_hw(self, tokens_only_dict: dict[str, Tensor]) -> tuple[int, int]:
         """Spatial patch grid ``(h, w)`` of the (finest) spatial modality.
@@ -2475,7 +2472,6 @@ class Encoder(FlexiVitBase):
         )
         positions = self.build_rope_positions(
             tokens_only_dict,
-            original_masks_dict,
             patch_size,
             input_res,
             timestamps=timestamps,
@@ -3078,7 +3074,6 @@ class Predictor(PredictorBase):
         )
         positions = self.build_rope_positions(
             tokens_only_dict,
-            original_masks_dict,
             patch_size,
             input_res,
             timestamps=timestamps,
