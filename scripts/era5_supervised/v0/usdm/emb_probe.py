@@ -7,7 +7,10 @@ re-reading the rslearn windows and re-running the encoder once per task (as
 with the evaluator's own ``train_and_eval_probe``: task configs resolved by
 ``script._resolve_eval_task_configs`` (registry LR, probe seed, epochs, batch
 size), the same LR grid, train-split target normalization inside the probe.
-Labels come from the window table (class indices in the task YAML's order).
+Labels come from the window table (class indices in the task YAML's order);
+windows whose regression label is undefined (the long-lag targets of
+``alt_eval_tables.py`` before 2001) are left out of that task, and the record's
+``n`` gives the windows used per split.
 The only differences from the in-loop path are float16 storage of the
 embeddings and CPU execution.
 
@@ -113,7 +116,7 @@ def probe_set(job: tuple[str, list[Any], str, str, int]) -> str:
     windows = pd.read_parquet(windows_path)
     emb = torch.from_numpy(np.load(path)[pooling].astype(np.float32))
     split = windows["split"].to_numpy()
-    rows = {
+    split_rows = {
         s: torch.from_numpy(np.flatnonzero(split == s))
         for s in ("train", "val", "test")
     }
@@ -128,6 +131,12 @@ def probe_set(job: tuple[str, list[Any], str, str, int]) -> str:
             continue
         target = re.fullmatch(r"usdm_(.+)_eval", task.name).group(1)
         labels = labels_of(windows, target)
+        defined = (
+            torch.isfinite(labels)
+            if labels.is_floating_point()
+            else torch.ones(len(labels), dtype=torch.bool)
+        )
+        rows = {s: idx[defined[idx]] for s, idx in split_rows.items()}
         task_type = TaskType(task.task_type)
         features = emb
         # As in cpu_probe / the evaluator: "regression" is PER_PIXEL_REGRESSION,
@@ -170,6 +179,7 @@ def probe_set(job: tuple[str, list[Any], str, str, int]) -> str:
                                       "test": r.test_result.metrics if r.test_result else None}
                         for lr, r in sweep.items()},
             "device": "cpu", "source": "emb_probe",
+            "n": {s: len(idx) for s, idx in rows.items()},
         })  # fmt: skip
     return name
 
@@ -207,7 +217,9 @@ def main() -> None:
     table = pd.read_parquet(root / "meta" / f"{args.table}.parquet").drop(
         columns=["split"]
     )
-    windows = order.merge(table, on=["cell_id", "anchor"], how="left")
+    windows = order.merge(table, on=["cell_id", "anchor"], how="left", indicator=True)
+    if not (windows.pop("_merge") == "both").all() or len(windows) != len(order):
+        raise ValueError(f"{args.table} does not hold the windows of {emb_dir}")
     windows_path = results_dir / "_windows.parquet"
     windows.to_parquet(windows_path)
     index, count = (int(v) for v in args.shard.split("/"))

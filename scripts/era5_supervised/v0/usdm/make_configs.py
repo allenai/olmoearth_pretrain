@@ -43,6 +43,14 @@ CLASSIFICATION = {
     ),
     "drought": (["no", "yes"], "in drought: severity >= 2 (D1 or worse)"),
 }
+# Long-lag change targets of ``alt_eval_tables.py``. Their labels exist only in
+# its window tables (``windows_eval_c*``, ``windows_eval_u*_lags``), not as
+# properties of the rslearn windows: the entries serve the offline probes
+# (``emb_probe.py --table``) until a window group carrying them is written.
+TABLE_ONLY = {
+    "dpast39": "severity change over the 39 weeks before the anchor (inside the input window, which holds 175 days before the start of the change)",
+    "dpast52": "severity change over the 52 weeks before the anchor (year over year; inside the input window, which holds only 84 days before the start of the change)",
+}
 # Window group of the in-loop eval tasks: an unstratified draw (cell- and
 # water-year-balanced, the natural mix of drought states; keys
 # meta/windows_eval_u0.parquet). The first, stratified ``eval`` group stays on
@@ -66,7 +74,8 @@ PROBE_POOLINGS = {
 PROBE_LRS = {
     "usdm_sev_eval": 0.3, "usdm_sev_p8_eval": 0.3, "usdm_drought_eval": 0.01,
     "usdm_dpast4_eval": 0.003, "usdm_dpast8_eval": 0.003, "usdm_dpast13_eval": 0.003,
-    "usdm_dpast26_eval": 0.003, "usdm_dfut4_eval": 0.001, "usdm_dfut8_eval": 0.003,
+    "usdm_dpast26_eval": 0.003, "usdm_dpast39_eval": 0.003, "usdm_dpast52_eval": 0.003,
+    "usdm_dfut4_eval": 0.001, "usdm_dfut8_eval": 0.003,
     "usdm_dfut13_eval": 0.003, "usdm_tpast8_eval": 0.01, "usdm_tfut8_eval": 0.0001,
 }  # fmt: skip
 DEFAULT_PROBE_LR = 0.01
@@ -191,7 +200,7 @@ def main() -> None:
     ap.add_argument("--label-stats", default=None)
     args = ap.parse_args()
     stats = json.loads(Path(args.label_stats).read_text()) if args.label_stats else {}
-    for target, what in REGRESSION.items():
+    for target, what in {**REGRESSION, **TABLE_ONLY}.items():
         task = REGRESSION_TASK.format(prop=target)
         (V0_DIR / "configs" / f"usdm_{target}_era5d.yaml").write_text(
             YAML.format(what=what, weka_path=WEKA_PATH, task=task, group=EVAL_GROUP)
@@ -220,14 +229,18 @@ def main() -> None:
         tasks[f"usdm_{target}_eval"] = entry(target, EVAL_GROUP, stats, base.format(what=what) + (
             f"'{EVAL_GROUP}' group: 4000 / 1500 / 1500 windows, an unstratified draw spread over cells "
             "and water years (the natural mix of drought states). " + split_note))  # fmt: skip
+    for target, what in TABLE_ONLY.items():
+        tasks[f"usdm_{target}_eval"] = entry(target, EVAL_GROUP, stats, base.format(what=what) + (
+            "Offline only: the label is a column of the window tables written by "
+            "scripts/era5_supervised/v0/usdm/alt_eval_tables.py (probe with emb_probe.py --table); the "
+            f"'{EVAL_GROUP}' windows do not carry it, so in-loop use needs a new window group. " + split_note))  # fmt: skip
     for target in FULL:
         tasks[f"usdm_{target}"] = entry(target, "all", stats, base.format(what=descriptions[target]) + (
             "Full 'all' group (every cell on a 12-week anchor grid) for supervised training. " + split_note))  # fmt: skip
     registry["tasks"] = dict(sorted(tasks.items()))
     registry_path.write_text(json.dumps(registry, indent=2, sort_keys=True) + "\n")
-    print(
-        f"wrote {len(descriptions)} configs and {len(descriptions) + len(FULL)} registry entries"
-    )
+    count = len(descriptions) + len(TABLE_ONLY)
+    print(f"wrote {count} configs and {count + len(FULL)} registry entries")
 
 
 if __name__ == "__main__":

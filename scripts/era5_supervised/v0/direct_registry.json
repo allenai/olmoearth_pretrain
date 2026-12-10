@@ -1504,6 +1504,35 @@
       },
       "weka_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset"
     },
+    "usdm_dpast39_eval": {
+      "groups": [
+        "evalu"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "modality_layer_name": "era5_daily",
+      "model_yaml_path": "configs/usdm_dpast39_era5d.yaml",
+      "notes": "USDM drought eval (weekly US Drought Monitor maps 2000-2026 on CONUS ERA5-Land cells): severity change over the 39 weeks before the anchor (inside the input window, which holds 175 days before the start of the change), from the 448-day ERA5-Land history ending the day before the map date. Offline only: the label is a column of the window tables written by scripts/era5_supervised/v0/usdm/alt_eval_tables.py (probe with emb_probe.py --table); the 'evalu' windows do not carry it, so in-loop use needs a new window group. Splits cross 3 deg blocks (70/15/15 % of cells within west/central/east) with water years (WY % 5: 2 test, 4 val), so no test window shares a cell or a season with training. Built by olmoearth_pretrain/dataset_creation/usdm.",
+      "num_classes": 1,
+      "probe_lr": 0.003,
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "evalu"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "evalu"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset"
+    },
     "usdm_dpast4_eval": {
       "groups": [
         "evalu"
@@ -1520,6 +1549,35 @@
       },
       "target_mean": -0.00173,
       "target_std": 0.611581,
+      "task_type": "regression",
+      "test_groups": [
+        "evalu"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "evalu"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset"
+    },
+    "usdm_dpast52_eval": {
+      "groups": [
+        "evalu"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "modality_layer_name": "era5_daily",
+      "model_yaml_path": "configs/usdm_dpast52_era5d.yaml",
+      "notes": "USDM drought eval (weekly US Drought Monitor maps 2000-2026 on CONUS ERA5-Land cells): severity change over the 52 weeks before the anchor (year over year; inside the input window, which holds only 84 days before the start of the change), from the 448-day ERA5-Land history ending the day before the map date. Offline only: the label is a column of the window tables written by scripts/era5_supervised/v0/usdm/alt_eval_tables.py (probe with emb_probe.py --table); the 'evalu' windows do not carry it, so in-loop use needs a new window group. Splits cross 3 deg blocks (70/15/15 % of cells within west/central/east) with water years (WY % 5: 2 test, 4 val), so no test window shares a cell or a season with training. Built by olmoearth_pretrain/dataset_creation/usdm.",
+      "num_classes": 1,
+      "probe_lr": 0.003,
+      "tags": {
+        "split": "train"
+      },
       "task_type": "regression",
       "test_groups": [
         "evalu"

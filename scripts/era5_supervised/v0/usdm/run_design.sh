@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+#
+# Pipelines of the USDM eval-design study (does a draw with fewer zero-change
+# windows make a better eval; is a 52-week change a sensible target). Each one
+# is the command of one CPU job (launch_cpu.sh, CMD="bash <this file> ..."):
+#
+#   class5 <seed>   five-class draw windows_eval_c<seed> (alt_eval_tables.py
+#                   --mode class5 on dpast26) -> embeddings_c<seed> for the arm
+#                   queue -> probes with both readouts -> reference baselines
+#   lags            long-lag targets (39, 52 weeks) on the u0 / u1 draws
+#                   (windows_eval_u<k>_lags) -> probes on their existing
+#                   embeddings with both readouts -> reference baselines with
+#                   the lag oracle
+#
+# Every step skips what exists, so a retried job resumes. Only new tables,
+# embedding and result directories are written; compare with
+# compare_designs.py.
+
+set -euo pipefail
+
+U=scripts/era5_supervised/v0/usdm
+ROOT="${ROOT:-/weka/dfive-default/rslearn-eai/datasets/usdm}"
+WORKERS="${WORKERS:-28}"
+# Draws made before this study; the new ones exclude their windows.
+PRIOR=windows_eval_s1,windows_eval_u0,windows_eval_u1
+
+probe() {  # probe <emb dir> <table> <results prefix> <tasks>
+  python "${U}/emb_probe.py" --root "${ROOT}" --tasks "$4" --emb-dir "$1" --table "$2" \
+    --pooling last4 --results-dir "${ROOT}/$3_last4" --workers "${WORKERS}" --threads 2
+  python "${U}/emb_probe.py" --root "${ROOT}" --tasks "$4" --emb-dir "$1" --table "$2" \
+    --pooling mean --results-dir "${ROOT}/$3" --workers "${WORKERS}" --threads 2
+}
+
+case "${1:?class5 <seed> | lags}" in
+  class5)
+    seed="${2:?seed 0 or 1}"
+    # c1 excludes c0, so it needs c0's table (deterministic; built here too if
+    # the c0 job has not written it yet).
+    python "${U}/alt_eval_tables.py" --root "${ROOT}" --name windows_eval_c0 --mode class5 --seed 0 \
+      --exclude "${PRIOR}"
+    if [[ "${seed}" != "0" ]]; then
+      python "${U}/alt_eval_tables.py" --root "${ROOT}" --name "windows_eval_c${seed}" --mode class5 \
+        --seed "${seed}" --exclude "${PRIOR},windows_eval_c0"
+    fi
+    python "${U}/dump_embeddings.py" --root "${ROOT}" --queue "${U}/queues/arms.json" \
+      --table "windows_eval_c${seed}" --out "embeddings_c${seed}"
+    probe "embeddings_c${seed}" "windows_eval_c${seed}" "probe_results_c${seed}" \
+      "[usdm_dpast26_eval,usdm_dpast13_eval,usdm_dpast52_eval,usdm_sev_eval]"
+    python "${U}/baselines.py" --root "${ROOT}" --table "windows_eval_c${seed}" \
+      --targets sev,dpast13,dpast26,dpast52 --lag-oracle 26,52
+    ;;
+  lags)
+    for draw in u0 u1; do
+      python "${U}/alt_eval_tables.py" --root "${ROOT}" --name "windows_eval_${draw}_lags" --mode copy \
+        --source "windows_eval_${draw}"
+      probe "embeddings_${draw}" "windows_eval_${draw}_lags" "probe_results_${draw}_lags" \
+        "[usdm_dpast26_eval,usdm_dpast39_eval,usdm_dpast52_eval]"
+    done
+    for draw in u0 u1; do
+      python "${U}/baselines.py" --root "${ROOT}" --table "windows_eval_${draw}_lags" \
+        --targets sev,sev_m26,sev_m39,sev_m52,dpast13,dpast26,dpast39,dpast52 --lag-oracle 26,39,52
+    done
+    ;;
+  *) echo "unknown pipeline $1" >&2; exit 1 ;;
+esac
+echo DONE

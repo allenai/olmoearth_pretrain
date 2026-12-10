@@ -17,15 +17,26 @@ numbers can be read against them. Feature sets:
 * ``state`` (forecast targets only): the true current and lagged USDM
   severities (``sev``, ``sev_m4``, ``sev_m8``), information no input carries;
   ``state+clim`` adds the anomalies.
+* ``clim+lag`` and ``window+clim+lag`` (``--lag-oracle``, targets ``dpast<L>``
+  and ``sev_m<L>`` of the listed lags): ``clim`` plus the same anomalies on the
+  day before the map ``L`` weeks earlier, the start of the change. Those
+  aggregates reach back before the input window (at 52 weeks the window holds
+  only 84 days before the start, against 7-365 day aggregates), so the gap to
+  ``clim`` is what the missing history of the start state costs.
 
 Models: ridge (alpha by 5-fold CV over train blocks) and histogram gradient
 boosting (regression), multinomial logistic regression / boosting (class
 targets, macro F1). ``zero``: predicting no change (R2 of a persistence
 forecast) for the change targets.
 
+Targets default to every ``write_windows`` target; ``--targets`` restricts or
+extends them (e.g. the long-lag ``dpast52`` of ``alt_eval_tables.py``). Windows
+where a target is undefined are left out of that target.
+
 Usage::
 
     python scripts/era5_supervised/v0/usdm/baselines.py --root /weka/.../usdm
+    python scripts/era5_supervised/v0/usdm/baselines.py --table windows_eval_u0_lags --targets dpast26,dpast39,dpast52 --lag-oracle 26,39,52
 """
 
 from __future__ import annotations
@@ -34,6 +45,7 @@ import argparse
 import json
 import logging
 import multiprocessing
+import re
 from pathlib import Path
 
 import numpy as np
@@ -154,33 +166,41 @@ def anomaly_table(
 
 
 def cell_features(
-    job: tuple[str, list[tuple[int, int, int]], str],
-) -> tuple[list[int], np.ndarray, np.ndarray]:
+    job: tuple[str, list[tuple[int, int, int]], str, tuple[int, ...]],
+) -> tuple[list[int], np.ndarray, np.ndarray, dict[int, np.ndarray]]:
     """Worker: window and climatology features of one cell's windows.
 
     Args:
-        job: ``(cell_id, [(row index, t0, anchor)], meta dir)``.
+        job: ``(cell_id, [(row index, t0, anchor)], meta dir, lag-oracle weeks)``.
 
     Returns:
-        ``(row indices, window features, clim features)``.
+        ``(row indices, window features, clim features, {lag: anomalies on the
+        day before the map that many weeks earlier})``.
     """
-    cell_id, rows, meta_dir = job
+    cell_id, rows, meta_dir, lags = job
     meta = Path(meta_dir)
     series = np.load(meta / "era5" / f"{cell_id}.npy")
     dates = np.load(meta / "era5_dates.npy")
     anomalies, _ = anomaly_table(series, dates)
     win, clim = [], []
+    lagged: dict[int, list[np.ndarray]] = {lag: [] for lag in lags}
     for _, t0, anchor in rows:
         win.append(window_features(series, t0, anchor))
         # The window's last day is row t0 + 447.
-        clim.append(
-            np.concatenate([anomalies[t0 + WINDOW_DAYS - 1], doy_features(anchor)])
-        )
-    return [r[0] for r in rows], np.array(win), np.array(clim)
+        last = t0 + WINDOW_DAYS - 1
+        clim.append(np.concatenate([anomalies[last], doy_features(anchor)]))
+        for lag in lags:
+            lagged[lag].append(anomalies[last - 7 * lag])
+    return (
+        [r[0] for r in rows],
+        np.array(win),
+        np.array(clim),
+        {lag: np.array(v) for lag, v in lagged.items()},
+    )
 
 
 def build_features(
-    root: Path, frame: pd.DataFrame, workers: int
+    root: Path, frame: pd.DataFrame, workers: int, lags: tuple[int, ...] = ()
 ) -> dict[str, np.ndarray]:
     """Feature sets for every row of a window table.
 
@@ -188,54 +208,82 @@ def build_features(
         root: Dataset root.
         frame: Rows with ``cell_id, t0, anchor`` and the targets.
         workers: Processes.
+        lags: Lags (weeks) to compute the lagged anomalies for.
 
     Returns:
-        ``{set name: [N, F]}``.
+        ``{set name: [N, F]}``; ``lag<L>`` holds the anomalies ``L`` weeks back.
     """
+    # The lagged day must be a row of the series (t0 >= 0).
+    if any(7 * lag > WINDOW_DAYS - 1 for lag in lags):
+        raise ValueError("a lag oracle beyond the 448-day window is not supported")
     jobs = [
-        (cell_id, list(zip(rows.index, rows["t0"], rows["anchor"])), str(root / "meta"))
+        (
+            cell_id,
+            list(zip(rows.index, rows["t0"], rows["anchor"])),
+            str(root / "meta"),
+            lags,
+        )
         for cell_id, rows in frame.groupby("cell_id")
     ]
     win = np.zeros((len(frame), 14 * (len(SPANS) + len(LAST_YEAR_SPANS)) + 2))
-    n_clim = sum(len(a[2]) for a in ANOMALIES) + 2
-    clim = np.zeros((len(frame), n_clim))
+    n_anom = sum(len(a[2]) for a in ANOMALIES)
+    clim = np.zeros((len(frame), n_anom + 2))
+    lagged = {lag: np.zeros((len(frame), n_anom)) for lag in lags}
     with multiprocessing.get_context("spawn").Pool(workers) as pool:
-        for idx, w, c in pool.imap_unordered(cell_features, jobs):
+        for idx, w, c, by_lag in pool.imap_unordered(cell_features, jobs):
             win[idx], clim[idx] = w, c
+            for lag, values in by_lag.items():
+                lagged[lag][idx] = values
     win, clim = np.nan_to_num(win), np.nan_to_num(clim)
     state = frame[["sev", "sev_m4", "sev_m8"]].to_numpy()
     return {
         "window": win, "clim": clim, "window+clim": np.hstack([win, clim]),
         "state": state, "state+clim": np.hstack([state, clim]),
+        **{f"lag{lag}": np.nan_to_num(v) for lag, v in lagged.items()},
     }  # fmt: skip
 
 
-def run(root: Path, table: str, workers: int) -> dict:
+def run(
+    root: Path,
+    table: str,
+    workers: int,
+    targets: list[str] | None = None,
+    lags: tuple[int, ...] = (),
+) -> dict:
     """Fit and score every baseline for every target.
 
     Args:
         root: Dataset root.
         table: Window table under ``meta``.
         workers: Feature processes.
+        targets: Target columns (default: every ``write_windows`` target).
+        lags: Lags (weeks) with a lag oracle.
 
     Returns:
         ``{target: {"<features>/<model>": {"val", "test"}}}``.
     """
     frame = pd.read_parquet(root / "meta" / f"{table}.parquet").reset_index(drop=True)
-    features = build_features(root, frame, workers)
+    features = build_features(root, frame, workers, lags)
+    lagged = {lag: features.pop(f"lag{lag}") for lag in lags}
     split = frame["split"].to_numpy()
-    train = split == "train"
-    train_idx = np.flatnonzero(train)
-    folds = list(
-        GroupKFold(5).split(train_idx, groups=frame["block"].to_numpy()[train_idx])
-    )
+    blocks = frame["block"].to_numpy()
     results: dict = {}
-    for target in list(NUMERIC_TARGETS) + list(CLASS_TARGETS):
+    for target in targets or list(NUMERIC_TARGETS) + list(CLASS_TARGETS):
         results[target] = {}
         is_class = target in CLASS_TARGETS
         y = frame[target].to_numpy()
         y = y.astype(str) if is_class else y.astype(np.float64)
-        for name, x in features.items():
+        defined = np.ones(len(y), bool) if is_class else np.isfinite(y)
+        train = (split == "train") & defined
+        train_idx = np.flatnonzero(train)
+        folds = list(GroupKFold(5).split(train_idx, groups=blocks[train_idx]))
+        sets = dict(features)
+        match = re.fullmatch(r"(?:dpast|sev_m)(\d+)", target)
+        if match and int(match.group(1)) in lagged:
+            own = lagged[int(match.group(1))]
+            sets["clim+lag"] = np.hstack([features["clim"], own])
+            sets["window+clim+lag"] = np.hstack([features["window+clim"], own])
+        for name, x in sets.items():
             if name.startswith("state") and not (
                 target.startswith("dfut")
                 or target.startswith("sev_p")
@@ -259,17 +307,20 @@ def run(root: Path, table: str, workers: int) -> dict:
             for model_name, model in (("linear", linear), ("gbm", gbm)):
                 scores = {}
                 for s in ("val", "test"):
-                    sel = split == s
+                    sel = (split == s) & defined
                     pred = model.predict(xs[sel])
                     scores[s] = (f1_score(y[sel], pred, average="macro") if is_class
                                  else r2_score(y[sel], pred))  # fmt: skip
                 results[target][f"{name}/{model_name}"] = scores
         if target.startswith(("dpast", "dfut")):
-            results[target]["zero"] = {s: r2_score(y[split == s], np.zeros((split == s).sum()))
-                                       for s in ("val", "test")}  # fmt: skip
+            results[target]["zero"] = {
+                s: r2_score(y[(split == s) & defined], np.zeros(((split == s) & defined).sum()))
+                for s in ("val", "test")
+            }  # fmt: skip
         logger.info(
-            "%s: %s",
+            "%s (train %d): %s",
             target,
+            len(train_idx),
             {k: round(v["val"], 3) for k, v in results[target].items()},
         )
     return results
@@ -283,10 +334,19 @@ def main() -> None:
     ap.add_argument("--root", default="/weka/dfive-default/rslearn-eai/datasets/usdm")
     ap.add_argument("--table", default="windows_eval")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--targets", default=None, help="comma list (default: all)")
+    ap.add_argument(
+        "--lag-oracle", default="", help="comma list of lags (weeks) with a lag oracle"
+    )
     args = ap.parse_args()
     root = Path(args.root)
-    results = run(root, args.table, args.workers)
+    targets = args.targets.split(",") if args.targets else None
+    lags = tuple(int(v) for v in args.lag_oracle.split(",") if v)
+    results = run(root, args.table, args.workers, targets, lags)
     out = root / "meta" / f"baselines_{args.table}.json"
+    if out.exists():
+        # A run on some targets adds to the file's other targets.
+        results = {**json.loads(out.read_text()), **results}
     out.write_text(json.dumps(results, indent=2))
     logger.info("wrote %s", out)
 
