@@ -154,6 +154,9 @@ class DownstreamTaskConfig:
     # Use the center spatial patch embedding instead of pooling across all patches
     # for classification tasks. Has no effect on segmentation tasks.
     use_center_token: bool = False
+    # ALGM cell merging (nn/algm.py) during FT train + eval: merge fraction f for an
+    # encoder with an algm_config (sets Algm.fraction_override); ignored otherwise.
+    ft_merge_fraction: float = 0.75
     # Fraction of training labels to use for low-label evals. Dataset-specific
     # code translates this into fixed partitions or deterministic subsamples.
     label_fraction: float = 1.0
@@ -415,6 +418,7 @@ class DownstreamEvaluator:
         self.eval_student_dim = task.eval_student_dim
         self.location_query_patch_size = task.location_query_patch_size
         self.use_center_token = task.use_center_token
+        self.ft_merge_fraction = task.ft_merge_fraction
         self.select_best_by_primary_metric = task.select_best_by_primary_metric
         self.quantize_embeddings = task.quantize_embeddings
         self.quantize_bits = task.quantize_bits
@@ -667,7 +671,9 @@ class DownstreamEvaluator:
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
         eval_ds = PackedEvalDataset(local, indices=indices)
-        logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
+        logger.info(
+            f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})"
+        )
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
         if seed is not None:
@@ -1114,6 +1120,7 @@ class DownstreamEvaluator:
             llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
+            merge_fraction=self.ft_merge_fraction,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

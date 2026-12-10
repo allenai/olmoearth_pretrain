@@ -56,6 +56,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalTaskResult,
     metric_higher_is_better,
 )
+from olmoearth_pretrain.nn.algm import Algm
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
@@ -272,6 +273,7 @@ def run_finetune_eval(
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
+    merge_fraction: float = 0.75,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -284,6 +286,9 @@ def run_finetune_eval(
     use_center_token: per-sample tasks (classification, scalar regression) read the
         center cell of the token / location-token grid instead of pooling it (as the
         probe does); random flips then keep the center pixel in place.
+    merge_fraction: ALGM merge fraction (nn/algm.py) for FT train and eval, set on
+        every Algm module of the model (fine-tuning runs in train mode, where Algm would
+        otherwise draw its pretraining fraction); no effect without ALGM.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -308,6 +313,10 @@ def run_finetune_eval(
         multilevel_blocks=multilevel_blocks,
         use_center_token=use_center_token,
     ).to(device)
+    for m in model.modules():
+        if isinstance(m, Algm):
+            m.fraction_override = merge_fraction
+            logger.info(f"ALGM merge fraction {merge_fraction} for fine-tuning")
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
