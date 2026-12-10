@@ -534,7 +534,6 @@ class EncodeEarlyAttnPool(Encoder):
         )
         tokens_dict.update(original_masks_dict)
 
-        # TODO: token exit config isn't really meant to be used here but is no-op so leaving it in
         tokens_dict, register_tokens = self.apply_unpooled_attn(
             tokens_dict,
             pre_pooled_modality_to_dims_dict,

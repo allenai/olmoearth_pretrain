@@ -3,16 +3,17 @@
 import pytest
 import torch
 
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.data.constants import ModalitySpec
 from olmoearth_pretrain.nn.pooled_modality_predictor import (
     DimsToPool,
     EncodeEarlyAttnPool,
 )
-from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, MaskValue
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
 def test_encode_early_attn_pool_rejects_token_exit(
     supported_modalities: list[ModalitySpec],
+    masked_sample_dict: dict[str, torch.Tensor],
 ) -> None:
     """A token exit config with an exit depth above 0 is rejected."""
     encoder = EncodeEarlyAttnPool(
@@ -27,19 +28,7 @@ def test_encode_early_attn_pool_rejects_token_exit(
         supported_modalities=supported_modalities,
         max_sequence_length=12,
     )
-    B, H, W, T = 1, 4, 4, 2
-    x = MaskedOlmoEarthSample(
-        sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
-        sentinel2_l2a_mask=torch.full(
-            (B, H, W, T, Modality.SENTINEL2_L2A.num_band_sets),
-            MaskValue.ONLINE_ENCODER.value,
-        ),
-        latlon=torch.randn(B, Modality.LATLON.num_bands),
-        latlon_mask=torch.full(
-            (B, Modality.LATLON.num_band_sets), MaskValue.ONLINE_ENCODER.value
-        ),
-        timestamps=torch.tensor([[[15, 7, 2023], [15, 8, 2023]]], dtype=torch.long),
-    )
+    x = MaskedOlmoEarthSample(**masked_sample_dict)
 
     with pytest.raises(NotImplementedError, match="token_exit_cfg"):
         encoder.forward(
