@@ -2477,7 +2477,7 @@ class Encoder(FlexiVitBase):
             tokens_only_dict, original_masks_dict, token_exit_cfg, layout
         )
         # exited tokens are just the linear projection
-        exited_tokens, _ = self.collapse_and_combine_hwtc(x, layout)
+        exited_tokens = layout.pack(tokens_only_dict)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,

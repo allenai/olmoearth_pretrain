@@ -110,6 +110,34 @@ def test_apply_attn_splits_in_collapse_order(monkeypatch: pytest.MonkeyPatch) ->
         )
 
 
+def test_apply_attn_ignores_unsupported_modalities() -> None:
+    """A modality the encoder doesn't support is dropped, not rejected."""
+    torch.manual_seed(0)
+    encoder = Encoder(
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=2.0,
+        depth=1,
+        drop_path=0.0,
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.SENTINEL1],
+        max_sequence_length=12,
+    ).eval()
+    x: dict[str, torch.Tensor] = {}
+    for modality in [Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT]:
+        S = len(modality.band_sets)
+        x[modality.name] = torch.randn(1, 2, 2, 2, S, 16)
+        x[f"{modality.name}_mask"] = torch.zeros(1, 2, 2, 2, S)
+    timestamps = torch.tensor([[[1, 0, 2023], [1, 6, 2023]]], dtype=torch.long)
+
+    with torch.no_grad():
+        out, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    assert "landsat" not in out
+    assert out["sentinel2_l2a"].shape == x["sentinel2_l2a"].shape
+
+
 def test_token_layout_pack_unpack_round_trip() -> None:
     """Tokens, masks and positions all pack in layout order and unpack unchanged."""
     layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
