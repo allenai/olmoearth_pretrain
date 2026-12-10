@@ -1364,6 +1364,27 @@ class TestTokensAndMasks:
         assert pooled_max.shape == (b, h, w, d)
         assert (pooled_max == 2).all()  # check the 3 tokens have been ignored
 
+    def test_spatial_pool_ignores_modality_missing_for_one_sample(self) -> None:
+        """A modality missing for one sample must not scale down that sample."""
+        b, h, w, t, b_s, d = 2, 4, 4, 3, 3, 8
+        sentinel_2 = torch.ones((b, h, w, t, b_s, d))
+        sentinel_2_mask = torch.zeros((b, h, w, t, b_s)).long()
+        landsat = torch.ones((b, h, w, t, b_s, d)) * 3
+        landsat_mask = torch.zeros((b, h, w, t, b_s)).long()
+        landsat_mask[1] = MaskValue.MISSING.value
+        t_and_m = TokensAndMasks(
+            sentinel2_l2a=sentinel_2,
+            sentinel2_l2a_mask=sentinel_2_mask,
+            landsat=landsat,
+            landsat_mask=landsat_mask,
+        )
+
+        pooled_mean = pool_unmasked_tokens(
+            t_and_m, PoolingType.MEAN, spatial_pooling=True
+        )
+        assert (pooled_mean[0] == 2).all()  # mean of s2 (1) and landsat (3)
+        assert (pooled_mean[1] == 1).all()  # s2 only
+
     def test_missing_modalities_ignored(self) -> None:
         """Test TokensAndMasks.modalities does not return missing modalities."""
         b, h, w, t, b_s, d = 2, 4, 4, 3, 3, 128

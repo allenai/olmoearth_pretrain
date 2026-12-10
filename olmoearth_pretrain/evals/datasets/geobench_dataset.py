@@ -419,14 +419,14 @@ class GeobenchDataset(Dataset):
         # Ensure the directory exists; if not, create it.
         os.makedirs(output_dir, exist_ok=True)
 
+        # x is in the full imputed band order, not self.band_names' order
+        all_bands = GEOBENCH_L8_BAND_NAMES if self.is_landsat else EVAL_S2_BAND_NAMES
         # For each band in x
         for band_idx in range(x.shape[-1]):
             # Take the band slice
             band_data = x[..., band_idx]
             band_title = (
-                self.band_names[band_idx]
-                if band_idx < len(self.band_names)
-                else f"Band_{band_idx}"
+                all_bands[band_idx] if band_idx < len(all_bands) else f"Band_{band_idx}"
             )
 
             # Create figure & axis

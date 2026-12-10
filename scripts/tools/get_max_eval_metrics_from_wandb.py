@@ -15,12 +15,6 @@ import numpy as np
 import pandas as pd
 import wandb
 
-from olmoearth_pretrain.evals.balanced_trial import (
-    TASK_SUFFIX as BALANCED_TRIAL_TASK_SUFFIX,
-)
-from olmoearth_pretrain.evals.classifier_probes import (
-    TASK_SUFFIX as CLASSIFIER_TASK_SUFFIX,
-)
 from olmoearth_pretrain.evals.datasets.configs import TaskType, dataset_to_config
 from olmoearth_pretrain.evals.models import (
     MODELS_WITH_MULTIPLE_SIZES,
@@ -741,6 +735,12 @@ def get_max_metrics_grouped(
         metrics = {}
         max_runs_per_metric = {}
         for run in runs:
+            tasks_config = (
+                run.config.get("trainer", {})
+                .get("callbacks", {})
+                .get("downstream_evaluator", {})
+                .get("tasks", {})
+            )
             for key, value in run.summary.items():
                 # TODO: Make these metrics names constants
                 # Accept both eval/ and eval_other/ keys
@@ -761,13 +761,7 @@ def get_max_metrics_grouped(
                 additional_key = None
                 if len(parts) == 2:
                     # This is a primary-only key like eval/{task}
-                    task_config_for_primary = (
-                        run.config.get("trainer", {})
-                        .get("callbacks", {})
-                        .get("downstream_evaluator", {})
-                        .get("tasks", {})
-                        .get(task_name, {})
-                    )
+                    task_config_for_primary = tasks_config.get(task_name, {})
                     pm = task_config_for_primary.get("primary_metric", None)
                     if pm is not None:
                         # Config stores the enum name (e.g. "MICRO_F1") but metric
@@ -782,20 +776,14 @@ def get_max_metrics_grouped(
                     if primary_metric_name is not None:
                         additional_key = f"{normalized_key}/{primary_metric_name}"
 
-                # AEF balanced trials report under synthetic task names
-                # ("{host}_aeftrial_{predictor}", see evals/balanced_trial.py).
-                # They are not registered tasks and have no test split of their
-                # own -- their eval set is the remainder of the balanced draw --
-                # so both the has-test gate and the task-config lookup below
-                # would reject them (the latter with a KeyError).
-                # Classifier probes ("{host}_clf_{predictor}", see
-                # evals/classifier_probes.py) are synthetic in the same way,
-                # but they DO score our test split, so their eval/test/ keys
-                # are picked up by the test pass below like any other task's.
-                if (
-                    f"_{BALANCED_TRIAL_TASK_SUFFIX}_" in task_name
-                    or f"_{CLASSIFIER_TASK_SUFFIX}_" in task_name
-                ):
+                # Keys under a task name the run never registered are synthetic
+                # results that a registered eval logs on its behalf (e.g. one
+                # task per predictor). There is no task config to gate them on,
+                # and some have no test split of their own, so the has-test gate
+                # and the task-config lookup below don't apply: take the max
+                # directly. Any test keys they do log are still picked up by the
+                # test pass below like any other task's.
+                if task_name not in tasks_config:
                     prev_max_val = metrics.get(normalized_key, float("-inf"))
                     metrics[normalized_key] = max(prev_max_val, value)
                     if value > prev_max_val:
@@ -817,9 +805,7 @@ def get_max_metrics_grouped(
                     continue
 
                 # If for the given metric, it is a linear probe task skip if it was not done with early stop linear probing
-                task_config = run.config["trainer"]["callbacks"][
-                    "downstream_evaluator"
-                ]["tasks"][task_name]
+                task_config = tasks_config[task_name]
 
                 eval_mode = task_config.get("eval_mode", None)
                 is_linear_probe_task = (

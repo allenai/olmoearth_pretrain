@@ -10,7 +10,7 @@ import random
 import signal
 import weakref
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1134,7 +1134,8 @@ class OlmoEarthDataLoaderConfig(Config):
     drop_last: bool = True
     num_dataset_repeats_per_epoch: int = 1
     # New fields for dataloader-side masking
-    transform_config: TransformConfig | None = None
+    # An explicit no-op by default, so transform_config.transform_type can be overridden.
+    transform_config: TransformConfig | None = field(default_factory=TransformConfig)
     masking_config: MaskingConfig | None = None
     masking_config_b: MaskingConfig | None = None
     num_masked_views: int = 1  # 1 = single, 2 = double

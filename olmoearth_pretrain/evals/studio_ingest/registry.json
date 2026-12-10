@@ -4073,7 +4073,7 @@
         }
       },
       "num_classes": 19,
-      "num_timesteps": 212,
+      "num_timesteps": 12,
       "packaged_config": "pastis_year_aligned",
       "source_path": "/weka/dfive-default/rslearn-eai/datasets/olmoearth_evals/pastis_year_aligned",
       "split_stats": {

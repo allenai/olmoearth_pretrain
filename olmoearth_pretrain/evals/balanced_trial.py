@@ -166,6 +166,13 @@ class BalancedTrialConfig:
     # ("rf", "logreg", "mlp").
     classifiers: ClassifierProbeConfig = field(default_factory=ClassifierProbeConfig)
 
+    def __post_init__(self) -> None:
+        """Validates the config."""
+        if (self.n_folds is not None) and (self.n_folds < 1):
+            raise ValueError(f"n_folds cannot be < 1, got {self.n_folds}")
+        if (self.max_folds is not None) and (self.max_folds < 1):
+            raise ValueError(f"max_folds cannot be < 1, got {self.max_folds}")
+
 
 @dataclass
 class BalancedTrialResult:
@@ -465,6 +472,7 @@ def run_balanced_trials(
         # a fold's rows off the device every time.
         pool_embeddings_np = pool_embeddings.detach().cpu().float().numpy()
         pool_labels_np = pool_labels.detach().cpu().long().numpy()
+
     per_fold: dict[str, dict[str, list[float]]] = {
         name: {metric: [] for metric in AGGREGATED_METRICS} for name in predictors
     }
@@ -541,14 +549,17 @@ def run_balanced_trials(
                 scores=knn_scores,
             )
 
-        for name in classifier_names:
-            train_indices_np = train_indices.numpy()
+        if classifier_names:
             eval_features_np = pool_embeddings_np[held_out.numpy()]
+            train_indices_np = train_indices.numpy()
+            train_features = pool_embeddings_np[train_indices_np]
+            train_labels = pool_labels_np[train_indices_np]
+        for name in classifier_names:
             clf_scores = classifier_scores(
                 name,
                 trial_config.classifiers,
-                pool_embeddings_np[train_indices_np],
-                pool_labels_np[train_indices_np],
+                train_features,
+                train_labels,
                 eval_features_np,
                 num_classes,
             )
