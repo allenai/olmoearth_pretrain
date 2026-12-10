@@ -539,11 +539,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     supervision_preds is not None
                     and self.model.supervision_head is not None
                 ):
-                    # Eager under compile_model_forward, as under per-block compile:
-                    # Inductor's fused class-lookup kernel crashed on GPU (diagnostic).
-                    sup_loss, per_modality_losses = torch._dynamo.disable(
-                        compute_supervision_loss
-                    )(
+                    sup_loss, per_modality_losses = compute_supervision_loss(
                         supervision_preds,
                         batch,
                         self.model.supervision_head,
