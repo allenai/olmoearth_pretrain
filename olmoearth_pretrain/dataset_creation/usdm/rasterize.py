@@ -102,6 +102,31 @@ def _init_worker(inside: np.ndarray) -> None:
     _INSIDE = inside
 
 
+def fine_severity(path: str) -> np.ndarray:
+    """Severity of every sub-cell on one weekly map.
+
+    Args:
+        path: Map archive.
+
+    Returns:
+        ``FINE_SHAPE`` uint8 severity (0 = none, category + 1 otherwise), not yet
+        masked to CONUS.
+    """
+    frame = gpd.read_file(f"zip://{path}")
+    if frame.crs is not None and frame.crs.to_epsg() != 4326:
+        frame = frame.to_crs(4326)
+    frame = frame[frame.geometry.notna() & ~frame.geometry.is_empty]
+    if len(frame) == 0:
+        return np.zeros(FINE_SHAPE, np.uint8)
+    shapes = [(geom, int(dm) + 1) for geom, dm in zip(frame.geometry, frame["DM"])]
+    # Categories are exclusive; drawing in ascending order keeps the worst
+    # category on the rare overlapping edge anyway.
+    shapes.sort(key=lambda s: s[1])
+    return rasterize(
+        shapes, out_shape=FINE_SHAPE, transform=FINE_TRANSFORM, fill=0, dtype="uint8"
+    )
+
+
 def rasterize_map(path: str) -> np.ndarray:
     """Worker: severity sums of one weekly map.
 
@@ -112,20 +137,25 @@ def rasterize_map(path: str) -> np.ndarray:
         ``(GRID_ROWS, GRID_COLS)`` int32 sums of sub-cell severity (category + 1).
     """
     assert _INSIDE is not None
-    frame = gpd.read_file(f"zip://{path}")
-    if frame.crs is not None and frame.crs.to_epsg() != 4326:
-        frame = frame.to_crs(4326)
-    frame = frame[frame.geometry.notna() & ~frame.geometry.is_empty]
-    if len(frame) == 0:
-        return np.zeros((GRID_ROWS, GRID_COLS), np.int32)
-    shapes = [(geom, int(dm) + 1) for geom, dm in zip(frame.geometry, frame["DM"])]
-    # Categories are exclusive; drawing in ascending order keeps the worst
-    # category on the rare overlapping edge anyway.
-    shapes.sort(key=lambda s: s[1])
-    fine = rasterize(
-        shapes, out_shape=FINE_SHAPE, transform=FINE_TRANSFORM, fill=0, dtype="uint8"
-    )
-    return block_sum(fine * _INSIDE)
+    return block_sum(fine_severity(path) * _INSIDE)
+
+
+def uniform_map(path: str) -> np.ndarray:
+    """Worker: which cells hold a single severity class on one weekly map.
+
+    Args:
+        path: Map archive.
+
+    Returns:
+        ``(GRID_ROWS, GRID_COLS)`` bool, True where every sub-cell inside CONUS
+        has the same severity (cells with no inside sub-cell are False).
+    """
+    assert _INSIDE is not None
+    inside = _INSIDE.astype(bool).reshape(GRID_ROWS, SUB, GRID_COLS, SUB)
+    blocks = fine_severity(path).reshape(GRID_ROWS, SUB, GRID_COLS, SUB)
+    low = np.where(inside, blocks, 255).min(axis=(1, 3))
+    high = np.where(inside, blocks, 0).max(axis=(1, 3))
+    return (low == high) & inside.any(axis=(1, 3))
 
 
 def national_stats(
