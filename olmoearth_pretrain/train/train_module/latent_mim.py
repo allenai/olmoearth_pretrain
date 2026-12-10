@@ -263,6 +263,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.model_forward = torch.compile(  # type: ignore[method-assign]
                 self.model_forward, dynamic=True
             )
+            # Its own graph, called eagerly from model_forward: inlined, the token
+            # count's side of gram_max_tokens would double the variants of the graph
+            # it sits in.
+            if self.model.location_token_distillation_head is not None:
+                self.model.location_token_distillation_head.compile(dynamic=True)
 
     def pre_train(self) -> None:
         """Under ``compile_model_forward``, compile the graphs before the first step.
@@ -557,11 +562,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     # Detached-student loss: the head detaches the teacher location tokens and
                     # the student's inputs were detached inside the encoder, so none of
                     # this reaches the encoder or the AttentionPooler.
-                    distill_loss, distill_metrics = (
-                        self.model.location_token_distillation_head(
-                            student_outputs["location_tokens"],
-                            student_outputs["student_location_tokens"],
-                        )
+                    distill_loss, distill_metrics = torch._dynamo.disable(
+                        self.model.location_token_distillation_head
+                    )(
+                        student_outputs["location_tokens"],
+                        student_outputs["student_location_tokens"],
                     )
                     loss = loss + distill_loss
                     if extra_metrics is None:
