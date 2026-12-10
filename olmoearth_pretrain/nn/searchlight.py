@@ -475,9 +475,7 @@ def _block(
 
 
 def _cell_ids(
-    encoder: Encoder,
     tokens_only_dict: dict[str, Tensor],
-    original_masks_dict: dict[str, Tensor],
     grid: tuple[int, int],
     layout: TokenLayout,
 ) -> Tensor:
@@ -492,9 +490,7 @@ def _cell_ids(
         cells = torch.arange(grid[0] * grid[1], device=tokens.device).view(*grid)
         shape = (*tokens.shape[:-1], 1)
         ids_dict[name] = cells.view(1, *grid, *[1] * (tokens.ndim - 3)).expand(shape)
-    ids_dict.update(original_masks_dict)
-    cell_ids, _ = encoder.collapse_and_combine_hwtc(ids_dict, layout)
-    return cell_ids[0, :, 0]
+    return layout.pack(ids_dict)[0, :, 0]
 
 
 @torch.no_grad()
@@ -535,9 +531,7 @@ def encoder_searchlight(
 
     # Visible tokens in (row, col, k) grid order; NATTEN needs the same k per cell.
     visible = (mask[0] == MaskValue.ONLINE_ENCODER.value).nonzero()[:, 0]
-    cells = _cell_ids(
-        encoder, tokens_only_dict, original_masks_dict, (n_h, n_w), layout
-    )
+    cells = _cell_ids(tokens_only_dict, (n_h, n_w), layout)
     counts = torch.bincount(cells[visible], minlength=n_h * n_w)
     k_tok = int(counts[0])
     if k_tok == 0 or bool((counts != k_tok).any()):

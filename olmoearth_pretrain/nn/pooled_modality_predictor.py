@@ -518,7 +518,7 @@ class EncodeEarlyAttnPool(Encoder):
             self.split_tokens_masks_and_dims(x)
         )
         exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg, pre_pooled_layout
+            tokens_only_dict, token_exit_cfg, pre_pooled_layout
         )
         # exited tokens are just the linear projection
         exited_tokens = pre_pooled_layout.pack(tokens_only_dict)

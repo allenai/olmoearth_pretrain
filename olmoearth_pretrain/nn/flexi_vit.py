@@ -2312,10 +2312,9 @@ class Encoder(FlexiVitBase):
     def create_exit_seqs(
         self,
         tokens_only_dict: dict[str, Tensor],
-        mask_only_dict: dict[str, Tensor],
         token_exit_cfg: dict[str, int] | None,
         layout: TokenLayout,
-    ) -> tuple[Tensor | None]:
+    ) -> Tensor | None:
         """Create the exit sequences and tokens, collapsed with ``layout``."""
         # Check that tokens_only_dict doesn't contain any mask keys
         assert all(not key.endswith("_mask") for key in tokens_only_dict), (
@@ -2325,11 +2324,8 @@ class Encoder(FlexiVitBase):
             exit_ids_per_modality = self.create_token_exit_ids(
                 tokens_only_dict, token_exit_cfg
             )
-            exit_ids_per_modality.update(mask_only_dict)
             # Exit ids seqs tells us which layer to exit each token
-            exit_ids_seq, _ = self.collapse_and_combine_hwtc(
-                exit_ids_per_modality, layout
-            )
+            exit_ids_seq = layout.pack(exit_ids_per_modality)
         else:
             exit_ids_seq = None
         return exit_ids_seq
@@ -2475,9 +2471,7 @@ class Encoder(FlexiVitBase):
             self.split_tokens_masks_and_dims(x)
         )
         # already a no-op but we could remove entirely
-        exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg, layout
-        )
+        exit_ids_seq = self.create_exit_seqs(tokens_only_dict, token_exit_cfg, layout)
         # exited tokens are just the linear projection
         exited_tokens = layout.pack(tokens_only_dict)
 
