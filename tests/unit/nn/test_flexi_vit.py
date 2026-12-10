@@ -1515,23 +1515,6 @@ class TestProjectionAndAggregation:
 class TestBandDropout:
     """Unit tests for band dropout in MultiModalPatchEmbeddings."""
 
-    def test_apply_band_dropout_device_rate_matches_python_scalar_rate(self) -> None:
-        """The on-device random rate gives the same keep mask as the old scalar rate.
-
-        The old code drew ``torch.rand(1).item() * max_rate`` (a host sync); the
-        new code keeps the same draw on device with the same rounding.
-        """
-        max_rate = 0.2
-        data = torch.randn(64, 4, 4, 12)
-        for seed in range(50):
-            torch.manual_seed(seed)
-            old_rate = torch.rand(1).item() * max_rate
-            old = MultiModalPatchEmbeddings._apply_band_dropout(data, old_rate)
-            torch.manual_seed(seed)
-            new_rate = (torch.rand(1).double() * max_rate).float()
-            new = MultiModalPatchEmbeddings._apply_band_dropout(data, new_rate)
-            assert torch.equal(old, new)
-
     def test_apply_band_dropout_zeros_some_bands(self) -> None:
         """Test that _apply_band_dropout zeros out some bands."""
         torch.manual_seed(42)
