@@ -1,5 +1,6 @@
 """Training and optimizer abstraction for OlmoEarth Pretrain."""
 
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -278,8 +279,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         Runs a dry-run batch (forward and backward, no update) for each combination of
         what the compiled graphs specialize on: patch size 1, the largest and one in
         between; one timestep or more; location queries as coarse as the patches or
-        finer. Without it each new combination recompiles mid-run. The RNG states are
-        restored afterwards.
+        finer; with a distillation head, location tokens on each side of its
+        ``gram_max_tokens``. Without it each new combination recompiles mid-run. The
+        RNG states are restored afterwards.
         """
         super().pre_train()
         if not self.compile_model_forward:
@@ -290,7 +292,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             return
         data_loader = self.trainer.data_loader
         min_ps, max_ps = data_loader.min_patch_size, data_loader.max_patch_size
-        variants = [
+        variants: list[tuple[int, ...]] = [
             (patch_size, num_timesteps, location_query_patch_size)
             for patch_size in sorted({min_ps, (min_ps + max_ps) // 2, max_ps})
             for num_timesteps in (1, data_loader.max_timesteps)
@@ -304,6 +306,19 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 }
             )
         ]
+        head = self.model.location_token_distillation_head
+        if head is not None:
+            # The distillation head is its own graph, specialized on whether a
+            # microbatch's location tokens exceed gram_max_tokens. The 6x6 grids above
+            # can all exceed it (RC: 64 x 36), so add the largest grid that does not,
+            # at one location query per token.
+            microbatch_size = min(
+                self.rank_microbatch_size,
+                data_loader.global_batch_size // data_loader.dp_world_size,
+            )
+            sampled_hw_p = math.isqrt(head.gram_max_tokens // microbatch_size)
+            if 2 <= sampled_hw_p < 6:
+                variants.append((min_ps, 1, min_ps, sampled_hw_p))
         start = time.monotonic()
         numpy_state, python_state = np.random.get_state(), random.getstate()
         with torch.random.fork_rng(

@@ -755,6 +755,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         patch_size: int = 1,
         num_timesteps: int = 12,
         location_query_patch_size: int | None = None,
+        sampled_hw_p: int = 6,
     ) -> Any:
         """Get a mock batch, for dry-run of forward and backward pass.
 
@@ -767,6 +768,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         ``location_query_patch_size`` is the one given (default ``patch_size``) with a
         ``max_location_queries`` budget and None without. The defaults (patch size 1, 12
         timesteps, location query patch size 1) are the trainer's dry-run batch.
+        ``sampled_hw_p`` is the grid size in tokens.
         """
         logger.info("Getting mock batch NOT FROM DATASET")
         logger.info(f"Training modalities: {self.dataset.training_modalities}")
@@ -780,7 +782,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 self._get_mock_sample(rng),
                 patch_size=patch_size,
                 max_tokens_per_instance=1500,
-                sampled_hw_p=6,
+                sampled_hw_p=sampled_hw_p,
                 current_length=12,
                 target_t=num_timesteps,
             )
