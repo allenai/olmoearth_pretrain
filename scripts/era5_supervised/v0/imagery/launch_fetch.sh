@@ -35,6 +35,11 @@
 #   DRY_RUN=1 ...                 # print the gantry command only
 #   REF=<full sha> BRANCH=<branch> ...   # submit another commit than the checkout's HEAD
 #
+# The downloads need an access token per storage container, from an endpoint
+# that is rate-limited the same way. The workers of a job share one token
+# (dataset_creation/imagery_sources.py); without that, eight jobs of 64 workers
+# blocked the endpoint for every AI2 job and ran no faster than one.
+#
 # CPU-only: no --cpus / --memory (either would land the job on a GPU slot);
 # one job per node, at most 64 download workers per job.
 
