@@ -20,7 +20,10 @@
 # The scene search is limited by Planetary Computer's request rate, not by CPUs:
 # AI2's clusters share one outgoing address, and a first run with 64 search
 # workers had 91% of its searches refused (HTTP 429) within 30 s. Hence few
-# search workers, rslearn's retry with back-off, and up to three passes.
+# search workers, rslearn's retry with back-off, and up to three passes. With
+# 16 workers about 3% of the searches are refused once and pass on a retry. The
+# back-off is kept short because a search that fails for another reason holds
+# its worker for the whole retry sequence.
 #
 # Usage (from a checkout of the repo; the commit must be pushed):
 #   OUT=/weka/dfive-default/rslearn-eai/datasets/fluxnet/rslearn_dataset_10m
@@ -57,7 +60,7 @@ case "${STAGE}" in
     STAGES="set -e; "
     STAGES+="[ -f ${OUT}/meta/windows_eval.parquet ] || python -m ${MOD} --out ${OUT} --workers 32 ${BUILD_ARGS}; "
     STAGES+="for attempt in 1 2 3; do "
-    STAGES+="${RSLEARN} prepare --root ${OUT} --workers ${WORKERS} --retry-max-attempts 10 --retry-backoff-seconds 20; "
+    STAGES+="${RSLEARN} prepare --root ${OUT} --workers ${WORKERS} --retry-max-attempts 6 --retry-backoff-seconds 10; "
     STAGES+="if ${COVER} report --root ${OUT} --require prepared; then echo PREPARE_DONE; exit 0; fi; "
     STAGES+="sleep 120; "
     STAGES+="done; "
@@ -71,7 +74,7 @@ case "${STAGE}" in
     WHAT="mosaics of share ${SHARD} of ${SHARDS}, ${WORKERS} workers"
     STAGES="set -e; "
     STAGES+="${COVER} shard --root ${OUT} --index ${SHARD} --count ${SHARDS} --out /tmp/shard.txt; "
-    STAGES+="${RSLEARN} materialize --root ${OUT} --workers ${WORKERS} --retry-max-attempts 5 --retry-backoff-seconds 20 --window \$(cat /tmp/shard.txt); "
+    STAGES+="${RSLEARN} materialize --root ${OUT} --workers ${WORKERS} --retry-max-attempts 4 --retry-backoff-seconds 15 --window \$(cat /tmp/shard.txt); "
     STAGES+="${COVER} report --root ${OUT} --index ${SHARD} --count ${SHARDS} --require materialized; "
     STAGES+="echo MATERIALIZE_DONE"
     ;;

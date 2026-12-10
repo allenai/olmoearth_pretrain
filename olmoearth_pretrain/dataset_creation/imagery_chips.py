@@ -13,7 +13,8 @@ written again as ``CHIP`` x ``CHIP`` px UTM windows at 10 m, with these layers:
   ``PERIOD_DAYS`` days from Planetary Computer, filled afterwards by ``rslearn
   dataset prepare`` and ``rslearn dataset materialize``. The data sources and
   their options are those of the LFMC dataset that main's eval loader already
-  reads; only the period length differs.
+  reads; only the period length differs, and the source classes are the thin
+  subclasses of ``imagery_sources.py``, which repair invalid scene footprints.
 
 A window keeps a Sentinel layer as soon as ``MIN_MATCHES`` of its periods hold an
 image, so its series can be shorter than ``MOSAICS``: towers above about 60 N
@@ -58,6 +59,8 @@ SPLIT_SIZE = 1000
 NESTED_SIZES = (750, 500)
 S2_LAYER = "sentinel2"
 S1_LAYER = "sentinel1"
+# rslearn's Planetary Computer sources, with invalid scene footprints repaired.
+SOURCES = "olmoearth_pretrain.dataset_creation.imagery_sources"
 # OlmoEarth's S2 L2A band order (olmoearth_pretrain/data/constants.py).
 S2_BANDS = (
     "B02",
@@ -100,7 +103,7 @@ def sentinel_layer_configs(
         "type": "raster",
         "band_sets": [{"bands": list(S2_BANDS), "dtype": "uint16"}],
         "data_source": {
-            "class_path": "rslearn.data_sources.planetary_computer.Sentinel2",
+            "class_path": f"{SOURCES}.Sentinel2",
             "ingest": False,
             "init_args": {"harmonize": True, "sort_by": "eo:cloud_cover"},
             "query_config": query_config,
@@ -110,7 +113,7 @@ def sentinel_layer_configs(
         "type": "raster",
         "band_sets": [{"bands": list(S1_BANDS), "dtype": "float32"}],
         "data_source": {
-            "class_path": "rslearn.data_sources.planetary_computer.Sentinel1",
+            "class_path": f"{SOURCES}.Sentinel1",
             "ingest": False,
             "init_args": {
                 "query": {
