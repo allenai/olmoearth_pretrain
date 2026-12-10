@@ -30,6 +30,7 @@ from olmoearth_pretrain.evals.finetune.constants import (
     SCHEDULER_PATIENCE,
     UNFREEZE_LR_FACTOR,
 )
+from olmoearth_pretrain.evals.finetune.distill import dump_teacher_logits, kd_loss
 from olmoearth_pretrain.evals.finetune.evaluate import (
     _reg_logits_to_pixel,
     _seg_logits_to_pixel,
@@ -79,8 +80,11 @@ _REGRESSION_TYPES = (TaskType.PER_PIXEL_REGRESSION, TaskType.WINDOW_REGRESSION)
 
 
 def random_flip(
-    masked: MaskedOlmoEarthSample, label: torch.Tensor, keep_center: bool = False
-) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
+    masked: MaskedOlmoEarthSample,
+    label: torch.Tensor,
+    keep_center: bool = False,
+    teacher: torch.Tensor | None = None,
+) -> tuple[MaskedOlmoEarthSample, torch.Tensor, torch.Tensor | None]:
     """Per-sample random horizontal and vertical flips of the imagery and its label.
 
     Every (B, H, W, ...) tensor of the sample (spatial modalities and their masks) and a
@@ -90,6 +94,9 @@ def random_flip(
     keep_center: roll each flipped axis by one pixel so pixel (H // 2, W // 2) stays in
     place (a plain flip of an even-sized crop moves it to H // 2 - 1); for center-token
     tasks, whose label describes that pixel.
+
+    teacher: cached teacher logits (distill.py); per-pixel ones (B, H, W, C) get the
+    label's flips, per-sample ones (B, C) are returned as they are.
     """
     b = label.shape[0]
     hflip = torch.rand(b, device=label.device) < 0.5
@@ -108,7 +115,9 @@ def random_flip(
             d[k] = flip(v)
     if label.dim() >= 3:
         label = flip(label)
-    return MaskedOlmoEarthSample.from_dict(d), label
+    if teacher is not None and teacher.dim() >= 4:
+        teacher = flip(teacher)
+    return MaskedOlmoEarthSample.from_dict(d), label, teacher
 
 
 def llrd_param_groups(
@@ -242,6 +251,22 @@ def compute_eval_metrics(
     return EvalTaskResult(val_result=val_result, test_result=test_result)
 
 
+def _maybe_dump_teacher_logits(
+    ft: BackboneWithHead,
+    path: str | None,
+    loader: DataLoader | None,
+    task_config: EvalDatasetConfig,
+    device: torch.device,
+    best_checkpoint_path: str | None,
+) -> None:
+    if path is None or os.path.exists(path):
+        return
+    assert loader is not None, "dump_train_logits_path needs dump_loader"
+    dump_teacher_logits(
+        ft, loader, path, task_config, device, {"teacher_ckpt": best_checkpoint_path}
+    )
+
+
 def run_finetune_eval(
     task_name: str,
     task_config: EvalDatasetConfig,
@@ -278,6 +303,10 @@ def run_finetune_eval(
     tome_proportional: bool = True,
     tome_pooler_merged: bool = False,
     mixres_fraction: float = 0.0,
+    dump_train_logits_path: str | None = None,
+    dump_loader: DataLoader | None = None,
+    distill_alpha: float = 0.0,
+    distill_temperature: float = 2.0,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -294,6 +323,11 @@ def run_finetune_eval(
         (nn/token_merging.py) for training and evaluation; ratio 0 = off.
     mixres_fraction: mixed-resolution tokens (nn/mixres.py) for training and
         evaluation; 0 = off.
+    dump_train_logits_path: after training (or loading best.ckpt), write the best model's
+        outputs on dump_loader (the unshuffled train set) there (distill.py), unless the
+        file exists.
+    distill_alpha / distill_temperature: when train_loader yields cached teacher logits
+        (masked, label, teacher), the loss is (1 - alpha) * task loss + alpha * kd_loss.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -327,7 +361,7 @@ def run_finetune_eval(
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-        sample_batch, label = next(iter(train_loader))
+        sample_batch, label = next(iter(train_loader))[:2]
         _, _ = ft(to_device(sample_batch, device), label.to(device))
 
     if task_config.task_type in _REGRESSION_TYPES:
@@ -335,8 +369,8 @@ def run_finetune_eval(
         # does). Without this the head starts near 0 against labels of order 100 (LFMC)
         # and AdamW cannot move it there in 50 epochs: constant predictions, R2 << 0.
         seen = []
-        for j, (_, lab) in enumerate(train_loader):
-            seen.append(lab.float().flatten())
+        for j, batch in enumerate(train_loader):
+            seen.append(batch[1].float().flatten())
             if j + 1 >= REG_STATS_MAX_BATCHES:
                 break
         reg_mean, reg_std = _compute_regression_target_stats(torch.cat(seen))
@@ -353,6 +387,14 @@ def run_finetune_eval(
         logger.info(f"Loading existing best checkpoint from {best_checkpoint_path}")
         state = torch.load(best_checkpoint_path, map_location=device)
         ft.load_state_dict(state)
+        _maybe_dump_teacher_logits(
+            ft,
+            dump_train_logits_path,
+            dump_loader,
+            task_config,
+            device,
+            best_checkpoint_path,
+        )
         return compute_eval_metrics(
             ft,
             task_config,
@@ -479,11 +521,17 @@ def run_finetune_eval(
                     f"{current_lr:.3e} for remaining epochs."
                 )
 
-        for i, (masked, label) in enumerate(train_loader):
+        for i, batch in enumerate(train_loader):
+            masked, label = batch[0], batch[1]
+            teacher = batch[2] if len(batch) > 2 else None
             label = label.to(device=device)
             masked = to_device(masked, device)
+            if teacher is not None:
+                teacher = teacher.to(device=device, non_blocking=True)
             if random_flip_aug:
-                masked, label = random_flip(masked, label, keep_center=use_center_token)
+                masked, label, teacher = random_flip(
+                    masked, label, keep_center=use_center_token, teacher=teacher
+                )
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits, label = ft(masked, label)
                 if task_config.task_type == TaskType.SEGMENTATION:
@@ -505,6 +553,14 @@ def run_finetune_eval(
                     )
                 else:
                     raw_loss = loss_fn(logits, label)
+                if teacher is not None and distill_alpha > 0:
+                    raw_loss = (1 - distill_alpha) * raw_loss + distill_alpha * kd_loss(
+                        logits,
+                        teacher,
+                        label,
+                        task_config.task_type,
+                        distill_temperature,
+                    )
                 loss = raw_loss / accum_steps
                 if wandb_logger is not None:
                     wandb_logger.log(
@@ -596,6 +652,14 @@ def run_finetune_eval(
 
     ft.load_state_dict(best_state)
     _save_best_and_cleanup(best_state, best_checkpoint_path, resume_checkpoint_path)
+    _maybe_dump_teacher_logits(
+        ft,
+        dump_train_logits_path,
+        dump_loader,
+        task_config,
+        device,
+        best_checkpoint_path,
+    )
     return compute_eval_metrics(
         ft,
         task_config,

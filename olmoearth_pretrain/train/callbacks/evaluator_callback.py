@@ -60,6 +60,10 @@ from olmoearth_pretrain.evals.embedding_transforms import (
 from olmoearth_pretrain.evals.embeddings import get_embeddings
 from olmoearth_pretrain.evals.eval_wrapper import get_eval_wrapper
 from olmoearth_pretrain.evals.finetune import run_finetune_eval
+from olmoearth_pretrain.evals.finetune.distill import (
+    WithTeacherLogits,
+    collate_with_teacher,
+)
 from olmoearth_pretrain.evals.knn import run_knn
 from olmoearth_pretrain.evals.linear_probe import (
     ProbeType,
@@ -222,6 +226,15 @@ class DownstreamTaskConfig:
     # Mixed-resolution tokens during FT train + eval (nn/mixres.py): this fraction of the
     # patch_size cells (most heterogeneous first) is split into patch_size/2 tokens.
     ft_mixres_fraction: float = 0.0
+    # Task-level KD (O2, 2026-12-10; finetune/distill.py; packed tasks only).
+    # ft_dump_train_logits_path: after FT (or loading an existing best.ckpt), write the
+    # best model's outputs on the whole train pack (unshuffled, unflipped) to this .npy.
+    ft_dump_train_logits_path: str | None = None
+    # ft_distill_logits_path: a teacher .npy from the above; train with
+    # (1 - alpha) * task loss + alpha * T^2 * KL(teacher || student) at temperature T.
+    ft_distill_logits_path: str | None = None
+    ft_distill_alpha: float = 0.5
+    ft_distill_temperature: float = 2.0
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -355,6 +368,14 @@ class DownstreamEvaluator:
         self.ft_tome_proportional = task.ft_tome_proportional
         self.ft_tome_pooler_merged = task.ft_tome_pooler_merged
         self.ft_mixres_fraction = task.ft_mixres_fraction
+        self.ft_dump_train_logits_path = task.ft_dump_train_logits_path
+        self.ft_distill_logits_path = task.ft_distill_logits_path
+        self.ft_distill_alpha = task.ft_distill_alpha
+        self.ft_distill_temperature = task.ft_distill_temperature
+        if (
+            self.ft_dump_train_logits_path or self.ft_distill_logits_path
+        ) and not self.fast_pack_dir:
+            raise ValueError("teacher logits (ft_dump/ft_distill) need fast_pack_dir")
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -668,8 +689,12 @@ class DownstreamEvaluator:
         batch_size: int,
         seed: int | None = None,
         shuffle: bool = False,
+        teacher_logits_path: str | None = None,
     ) -> DataLoader:
-        """Data loader over the task's fast pack (see DownstreamTaskConfig.fast_pack_dir)."""
+        """Data loader over the task's fast pack (see DownstreamTaskConfig.fast_pack_dir).
+
+        teacher_logits_path: also yield cached teacher logits (finetune/distill.py).
+        """
         assert self.fast_pack_dir is not None
         split_dir = "valid" if split in ("val", "valid") else split
         local = localize_pack(os.path.join(self.fast_pack_dir, split_dir))
@@ -681,7 +706,11 @@ class DownstreamEvaluator:
                 indices = sorted(
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
-        eval_ds = PackedEvalDataset(local, indices=indices)
+        eval_ds: Any = PackedEvalDataset(local, indices=indices)
+        collate_fn: Any = eval_collate_fn_variable_time
+        if teacher_logits_path is not None:
+            eval_ds = WithTeacherLogits(eval_ds, teacher_logits_path)
+            collate_fn = collate_with_teacher
         logger.info(
             f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})"
         )
@@ -706,7 +735,7 @@ class DownstreamEvaluator:
             )
         return DataLoader(
             eval_ds,
-            collate_fn=eval_collate_fn_variable_time,
+            collate_fn=collate_fn,
             batch_size=batch_size,
             num_workers=self.num_workers,
             generator=generator if sampler is None else None,
@@ -1050,10 +1079,22 @@ class DownstreamEvaluator:
         """Validate the model using finetuning."""
         logger.info(f"Validating {self.dataset} with finetune")
 
-        train_loader = self._get_data_loader(
-            "train", self.ft_batch_size, seed=self.finetune_seed, shuffle=True
-        )
+        if self.ft_distill_logits_path:
+            train_loader = self._get_packed_data_loader(
+                "train",
+                self.ft_batch_size,
+                seed=self.finetune_seed,
+                shuffle=True,
+                teacher_logits_path=self.ft_distill_logits_path,
+            )
+        else:
+            train_loader = self._get_data_loader(
+                "train", self.ft_batch_size, seed=self.finetune_seed, shuffle=True
+            )
         val_loader = self._get_data_loader("valid", self.ft_batch_size)
+        dump_loader = None
+        if self.ft_dump_train_logits_path:
+            dump_loader = self._get_packed_data_loader("train", self.ft_batch_size)
 
         if self.run_on_test:
             test_loader = self._get_data_loader("test", self.ft_batch_size)
@@ -1136,6 +1177,10 @@ class DownstreamEvaluator:
             tome_proportional=self.ft_tome_proportional,
             tome_pooler_merged=self.ft_tome_pooler_merged,
             mixres_fraction=self.ft_mixres_fraction,
+            dump_train_logits_path=self.ft_dump_train_logits_path,
+            dump_loader=dump_loader,
+            distill_alpha=self.ft_distill_alpha if self.ft_distill_logits_path else 0.0,
+            distill_temperature=self.ft_distill_temperature,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
