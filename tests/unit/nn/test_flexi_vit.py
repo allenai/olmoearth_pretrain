@@ -141,8 +141,8 @@ def test_apply_attn_ignores_unsupported_modalities() -> None:
 def test_token_layout_pack_unpack_round_trip() -> None:
     """Tokens, masks and positions all pack in layout order and unpack unchanged."""
     layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
-    B = 2
-    for trailing in [(8,), (), (3,)]:  # tokens, masks, 3D RoPE positions
+    for B, trailing in [(2, (8,)), (2, ()), (2, (3,)), (0, (8,))]:
+        # tokens, masks, 3D RoPE positions, and an empty batch
         x = {
             "sentinel2_l2a": torch.randn(B, 2, 2, 3, 2, *trailing),
             "latlon": torch.randn(B, 1, *trailing),

@@ -115,7 +115,9 @@ class TokenLayout:
                 )
             parts.append(
                 x_modality.reshape(
-                    x_modality.shape[0], -1, *x_modality.shape[1 + num_grid_dims :]
+                    x_modality.shape[0],
+                    math.prod(grid),
+                    *x_modality.shape[1 + num_grid_dims :],
                 )
             )
         return torch.cat(parts, dim=1)
