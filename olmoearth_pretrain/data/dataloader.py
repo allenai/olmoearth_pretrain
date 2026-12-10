@@ -10,7 +10,7 @@ import random
 import signal
 import weakref
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -710,6 +710,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 (standard_hw, standard_hw, 1, Modality.CDL.num_bands), dtype=np.float32
             )
             output_dict[Modality.CDL.name] = mock_cdl
+        if Modality.WORLDCEREAL.name in self.dataset.training_modalities:
+            mock_worldcereal = rng.random(
+                (standard_hw, standard_hw, 1, Modality.WORLDCEREAL.num_bands),
+                dtype=np.float32,
+            )
+            output_dict[Modality.WORLDCEREAL.name] = mock_worldcereal
         if Modality.WORLDPOP.name in self.dataset.training_modalities:
             mock_worldpop = rng.random(
                 (standard_hw, standard_hw, 1, Modality.WORLDPOP.num_bands),
@@ -744,7 +750,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
         output_dict["timestamps"] = timestamps
         return OlmoEarthSample(**output_dict)
 
-    def get_mock_batch(self) -> Any:
+    def get_mock_batch(
+        self,
+        patch_size: int = 1,
+        num_timesteps: int = 12,
+        location_query_patch_size: int | None = None,
+    ) -> Any:
         """Get a mock batch, for dry-run of forward and backward pass.
 
         Returns the appropriate batch format based on num_masked_views:
@@ -753,15 +764,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
         - 2: (patch_size, MaskedOlmoEarthSample, MaskedOlmoEarthSample,
           location_query_patch_size) - double masked
 
-        ``location_query_patch_size`` is None: at the mock batch's patch size 1 a token is a
-        pixel, so there is nothing to choose.
+        ``location_query_patch_size`` is the one given (default ``patch_size``) with a
+        ``max_location_queries`` budget and None without. The defaults (patch size 1, 12
+        timesteps, location query patch size 1) are the trainer's dry-run batch.
         """
         logger.info("Getting mock batch NOT FROM DATASET")
         logger.info(f"Training modalities: {self.dataset.training_modalities}")
         logger.info(f"num_masked_views: {self.num_masked_views}")
         rng = get_rng(42)
         batch_size = self.global_batch_size // self.dp_world_size
-        patch_size = 1
 
         # Generate mock samples
         mock_samples = [
@@ -771,6 +782,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 max_tokens_per_instance=1500,
                 sampled_hw_p=6,
                 current_length=12,
+                target_t=num_timesteps,
             )
             for _ in range(batch_size)
         ]
@@ -781,7 +793,11 @@ class OlmoEarthDataLoader(DataLoaderBase):
             [(patch_size, sample) for sample in mock_samples]
         )
 
-        return (*collated_sample, None)
+        if self.max_location_queries is None:
+            location_query_patch_size = None
+        elif location_query_patch_size is None:
+            location_query_patch_size = patch_size
+        return (*collated_sample, location_query_patch_size)
 
     def fast_forward(self, global_step: int) -> np.ndarray:
         """Fast forward the data loader to a specific global step and return the batch_indices."""
@@ -1134,7 +1150,8 @@ class OlmoEarthDataLoaderConfig(Config):
     drop_last: bool = True
     num_dataset_repeats_per_epoch: int = 1
     # New fields for dataloader-side masking
-    transform_config: TransformConfig | None = None
+    # An explicit no-op by default, so transform_config.transform_type can be overridden.
+    transform_config: TransformConfig | None = field(default_factory=TransformConfig)
     masking_config: MaskingConfig | None = None
     masking_config_b: MaskingConfig | None = None
     num_masked_views: int = 1  # 1 = single, 2 = double

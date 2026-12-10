@@ -12,7 +12,6 @@ from olmo_core.train import TrainerConfig
 
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
 from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.internal.experiment import (
     CommonComponents,
     OlmoEarthBeakerLaunchConfig,
@@ -168,7 +167,6 @@ def minimal_train_module_config_builder(
         }
     )
     token_exit_cfg = {modality: 0 for modality in common.training_modalities}
-    transform_config = TransformConfig(transform_type="flip_and_rotate")
     train_module_config = LatentMIMTrainModuleConfig(
         optim_config=optim_config,
         masking_config=masking_config,
@@ -176,7 +174,6 @@ def minimal_train_module_config_builder(
         token_exit_cfg=token_exit_cfg,
         rank_microbatch_size=RANK_MICRO_BATCH_SIZE,
         max_grad_norm=1.0,
-        transform_config=transform_config,
     )
     return train_module_config
 

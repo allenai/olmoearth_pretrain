@@ -34,23 +34,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from base import (  # noqa: E402
     STUDENT_LOOP_EVAL_INTERVAL_STEPS,
-    build_common_components,
     build_dataset_config,
     build_visualize_config,
     route_loop_evals_through_beaker,
     set_student_loop_evals,
+)
+from base import (  # noqa: E402
+    build_common_components as _v1_3_build_common_components,
 )
 from base import build_dataloader_config as _v1_3_build_dataloader_config  # noqa: E402
 from base import build_model_config as _v1_3_build_model_config  # noqa: E402
 from base import (  # noqa: E402
     build_train_module_config as _v1_3_build_train_module_config,
 )
+from olmo_core.launch.beaker import BeakerEnvVar  # noqa: E402
 from olmo_core.train.common import Duration  # noqa: E402
 from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa: E402
 
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
 from olmoearth_pretrain.internal.all_evals import EMBEDDING_EVAL_TASKS  # noqa: E402
-from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
+from olmoearth_pretrain.internal.experiment import (  # noqa: E402
+    CommonComponents,
+    SubCmd,
+    main,
+)
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
@@ -64,6 +71,9 @@ POOLER_DEPTH = 1
 MAX_LOCATION_QUERIES = 512
 SUBPATCH_OFFSET_LOSS_WEIGHT = 1.0
 ROPE_MIXED_BASE = 10000.0
+#: torch.compile's on-disk caches (Inductor graphs, Triton kernels): restarts and later
+#: runs of this recipe reuse the compiled kernels.
+COMPILE_CACHE_DIR = "/weka/dfive-default/olmoearth_pretrain/compile_cache/v1_3_rc"
 
 # Student tasks the original run also scored at coarser encoder patch sizes, one
 # location query per pixel. Names are the patch-size-1 tasks in EMBEDDING_EVAL_TASKS.
@@ -99,6 +109,20 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     return config
 
 
+def build_common_components(
+    script: str, cmd: SubCmd, run_name: str, cluster: str, overrides: list[str]
+) -> CommonComponents:
+    """base.py's components, with torch.compile's caches on Weka (COMPILE_CACHE_DIR)."""
+    common = _v1_3_build_common_components(script, cmd, run_name, cluster, overrides)
+    if common.launch is not None and not any(
+        env_var.name == "TORCHINDUCTOR_CACHE_DIR" for env_var in common.launch.env_vars
+    ):
+        common.launch.env_vars.append(
+            BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=COMPILE_CACHE_DIR)
+        )
+    return common
+
+
 def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConfig:
     """base.py's dataloader with per-pixel location queries under a 512 budget."""
     config = _v1_3_build_dataloader_config(common)
@@ -120,6 +144,13 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     # Speed only: same loss and gradients as plain bf16 autocast (see
     # olmoearth_pretrain/train/cast_once.py); ~3% faster step in a same-run A/B.
     config.cast_linear_weights_once = True
+    # Speed only: compile the whole training forward (model, targets and losses) with
+    # dynamic shapes; Dynamo inlines the per-block compiled blocks. About 15 ms per step
+    # faster than per-block compile alone, and within 0.12% of its loss in a 30k-step
+    # A/B. Before step 1 the train module compiles every batch shape: about 35 min with
+    # COMPILE_CACHE_DIR warm, about 85 min cold.
+    config.compile_model = True
+    config.compile_model_forward = True
     return config
 
 
@@ -156,7 +187,17 @@ def build_trainer_config(common: CommonComponents):
     )
     tasks = dict(trainer_config.callbacks["downstream_evaluator"].tasks)
     tasks.update(_extra_loop_eval_tasks(common))
-    return route_loop_evals_through_beaker(trainer_config, MODULE_PATH, tasks)
+    trainer_config = route_loop_evals_through_beaker(trainer_config, MODULE_PATH, tasks)
+    # The loop-eval jobs rebuild the train module from this recipe. Keep them
+    # uncompiled, as every eval of these runs has been: evals never call
+    # model_forward, and compiled blocks would only shift their scores by rounding.
+    evaluator = trainer_config.callbacks["downstream_evaluator"]
+    evaluator.beaker_eval_extra_overrides = [
+        *(evaluator.beaker_eval_extra_overrides or []),
+        "--train_module.compile_model=false",
+        "--train_module.compile_model_forward=false",
+    ]
+    return trainer_config
 
 
 def run() -> None:

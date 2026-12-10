@@ -12,7 +12,6 @@ from olmo_core.train.config import TrainerConfig
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.nn.flexi_vit import EncoderConfig, PredictorConfig
 from olmoearth_pretrain.nn.latent_mim import LatentMIM, LatentMIMConfig
 from olmoearth_pretrain.train.loss import LossConfig
@@ -97,9 +96,6 @@ def train_module_config(
     token_exit_cfg = {modality: 0 for modality in Modality.names()}
     loss_cfg = {"type": "patch_discrimination"}
     masking_cfg = {"type": "random"}
-    transform_cfg = TransformConfig(
-        transform_type="no_transform",
-    )
 
     # Create the config with all required parameters
     config = LatentMIMTrainModuleConfig(
@@ -110,7 +106,6 @@ def train_module_config(
         token_exit_cfg=token_exit_cfg,
         ema_decay=(0.996, 1.0),
         max_grad_norm=1.0,
-        transform_config=transform_cfg,
     )
     return config
 
@@ -310,3 +305,34 @@ def test_cast_linear_weights_once_matches_autocast(
     assert grads_ref.keys() == grads_test.keys()
     mismatched = [n for n in grads_ref if not torch.equal(grads_ref[n], grads_test[n])]
     assert not mismatched, mismatched
+
+
+def test_pre_train_skips_compile_warm_up_when_training_complete(
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No warm-up when nothing will train: a finished run, or an evaluate job.
+
+    An evaluate job attaches a MockOlmoEarthDataLoader and cancels the run after its
+    startup evals, before the train module's pre_train.
+    """
+    import copy
+
+    from olmoearth_pretrain.internal.utils import MockOlmoEarthDataLoader
+
+    # compile_model_forward raises Dynamo's recompile limit process-wide.
+    monkeypatch.setattr(
+        torch._dynamo.config,
+        "recompile_limit",
+        torch._dynamo.config.recompile_limit,
+    )
+    config = copy.deepcopy(train_module_config)
+    config.compile_model_forward = True
+    train_module = config.build(latent_mim_model, device=torch.device("cpu"))
+    trainer = MagicMock(training_complete=True, data_loader=MockOlmoEarthDataLoader())
+    train_module.on_attach = MagicMock(return_value=None)  # type: ignore
+    train_module._attach_trainer(trainer)
+    with patch.object(train_module, "train_batch") as train_batch:
+        train_module.pre_train()
+    train_batch.assert_not_called()

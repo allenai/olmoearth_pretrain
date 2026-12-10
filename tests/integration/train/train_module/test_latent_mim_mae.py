@@ -12,7 +12,6 @@ from olmo_core.train.config import TrainerConfig
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.nn.flexi_vit import (
     EncoderConfig,
     PredictorConfig,
@@ -110,9 +109,6 @@ def train_module_config(
     token_exit_cfg = {modality: 0 for modality in Modality.names()}
     loss_cfg = {"type": "patch_discrimination"}
     masking_cfg = {"type": "random"}
-    transform_cfg = TransformConfig(
-        transform_type="no_transform",
-    )
 
     # Create the config with all required parameters
     config = LatentMIMTrainModuleConfig(
@@ -124,7 +120,6 @@ def train_module_config(
         token_exit_cfg=token_exit_cfg,
         ema_decay=(0.996, 1.0),
         max_grad_norm=1.0,
-        transform_config=transform_cfg,
     )
     return config
 

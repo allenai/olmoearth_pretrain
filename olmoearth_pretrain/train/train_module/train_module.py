@@ -4,7 +4,7 @@ import contextlib
 import itertools
 import json
 from collections.abc import Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from logging import getLogger
 from typing import Any, cast
 
@@ -38,7 +38,6 @@ from torch.optim import Optimizer
 
 from olmoearth_pretrain._compat import deprecated_class_alias as _deprecated_class_alias
 from olmoearth_pretrain.config import Config
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.model_loader import patch_legacy_encoder_config
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection
@@ -88,7 +87,6 @@ class OlmoEarthTrainModuleConfig(Config):
     Args:
         rank_microbatch_size: The micro batch size per rank in instances.
         optim: The optimizer configuration.
-        transform_config: The transform configuration for the model.
         compile_model: Whether to compile the model using torch.compile.
         dp_config: Data parallel configuration for distributed training.
         compile_loss: Whether to compile the loss function.
@@ -105,9 +103,6 @@ class OlmoEarthTrainModuleConfig(Config):
     optim_config: OptimConfig
     rank_microbatch_size: int
 
-    transform_config: TransformConfig = field(
-        default_factory=lambda: TransformConfig(transform_type="flip_and_rotate")
-    )
     # Model settings
     compile_model: bool = False
     dp_config: DataParallelConfig | None = None
@@ -172,7 +167,6 @@ class OlmoEarthTrainModule(TrainModule):
     Args:
         model: The transformer model to train.
         optim_config: The corresponding optimizer config.
-        transform_config: The transform configuration for the model.
         rank_microbatch_size: The rank micro batch size in instances.
         compile_model: Whether to compile to the model.
         dp_config: Data parallel configuration for the model.
@@ -189,7 +183,6 @@ class OlmoEarthTrainModule(TrainModule):
         self,
         model: Any,
         optim_config: OptimConfig,
-        transform_config: TransformConfig,
         rank_microbatch_size: int,
         compile_model: bool = False,
         dp_config: DataParallelConfig | None = None,
@@ -207,7 +200,6 @@ class OlmoEarthTrainModule(TrainModule):
         Args:
             model: The transformer model to train.
             optim_config: The corresponding optimizer config.
-            transform_config: The transform configuration for the model.
             rank_microbatch_size: The rank batch size in instances.
             compile_model: Whether to compile to the model.
             dp_config: Data parallel configuration for the model.
@@ -234,7 +226,6 @@ class OlmoEarthTrainModule(TrainModule):
         ):
             self.model.encoder.enable_band_dropout()
 
-        self.transform = transform_config.build()
         if hasattr(self.model, "encoder"):
             logger.info(
                 "Number of encoder parameters: %d",

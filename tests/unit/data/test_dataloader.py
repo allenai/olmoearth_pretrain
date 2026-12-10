@@ -26,6 +26,7 @@ from olmoearth_pretrain.data.dataset import (
     OlmoEarthSample,
     compute_bandset_rates,
 )
+from olmoearth_pretrain.data.transform import FlipAndRotateSpace, NoTransform
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.train.masking import MaskingConfig
 
@@ -636,6 +637,24 @@ class TestDataLoaderConfigValidation:
         # Should not raise
         config.validate()
 
+    def test_transform_defaults_to_no_op_and_can_be_overridden(self) -> None:
+        """The default transform is an explicit no-op that an override can change."""
+        config = OlmoEarthDataLoaderConfig(
+            work_dir="/tmp/test",
+            global_batch_size=2,
+            min_patch_size=1,
+            max_patch_size=8,
+            sampled_hw_p_list=[4],
+            seed=42,
+            masking_config=MaskingConfig(strategy_config={"type": "random"}),
+        )
+        assert config.transform_config is not None
+        assert isinstance(config.transform_config.build(), NoTransform)
+
+        overridden = config.merge(["transform_config.transform_type=flip_and_rotate"])
+        assert overridden.transform_config is not None
+        assert isinstance(overridden.transform_config.build(), FlipAndRotateSpace)
+
     def test_config_validation_valid_double_masked(self) -> None:
         """Test that valid double masked config passes validation."""
         config = OlmoEarthDataLoaderConfig(
@@ -707,6 +726,46 @@ class TestGetMockBatch:
         assert location_query_patch_size is None
         assert patch_size == 1
         assert isinstance(sample, MaskedOlmoEarthSample)
+
+    def test_get_mock_batch_shape_arguments(
+        self, tmp_path: Path, setup_h5py_dir: Path
+    ) -> None:
+        """Patch size, timesteps and location query patch size as requested."""
+        import functools
+
+        training_modalities = [Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name]
+        dataset = OlmoEarthDataset(
+            h5py_dir=setup_h5py_dir,
+            training_modalities=training_modalities,
+            dtype=np.float32,
+        )
+        dataset.prepare()
+        masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+        dataloader = OlmoEarthDataLoader(
+            dataset=dataset,
+            work_dir=tmp_path,
+            global_batch_size=2,
+            min_patch_size=1,
+            max_patch_size=8,
+            sampled_hw_p_list=[6],
+            token_budget=1000000,
+            seed=42,
+            collator=functools.partial(
+                collate_single_masked_batched,
+                transform=None,
+                masking_strategy=masking_strategy,
+            ),
+            num_masked_views=1,
+            masking_strategy=masking_strategy,
+            max_location_queries=512,
+        )
+
+        patch_size, sample, _, location_query_patch_size = dataloader.get_mock_batch(
+            4, 1, 2
+        )
+        assert (patch_size, location_query_patch_size) == (4, 2)
+        assert sample.sentinel2_l2a.shape[1:4] == (24, 24, 1)
+        assert dataloader.get_mock_batch(8)[-1] == 8
 
     def test_get_mock_batch_double_masked(
         self, tmp_path: Path, setup_h5py_dir: Path

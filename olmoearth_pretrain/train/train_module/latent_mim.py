@@ -1,9 +1,12 @@
 """Training and optimizer abstraction for OlmoEarth Pretrain."""
 
+import random
+import time
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed.checkpoint.state_dict as dist_cp_sd
 from olmo_core.distributed.parallel import DataParallelConfig
@@ -13,7 +16,6 @@ from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.common import ReduceType
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
@@ -58,6 +60,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             gradient back to fp32 in one kernel (see
             ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
+        compile_model_forward: ``torch.compile(model_forward, dynamic=True)``: the
+            whole training forward (model, targets and losses) as compiled graphs.
+            Any per-block compile from ``compile_model`` is inlined into them.
     """
 
     loss_config: LossConfig = field(
@@ -75,6 +80,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
     cast_linear_weights_once: bool = False
+    compile_model_forward: bool = False
 
     def build(
         self,
@@ -103,7 +109,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
     Args:
         model: The transformer model to train.
         optim: The corresponding optimizer config.
-        transform_config: The transform configuration for the model.
         masking_config: The masking configuration for the model.
         loss_config: The loss configuration for the model.
         mae_loss_config: Optional loss config for masked auto-encoding.
@@ -125,7 +130,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self,
         model: LatentMIM,
         optim_config: OptimConfig,
-        transform_config: TransformConfig,
         masking_config: MaskingConfig,
         loss_config: LossConfig,
         rank_microbatch_size: int,
@@ -146,13 +150,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
         cast_linear_weights_once: bool = False,
+        compile_model_forward: bool = False,
     ):
         """Initialize the training module.
 
         Args:
             model: The transformer model to train.
             optim_config: The corresponding optimizer config.
-            transform_config: The transform configuration for the model.
             masking_config: The masking configuration for the model.
             loss_config: The loss configuration for the model.
             rank_microbatch_size: The rank microbatch size in instances.
@@ -178,11 +182,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
             cast_linear_weights_once: Cast Linear weights to the autocast dtype once
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
+            compile_model_forward: Compile ``model_forward`` as one function with
+                dynamic shapes.
         """
         super().__init__(
             model=model,
             optim_config=optim_config,
-            transform_config=transform_config,
             rank_microbatch_size=rank_microbatch_size,
             compile_model=compile_model,
             dp_config=dp_config,
@@ -241,6 +246,77 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.weight_caster = LinearWeightCaster(
                 self.model, dtype=self.autocast_precision
             )
+
+        self.compile_model_forward = compile_model_forward
+        if compile_model_forward:
+            # Headroom over Dynamo's default of 8 graphs per code object: token
+            # counts stay symbolic, but patch size 1, the base patch size and
+            # location queries as coarse as the patches each take their own graph.
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, 64
+            )
+            # Inductor's tiling analysis asks sympy whether index expressions are
+            # constant; sympy substitutes random values for the symbols, and on some
+            # dynamic shapes torch 2.9 then fails `assert p >= 0` in a random compile.
+            # Inductor's config notes the analysis does not yet apply to dynamic
+            # shapes.
+            options = {"triton.coalesce_tiling_analysis": False}
+            self.model_forward = torch.compile(  # type: ignore[method-assign]
+                self.model_forward, dynamic=True, options=options
+            )
+            # Its own graph, called eagerly from model_forward: inlined, the token
+            # count's side of gram_max_tokens would double the variants of the graph
+            # it sits in.
+            if self.model.location_token_distillation_head is not None:
+                self.model.location_token_distillation_head.compile(
+                    dynamic=True, options=options
+                )
+
+    def pre_train(self) -> None:
+        """Under ``compile_model_forward``, compile the graphs before the first step.
+
+        Runs a dry-run batch (forward and backward, no update) for each combination of
+        what the compiled graphs specialize on: patch size 1, the largest and one in
+        between; one timestep or more; location queries as coarse as the patches or
+        finer. Without it each new combination recompiles mid-run. The RNG states are
+        restored afterwards.
+        """
+        super().pre_train()
+        if not self.compile_model_forward:
+            return
+        # Nothing will train: a finished run, or a canceled one (an evaluate job
+        # cancels after its startup evals). olmo-core skips its dry-run batch the same way.
+        if self.trainer.training_complete:
+            return
+        data_loader = self.trainer.data_loader
+        min_ps, max_ps = data_loader.min_patch_size, data_loader.max_patch_size
+        variants = [
+            (patch_size, num_timesteps, location_query_patch_size)
+            for patch_size in sorted({min_ps, (min_ps + max_ps) // 2, max_ps})
+            for num_timesteps in (1, data_loader.max_timesteps)
+            for location_query_patch_size in sorted(
+                {
+                    patch_size,
+                    max(
+                        [d for d in range(1, patch_size) if patch_size % d == 0],
+                        default=patch_size,
+                    ),
+                }
+            )
+        ]
+        start = time.monotonic()
+        numpy_state, python_state = np.random.get_state(), random.getstate()
+        with torch.random.fork_rng(
+            devices=[self.device] if self.device.type == "cuda" else []
+        ):
+            for variant in variants:
+                self.train_batch(data_loader.get_mock_batch(*variant), dry_run=True)
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
+        logger.info(
+            f"Compiled model_forward for {len(variants)} batch variants "
+            f"in {time.monotonic() - start:.0f}s"
+        )
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
@@ -406,7 +482,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 device=self.device,
             )
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
-        with self._model_forward_context():
+        # The autocast of _model_forward_context, written out: torch.compile (Dynamo)
+        # cannot trace its contextlib generator and ExitStack.
+        with torch.autocast(
+            torch.device(self.device).type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
             (
                 latent,
                 decoded,
@@ -428,7 +510,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
 
             with torch.no_grad():
-                logger.info("Target Encoder forward pass...")
                 target_input = batch.unmask()
                 target_patch_size = patch_size
                 if pixel_offsets is not None:
@@ -477,11 +558,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     # Detached-student loss: the head detaches the teacher location tokens and
                     # the student's inputs were detached inside the encoder, so none of
                     # this reaches the encoder or the AttentionPooler.
-                    distill_loss, distill_metrics = (
-                        self.model.location_token_distillation_head(
-                            student_outputs["location_tokens"],
-                            student_outputs["student_location_tokens"],
-                        )
+                    distill_loss, distill_metrics = torch._dynamo.disable(
+                        self.model.location_token_distillation_head
+                    )(
+                        student_outputs["location_tokens"],
+                        student_outputs["student_location_tokens"],
                     )
                     loss = loss + distill_loss
                     if extra_metrics is None:
