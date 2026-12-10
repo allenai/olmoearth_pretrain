@@ -131,6 +131,78 @@ float32 `NumpyRasterFormat` with per-day timestamps and nodata -9999 in raw
 ECMWF units, and a `label` point (at the pixel centre) with every target as a
 property.
 
+### Eval-design study (2026-12-09)
+
+Two questions, answered with offline probes of the 20 step-50k arms (three
+seeds each) and three random-init encoders; tables only, no new window group
+(`scripts/era5_supervised/v0/usdm/run_design.sh`, compared with
+`compare_designs.py`).
+
+- **Draw with fewer zero-change windows.** `windows_eval_c0` / `_c1`
+  (`alt_eval_tables.py --mode class5`, seeds 0 / 1, excluding `s1`, `u0`, `u1`
+  and each other): 4000 / 1500 / 1500 windows, 20 % in each class of the
+  26-week change rounded half away from zero and clipped to +-2, every class
+  drawn round-robin over cells and water years. Exact zeros fall from 41 % to
+  19 %; 300 distinct cells per class in val and test; 44 % of the val
+  `>= +2` class comes from water year 2024.
+- **Longer lags.** `windows_eval_u0_lags` / `_u1_lags`: the `u0` / `u1` rows
+  with `sev_m39`, `dpast39`, `sev_m52`, `dpast52` added from the rasterized
+  maps (undefined before 2001-01-02 for 52 weeks: about 120 train windows per
+  draw, left out of that target by `emb_probe.py`). Registry entries
+  `usdm_dpast39_eval` and `usdm_dpast52_eval` are offline only.
+
+Probe LR 0.003. F = spread between arms over spread between seeds, on val /
+test R2, with all 20 arms and without `1501_ln_d128` (the 128-wide encoder,
+far below the others, carries more than half of F everywhere). Floor = random
+init, ref = `1601_doyc`, gain = ref - floor (val).
+
+| Target, readout | Draw | Zeros | F val / test | F without 1501 | Floor | Ref | Gain | Seed SD |
+|---|---|---|---|---|---|---|---|---|
+| 26 wk, last4 | `u0` (`evalu`) | 41 % | 10.2 / 12.0 | 3.6 / 4.4 | 0.046 | 0.131 | 0.085 | 0.015 |
+| | `u1` | 42 % | 8.1 / 8.1 | 4.4 / 2.8 | 0.031 | 0.089 | 0.059 | 0.016 |
+| | `c0` | 19 % | 15.0 / 12.9 | 7.5 / 4.7 | 0.206 | 0.291 | 0.084 | 0.013 |
+| | `c1` | 19 % | 7.8 / 10.3 | 3.9 / 3.6 | 0.182 | 0.252 | 0.070 | 0.017 |
+| | `eval` (stratified) | 31 % | 4.9 / 9.2 | 2.4 / 4.6 | 0.106 | 0.168 | 0.062 | 0.018 |
+| | `s1` (stratified) | 31 % | 5.5 / 8.0 | 3.3 / 3.4 | 0.094 | 0.146 | 0.052 | 0.018 |
+| 26 wk, pooled | `u0` | 41 % | 1.7 / 2.5 | 1.5 / 2.0 | 0.023 | 0.054 | 0.031 | 0.020 |
+| | `u1` | 42 % | 1.5 / 2.5 | 1.0 / 1.5 | 0.000 | 0.013 | 0.013 | 0.021 |
+| | `c0` | 19 % | 1.9 / 2.0 | 1.4 / 1.3 | 0.148 | 0.183 | 0.035 | 0.024 |
+| | `c1` | 19 % | 1.3 / 2.7 | 0.9 / 1.6 | 0.140 | 0.169 | 0.029 | 0.026 |
+| 39 wk, last4 | `u0` | 38 % | 6.8 / 18.2 | 2.4 / 6.8 | 0.012 | 0.130 | 0.117 | 0.024 |
+| | `u1` | 40 % | 3.4 / 12.0 | 2.1 / 4.5 | -0.017 | 0.065 | 0.082 | 0.027 |
+| 39 wk, pooled | `u0` | 38 % | 4.4 / 3.0 | 2.9 / 2.1 | -0.017 | 0.050 | 0.068 | 0.022 |
+| | `u1` | 40 % | 3.1 / 3.3 | 2.3 / 1.8 | -0.036 | -0.008 | 0.028 | 0.023 |
+| 52 wk, last4 | `u0` | 37 % | 2.7 / 8.0 | 1.4 / 3.2 | -0.092 | 0.026 | 0.119 | 0.036 |
+| | `u1` | 38 % | 1.7 / 8.9 | 1.0 / 3.4 | -0.114 | -0.016 | 0.098 | 0.044 |
+| | `c0` | 28 % | 4.3 / 9.0 | 1.9 / 2.6 | 0.030 | 0.129 | 0.099 | 0.029 |
+| | `c1` | 28 % | 3.5 / 7.4 | 1.8 / 2.2 | 0.021 | 0.113 | 0.092 | 0.035 |
+| 52 wk, pooled | `u0` | 37 % | 2.9 / 2.8 | 1.7 / 1.6 | -0.075 | 0.024 | 0.099 | 0.033 |
+| | `u1` | 38 % | 2.0 / 7.4 | 1.3 / 3.0 | -0.087 | -0.037 | 0.050 | 0.034 |
+| | `c0` | 28 % | 3.7 / 5.5 | 1.3 / 2.3 | 0.036 | 0.128 | 0.091 | 0.024 |
+| | `c1` | 28 % | 4.1 / 2.7 | 2.1 / 1.1 | 0.049 | 0.105 | 0.056 | 0.028 |
+
+- The five-class draw keeps F (two draws of one design differ as much as the
+  two designs; seed noise alone moves an F of 10 between 6 and 15) and the
+  gain over the floor, unlike the first stratified draws. It raises the floor
+  to 0.18-0.21: read the gain, not the score. Arm means correlate 0.78
+  between `c0` and `c1` (0.88 between `u0` and `u1`), 0.48-0.83 across the two
+  designs; rank agreement with the snow melt evals is 0.51 / 0.31 (`c0` /
+  `c1`) against 0.54 / 0.65 (`u0` / `u1`) and 0.03 / 0.33 (stratified).
+- The 52-week change is the lag at which the pooled vector gains most from
+  pretraining (0.05-0.10 against 0.01-0.035 at 26 weeks) and reads as well as
+  `last4`, but its seed SD is twice that of the 26-week target and without
+  the 128-wide arm no pooled target separates the recipes (F 0.9-2.9). On the
+  natural draws its val R2 sits near zero: the val water years lean to
+  recovery (mean -0.38, water year 2014 -1.0) and a probe that learns nothing
+  scores -0.07 to -0.10.
+- The 84 days of weather before the start of a 52-week change are not what
+  limits it: ridge on window summaries reaches 0.25 / 0.22 val and 0.38 / 0.38
+  test (`u0` / `u1`), as for 26 weeks (0.24 / 0.19 and 0.35 / 0.34), because
+  the summaries hold the same days one year earlier. Start-date anomalies
+  (needing history before the window) add 0.08-0.10 on top of the window and
+  end-date anomalies at 52 weeks, 0.02-0.03 at 26 weeks
+  (`meta/baselines_windows_eval_{u0,u1}_lags.json`).
+
 ## Provenance: how the dataset on weka was built (2026-10-27)
 
 CPU-only Beaker jobs on one Jupiter node each (48 workers), from
@@ -144,6 +216,8 @@ CPU-only Beaker jobs on one Jupiter node each (48 workers), from
 | Eval windows (unstratified) | 01M5ZV0YJ38TTRZT1A5MFB0F9V | d0adc7d77 | `evalu` group: 7,000 windows from `windows_eval_u0` (alt_eval_tables, uniform, seed 0, excluding `eval`). |
 | Tower labels | (weka session) | 4670fdcb1 | `fluxnet_drought.parquet`: 33,098 FLUXNET windows at 266 CONUS towers. |
 | Ceiling probes | 01M60VBS6WQ7GAVHGTDHQ19S5J | dfe91bd35 | Supervised-ceiling checkpoints (r2@29250, r3@27000, r3@30000) embedded on `eval` and `evalu` and probed with both poolings: `embeddings_sup{,_u0}/`, `probe_results_sup/`. |
+| Design study: long lags | 01M9ETTR24N4S80E74TM9DHWS3 | fa7a66d3c | `windows_eval_u{0,1}_lags` (39- and 52-week targets), probes of `embeddings_u{0,1}` with both readouts (`probe_results_u{0,1}_lags{,_last4}/`), baselines with the lag oracle. 22 min. |
+| Design study: five-class draws | 01M9ETZS64PNA6DMQ4T7TXNZFX, 01M9EV00DTP1SRN1C8J9H3FRRM | fa7a66d3c | `windows_eval_c0` / `_c1`, the 64 arm sets embedded on each (`embeddings_c{0,1}/`), probes with both readouts (`probe_results_c{0,1}{,_last4}/`), baselines. 27 and 36 min. |
 
 Final state: 3,457 cells, `evalu` 7,000 windows (registry), `eval` 7,000 windows (first, stratified), `all` 185,772 windows;
 `meta/label_stats.json` holds the per-split target statistics (registry

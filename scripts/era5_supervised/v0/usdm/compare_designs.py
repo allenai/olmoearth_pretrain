@@ -20,6 +20,10 @@ each design's arm means with the other ERA5 evals: the snow evals and FLUXNET
 relative GPP from their probe results at their registry LRs, and the six older
 in-loop evals from ``old_evals.json`` (late-window means, by four-digit arm id).
 
+One arm far from the others can carry most of F (the 128-wide encoder of
+v1.5 here): ``--exclude-arms`` leaves arms out of every statistic, to read F
+among recipes of similar quality.
+
 Usage (repo root)::
 
     python scripts/era5_supervised/v0/usdm/compare_designs.py \
@@ -287,6 +291,11 @@ def main() -> None:
     ap.add_argument("--snow-root", default=str(SNOW_ROOT))
     ap.add_argument("--flux-dir", default=str(FLUX_DIR))
     ap.add_argument("--old-evals", default=str(OLD_EVALS))
+    ap.add_argument(
+        "--exclude-arms",
+        default="",
+        help="comma list of arms to leave out (e.g. an outlier)",
+    )
     ap.add_argument("--out", default=None, help="also write everything as JSON here")
     args = ap.parse_args()
     pd.set_option("display.width", 320)
@@ -294,11 +303,13 @@ def main() -> None:
     pd.set_option("display.max_columns", 50)
     root = Path(args.root)
     lrs = {k: float(v) for k, v in (item.split("=") for item in args.lr)}
+    excluded = {arm for arm in args.exclude_arms.split(",") if arm}
     rows, means = [], {}
     for item in args.results:
         label, _, sub = item.partition("=")
         draw, _, readout = label.partition("/")
         frame = load(root / sub)
+        frame = frame[~frame["run"].map(arm_of).isin(excluded)]
         tasks = args.tasks.split(",") if args.tasks else sorted(frame["task"].unique())
         for task in tasks:
             if task not in set(frame["task"]):
