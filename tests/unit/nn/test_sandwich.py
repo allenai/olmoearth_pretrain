@@ -317,9 +317,14 @@ def test_cells_masking_strategy() -> None:
     assert n_enc > 0
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("hw", [16, 20])
-def test_train_module_forward_pixel_targets(hw: int) -> None:
-    """R4-style train step (pixel targets, per-pixel location queries): finite loss and grads."""
+def test_train_module_forward_pixel_targets(hw: int, mixed: bool) -> None:
+    """R4-style train step (pixel targets, per-pixel location queries): finite loss and grads.
+
+    ``mixed`` adds arm E's EMA full-depth target (arm P1): the EMA sandwich encoder runs
+    its plain full forward (no token exits), scored per token cell by the aux head.
+    """
     from unittest.mock import patch
 
     from olmo_core.optim.adamw import AdamWConfig
@@ -346,6 +351,7 @@ def test_train_module_forward_pixel_targets(hw: int) -> None:
         tokenization_config=TOKENIZATION,
         use_attention_pooler=True,
         pooler_dim=16,
+        aux_output_head=mixed,
     )
     model = LatentMIMConfig(
         encoder_config=EncoderConfig(
@@ -368,6 +374,7 @@ def test_train_module_forward_pixel_targets(hw: int) -> None:
         ),
         decoder_config=decoder_config,
         projection_only_target=True,
+        ema_target_encoder=mixed,
     ).build()
     config = LatentMIMTrainModuleConfig(
         optim_config=AdamWConfig(lr=1e-4),
@@ -390,20 +397,31 @@ def test_train_module_forward_pixel_targets(hw: int) -> None:
         ema_decay=(1.0, 1.0),
         transform_config=TransformConfig(transform_type="no_transform"),
         pixel_targets=True,
+        ema_target_decay=(0.999, 1.0),
+        ema_target_modalities=SPATIAL_TIME if mixed else None,
     )
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
         train_module = config.build(model, device=torch.device("cpu"))
-    loss, _latent, _decoded, _target, _metrics = train_module.model_forward(
+    loss, _latent, _decoded, _target, metrics = train_module.model_forward(
         _sample(hw, t=3, seed=7),
         PATCH_SIZE,
         train_module.token_exit_cfg,
         location_query_patch_size=1,
     )
     assert torch.isfinite(loss)
+    if mixed:
+        proj, ema = metrics["projection_target_loss"], metrics["ema_target_loss"]
+        assert torch.isfinite(ema) and ema > 0
+        assert torch.allclose(loss.detach(), proj + ema)
     loss.backward()
     grads = [p.grad for p in model.encoder.sandwich.parameters()]
     assert all(g is not None and torch.isfinite(g).all() for g in grads)
     assert all(g.abs().sum() > 0 for g in grads)
+    if mixed:
+        assert model.ema_target_encoder is not None
+        assert all(p.grad is None for p in model.ema_target_encoder.parameters())
+        aux = model.decoder.to_aux_output_embed
+        assert aux is not None and aux.weight.grad.abs().sum() > 0
 
 
 def _windowed_encoder(window: int, seed: int = 0):

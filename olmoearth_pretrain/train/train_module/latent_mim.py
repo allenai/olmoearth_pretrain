@@ -307,10 +307,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 raise ValueError(
                     "a model with an ema_target_encoder needs ema_target_modalities"
                 )
-            if pixel_targets:
-                raise ValueError(
-                    "the EMA target is on the patch grid; pixel_targets is unsupported"
-                )
+            # With pixel_targets the frozen-projection target is one drawn pixel per
+            # token cell, while the EMA target stays the cell's full-depth token: both
+            # sit on the same token grid, so the aux head is scored per cell.
             self.total_loss_name = f"{self.total_loss_name}+ema_target"
 
         # The teacher is a plain attribute, not a submodule of the model: it is never
@@ -500,13 +499,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 drop[batch.get_masked_modality_name(m)] = None
         ema_input = batch.unmask()._replace(**drop)
         depth = len(ema_encoder.blocks)
+        # Exiting every token at full depth is the plain forward; sandwich encoders
+        # support no token exits, so they take the plain path.
+        token_exit_cfg = (
+            None
+            if getattr(ema_encoder, "sandwich", None) is not None
+            else {m: depth for m in keep}
+        )
         with torch.no_grad():
             # Only the patch tokens are the target: the AttentionPooler (and its
             # student) would be wasted work here.
             output_dict = ema_encoder.forward(
                 ema_input,
                 patch_size=patch_size,
-                token_exit_cfg={m: depth for m in keep},
+                token_exit_cfg=token_exit_cfg,
                 skip_attention_pooler=True,
             )
         target, _, _ = unpack_encoder_output(output_dict)
