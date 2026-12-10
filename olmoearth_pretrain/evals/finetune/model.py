@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from logging import getLogger
 from typing import Literal, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.eval_wrapper import get_eval_wrapper
@@ -14,8 +16,15 @@ from olmoearth_pretrain.evals.finetune.conv_skip_head import (
     pretrained_conv_skip_stem,
 )
 from olmoearth_pretrain.evals.finetune.multilevel_head import MultiLevelHead
+from olmoearth_pretrain.evals.finetune.r3a_features import (
+    PixelSkipMLP,
+    center_pixel_batch,
+    stride_timesteps,
+)
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+
+logger = getLogger(__name__)
 
 HeadType = Literal["linear", "unet", "convskip", "multilevel", "multilevelskip"]
 # Dense (per-pixel) heads that emit (B, num_classes, H, W) pixel-space logits.
@@ -41,6 +50,8 @@ class BackboneWithHead(nn.Module):
         linear_head_fix: bool = False,
         multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
         use_center_token: bool = False,
+        pixel_skip: bool = False,
+        timestep_stride: int = 1,
     ) -> None:
         """Initialize the backbone with head.
 
@@ -51,6 +62,11 @@ class BackboneWithHead(nn.Module):
         (1-indexed counts) whose outputs are fused with the location tokens.
         use_center_token: per-sample tasks take the center cell of the token grid
         (EvalWrapper.use_center_token) instead of pooling it.
+        pixel_skip: with the linear head, concatenate PixelSkipMLP features of the raw
+        inputs with the location token of each pixel (segmentation: every pixel, output in
+        pixel space; use_center_token: the center pixel). Ignored (logged) otherwise.
+        timestep_stride: keep every k-th timestep of inputs with > 6 timesteps
+        (r3a_features.stride_timesteps), in training and evaluation.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -97,6 +113,25 @@ class BackboneWithHead(nn.Module):
         # (as the linear probe normalizes its targets); identity until then.
         self.register_buffer("reg_mean", torch.zeros(()))
         self.register_buffer("reg_std", torch.ones(()))
+        self.timestep_stride = timestep_stride
+        # "dense": every pixel (segmentation); "center": the center pixel; None: off.
+        self.pixel_skip_mode: str | None = None
+        if pixel_skip:
+            if head_type != "linear":
+                raise ValueError("pixel_skip needs head_type='linear'")
+            if task_type == TaskType.SEGMENTATION:
+                self.pixel_skip_mode = "dense"
+                self.pixel_space_output = True
+            elif use_center_token:
+                self.pixel_skip_mode = "center"
+            else:
+                logger.warning(
+                    f"pixel_skip ignored: {task_type} head pools the token grid "
+                    "(not per-pixel)"
+                )
+        self.pixel_skip: PixelSkipMLP | None = (
+            PixelSkipMLP() if self.pixel_skip_mode is not None else None
+        )
 
     def _init_head(
         self,
@@ -106,6 +141,13 @@ class BackboneWithHead(nn.Module):
         label_size: int | None = None,
     ) -> None:
         """Initialize the head based on the embedding dimension."""
+        if self.pixel_skip is not None:
+            # Per-pixel (or center-pixel) linear head on [location token, pixel skip].
+            self._head = nn.Linear(
+                emb_dim + self.pixel_skip.out_dim, self.num_classes, bias=True
+            ).to(device=device)
+            self._inited = True
+            return
         if self.head_type == "convskip":
             self._head = ConvSkipHead(in_dim=emb_dim, num_classes=self.num_classes)
         elif self.head_type in ("multilevel", "multilevelskip"):
@@ -146,6 +188,7 @@ class BackboneWithHead(nn.Module):
     ) -> torch.Tensor:
         """Forward pass through the model and head."""
         dev = next(self.wrapper.parameters()).device
+        batch = stride_timesteps(batch, self.timestep_stride)
         emb, labels = self.wrapper(batch, labels, is_train=is_train)
         emb = cast(torch.Tensor, emb)
         emb_dim = emb.shape[-1]
@@ -168,6 +211,20 @@ class BackboneWithHead(nn.Module):
                 batch,
                 stem=pretrained_conv_skip_stem(self.backbone),
             )
+        elif self.pixel_skip_mode == "dense":
+            skip = self.pixel_skip(batch)  # (B, H, W, S)
+            if emb.shape[1:3] != skip.shape[1:3]:
+                emb = F.interpolate(
+                    emb.permute(0, 3, 1, 2),
+                    size=skip.shape[1:3],
+                    mode="bilinear",
+                    align_corners=False,
+                ).permute(0, 2, 3, 1)
+            out = self._head(torch.cat([emb, skip.to(emb.dtype)], dim=-1))
+            out = out.permute(0, 3, 1, 2)  # pixel space (B, C, H, W)
+        elif self.pixel_skip_mode == "center":
+            skip = self.pixel_skip(center_pixel_batch(batch))[:, 0, 0]  # (B, S)
+            out = self._head(torch.cat([emb, skip.to(emb.dtype)], dim=-1))
         else:
             out = self._head(emb)
         if self.task_type in (

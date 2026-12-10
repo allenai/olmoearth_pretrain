@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import math
 import os
@@ -45,6 +46,7 @@ from olmoearth_pretrain.evals.finetune.model import (
     snapshot_state_dict,
     to_device,
 )
+from olmoearth_pretrain.evals.finetune.r3a_features import add_extra_pooler_blocks
 from olmoearth_pretrain.evals.linear_probe import (
     MaskedMSELoss,
     _compute_regression_target_stats,
@@ -272,6 +274,9 @@ def run_finetune_eval(
     llrd_head_warmup: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
+    pixel_skip: bool = False,
+    extra_pooler_blocks: int = 0,
+    timestep_stride: int = 1,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -284,6 +289,10 @@ def run_finetune_eval(
     use_center_token: per-sample tasks (classification, scalar regression) read the
         center cell of the token / location-token grid instead of pooling it (as the
         probe does); random flips then keep the center pixel in place.
+    pixel_skip / extra_pooler_blocks / timestep_stride: the R3A FT options
+        (DownstreamTaskConfig.ft_pixel_skip / ft_extra_pooler_blocks / ft_timestep_stride).
+        extra_pooler_blocks fine-tunes a copy of ``model``, so the caller's
+        load_state_dict(original_state) still matches the original layout.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -294,6 +303,8 @@ def run_finetune_eval(
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
+    if extra_pooler_blocks > 0:
+        model = add_extra_pooler_blocks(copy.deepcopy(model), extra_pooler_blocks)
     ft = BackboneWithHead(
         model=model,
         task_type=task_config.task_type,
@@ -307,6 +318,8 @@ def run_finetune_eval(
         linear_head_fix=linear_head_fix,
         multilevel_blocks=multilevel_blocks,
         use_center_token=use_center_token,
+        pixel_skip=pixel_skip,
+        timestep_stride=timestep_stride,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.

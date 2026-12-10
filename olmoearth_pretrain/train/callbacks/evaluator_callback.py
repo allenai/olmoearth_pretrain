@@ -212,6 +212,17 @@ class DownstreamTaskConfig:
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
+    # R3A (2026-12-10, all off by default; finetune/r3a_features.py):
+    # ft_pixel_skip: concatenate a per-pixel MLP over the raw normalized input bands (all
+    # timesteps, all modalities) with the location tokens before the linear head
+    # (segmentation, and center-pixel classification/regression; ignored for pooled heads).
+    ft_pixel_skip: bool = False
+    # ft_extra_pooler_blocks: append N freshly initialized [read -> self-attend] layers to the
+    # attention pooler at FT time (residual outputs zero-initialized; trained at head LR).
+    ft_extra_pooler_blocks: int = 0
+    # ft_timestep_stride: keep every k-th timestep (train, val and test) when a sample has
+    # more than 6 timesteps; 1 = all.
+    ft_timestep_stride: int = 1
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -340,6 +351,9 @@ class DownstreamEvaluator:
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
+        self.ft_pixel_skip = task.ft_pixel_skip
+        self.ft_extra_pooler_blocks = task.ft_extra_pooler_blocks
+        self.ft_timestep_stride = task.ft_timestep_stride
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -667,7 +681,9 @@ class DownstreamEvaluator:
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
         eval_ds = PackedEvalDataset(local, indices=indices)
-        logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
+        logger.info(
+            f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})"
+        )
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
         if seed is not None:
@@ -1114,6 +1130,9 @@ class DownstreamEvaluator:
             llrd_head_warmup=self.ft_llrd_head_warmup,
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
+            pixel_skip=self.ft_pixel_skip,
+            extra_pooler_blocks=self.ft_extra_pooler_blocks,
+            timestep_stride=self.ft_timestep_stride,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
