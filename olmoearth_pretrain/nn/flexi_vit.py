@@ -1077,7 +1077,7 @@ class FlexiVitBase(nn.Module):
 
     # is naming here confusing if one of these channels can be missing?
     def collapse_and_combine_hwtc(
-        self, x: dict[str, Tensor], modalities: list[str] | None = None
+        self, x: dict[str, Tensor], modalities: list[str]
     ) -> tuple[Tensor, Tensor]:
         """Collapse the tokens and masks, respectively, into two tensors.
 
@@ -1086,13 +1086,9 @@ class FlexiVitBase(nn.Module):
             modalities: The order to concatenate modalities in. When the result is
                 later cut back up with :meth:`split_and_expand_per_modality`, pass
                 ``list(modalities_to_dims_dict)`` so the concat and the split share
-                one order. Defaults to :func:`get_modalities_to_process`.
+                one order.
         """
         tokens, masks = [], []
-        if modalities is None:
-            modalities = get_modalities_to_process(
-                return_modalities_from_dict(x), self.supported_modality_names
-            )
         for modality in modalities:
             masked_modality_name = MaskedOlmoEarthSample.get_masked_modality_name(
                 modality
@@ -1114,7 +1110,8 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
-        modalities: list[str] | None = None,
+        *,
+        modalities: list[str],
     ) -> Tensor | None:
         """Build per-token coordinates for RoPE.
 
@@ -1143,11 +1140,6 @@ class FlexiVitBase(nn.Module):
         if is_3d and query_pixel_shift is not None:
             raise NotImplementedError("query_pixel_shift supports 2D RoPE only")
 
-        if modalities is None:
-            modalities = get_modalities_to_process(
-                return_modalities_from_dict(tokens_only_dict),
-                self.supported_modality_names,
-            )
         gsd_ratio = (
             CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
             * self.rope_coordinate_scale
@@ -2296,7 +2288,7 @@ class Encoder(FlexiVitBase):
         tokens_only_dict: dict[str, Tensor],
         mask_only_dict: dict[str, Tensor],
         token_exit_cfg: dict[str, int] | None,
-        modalities: list[str] | None = None,
+        modalities: list[str],
     ) -> tuple[Tensor | None]:
         """Create the exit sequences and tokens, collapsed in ``modalities`` order."""
         # Check that tokens_only_dict doesn't contain any mask keys

@@ -288,7 +288,9 @@ class TestFlexiVitBase:
             "latlon": latlon,
             "latlon_mask": latlon_mask,
         }
-        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(x)
+        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(
+            x, ["sentinel2_l2a", "latlon"]
+        )
         assert tokens.shape == (B, 5, D)
         assert masks.shape == (B, 5)
 
@@ -361,6 +363,7 @@ class TestFlexiVitBase:
             patch_size=4,
             input_res=10,
             timestamps=timestamps,
+            modalities=["sentinel2_l2a", "landsat"],
         )
 
         assert positions is not None
@@ -391,6 +394,7 @@ class TestFlexiVitBase:
                 patch_size=4,
                 input_res=10,
                 timestamps=None,
+                modalities=["sentinel2_l2a"],
             )
 
 
