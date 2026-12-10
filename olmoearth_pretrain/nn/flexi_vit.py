@@ -2518,7 +2518,7 @@ class Encoder(FlexiVitBase):
         if positions is not None and bool_mask is not None:
             positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
 
-        if exit_ids_seq is not None:
+        if exit_ids_seq is not None and bool_mask is not None:
             exit_ids_seq, _, _, _, _ = self.remove_masked_tokens(
                 exit_ids_seq, bool_mask
             )

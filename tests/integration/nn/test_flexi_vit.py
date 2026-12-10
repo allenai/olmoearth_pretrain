@@ -280,10 +280,14 @@ class TestEncoder:
                 )
 
     @torch.inference_mode()
+    @pytest.mark.parametrize(
+        "token_exit_cfg", [None, {"sentinel2_l2a": 1, "latlon": 0}]
+    )
     def test_fast_pass_is_the_same_as_no_masks(
         self,
         encoder: Encoder,
         modality_band_set_len_and_total_bands: dict[str, tuple[int, int]],
+        token_exit_cfg: dict[str, int] | None,
     ) -> None:
         """Test applying attention layers with masking via the apply_attn method."""
         sentinel2_l2a_num_band_sets, _ = modality_band_set_len_and_total_bands[
@@ -325,6 +329,7 @@ class TestEncoder:
                 timestamps=timestamps,
                 patch_size=patch_size,
                 input_res=input_res,
+                token_exit_cfg=token_exit_cfg,
                 fast_pass=fast_pass,
             )
             outputs.append(output)
