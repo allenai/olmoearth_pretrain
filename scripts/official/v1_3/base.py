@@ -59,22 +59,6 @@ from olmo_core.distributed.parallel import (  # noqa: E402
     DataParallelType,
 )
 from olmo_core.train.common import Duration  # noqa: E402
-from v1_2.base import (  # noqa: E402
-    PATCH_EMBED_HIDDEN_SIZES,
-    build_common_components,
-    build_dataset_config,
-    build_visualize_config,
-)
-from v1_2.base import (
-    build_dataloader_config as _v1_2_build_dataloader_config,  # noqa: E402
-)
-from v1_2.base import (
-    build_size_model_config as _v1_2_build_size_model_config,  # noqa: E402
-)
-from v1_2.base import (
-    build_train_module_config as _v1_2_build_train_module_config,  # noqa: E402
-)
-from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa: E402
 
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
@@ -97,6 +81,22 @@ from olmoearth_pretrain.nn.supervision_head import (  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
 )
+from v1_2.base import (  # noqa: E402
+    PATCH_EMBED_HIDDEN_SIZES,
+    build_common_components,
+    build_dataset_config,
+    build_visualize_config,
+)
+from v1_2.base import (
+    build_dataloader_config as _v1_2_build_dataloader_config,  # noqa: E402
+)
+from v1_2.base import (
+    build_size_model_config as _v1_2_build_size_model_config,  # noqa: E402
+)
+from v1_2.base import (
+    build_train_module_config as _v1_2_build_train_module_config,  # noqa: E402
+)
+from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
