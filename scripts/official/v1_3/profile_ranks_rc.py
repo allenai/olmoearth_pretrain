@@ -75,7 +75,7 @@ def _timed_train_batch(self, batch, dry_run: bool = False):  # noqa: ANN001, ANN
     computed = time.perf_counter()
 
     patch_size, sample = batch[0], batch[1]
-    lqps = batch[2] if len(batch) > 2 else None
+    lqps = batch[-1] if len(batch) > 2 else None
     height = timesteps = -1
     present = 0
     for name in sample._fields:
