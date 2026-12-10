@@ -86,7 +86,6 @@ class TokenLayout:
                 embedding dimensions), in collapse order.
         """
         self.grids = grids
-        self.num_tokens = sum(math.prod(grid) for grid in grids.values())
 
     @property
     def modalities(self) -> list[str]:
@@ -124,19 +123,16 @@ class TokenLayout:
 
     def unpack(self, x: Tensor) -> dict[str, Tensor]:
         """Split ``x`` (``[B, N, ...]``) from :meth:`pack` into ``[B, *grid, ...]`` per modality."""
-        if x.shape[1] != self.num_tokens:
+        sizes = [math.prod(grid) for grid in self.grids.values()]
+        if x.shape[1] != sum(sizes):
             raise ValueError(
-                f"got {x.shape[1]} tokens, but the token layout has {self.num_tokens}"
+                f"got {x.shape[1]} tokens, but the token layout has {sum(sizes)}"
             )
-        out = {}
-        start = 0
-        for modality, grid in self.grids.items():
-            num_tokens = math.prod(grid)
-            out[modality] = x[:, start : start + num_tokens].view(
-                x.shape[0], *grid, *x.shape[2:]
-            )
-            start += num_tokens
-        return out
+        parts = x.split(sizes, dim=1)
+        return {
+            modality: part.view(x.shape[0], *grid, *x.shape[2:])
+            for (modality, grid), part in zip(self.grids.items(), parts)
+        }
 
 
 # TokensAndMasks is imported from datatypes and re-exported here for backwards compatibility
