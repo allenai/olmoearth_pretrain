@@ -61,8 +61,6 @@ from olmoearth_pretrain.nn.encodings import (
 from olmoearth_pretrain.nn.flexi_vit import (
     CompositeEncodings,
     Encoder,
-    get_modalities_to_process,
-    return_modalities_from_dict,
 )
 
 try:  # Searchlight on H100 only; not a declared dependency (wheels are per torch/CUDA)
@@ -480,11 +478,12 @@ def _cell_ids(
     tokens_only_dict: dict[str, Tensor],
     original_masks_dict: dict[str, Tensor],
     grid: tuple[int, int],
+    modalities: list[str],
 ) -> Tensor:
-    """Row-major patch cell of every token, ``[N]``, in the collapsed token order."""
-    modalities = get_modalities_to_process(
-        return_modalities_from_dict(tokens_only_dict), encoder.supported_modality_names
-    )
+    """Row-major patch cell of every token, ``[N]``, in the collapsed token order.
+
+    ``modalities`` is the order ``apply_attn`` collapsed the tokens in.
+    """
     ids_dict: dict[str, Tensor] = {}
     for name in modalities:
         tokens = tokens_only_dict[name]
@@ -496,7 +495,7 @@ def _cell_ids(
         shape = (*tokens.shape[:-1], 1)
         ids_dict[name] = cells.view(1, *grid, *[1] * (tokens.ndim - 3)).expand(shape)
     ids_dict.update(original_masks_dict)
-    cell_ids, _ = encoder.collapse_and_combine_hwtc(ids_dict)
+    cell_ids, _ = encoder.collapse_and_combine_hwtc(ids_dict, modalities)
     return cell_ids[0, :, 0]
 
 
@@ -538,7 +537,13 @@ def encoder_searchlight(
 
     # Visible tokens in (row, col, k) grid order; NATTEN needs the same k per cell.
     visible = (mask[0] == MaskValue.ONLINE_ENCODER.value).nonzero()[:, 0]
-    cells = _cell_ids(encoder, tokens_only_dict, original_masks_dict, (n_h, n_w))
+    cells = _cell_ids(
+        encoder,
+        tokens_only_dict,
+        original_masks_dict,
+        (n_h, n_w),
+        list(modalities_to_dims_dict),
+    )
     counts = torch.bincount(cells[visible], minlength=n_h * n_w)
     k_tok = int(counts[0])
     if k_tok == 0 or bool((counts != k_tok).any()):

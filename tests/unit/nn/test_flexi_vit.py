@@ -51,6 +51,64 @@ def test_get_modalities_to_process_order() -> None:
     ]
 
 
+def test_apply_attn_splits_in_collapse_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Encoder outputs stay under their own modality even if each order query disagrees.
+
+    apply_attn collapses tokens into one sequence and slices it back per modality.
+    Both steps must use one order; here every call to get_modalities_to_process
+    returns a different rotation, so only the order fixed at the split is shared.
+    """
+    torch.manual_seed(0)
+    modalities = [Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT]
+    encoder = Encoder(
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=2.0,
+        depth=1,
+        drop_path=0.0,
+        supported_modalities=modalities,
+        max_sequence_length=12,
+        position_encoding="rope",
+    ).eval()
+    B, H, W, T, D = 1, 2, 2, 2, 16
+    x: dict[str, torch.Tensor] = {}
+    for modality in modalities:
+        # Band-set counts differ across modalities, so a slice cut in the wrong order
+        # also straddles modality boundaries.
+        S = len(modality.band_sets)
+        x[modality.name] = torch.randn(B, H, W, T, S, D)
+        x[f"{modality.name}_mask"] = torch.full(
+            (B, H, W, T, S), MaskValue.ONLINE_ENCODER.value
+        )
+    timestamps = torch.tensor([[[1, 0, 2023], [1, 6, 2023]]], dtype=torch.long)
+
+    with torch.no_grad():
+        expected, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    calls = 0
+
+    def rotating_order(available: list[str], supported: list[str]) -> list[str]:
+        nonlocal calls
+        order = get_modalities_to_process(available, supported)
+        calls += 1
+        shift = calls % len(order)
+        return order[shift:] + order[:shift]
+
+    monkeypatch.setattr(
+        "olmoearth_pretrain.nn.flexi_vit.get_modalities_to_process", rotating_order
+    )
+    with torch.no_grad():
+        actual, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    assert calls > 1
+    for modality in modalities:
+        torch.testing.assert_close(
+            actual[modality.name], expected[modality.name], atol=1e-5, rtol=1e-5
+        )
+
+
 class TestCompositeEncodings:
     """Unit tests for the CompositeEncodings class."""
 

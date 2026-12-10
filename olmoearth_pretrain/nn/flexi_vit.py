@@ -1076,14 +1076,24 @@ class FlexiVitBase(nn.Module):
         return modality_data.shape[1:-2] if modality_data.ndim > 3 else ()
 
     # is naming here confusing if one of these channels can be missing?
-    def collapse_and_combine_hwtc(self, x: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
-        """Collapse the tokens and masks, respectively, into two tensors."""
+    def collapse_and_combine_hwtc(
+        self, x: dict[str, Tensor], modalities: list[str] | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Collapse the tokens and masks, respectively, into two tensors.
+
+        Args:
+            x: Per-modality tokens and their ``*_mask`` entries.
+            modalities: The order to concatenate modalities in. When the result is
+                later cut back up with :meth:`split_and_expand_per_modality`, pass
+                ``list(modalities_to_dims_dict)`` so the concat and the split share
+                one order. Defaults to :func:`get_modalities_to_process`.
+        """
         tokens, masks = [], []
-        available_modalities = return_modalities_from_dict(x)
-        modalities_to_process = get_modalities_to_process(
-            available_modalities, self.supported_modality_names
-        )
-        for modality in modalities_to_process:
+        if modalities is None:
+            modalities = get_modalities_to_process(
+                return_modalities_from_dict(x), self.supported_modality_names
+            )
+        for modality in modalities:
             masked_modality_name = MaskedOlmoEarthSample.get_masked_modality_name(
                 modality
             )
@@ -1104,6 +1114,7 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        modalities: list[str] | None = None,
     ) -> Tensor | None:
         """Build per-token coordinates for RoPE.
 
@@ -1120,6 +1131,9 @@ class FlexiVitBase(nn.Module):
         ``query_pixel_shift`` (``[B, h_p, w_p, 2]``, patch units, 2D RoPE only)
         moves every spatial token of cell ``(i, j)`` off its patch coordinate by that
         cell's shift -- see ``olmoearth_pretrain.nn.pixel_targets``.
+
+        ``modalities`` is the collapse order (see :meth:`collapse_and_combine_hwtc`);
+        it must match the order the tokens are collapsed in.
         """
         if not PositionEncoding.is_rope(self.position_encoding):
             if query_pixel_shift is not None:
@@ -1129,10 +1143,11 @@ class FlexiVitBase(nn.Module):
         if is_3d and query_pixel_shift is not None:
             raise NotImplementedError("query_pixel_shift supports 2D RoPE only")
 
-        available_modalities = return_modalities_from_dict(tokens_only_dict)
-        modalities_to_process = get_modalities_to_process(
-            available_modalities, self.supported_modality_names
-        )
+        if modalities is None:
+            modalities = get_modalities_to_process(
+                return_modalities_from_dict(tokens_only_dict),
+                self.supported_modality_names,
+            )
         gsd_ratio = (
             CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
             * self.rope_coordinate_scale
@@ -1156,7 +1171,7 @@ class FlexiVitBase(nn.Module):
             )
 
         position_dict = {}
-        for modality_name in modalities_to_process:
+        for modality_name in modalities:
             tokens = tokens_only_dict[modality_name]
             modality = Modality.get(modality_name)
             if is_3d:
@@ -1178,7 +1193,7 @@ class FlexiVitBase(nn.Module):
             position_dict[modality_name] = positions
 
         position_dict.update(original_masks_dict)
-        positions, _ = self.collapse_and_combine_hwtc(position_dict)
+        positions, _ = self.collapse_and_combine_hwtc(position_dict, modalities)
         return positions
 
     def _patch_grid_hw(self, tokens_only_dict: dict[str, Tensor]) -> tuple[int, int]:
@@ -2281,8 +2296,9 @@ class Encoder(FlexiVitBase):
         tokens_only_dict: dict[str, Tensor],
         mask_only_dict: dict[str, Tensor],
         token_exit_cfg: dict[str, int] | None,
+        modalities: list[str] | None = None,
     ) -> tuple[Tensor | None]:
-        """Create the exit sequences and tokens."""
+        """Create the exit sequences and tokens, collapsed in ``modalities`` order."""
         # Check that tokens_only_dict doesn't contain any mask keys
         assert all(not key.endswith("_mask") for key in tokens_only_dict), (
             "tokens_only_dict should not contain mask keys"
@@ -2293,7 +2309,9 @@ class Encoder(FlexiVitBase):
             )
             exit_ids_per_modality.update(mask_only_dict)
             # Exit ids seqs tells us which layer to exit each token
-            exit_ids_seq, _ = self.collapse_and_combine_hwtc(exit_ids_per_modality)
+            exit_ids_seq, _ = self.collapse_and_combine_hwtc(
+                exit_ids_per_modality, modalities
+            )
         else:
             exit_ids_seq = None
         return exit_ids_seq
@@ -2438,12 +2456,16 @@ class Encoder(FlexiVitBase):
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
             self.split_tokens_masks_and_dims(x)
         )
+        # The one modality order for this pass: every collapse below and the final
+        # split_and_expand_per_modality (which slices by modalities_to_dims_dict's
+        # order) must use it, or tokens come back under the wrong modality.
+        modalities = list(modalities_to_dims_dict)
         # already a no-op but we could remove entirely
         exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg
+            tokens_only_dict, original_masks_dict, token_exit_cfg, modalities
         )
         # exited tokens are just the linear projection
-        exited_tokens, _ = self.collapse_and_combine_hwtc(x)
+        exited_tokens, _ = self.collapse_and_combine_hwtc(x, modalities)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -2457,6 +2479,7 @@ class Encoder(FlexiVitBase):
             patch_size,
             input_res,
             timestamps=timestamps,
+            modalities=modalities,
         )
         # Full (pre-masking) positions in collapsed order, kept for the AttentionPooler
         # read so the location queries attend over the encoded *visible* patch tokens
@@ -2474,7 +2497,7 @@ class Encoder(FlexiVitBase):
 
         tokens_dict.update(original_masks_dict)
 
-        tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        tokens, mask = self.collapse_and_combine_hwtc(tokens_dict, modalities)
 
         if searchlight is not None and positions is None:
             # Searchlight's neighborhoods follow RoPE positions; absolute encodings have none.
@@ -3052,6 +3075,8 @@ class Predictor(PredictorBase):
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
             self.split_tokens_masks_and_dims(x)
         )
+        # Collapse in the order split_and_expand_per_modality will slice in.
+        modalities = list(modalities_to_dims_dict)
         tokens_dict = self.composite_encodings(
             tokens_only_dict, timestamps, patch_size, input_res
         )
@@ -3062,9 +3087,10 @@ class Predictor(PredictorBase):
             input_res,
             timestamps=timestamps,
             query_pixel_shift=query_pixel_shift,
+            modalities=modalities,
         )
         tokens_dict.update(original_masks_dict)
-        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict, modalities)
         # X contains the tokens to decode, Y contains the tokens to attend to for context
         (
             tokens_to_decode,

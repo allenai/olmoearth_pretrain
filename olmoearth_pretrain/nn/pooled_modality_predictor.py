@@ -414,7 +414,10 @@ class EncodeEarlyAttnPool(Encoder):
         fast_pass: bool = False,
     ) -> tuple[dict[str, Tensor], Tensor | None]:
         """Apply the attention to the tokens and masks."""
-        tokens, mask = self.collapse_and_combine_hwtc(tokens_and_masks_dict)
+        # Collapse in the order split_and_expand_per_modality slices in below.
+        tokens, mask = self.collapse_and_combine_hwtc(
+            tokens_and_masks_dict, list(modalities_to_dims_dict)
+        )
 
         bool_mask = mask == MaskValue.ONLINE_ENCODER.value
 
@@ -518,11 +521,12 @@ class EncodeEarlyAttnPool(Encoder):
         tokens_only_dict, original_masks_dict, pre_pooled_modality_to_dims_dict = (
             self.split_tokens_masks_and_dims(x)
         )
+        modalities = list(pre_pooled_modality_to_dims_dict)
         exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg
+            tokens_only_dict, original_masks_dict, token_exit_cfg, modalities
         )
         # exited tokens are just the linear projection
-        exited_tokens, _ = self.collapse_and_combine_hwtc(x)
+        exited_tokens, _ = self.collapse_and_combine_hwtc(x, modalities)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -802,7 +806,10 @@ class PooledModalityPredictor(PredictorBase):
         # I need to do a step where I basically split the pooled tokens up so that I have an instance wide
         # collapsed mask of these
 
-        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        # Collapse in the order split_and_expand_per_modality slices in below.
+        all_tokens, mask = self.collapse_and_combine_hwtc(
+            tokens_dict, list(modalities_to_dims_dict)
+        )
         # X contains the tokens to decode, Y contains the tokens to attend to for context
         (
             tokens_to_decode,
