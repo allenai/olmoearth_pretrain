@@ -284,6 +284,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         super().pre_train()
         if not self.compile_model_forward:
             return
+        # Nothing will train: a finished run, or a canceled one (an evaluate job
+        # cancels after its startup evals). olmo-core skips its dry-run batch the same way.
+        if self.trainer.training_complete:
+            return
         data_loader = self.trainer.data_loader
         min_ps, max_ps = data_loader.min_patch_size, data_loader.max_patch_size
         variants = [
