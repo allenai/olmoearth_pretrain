@@ -20,7 +20,6 @@ from olmo_core.distributed.parallel import (
     get_dp_process_group,
 )
 from olmo_core.distributed.utils import (
-    get_local_rank,
     get_local_tensor,
     get_world_size,
 )
@@ -453,14 +452,20 @@ class OlmoEarthTrainModule(TrainModule):
         # write NaN into the weights. The norm is taken after the gradient sync,
         # so a bad loss on any rank makes every rank skip together.
         grad_norm = self._total_grad_norm()
-        skip_step = not torch.isfinite(grad_norm)
+        non_finite = ~torch.isfinite(grad_norm)
+        # A fused torch optimizer skips its update inside the kernel when found_inf
+        # is set (GradScaler's mechanism), so it needs no host sync to skip.
+        fused = self.optimizer.defaults.get("fused", False)
+        skip_step = non_finite.float() if fused else float(non_finite)
         self.trainer.record_metric(
             "non-finite step skipped",
-            float(skip_step),
+            skip_step,
             reduce_type=None,
             namespace="optim",
         )
-        if skip_step:
+        if fused:
+            self.optimizer.found_inf = skip_step
+        elif skip_step:
             logger.warning("Non-finite gradient norm, skipping the optimizer step.")
             return
 
@@ -494,14 +499,11 @@ class OlmoEarthTrainModule(TrainModule):
 
         A non-finite loss becomes NaN gradients on this rank. After the gradient
         sync optim_step() sees a non-finite norm and skips the step on every rank,
-        so no rank breaks out of the batch on its own.
+        so no rank breaks out of the batch on its own. The factor is chosen on the
+        device, so the check needs no host sync; optim_step's "non-finite step
+        skipped" metric reports the skip.
         """
-        if not torch.isfinite(loss).all():
-            logger.warning(
-                f"Non-finite loss at microbatch {microbatch_idx} on rank "
-                f"{get_local_rank()}, this step will be skipped."
-            )
-            loss = loss * float("nan")
+        loss = loss * torch.where(torch.isfinite(loss.detach()), 1.0, float("nan"))
         loss.backward()
 
     def _broadcast_params(self) -> None:
