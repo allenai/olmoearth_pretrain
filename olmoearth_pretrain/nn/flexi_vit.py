@@ -1083,10 +1083,7 @@ class FlexiVitBase(nn.Module):
 
         Args:
             x: Per-modality tokens and their ``*_mask`` entries.
-            modalities: The order to concatenate modalities in. When the result is
-                later cut back up with :meth:`split_and_expand_per_modality`, pass
-                ``list(modalities_to_dims_dict)`` so the concat and the split share
-                one order.
+            modalities: The order to concatenate modalities in.
         """
         tokens, masks = [], []
         for modality in modalities:
