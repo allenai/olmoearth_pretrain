@@ -1,12 +1,15 @@
 """Unit tests for the flexi_vit module."""
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from einops import repeat
 
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.nn import attention
 from olmoearth_pretrain.nn.encodings import (
     get_1d_sincos_pos_encoding,
     timestamps_to_days,
@@ -312,6 +315,86 @@ class TestFlexiVitBase:
                 input_res=10,
                 timestamps=None,
             )
+
+
+def _small_encoder(use_flash_attn: bool = False) -> Encoder:
+    torch.manual_seed(0)
+    return Encoder(
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=2.0,
+        depth=1,
+        drop_path=0.0,
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.SENTINEL1],
+        max_sequence_length=12,
+        use_flash_attn=use_flash_attn,
+    ).eval()
+
+
+def _encoder_inputs(batch_size: int) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    x: dict[str, torch.Tensor] = {}
+    for modality in [Modality.SENTINEL2_L2A, Modality.SENTINEL1]:
+        S = len(modality.band_sets)
+        x[modality.name] = torch.randn(batch_size, 2, 2, 2, S, 16)
+        mask = torch.full((batch_size, 2, 2, 2, S), MaskValue.ONLINE_ENCODER.value)
+        if batch_size > 1:
+            # Sample 1 misses a row of patches; sample 0 is fully visible.
+            mask[1, 0] = MaskValue.MISSING.value
+        x[f"{modality.name}_mask"] = mask
+    timestamps = torch.tensor([[1, 0, 2023], [1, 6, 2023]]).expand(batch_size, 2, 3)
+    return x, timestamps
+
+
+def test_flash_fast_pass_returns_tokens_to_their_positions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With flash attention, the fast pass matches the standard pass on visible tokens.
+
+    The flash path removes masked tokens even in the fast pass, so it must add them
+    back before splitting per modality. flash_attn's varlen kernel is replaced by
+    per-sequence SDPA so this runs on CPU.
+    """
+
+    def varlen(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_q: torch.Tensor,
+        cu_k: torch.Tensor,
+        max_q: int,
+        max_k: int,
+        softmax_scale: float | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        out = []
+        for i in range(len(cu_q) - 1):
+            qi, ki, vi = (
+                t.transpose(0, 1)
+                for t in (
+                    q[cu_q[i] : cu_q[i + 1]],
+                    k[cu_k[i] : cu_k[i + 1]],
+                    v[cu_k[i] : cu_k[i + 1]],
+                )
+            )
+            attn = F.scaled_dot_product_attention(qi, ki, vi, scale=softmax_scale)
+            out.append(attn.transpose(0, 1))
+        return torch.cat(out)
+
+    monkeypatch.setattr(
+        attention, "flash_attn", SimpleNamespace(flash_attn_varlen_func=varlen)
+    )
+    encoder = _small_encoder(use_flash_attn=True)
+    x, timestamps = _encoder_inputs(batch_size=2)
+    with torch.no_grad():
+        expected, _, _ = encoder.apply_attn(x, timestamps, 4, 10, fast_pass=False)
+        actual, _, _ = encoder.apply_attn(x, timestamps, 4, 10, fast_pass=True)
+    for modality in ["sentinel2_l2a", "sentinel1"]:
+        visible = x[f"{modality}_mask"] == MaskValue.ONLINE_ENCODER.value
+        torch.testing.assert_close(
+            actual[modality][visible], expected[modality][visible]
+        )
 
 
 class TestEncoder:
