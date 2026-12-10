@@ -110,6 +110,41 @@ def test_apply_attn_splits_in_collapse_order(monkeypatch: pytest.MonkeyPatch) ->
         )
 
 
+def test_token_layout_pack_unpack_round_trip() -> None:
+    """Tokens, masks and positions all pack in layout order and unpack unchanged."""
+    layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
+    B = 2
+    for trailing in [(8,), (), (3,)]:  # tokens, masks, 3D RoPE positions
+        x = {
+            "sentinel2_l2a": torch.randn(B, 2, 2, 3, 2, *trailing),
+            "latlon": torch.randn(B, 1, *trailing),
+        }
+        packed = layout.pack(x)
+        assert packed.shape == (B, 25, *trailing)
+        assert torch.equal(packed[:, -1], x["latlon"][:, 0])
+        unpacked = layout.unpack(packed)
+        assert list(unpacked) == layout.modalities
+        for modality in layout.modalities:
+            assert torch.equal(unpacked[modality], x[modality])
+
+
+def test_token_layout_rejects_mismatched_inputs() -> None:
+    """Inputs that don't match the layout raise instead of being sliced."""
+    layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
+    s2 = torch.randn(1, 2, 2, 3, 2, 8)
+    latlon = torch.randn(1, 1, 8)
+    with pytest.raises(ValueError, match="do not match the token layout"):
+        layout.pack({"sentinel2_l2a": s2})
+    with pytest.raises(ValueError, match="do not match the token layout"):
+        layout.pack(
+            {"sentinel2_l2a": s2, "latlon": latlon, "sentinel1": torch.randn(1, 1, 8)}
+        )
+    with pytest.raises(ValueError, match="expects token grid"):
+        layout.pack({"sentinel2_l2a": s2[:, :1], "latlon": latlon})
+    with pytest.raises(ValueError, match="the token layout has 25"):
+        layout.unpack(torch.randn(1, 24, 8))
+
+
 class TestCompositeEncodings:
     """Unit tests for the CompositeEncodings class."""
 
