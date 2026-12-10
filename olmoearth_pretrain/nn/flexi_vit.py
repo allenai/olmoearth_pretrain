@@ -69,13 +69,9 @@ def return_modalities_from_dict(
 
 
 class TokenLayout:
-    """Where each modality's tokens sit in a collapsed ``[B, N, ...]`` sequence.
+    """Each modality's token grid, in the order a forward pass collapses its tokens.
 
-    ``split_tokens_masks_and_dims`` builds one per forward pass. Every per-token
-    sequence of that pass (tokens, masks, RoPE positions, exit ids) is collapsed with
-    :meth:`pack` and split back with :meth:`unpack`, so they share one modality order.
-    Inputs whose modalities, token grids or length don't match the layout raise
-    instead of being sliced under the wrong modality.
+    Collapse with :meth:`pack` and split with :meth:`unpack`, so both use one order.
     """
 
     def __init__(self, grids: dict[str, tuple[int, ...]]) -> None:
@@ -1184,8 +1180,6 @@ class FlexiVitBase(nn.Module):
         ``query_pixel_shift`` (``[B, h_p, w_p, 2]``, patch units, 2D RoPE only)
         moves every spatial token of cell ``(i, j)`` off its patch coordinate by that
         cell's shift -- see ``olmoearth_pretrain.nn.pixel_targets``.
-
-        ``layout`` is the token layout the tokens are collapsed with.
         """
         if not PositionEncoding.is_rope(self.position_encoding):
             if query_pixel_shift is not None:
