@@ -71,7 +71,8 @@ def return_modalities_from_dict(
 class TokenLayout:
     """Each modality's token grid, in the order a forward pass collapses its tokens.
 
-    Collapse with :meth:`pack` and split with :meth:`unpack`, so both use one order.
+    Collapse a forward pass's per-token tensors with :meth:`collapse` and split them
+    back with :meth:`split`, so both use one order.
     """
 
     def __init__(self, grids: dict[str, tuple[int, ...]]) -> None:
@@ -88,7 +89,7 @@ class TokenLayout:
         """The modalities, in collapse order."""
         return list(self.grids)
 
-    def pack(self, x: dict[str, Tensor]) -> Tensor:
+    def collapse(self, x: dict[str, Tensor]) -> Tensor:
         """Collapse ``x[m]`` (``[B, *grid, ...]``) for every modality into ``[B, N, ...]``.
 
         ``*_mask`` keys in ``x`` are ignored; every other key must be a modality of
@@ -117,8 +118,8 @@ class TokenLayout:
             )
         return torch.cat(parts, dim=1)
 
-    def unpack(self, x: Tensor) -> dict[str, Tensor]:
-        """Split ``x`` (``[B, N, ...]``) from :meth:`pack` into ``[B, *grid, ...]`` per modality."""
+    def split(self, x: Tensor) -> dict[str, Tensor]:
+        """Split ``x`` (``[B, N, ...]``) from :meth:`collapse` into ``[B, *grid, ...]`` per modality."""
         sizes = [math.prod(grid) for grid in self.grids.values()]
         if x.shape[1] != sum(sizes):
             raise ValueError(
@@ -1152,7 +1153,7 @@ class FlexiVitBase(nn.Module):
             modality: x[MaskedOlmoEarthSample.get_masked_modality_name(modality)]
             for modality in layout.modalities
         }
-        return layout.pack(x), layout.pack(masks)
+        return layout.collapse(x), layout.collapse(masks)
 
     def build_rope_positions(
         self,
@@ -2315,7 +2316,7 @@ class Encoder(FlexiVitBase):
                 tokens_only_dict, token_exit_cfg
             )
             # Exit ids seqs tells us which layer to exit each token
-            exit_ids_seq = layout.pack(exit_ids_per_modality)
+            exit_ids_seq = layout.collapse(exit_ids_per_modality)
         else:
             exit_ids_seq = None
         return exit_ids_seq
@@ -2463,7 +2464,7 @@ class Encoder(FlexiVitBase):
         # already a no-op but we could remove entirely
         exit_ids_seq = self.create_exit_seqs(tokens_only_dict, token_exit_cfg, layout)
         # exited tokens are just the linear projection
-        exited_tokens = layout.pack(tokens_only_dict)
+        exited_tokens = layout.collapse(tokens_only_dict)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -2653,7 +2654,7 @@ class Encoder(FlexiVitBase):
                     student_location_tokens
                 )
 
-        tokens_per_modality_dict = layout.unpack(tokens)
+        tokens_per_modality_dict = layout.split(tokens)
         # merge original masks and the processed tokens
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict, token_norm_stats, location_token_output
@@ -3212,7 +3213,7 @@ class Predictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
-        tokens_per_modality_dict = layout.unpack(x)
+        tokens_per_modality_dict = layout.split(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
 

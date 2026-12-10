@@ -492,7 +492,7 @@ class EncodeEarlyAttnPool(Encoder):
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
         tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
-        tokens_per_modality_dict = layout.unpack(tokens)
+        tokens_per_modality_dict = layout.split(tokens)
         # Return both the tokens per modality and the register tokens for pooled attention
         return tokens_per_modality_dict, register_tokens
 
@@ -521,7 +521,7 @@ class EncodeEarlyAttnPool(Encoder):
             tokens_only_dict, token_exit_cfg, pre_pooled_layout
         )
         # exited tokens are just the linear projection
-        exited_tokens = pre_pooled_layout.pack(tokens_only_dict)
+        exited_tokens = pre_pooled_layout.collapse(tokens_only_dict)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -836,7 +836,7 @@ class PooledModalityPredictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
-        tokens_per_modality_dict = layout.unpack(x)
+        tokens_per_modality_dict = layout.split(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
 

@@ -138,8 +138,8 @@ def test_apply_attn_ignores_unsupported_modalities() -> None:
     assert out["sentinel2_l2a"].shape == x["sentinel2_l2a"].shape
 
 
-def test_token_layout_pack_unpack_round_trip() -> None:
-    """Tokens, masks and positions all pack in layout order and unpack unchanged."""
+def test_token_layout_collapse_split_round_trip() -> None:
+    """Tokens, masks and positions all collapse in layout order and split back unchanged."""
     layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
     for B, trailing in [(2, (8,)), (2, ()), (2, (3,)), (0, (8,))]:
         # tokens, masks, 3D RoPE positions, and an empty batch
@@ -147,13 +147,13 @@ def test_token_layout_pack_unpack_round_trip() -> None:
             "sentinel2_l2a": torch.randn(B, 2, 2, 3, 2, *trailing),
             "latlon": torch.randn(B, 1, *trailing),
         }
-        packed = layout.pack(x)
-        assert packed.shape == (B, 25, *trailing)
-        assert torch.equal(packed[:, -1], x["latlon"][:, 0])
-        unpacked = layout.unpack(packed)
-        assert list(unpacked) == layout.modalities
+        collapsed = layout.collapse(x)
+        assert collapsed.shape == (B, 25, *trailing)
+        assert torch.equal(collapsed[:, -1], x["latlon"][:, 0])
+        restored = layout.split(collapsed)
+        assert list(restored) == layout.modalities
         for modality in layout.modalities:
-            assert torch.equal(unpacked[modality], x[modality])
+            assert torch.equal(restored[modality], x[modality])
 
 
 def test_token_layout_rejects_mismatched_inputs() -> None:
@@ -162,15 +162,15 @@ def test_token_layout_rejects_mismatched_inputs() -> None:
     s2 = torch.randn(1, 2, 2, 3, 2, 8)
     latlon = torch.randn(1, 1, 8)
     with pytest.raises(ValueError, match="do not match the token layout"):
-        layout.pack({"sentinel2_l2a": s2})
+        layout.collapse({"sentinel2_l2a": s2})
     with pytest.raises(ValueError, match="do not match the token layout"):
-        layout.pack(
+        layout.collapse(
             {"sentinel2_l2a": s2, "latlon": latlon, "sentinel1": torch.randn(1, 1, 8)}
         )
     with pytest.raises(ValueError, match="expects token grid"):
-        layout.pack({"sentinel2_l2a": s2[:, :1], "latlon": latlon})
+        layout.collapse({"sentinel2_l2a": s2[:, :1], "latlon": latlon})
     with pytest.raises(ValueError, match="the token layout has 25"):
-        layout.unpack(torch.randn(1, 24, 8))
+        layout.split(torch.randn(1, 24, 8))
 
 
 class TestCompositeEncodings:
@@ -357,7 +357,7 @@ class TestFlexiVitBase:
         assert tokens.shape == (B, 5, D)
         assert masks.shape == (B, 5)
 
-    def test_token_layout_unpack(self) -> None:
+    def test_token_layout_split(self) -> None:
         """Test splitting combined tensor back into per-modality tensors."""
         B, D = 2, 4  # Batch size and embedding dimension
         modality_1_channel_groups = 3
@@ -375,7 +375,7 @@ class TestFlexiVitBase:
         x = torch.cat([modality1_data, modality2_data], dim=1)
 
         # Now call the function
-        modality_tokens_dict = layout.unpack(x)
+        modality_tokens_dict = layout.split(x)
 
         modality1_tokens = modality_tokens_dict["modality1"]
         modality2_tokens = modality_tokens_dict["modality2"]

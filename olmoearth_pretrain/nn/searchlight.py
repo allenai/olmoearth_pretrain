@@ -490,7 +490,7 @@ def _cell_ids(
         cells = torch.arange(grid[0] * grid[1], device=tokens.device).view(*grid)
         shape = (*tokens.shape[:-1], 1)
         ids_dict[name] = cells.view(1, *grid, *[1] * (tokens.ndim - 3)).expand(shape)
-    return layout.pack(ids_dict)[0, :, 0]
+    return layout.collapse(ids_dict)[0, :, 0]
 
 
 @torch.no_grad()
@@ -612,7 +612,7 @@ def encoder_searchlight(
             )
 
     _BLOCK_MASKS.clear()  # free the tables (~0.5 GB per chunk and attention kind)
-    tokens_dict = layout.unpack(tokens_out)
+    tokens_dict = layout.split(tokens_out)
     tokens_dict.update(original_masks_dict)
     return tokens_dict, None, location_token_output
 
