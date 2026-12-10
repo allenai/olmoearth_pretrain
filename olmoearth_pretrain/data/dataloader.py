@@ -745,7 +745,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
         output_dict["timestamps"] = timestamps
         return OlmoEarthSample(**output_dict)
 
-    def get_mock_batch(self) -> Any:
+    def get_mock_batch(
+        self,
+        patch_size: int = 1,
+        num_timesteps: int = 12,
+        location_query_patch_size: int | None = None,
+    ) -> Any:
         """Get a mock batch, for dry-run of forward and backward pass.
 
         Returns the appropriate batch format based on num_masked_views:
@@ -754,15 +759,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
         - 2: (patch_size, MaskedOlmoEarthSample, MaskedOlmoEarthSample,
           location_query_patch_size) - double masked
 
-        ``location_query_patch_size`` is 1 with a ``max_location_queries`` budget (the only
-        choice at the mock batch's patch size 1, as real batches draw it) and None without.
+        ``location_query_patch_size`` is the one given (default ``patch_size``) with a
+        ``max_location_queries`` budget and None without. The defaults (patch size 1, 12
+        timesteps, location query patch size 1) are the trainer's dry-run batch.
         """
         logger.info("Getting mock batch NOT FROM DATASET")
         logger.info(f"Training modalities: {self.dataset.training_modalities}")
         logger.info(f"num_masked_views: {self.num_masked_views}")
         rng = get_rng(42)
         batch_size = self.global_batch_size // self.dp_world_size
-        patch_size = 1
 
         # Generate mock samples
         mock_samples = [
@@ -772,6 +777,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 max_tokens_per_instance=1500,
                 sampled_hw_p=6,
                 current_length=12,
+                target_t=num_timesteps,
             )
             for _ in range(batch_size)
         ]
@@ -782,9 +788,10 @@ class OlmoEarthDataLoader(DataLoaderBase):
             [(patch_size, sample) for sample in mock_samples]
         )
 
-        location_query_patch_size = (
-            patch_size if self.max_location_queries is not None else None
-        )
+        if self.max_location_queries is None:
+            location_query_patch_size = None
+        elif location_query_patch_size is None:
+            location_query_patch_size = patch_size
         return (*collated_sample, location_query_patch_size)
 
     def fast_forward(self, global_step: int) -> np.ndarray:
