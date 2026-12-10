@@ -23,6 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskValue,
     TokensAndMasks,
 )
+from olmoearth_pretrain.nn.algm import Algm, AlgmConfig
 from olmoearth_pretrain.nn.attention import Block
 from olmoearth_pretrain.nn.conv_skip import ConvSkip, ConvSkipConfig
 from olmoearth_pretrain.nn.encodings import (
@@ -1989,6 +1990,7 @@ class Encoder(FlexiVitBase):
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
         sandwich_config: SandwichConfig | None = None,
+        algm_config: AlgmConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2054,6 +2056,8 @@ class Encoder(FlexiVitBase):
                 (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
             sandwich_config: If set, run some blocks on a 2x2-merged coarse grid
                 (``self.sandwich``, see ``nn/sandwich.py``).
+            algm_config: If set, merge similar 2x2 token cells after an early block
+                (``self.algm``, see ``nn/algm.py``).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2168,6 +2172,13 @@ class Encoder(FlexiVitBase):
                     "sandwich blocks support neither register tokens nor flash attention"
                 )
             self.sandwich = sandwich_config.build(embedding_size, depth)
+        self.algm: Algm | None = None
+        if algm_config is not None:
+            if num_register_tokens > 0 or use_flash_attn or sandwich_config is not None:
+                raise NotImplementedError(
+                    "ALGM supports neither register tokens, flash attention nor sandwich blocks"
+                )
+            self.algm = algm_config.build(depth)
 
         self.apply(self._init_weights)
 
@@ -2554,6 +2565,54 @@ class Encoder(FlexiVitBase):
             tokens = tokens * bool_mask.unsqueeze(-1).to(tokens.dtype)
         return tokens, bool_mask
 
+    def _apply_algm_blocks(
+        self,
+        tokens: Tensor,
+        mask: Tensor,
+        positions: Tensor | None,
+        modalities_to_dims_dict: dict[str, tuple],
+        fast_pass: bool,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Blocks with ALGM cell merging (``nn/algm.py``); returns normed tokens.
+
+        Returns ``(tokens [B, N, D], bool_mask)`` like the standard path: invisible
+        tokens are zero and ``bool_mask`` is the visibility (None in the fast pass).
+        """
+        algm = self.algm
+        assert algm is not None
+        p = algm.plan(modalities_to_dims_dict, tokens.device)
+        fast = fast_pass and not self.use_flash_attn
+        visible = None if fast else mask == MaskValue.ONLINE_ENCODER.value
+        k = algm.merge_after_block + 1
+        tokens = self._run_blocks(tokens, visible, positions, list(range(k)), fast_pass)
+        merged = algm.select(tokens, visible, p, algm.fraction())
+        tokens, positions, dropped = algm.merge(tokens, positions, merged, p)
+        keep = ~dropped if visible is None else visible & ~dropped
+        tokens, indices, new_mask, seq_lengths, max_seqlen = self.remove_masked_tokens(
+            tokens, keep
+        )
+        if positions is not None:
+            positions, _, _, _, _ = self.remove_masked_tokens(positions, keep)
+        # every sample keeps the same count when all tokens are visible (fast pass,
+        # fine-tuning without missing data): no padding, no attention mask
+        attn_mask = (
+            None if fast or bool((seq_lengths == max_seqlen).all()) else new_mask
+        )
+        for i_blk in range(k, len(self.blocks)):
+            tokens = self.blocks[i_blk](
+                x=tokens,
+                cu_seqlens=None,
+                max_seqlen=max_seqlen,
+                attn_mask=attn_mask,
+                rope_positions=positions,
+            )
+        tokens = self.norm(tokens)
+        tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
+        tokens = algm.unmerge(tokens, dropped, p)
+        if visible is not None:
+            tokens = tokens * visible.unsqueeze(-1).to(tokens.dtype)
+        return tokens, visible
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -2616,7 +2675,16 @@ class Encoder(FlexiVitBase):
 
         tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
 
-        if self.sandwich is not None:
+        if self.algm is not None:
+            if searchlight is not None or exit_ids_seq is not None:
+                raise NotImplementedError(
+                    "ALGM supports neither searchlight nor token exits"
+                )
+            tokens, bool_mask = self._apply_algm_blocks(
+                tokens, mask, positions, modalities_to_dims_dict, fast_pass
+            )
+            token_norm_stats = None
+        elif self.sandwich is not None:
             if searchlight is not None:
                 raise NotImplementedError("sandwich blocks do not support searchlight")
             if exit_ids_seq is not None:
@@ -3552,9 +3620,19 @@ class EncoderConfig(Config):
     conv_skip_config: ConvSkipConfig | None = None
     # Fine/coarse ("sandwich") block schedule (nn/sandwich.py); None -> all fine.
     sandwich_config: SandwichConfig | None = None
+    # Trained-in 2x2 cell merging (nn/algm.py); None -> no merging.
+    algm_config: AlgmConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
+        if isinstance(self.algm_config, dict):
+            self.algm_config = AlgmConfig(
+                **{
+                    k: v
+                    for k, v in self.algm_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
         if isinstance(self.sandwich_config, dict):
             self.sandwich_config = SandwichConfig(
                 **{

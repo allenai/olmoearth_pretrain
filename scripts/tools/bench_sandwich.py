@@ -13,7 +13,9 @@ Configs: ``v13_ps4`` / ``v13_ps8`` = the released v1.3 model at patch size 4 / 8
 (blocks 1-3, 5-7, 9-11 on the 2x2-merged grid, ``nn/sandwich.py``); ``S<ids>`` takes
 other coarse blocks, e.g. ``S1-2-3-4-5-6-7-9-10-11`` (dash-separated ids), and a
 ``_w<k>`` suffix windows the fine blocks' attention to k x k tokens (``S_w4``). A ``_pd<N>`` suffix overrides the attention
-pooler depth (e.g. ``A_ps8_pd1``). Each row also reports ``pooler_frac``, the share of
+pooler depth (e.g. ``A_ps8_pd1``).
+``P2_f<f>`` = the released model at a native patch size 4 with ALGM cell merging after
+block 0 at merge fraction f (``nn/algm.py``), e.g. ``P2_f0.75``. Each row also reports ``pooler_frac``, the share of
 forward time spent in the attention pooler (CUDA events around it, separate timed pass).
 """
 
@@ -45,6 +47,7 @@ def build_encoder(
     coarse: list[int] | None,
     pooler_depth: int | None = None,
     window: int | None = None,
+    algm: bool = False,
 ):
     """Encoder of ``model_cfg`` at a native patch size, optionally a sandwich."""
     cfg = copy.deepcopy(model_cfg)
@@ -59,6 +62,12 @@ def build_encoder(
             "coarse_block_ids": coarse,
             "factor": 2,
             "fine_window": window,
+        }
+    if algm:
+        enc["algm_config"] = {
+            "_CLASS_": "olmoearth_pretrain.nn.algm.AlgmConfig",
+            "merge_after_block": 0,
+            "factor": 2,
         }
     for k in ("max_patch_size", "min_patch_size"):
         if k in cfg.get("decoder_config", {}):
@@ -153,6 +162,9 @@ def main() -> None:
             if a_model is None:
                 continue
             enc, ps = build_encoder(a_model, 8, None, pdepth), 8
+        elif base.startswith("P2_f"):
+            enc, ps = build_encoder(rc_model, 4, None, pdepth, algm=True), 4
+            enc.algm.fraction_override = float(base[len("P2_f") :])
         elif base in ("v13_ps4", "v13_ps8"):
             ps = int(base[-1])
             enc = build_encoder(rc_model, ps, None, pdepth)
