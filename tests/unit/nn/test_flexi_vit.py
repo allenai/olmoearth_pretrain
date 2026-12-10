@@ -397,6 +397,16 @@ def test_flash_fast_pass_returns_tokens_to_their_positions(
         )
 
 
+@pytest.mark.parametrize("fast_pass", [False, True])
+def test_apply_attn_empty_batch(fast_pass: bool) -> None:
+    """An empty batch (e.g. a last inference chunk) returns empty outputs."""
+    encoder = _small_encoder()
+    x, timestamps = _encoder_inputs(batch_size=0)
+    with torch.no_grad():
+        out, _, _ = encoder.apply_attn(x, timestamps, 4, 10, fast_pass=fast_pass)
+    assert out["sentinel2_l2a"].shape == x["sentinel2_l2a"].shape
+
+
 class TestEncoder:
     """Unit tests for the Encoder class."""
 
