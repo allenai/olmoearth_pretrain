@@ -187,7 +187,17 @@ def build_trainer_config(common: CommonComponents):
     )
     tasks = dict(trainer_config.callbacks["downstream_evaluator"].tasks)
     tasks.update(_extra_loop_eval_tasks(common))
-    return route_loop_evals_through_beaker(trainer_config, MODULE_PATH, tasks)
+    trainer_config = route_loop_evals_through_beaker(trainer_config, MODULE_PATH, tasks)
+    # The loop-eval jobs rebuild the train module from this recipe. Keep them
+    # uncompiled, as every eval of these runs has been: evals never call
+    # model_forward, and compiled blocks would only shift their scores by rounding.
+    evaluator = trainer_config.callbacks["downstream_evaluator"]
+    evaluator.beaker_eval_extra_overrides = [
+        *(evaluator.beaker_eval_extra_overrides or []),
+        "--train_module.compile_model=false",
+        "--train_module.compile_model_forward=false",
+    ]
+    return trainer_config
 
 
 def run() -> None:
