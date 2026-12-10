@@ -21,6 +21,7 @@ from olmoearth_pretrain.nn.flexi_vit import (
     Predictor,
     PredictorConfig,
     ProjectAndAggregate,
+    TokenLayout,
     TokensAndMasks,
     get_modalities_to_process,
 )
@@ -288,31 +289,30 @@ class TestFlexiVitBase:
             "latlon": latlon,
             "latlon_mask": latlon_mask,
         }
-        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(
-            x, ["sentinel2_l2a", "latlon"]
-        )
+        layout = TokenLayout({"sentinel2_l2a": (2, 1, 1, 2), "latlon": (1,)})
+        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(x, layout)
         assert tokens.shape == (B, 5, D)
         assert masks.shape == (B, 5)
 
-    def test_split_and_expand_per_modality(self) -> None:
+    def test_token_layout_unpack(self) -> None:
         """Test splitting combined tensor back into per-modality tensors."""
         B, D = 2, 4  # Batch size and embedding dimension
         modality_1_channel_groups = 3
         modality_2_channel_groups = 5
-        modalities_to_dims_dict: dict[str, tuple[int, ...]] = {
-            "modality1": (B, 2, 2, 1, modality_1_channel_groups, D),
-            "modality2": (B, 1, 1, 2, modality_2_channel_groups, D),
-        }
+        layout = TokenLayout(
+            {
+                "modality1": (2, 2, 1, modality_1_channel_groups),
+                "modality2": (1, 1, 2, modality_2_channel_groups),
+            }
+        )
 
         modality1_data = torch.randn(B, 4 * modality_1_channel_groups, D)
-        modality2_data = torch.randn(B, 4 * modality_2_channel_groups, D)
+        modality2_data = torch.randn(B, 2 * modality_2_channel_groups, D)
 
         x = torch.cat([modality1_data, modality2_data], dim=1)
 
         # Now call the function
-        modality_tokens_dict = FlexiVitBase.split_and_expand_per_modality(
-            x, modalities_to_dims_dict
-        )
+        modality_tokens_dict = layout.unpack(x)
 
         modality1_tokens = modality_tokens_dict["modality1"]
         modality2_tokens = modality_tokens_dict["modality2"]
@@ -363,7 +363,9 @@ class TestFlexiVitBase:
             patch_size=4,
             input_res=10,
             timestamps=timestamps,
-            modalities=["sentinel2_l2a", "landsat"],
+            layout=TokenLayout(
+                {"sentinel2_l2a": (1, 1, 3, 1), "landsat": (1, 1, 3, 1)}
+            ),
         )
 
         assert positions is not None
@@ -394,7 +396,7 @@ class TestFlexiVitBase:
                 patch_size=4,
                 input_res=10,
                 timestamps=None,
-                modalities=["sentinel2_l2a"],
+                layout=TokenLayout({"sentinel2_l2a": (1, 1, 3, 1)}),
             )
 
 

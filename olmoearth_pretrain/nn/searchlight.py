@@ -61,6 +61,7 @@ from olmoearth_pretrain.nn.encodings import (
 from olmoearth_pretrain.nn.flexi_vit import (
     CompositeEncodings,
     Encoder,
+    TokenLayout,
 )
 
 try:  # Searchlight on H100 only; not a declared dependency (wheels are per torch/CUDA)
@@ -478,14 +479,11 @@ def _cell_ids(
     tokens_only_dict: dict[str, Tensor],
     original_masks_dict: dict[str, Tensor],
     grid: tuple[int, int],
-    modalities: list[str],
+    layout: TokenLayout,
 ) -> Tensor:
-    """Row-major patch cell of every token, ``[N]``, in the collapsed token order.
-
-    ``modalities`` is the order ``apply_attn`` collapsed the tokens in.
-    """
+    """Row-major patch cell of every token, ``[N]``, in the collapsed token order."""
     ids_dict: dict[str, Tensor] = {}
-    for name in modalities:
+    for name in layout.modalities:
         tokens = tokens_only_dict[name]
         if not Modality.get(name).is_spatial or tuple(tokens.shape[1:3]) != grid:
             raise NotImplementedError(
@@ -495,7 +493,7 @@ def _cell_ids(
         shape = (*tokens.shape[:-1], 1)
         ids_dict[name] = cells.view(1, *grid, *[1] * (tokens.ndim - 3)).expand(shape)
     ids_dict.update(original_masks_dict)
-    cell_ids, _ = encoder.collapse_and_combine_hwtc(ids_dict, modalities)
+    cell_ids, _ = encoder.collapse_and_combine_hwtc(ids_dict, layout)
     return cell_ids[0, :, 0]
 
 
@@ -508,7 +506,7 @@ def encoder_searchlight(
     positions: Tensor,
     tokens_only_dict: dict[str, Tensor],
     original_masks_dict: dict[str, Tensor],
-    modalities_to_dims_dict: dict[str, Any],
+    layout: TokenLayout,
     patch_size: int,
     input_res: int,
     location_query_patch_size: int | None,
@@ -538,11 +536,7 @@ def encoder_searchlight(
     # Visible tokens in (row, col, k) grid order; NATTEN needs the same k per cell.
     visible = (mask[0] == MaskValue.ONLINE_ENCODER.value).nonzero()[:, 0]
     cells = _cell_ids(
-        encoder,
-        tokens_only_dict,
-        original_masks_dict,
-        (n_h, n_w),
-        list(modalities_to_dims_dict),
+        encoder, tokens_only_dict, original_masks_dict, (n_h, n_w), layout
     )
     counts = torch.bincount(cells[visible], minlength=n_h * n_w)
     k_tok = int(counts[0])
@@ -624,9 +618,7 @@ def encoder_searchlight(
             )
 
     _BLOCK_MASKS.clear()  # free the tables (~0.5 GB per chunk and attention kind)
-    tokens_dict = encoder.split_and_expand_per_modality(
-        tokens_out, modalities_to_dims_dict
-    )
+    tokens_dict = layout.unpack(tokens_out)
     tokens_dict.update(original_masks_dict)
     return tokens_dict, None, location_token_output
 

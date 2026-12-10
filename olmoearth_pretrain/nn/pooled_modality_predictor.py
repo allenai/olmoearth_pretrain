@@ -20,6 +20,7 @@ from olmoearth_pretrain.nn.flexi_vit import (
     EncoderConfig,
     PredictorBase,
     PredictorConfig,
+    TokenLayout,
     TokensAndMasks,
     get_modalities_to_process,
     return_modalities_from_dict,
@@ -408,16 +409,13 @@ class EncodeEarlyAttnPool(Encoder):
     def apply_unpooled_attn(
         self,
         tokens_and_masks_dict: dict[str, Tensor],
-        modalities_to_dims_dict: dict,
+        layout: TokenLayout,
         exit_ids_seq: Tensor | None = None,
         exited_tokens: Tensor | None = None,
         fast_pass: bool = False,
     ) -> tuple[dict[str, Tensor], Tensor | None]:
         """Apply the attention to the tokens and masks."""
-        # Collapse in the order split_and_expand_per_modality slices in below.
-        tokens, mask = self.collapse_and_combine_hwtc(
-            tokens_and_masks_dict, list(modalities_to_dims_dict)
-        )
+        tokens, mask = self.collapse_and_combine_hwtc(tokens_and_masks_dict, layout)
 
         bool_mask = mask == MaskValue.ONLINE_ENCODER.value
 
@@ -494,9 +492,7 @@ class EncodeEarlyAttnPool(Encoder):
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
         tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
-        tokens_per_modality_dict = self.split_and_expand_per_modality(
-            tokens, modalities_to_dims_dict
-        )
+        tokens_per_modality_dict = layout.unpack(tokens)
         # Return both the tokens per modality and the register tokens for pooled attention
         return tokens_per_modality_dict, register_tokens
 
@@ -518,15 +514,14 @@ class EncodeEarlyAttnPool(Encoder):
             )
         if searchlight is not None:
             raise NotImplementedError("Searchlight is not supported by this encoder")
-        tokens_only_dict, original_masks_dict, pre_pooled_modality_to_dims_dict = (
+        tokens_only_dict, original_masks_dict, pre_pooled_layout = (
             self.split_tokens_masks_and_dims(x)
         )
-        modalities = list(pre_pooled_modality_to_dims_dict)
         exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg, modalities
+            tokens_only_dict, original_masks_dict, token_exit_cfg, pre_pooled_layout
         )
         # exited tokens are just the linear projection
-        exited_tokens, _ = self.collapse_and_combine_hwtc(x, modalities)
+        exited_tokens, _ = self.collapse_and_combine_hwtc(x, pre_pooled_layout)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -539,7 +534,7 @@ class EncodeEarlyAttnPool(Encoder):
         # TODO: token exit config isn't really meant to be used here but is no-op so leaving it in
         tokens_dict, register_tokens = self.apply_unpooled_attn(
             tokens_dict,
-            pre_pooled_modality_to_dims_dict,
+            pre_pooled_layout,
             exit_ids_seq,
             exited_tokens,
             fast_pass,
@@ -766,7 +761,7 @@ class PooledModalityPredictor(PredictorBase):
     ) -> dict[str, Tensor]:
         """Apply attention to the tokens."""
         logger.warning("Calling apply_attn for PooledModalityPredictor")
-        tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
+        tokens_only_dict, original_masks_dict, layout = (
             self.split_tokens_masks_and_dims(x)
         )
         tokens_dict = self.composite_encodings(
@@ -806,10 +801,7 @@ class PooledModalityPredictor(PredictorBase):
         # I need to do a step where I basically split the pooled tokens up so that I have an instance wide
         # collapsed mask of these
 
-        # Collapse in the order split_and_expand_per_modality slices in below.
-        all_tokens, mask = self.collapse_and_combine_hwtc(
-            tokens_dict, list(modalities_to_dims_dict)
-        )
+        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict, layout)
         # X contains the tokens to decode, Y contains the tokens to attend to for context
         (
             tokens_to_decode,
@@ -844,9 +836,7 @@ class PooledModalityPredictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
-        tokens_per_modality_dict = self.split_and_expand_per_modality(
-            x, modalities_to_dims_dict
-        )
+        tokens_per_modality_dict = layout.unpack(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
 
