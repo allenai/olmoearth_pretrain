@@ -1,9 +1,12 @@
 """Training and optimizer abstraction for OlmoEarth Pretrain."""
 
+import random
+import time
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed.checkpoint.state_dict as dist_cp_sd
 from olmo_core.distributed.parallel import DataParallelConfig
@@ -249,6 +252,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model, dtype=self.autocast_precision
             )
 
+        self.compile_model_forward = compile_model_forward
         if compile_model_forward:
             # Headroom over Dynamo's default of 8 graphs per code object: token
             # counts stay symbolic, but patch size 1, the base patch size and
@@ -259,6 +263,48 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.model_forward = torch.compile(  # type: ignore[method-assign]
                 self.model_forward, dynamic=True
             )
+
+    def pre_train(self) -> None:
+        """Under ``compile_model_forward``, compile the graphs before the first step.
+
+        Runs a dry-run batch (forward and backward, no update) for each combination of
+        what the compiled graphs specialize on: patch size 1, the largest and one in
+        between; one timestep or more; location queries as coarse as the patches or
+        finer. Without it each new combination recompiles mid-run. The RNG states are
+        restored afterwards.
+        """
+        super().pre_train()
+        if not self.compile_model_forward:
+            return
+        data_loader = self.trainer.data_loader
+        min_ps, max_ps = data_loader.min_patch_size, data_loader.max_patch_size
+        variants = [
+            (patch_size, num_timesteps, location_query_patch_size)
+            for patch_size in sorted({min_ps, (min_ps + max_ps) // 2, max_ps})
+            for num_timesteps in (1, data_loader.max_timesteps)
+            for location_query_patch_size in sorted(
+                {
+                    patch_size,
+                    max(
+                        [d for d in range(1, patch_size) if patch_size % d == 0],
+                        default=patch_size,
+                    ),
+                }
+            )
+        ]
+        start = time.monotonic()
+        numpy_state, python_state = np.random.get_state(), random.getstate()
+        with torch.random.fork_rng(
+            devices=[self.device] if self.device.type == "cuda" else []
+        ):
+            for variant in variants:
+                self.train_batch(data_loader.get_mock_batch(*variant), dry_run=True)
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
+        logger.info(
+            f"Compiled model_forward for {len(variants)} batch variants "
+            f"in {time.monotonic() - start:.0f}s"
+        )
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
