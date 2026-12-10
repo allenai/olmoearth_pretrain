@@ -766,6 +766,8 @@ class TestGetMockBatch:
         assert (patch_size, location_query_patch_size) == (4, 2)
         assert sample.sentinel2_l2a.shape[1:4] == (24, 24, 1)
         assert dataloader.get_mock_batch(8)[-1] == 8
+        _, sample, _, _ = dataloader.get_mock_batch(4, 1, 4, 3)
+        assert sample.sentinel2_l2a.shape[1:4] == (12, 12, 1)
 
     def test_get_mock_batch_double_masked(
         self, tmp_path: Path, setup_h5py_dir: Path
