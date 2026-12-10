@@ -708,6 +708,46 @@ class TestGetMockBatch:
         assert patch_size == 1
         assert isinstance(sample, MaskedOlmoEarthSample)
 
+    def test_get_mock_batch_shape_arguments(
+        self, tmp_path: Path, setup_h5py_dir: Path
+    ) -> None:
+        """Patch size, timesteps and location query patch size as requested."""
+        import functools
+
+        training_modalities = [Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name]
+        dataset = OlmoEarthDataset(
+            h5py_dir=setup_h5py_dir,
+            training_modalities=training_modalities,
+            dtype=np.float32,
+        )
+        dataset.prepare()
+        masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+        dataloader = OlmoEarthDataLoader(
+            dataset=dataset,
+            work_dir=tmp_path,
+            global_batch_size=2,
+            min_patch_size=1,
+            max_patch_size=8,
+            sampled_hw_p_list=[6],
+            token_budget=1000000,
+            seed=42,
+            collator=functools.partial(
+                collate_single_masked_batched,
+                transform=None,
+                masking_strategy=masking_strategy,
+            ),
+            num_masked_views=1,
+            masking_strategy=masking_strategy,
+            max_location_queries=512,
+        )
+
+        patch_size, sample, _, location_query_patch_size = dataloader.get_mock_batch(
+            4, 1, 2
+        )
+        assert (patch_size, location_query_patch_size) == (4, 2)
+        assert sample.sentinel2_l2a.shape[1:4] == (24, 24, 1)
+        assert dataloader.get_mock_batch(8)[-1] == 8
+
     def test_get_mock_batch_double_masked(
         self, tmp_path: Path, setup_h5py_dir: Path
     ) -> None:
