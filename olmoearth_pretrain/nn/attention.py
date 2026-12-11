@@ -15,7 +15,6 @@ from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
     apply_2d_mixed_rope,
     apply_3d_axial_rope,
-    apply_3d_mixed_rope,
     apply_rope_cos_sin,
     axial_2d_rope_cos_sin,
     axial_3d_dim_split,
@@ -406,9 +405,6 @@ class Attention(nn.Module):
                     temporal_dim_frac=self.temporal_rope_dim_frac,
                     temporal_base=self.rope_temporal_base,
                 )
-            else:
-                q = apply_3d_mixed_rope(q, rope_positions, self.rope_mixed_freqs)
-                k = apply_3d_mixed_rope(k, k_positions, self.rope_mixed_freqs)
         x = self.sdpa(
             q,
             k,
