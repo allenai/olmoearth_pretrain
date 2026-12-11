@@ -770,7 +770,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
         ``location_query_patch_size`` is the one given (default ``patch_size``) with a
         ``max_location_queries`` budget and None without. The defaults (patch size 1, 12
         timesteps, location query patch size 1) are the trainer's dry-run batch.
-        ``sampled_hw_p`` is the grid size in tokens.
+        ``sampled_hw_p`` is the grid size in tokens. ``num_timesteps`` is a cap: each
+        mock sample keeps at most 1,500 tokens, so with many modalities it gets fewer
+        timesteps (5 of 12 for the v1.3 RC modalities on the 6x6 grid).
         """
         logger.info("Getting mock batch NOT FROM DATASET")
         logger.info(f"Training modalities: {self.dataset.training_modalities}")
