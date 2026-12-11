@@ -192,14 +192,6 @@ def build_launch_config(
         env_vars.append(
             BeakerEnvVar(name="OE_EVAL_TASK_SUBSET", value=eval_task_subset)
         )
-    # torch.compile's on-disk caches (Inductor-compiled graphs, Triton kernels). On Weka
-    # they outlive the job: a restart reuses the compiled kernels.
-    inductor_cache_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
-    if weka_buckets and inductor_cache_dir is not None:
-        logger.info(f"Propagating TORCHINDUCTOR_CACHE_DIR: {inductor_cache_dir}")
-        env_vars.append(
-            BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=inductor_cache_dir)
-        )
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
     if finetune is not None:
