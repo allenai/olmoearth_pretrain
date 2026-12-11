@@ -347,33 +347,6 @@ def _encoder_inputs(batch_size: int) -> tuple[dict[str, torch.Tensor], torch.Ten
     return x, timestamps
 
 
-def _sdpa_varlen(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_q: torch.Tensor,
-    cu_k: torch.Tensor,
-    max_q: int,
-    max_k: int,
-    softmax_scale: float | None = None,
-    **kwargs: object,
-) -> torch.Tensor:
-    """Per-sequence SDPA standing in for flash_attn_varlen_func on CPU."""
-    out = []
-    for i in range(len(cu_q) - 1):
-        qi, ki, vi = (
-            t.transpose(0, 1)
-            for t in (
-                q[cu_q[i] : cu_q[i + 1]],
-                k[cu_k[i] : cu_k[i + 1]],
-                v[cu_k[i] : cu_k[i + 1]],
-            )
-        )
-        attn = F.scaled_dot_product_attention(qi, ki, vi, scale=softmax_scale)
-        out.append(attn.transpose(0, 1))
-    return torch.cat(out) if out else q
-
-
 def test_flash_fast_pass_returns_tokens_to_their_positions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -383,8 +356,34 @@ def test_flash_fast_pass_returns_tokens_to_their_positions(
     back before splitting per modality. flash_attn's varlen kernel is replaced by
     per-sequence SDPA so this runs on CPU.
     """
+
+    def varlen(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_q: torch.Tensor,
+        cu_k: torch.Tensor,
+        max_q: int,
+        max_k: int,
+        softmax_scale: float | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        out = []
+        for i in range(len(cu_q) - 1):
+            qi, ki, vi = (
+                t.transpose(0, 1)
+                for t in (
+                    q[cu_q[i] : cu_q[i + 1]],
+                    k[cu_k[i] : cu_k[i + 1]],
+                    v[cu_k[i] : cu_k[i + 1]],
+                )
+            )
+            attn = F.scaled_dot_product_attention(qi, ki, vi, scale=softmax_scale)
+            out.append(attn.transpose(0, 1))
+        return torch.cat(out)
+
     monkeypatch.setattr(
-        attention, "flash_attn", SimpleNamespace(flash_attn_varlen_func=_sdpa_varlen)
+        attention, "flash_attn", SimpleNamespace(flash_attn_varlen_func=varlen)
     )
     encoder = _small_encoder(use_flash_attn=True)
     x, timestamps = _encoder_inputs(batch_size=2)
@@ -396,22 +395,6 @@ def test_flash_fast_pass_returns_tokens_to_their_positions(
         torch.testing.assert_close(
             actual[modality][visible], expected[modality][visible]
         )
-
-
-@pytest.mark.parametrize("fast_pass", [False, True])
-@pytest.mark.parametrize("use_flash_attn", [False, True])
-def test_apply_attn_empty_batch(
-    fast_pass: bool, use_flash_attn: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An empty batch (e.g. a last inference chunk) returns empty outputs."""
-    monkeypatch.setattr(
-        attention, "flash_attn", SimpleNamespace(flash_attn_varlen_func=_sdpa_varlen)
-    )
-    encoder = _small_encoder(use_flash_attn=use_flash_attn)
-    x, timestamps = _encoder_inputs(batch_size=0)
-    with torch.no_grad():
-        out, _, _ = encoder.apply_attn(x, timestamps, 4, 10, fast_pass=fast_pass)
-    assert out["sentinel2_l2a"].shape == x["sentinel2_l2a"].shape
 
 
 class TestEncoder:

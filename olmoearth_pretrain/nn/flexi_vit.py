@@ -1470,7 +1470,7 @@ class FlexiVitBase(nn.Module):
         tokens_new = tokens.new_zeros(og_shape[0] * og_shape[1], og_shape[2])
         mask = torch.flatten(mask)
         tokens_new[mask] = tokens
-        tokens = tokens_new.reshape(og_shape)
+        tokens = tokens_new.reshape(og_shape[0], og_shape[1], -1)
         return tokens
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
@@ -2225,8 +2225,7 @@ class Encoder(FlexiVitBase):
 
         # cut off to the length of the longest sequence
         seq_lengths = sorted_mask.sum(-1)
-        # max() of an empty batch raises; it has no tokens to keep.
-        max_length = seq_lengths.max() if seq_lengths.numel() else 0
+        max_length = seq_lengths.max()
         x = x[:, :max_length]
         # New mask chopped to the longest sequence
         updated_mask = sorted_mask[:, :max_length]
@@ -2248,11 +2247,11 @@ class Encoder(FlexiVitBase):
             tokens: Tokens with removed tokens added
             mask: Mask with removed tokens added
         """
-        assert x.shape[0] == 0 or x.shape[1] > 0, (
+        assert x.shape[1] > 0, (
             "x must have at least one token we should not mask all tokens"
         )
-        masked_tokens = x.new_zeros(()).expand(
-            x.shape[0], indices.shape[1], x.shape[-1]
+        masked_tokens = repeat(
+            torch.zeros_like(x[0, 0, :]), "d -> b t d", b=x.shape[0], t=indices.shape[1]
         )
         full_mask = torch.cat(
             (
