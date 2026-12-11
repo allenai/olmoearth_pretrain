@@ -369,6 +369,22 @@ class TestFlexiVitBase:
             )
 
 
+def _assert_grads_match_except(
+    stock_grads: dict[str, torch.Tensor | None],
+    grads: dict[str, torch.Tensor | None],
+    skipped: set[str],
+) -> None:
+    """Skipped parameters get no gradient instead of a zero one; the rest are equal."""
+    for name, stock_grad in stock_grads.items():
+        if name in skipped:
+            assert stock_grad is not None and stock_grad.count_nonzero() == 0
+            assert grads[name] is None
+        elif stock_grad is None:
+            assert grads[name] is None
+        else:
+            assert torch.equal(grads[name], stock_grad), name
+
+
 class TestEncoder:
     """Unit tests for the Encoder class."""
 
@@ -737,14 +753,7 @@ class TestEncoder:
             or n == "composite_encodings.per_modality_channel_embeddings.worldcover"
         }
         assert len(skipped) == 3
-        for name, stock_grad in stock_grads.items():
-            if name in skipped:
-                assert stock_grad is not None and stock_grad.count_nonzero() == 0
-                assert grads[name] is None
-            elif stock_grad is None:
-                assert grads[name] is None
-            else:
-                assert torch.equal(grads[name], stock_grad), name
+        _assert_grads_match_except(stock_grads, grads, skipped)
 
 
 class TestPredictor:
@@ -1256,14 +1265,7 @@ class TestPredictor:
             if n.startswith(("input_norm.", "encoder_to_decoder_embed."))
         }
         assert len(skipped) == 4
-        for name, stock_grad in stock_grads.items():
-            if name in skipped:
-                assert stock_grad is not None and stock_grad.count_nonzero() == 0
-                assert grads[name] is None
-            elif stock_grad is None:
-                assert grads[name] is None
-            else:
-                assert torch.equal(grads[name], stock_grad), name
+        _assert_grads_match_except(stock_grads, grads, skipped)
 
 
 class TestTokensAndMasks:
