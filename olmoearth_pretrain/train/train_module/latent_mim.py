@@ -64,6 +64,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         compile_model_forward: ``torch.compile(model_forward, dynamic=True)``: the
             whole training forward (model, targets and losses) as compiled graphs.
             Any per-block compile from ``compile_model`` is inlined into them.
+            The distillation head is a separate graph. Before step 1, ``pre_train``
+            compiles every graph with one dry-run batch per shape variant, plus one
+            with the head's location tokens under ``gram_max_tokens``: 30 to 85
+            minutes on the v1.3 RC recipe, depending on the compile cache.
     """
 
     loss_config: LossConfig = field(
@@ -253,8 +257,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.compile_model_forward = compile_model_forward
         if compile_model_forward:
             # Headroom over Dynamo's default of 8 graphs per code object: token
-            # counts stay symbolic, but patch size 1, the base patch size and
-            # location queries as coarse as the patches each take their own graph.
+            # counts stay symbolic, but each shape variant ``pre_train`` warms up can
+            # take its own graph.
             torch._dynamo.config.recompile_limit = max(
                 torch._dynamo.config.recompile_limit, 64
             )
