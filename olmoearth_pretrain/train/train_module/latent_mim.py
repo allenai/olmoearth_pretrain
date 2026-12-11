@@ -220,9 +220,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.token_exit_cfg = token_exit_cfg
         self.base_loss = loss_config.build()
         self.masking_strategy = masking_config.build()
-        self.only_decode_modalities: list[str] = getattr(
-            self.masking_strategy, "only_decode_modalities", []
-        )
         self.regularizer = (
             regularizer_config.build() if regularizer_config is not None else None
         )
@@ -300,19 +297,25 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         """Check that the data loader masks this module's only_decode_modalities.
 
         The encoder skips embedding them, but the masks come from the data loader's
-        masking strategy: a modality it lets into the encoder would be zeros. A data
-        loader without a masking strategy (an evaluate job's mock) is not checked.
+        masking strategy: a modality it lets into the encoder would be zeros. The data
+        loader may list more (the encoder then embeds their tokens only to drop them). A
+        data loader without a masking strategy (an evaluate job's mock) is not checked.
         """
         super().on_attach()
         masking_strategy = getattr(self.trainer.data_loader, "masking_strategy", None)
         if masking_strategy is None:
             return
-        data_loader_modalities = getattr(masking_strategy, "only_decode_modalities", [])
-        if set(data_loader_modalities) != set(self.only_decode_modalities):
+        data_loader_modalities = (
+            getattr(masking_strategy, "only_decode_modalities", None) or []
+        )
+        modalities = (
+            getattr(self.masking_strategy, "only_decode_modalities", None) or []
+        )
+        if not set(modalities) <= set(data_loader_modalities):
             raise ValueError(
-                f"only_decode_modalities of dataloader ({sorted(data_loader_modalities)}) "
-                "must match only_decode_modalities of train module "
-                f"({sorted(self.only_decode_modalities)})"
+                f"only_decode_modalities of train module ({sorted(modalities)}) must "
+                "all be only_decode_modalities of dataloader "
+                f"({sorted(data_loader_modalities)})"
             )
 
     def pre_train(self) -> None:
@@ -564,7 +567,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 patch_size,
                 query_pixel_shift=query_pixel_shift,
                 location_query_patch_size=location_query_patch_size,
-                only_decode_modalities=self.only_decode_modalities,
+                only_decode_modalities=getattr(
+                    self.masking_strategy, "only_decode_modalities", []
+                ),
                 max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
                 max_length_of_decoded_tokens=max_length_of_decoded_tokens,
             )
