@@ -54,8 +54,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             queries are finer than the patch size.
         cast_linear_weights_once: Under bf16 autocast, cast every ``nn.Linear``
             weight to bf16 once per train step instead of once per use, and its
-            gradient back to fp32 in one kernel (see
-            ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
+            gradient back to fp32 in one kernel on the first microbatch (see
+            ``olmoearth_pretrain.train.cast_once``). Same results as autocast (to
+            rounding for a Linear also called outside autocast), fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
     """
 
@@ -268,65 +269,60 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.update_target_encoder()
         if self.weight_caster is not None:
             self.weight_caster.begin_step()
-        try:
-            # Set the model to train mode
-            self.model.train()
-            total_batch_loss = torch.zeros([], device=self.device)
-            total_batch_reg = torch.zeros([], device=self.device)
-            accumulated_extra_metrics: dict[str, Any] = {}
-            extra_metric_counts: dict[str, int] = {}
-            patch_size = batch[0]
-            batch_data = batch[1]
-            location_query_patch_size = batch[2] if len(batch) > 2 else None
+        # Set the model to train mode
+        self.model.train()
+        total_batch_loss = torch.zeros([], device=self.device)
+        total_batch_reg = torch.zeros([], device=self.device)
+        accumulated_extra_metrics: dict[str, Any] = {}
+        extra_metric_counts: dict[str, int] = {}
+        patch_size = batch[0]
+        batch_data = batch[1]
+        location_query_patch_size = batch[2] if len(batch) > 2 else None
 
-            # Split batch into microbatches
-            masked_microbatches = split_masked_batch(
-                batch_data, self.rank_microbatch_size
-            )
-            num_microbatches = len(masked_microbatches)
+        # Split batch into microbatches
+        masked_microbatches = split_masked_batch(batch_data, self.rank_microbatch_size)
+        num_microbatches = len(masked_microbatches)
 
-            for microbatch_idx in range(num_microbatches):
-                with self._train_microbatch_context(microbatch_idx, num_microbatches):
-                    microbatch_masked = masked_microbatches[microbatch_idx]
-                    logger.info(
-                        f"Training microbatch {microbatch_idx} of {num_microbatches} "
-                        f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
+        for microbatch_idx in range(num_microbatches):
+            with self._train_microbatch_context(microbatch_idx, num_microbatches):
+                microbatch_masked = masked_microbatches[microbatch_idx]
+                logger.info(
+                    f"Training microbatch {microbatch_idx} of {num_microbatches} "
+                    f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
+                )
+                masked_batch = microbatch_masked.to_device(self.device)
+
+                # Run Encoder and decoder on the augmented input
+                loss, latent, decoded, target_output, extra_metrics = (
+                    self.model_forward(
+                        masked_batch,
+                        patch_size,
+                        self.token_exit_cfg,
+                        location_query_patch_size=location_query_patch_size,
                     )
-                    masked_batch = microbatch_masked.to_device(self.device)
-
-                    # Run Encoder and decoder on the augmented input
-                    loss, latent, decoded, target_output, extra_metrics = (
-                        self.model_forward(
-                            masked_batch,
-                            patch_size,
-                            self.token_exit_cfg,
-                            location_query_patch_size=location_query_patch_size,
-                        )
+                )
+                if extra_metrics is not None:
+                    self.accumulate_extra_metrics(
+                        accumulated_extra_metrics, extra_metric_counts, extra_metrics
                     )
-                    if extra_metrics is not None:
-                        self.accumulate_extra_metrics(
-                            accumulated_extra_metrics,
-                            extra_metric_counts,
-                            extra_metrics,
-                        )
-                    reg_term = self.compute_regularization(latent)
-                    if reg_term is not None:
-                        loss = loss + reg_term
-                        total_batch_reg += (
-                            get_local_tensor(reg_term.detach()) / num_microbatches
-                        )
-                    # Scale loss by number of microbatches
-                    loss = loss / num_microbatches
+                reg_term = self.compute_regularization(latent)
+                if reg_term is not None:
+                    loss = loss + reg_term
+                    total_batch_reg += (
+                        get_local_tensor(reg_term.detach()) / num_microbatches
+                    )
+                # Scale loss by number of microbatches
+                loss = loss / num_microbatches
 
-                    loss_val = get_local_tensor(loss.detach())
-                    total_batch_loss += loss_val
+                loss_val = get_local_tensor(loss.detach())
+                total_batch_loss += loss_val
 
-                    self._backward(loss, microbatch_idx)
-                    if self.weight_caster is not None:
-                        self.weight_caster.collect_grads()
-        finally:
-            if self.weight_caster is not None:
-                self.weight_caster.end_step()
+                self._backward(loss, microbatch_idx)
+                if self.weight_caster is not None:
+                    self.weight_caster.collect_grads()
+
+        if self.weight_caster is not None:
+            self.weight_caster.end_step()
 
         if dry_run:
             return
