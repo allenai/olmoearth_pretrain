@@ -114,8 +114,13 @@ def build_common_components(
 ) -> CommonComponents:
     """base.py's components, with torch.compile's caches on Weka (COMPILE_CACHE_DIR)."""
     common = _v1_3_build_common_components(script, cmd, run_name, cluster, overrides)
-    if common.launch is not None and not any(
-        env_var.name == "TORCHINDUCTOR_CACHE_DIR" for env_var in common.launch.env_vars
+    if (
+        common.launch is not None
+        and common.launch.weka_buckets
+        and not any(
+            env_var.name == "TORCHINDUCTOR_CACHE_DIR"
+            for env_var in common.launch.env_vars
+        )
     ):
         common.launch.env_vars.append(
             BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=COMPILE_CACHE_DIR)
