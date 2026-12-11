@@ -197,9 +197,13 @@ def test_rank_cpu_split_skipped_on_shared_node(
     }
     monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", "45")  # 2 of 8 GPUs
     assert rank_cpu_split(0, 2, 3, allowed=allowed, sysfs_cpu=tmp_path) is None
-    monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", "180")  # all 8 GPUs
-    split = rank_cpu_split(0, 8, 3, allowed=allowed, sysfs_cpu=tmp_path)
-    assert split is not None and split[0] == {3, 4, 5, 99, 100, 101}
+    monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", "157.5")  # 7 of 8 GPUs
+    assert rank_cpu_split(0, 7, 3, allowed=allowed, sysfs_cpu=tmp_path) is None
+    # All 8 GPUs: the whole node, also when the count is rounded down or unreadable.
+    for assigned in ("180", "179", "not a number"):
+        monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", assigned)
+        split = rank_cpu_split(0, 8, 3, allowed=allowed, sysfs_cpu=tmp_path)
+        assert split is not None and split[0] == {3, 4, 5, 99, 100, 101}
 
 
 def test_cpu_split_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
