@@ -372,6 +372,45 @@ class TestCompositeEncodings:
             channel_grad, expected_channel_grad, rtol=1e-5, atol=1e-6
         )
 
+    def test_encodings_stay_fp32_with_bf16_parameters(self) -> None:
+        """bf16 tokens and parameters (FSDP param_dtype) still give fp32 tokens."""
+        embedding_size = 16
+        ce = CompositeEncodings(
+            embedding_size=embedding_size,
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            random_channel_embeddings=True,
+        ).to(torch.bfloat16)
+        n = ce.embedding_dim_per_embedding_type
+        B, H, W, T, C, D = 2, 3, 4, 5, 3, embedding_size
+        tokens = torch.randn(B, H, W, T, C, D, dtype=torch.bfloat16)
+        timestamps = torch.zeros(B, T, 3, dtype=torch.long)
+        timestamps[:, :, 1] = torch.arange(T) % 12
+
+        result = ce._apply_encodings_per_modality(
+            "sentinel2_l2a", tokens, timestamps, patch_size=4, input_res=10
+        )
+
+        # The earlier build: every encoding summed into an fp32 zeros buffer.
+        expected_embed = torch.zeros(B, H, W, T, C, D)
+        expected_embed[..., :n] += ce.per_modality_channel_embeddings["sentinel2_l2a"]
+        expected_embed[..., n : 2 * n] += get_1d_sincos_pos_encoding(
+            torch.arange(T), n
+        )[:, None, :]
+        expected_embed[..., 2 * n : 3 * n] += ce.month_embed(timestamps[:, :, 1])[
+            :, None, None, :, None, :
+        ]
+        spatial = get_2d_sincos_pos_encoding_with_resolution(
+            grid_size=(H, W),
+            res=torch.ones(B) * ce.calculate_gsd_ratio(10, 4),
+            encoding_dim=n,
+            device=tokens.device,
+        )
+        expected_embed[..., 3 * n : 4 * n] += spatial.view(B, H, W, 1, 1, n)
+        expected = tokens + expected_embed
+
+        assert result.dtype == torch.float32
+        torch.testing.assert_close(result, expected, rtol=1e-6, atol=1e-6)
+
 
 # TODO: Add tests for when the inputs are completely masked or different dims or something
 class TestFlexiVitBase:
