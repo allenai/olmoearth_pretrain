@@ -18,16 +18,17 @@ holding a copy of every ``nn.Linear`` weight and bias:
 * :meth:`LinearWeightCaster.collect_grads` (after each backward) concatenates the
   bf16 weight gradients, casts them to fp32 in one kernel, and hands each master a
   view of that buffer as its gradient (adding if the master already has one, e.g.
-  from an earlier microbatch). :meth:`LinearWeightCaster.end_step` turns the bf16
-  path off, so evals and anything outside the train step use the stock forward.
+  from a Linear also called outside autocast). Later microbatches of the same step
+  add their gradients to the masters tensor by tensor.
+  :meth:`LinearWeightCaster.end_step` turns the bf16 path off, so evals and
+  anything outside the train step use the stock forward.
 
 Results match plain autocast: the forward uses the same bf16 values (autocast's
 cast of the fp32 weight), and each fp32 gradient is the same bf16 gradient cast to
 fp32. (A Linear called both inside and outside autocast in one step matches only to
 rounding: its fp32 gradient pieces are summed in a different order.) Only
-``type(m) is nn.Linear`` modules are converted; parameters must not be
-replaced (``p.data = ...``) during training, since the bf16 copies are refreshed
-from the master tensors each step.
+``type(m) is nn.Linear`` modules are converted. A master whose storage is replaced
+(``p.data = ...``) is picked up at the next :meth:`LinearWeightCaster.begin_step`.
 """
 
 from __future__ import annotations
