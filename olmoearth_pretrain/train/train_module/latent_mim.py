@@ -68,6 +68,12 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             compiles every graph with one dry-run batch per shape variant, plus one
             with the head's location tokens under ``gram_max_tokens``: 30 to 85
             minutes on the v1.3 RC recipe, depending on the compile cache.
+            With a full target encoder (``projection_only_target=False``, a
+            ``token_exit_cfg`` depth above 0, no flash attention), the first batches
+            with a missing token still compile graphs mid-run: the eval-mode target
+            encoder skips its attention mask when no token is missing
+            (``Encoder._maybe_get_attn_mask``), and the warm-up's mock batches have
+            none.
     """
 
     loss_config: LossConfig = field(
