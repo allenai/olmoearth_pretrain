@@ -2831,12 +2831,6 @@ class Encoder(FlexiVitBase):
         # individual block compile is still a lot slower
         for block in self.blocks:
             block.apply_compile()
-        if self.attention_pooler is not None:
-            for block in [
-                *self.attention_pooler.read_blocks,
-                *self.attention_pooler.self_attn_blocks,
-            ]:
-                block.apply_compile()
         # torch.compile(self.patch_embeddings, dynamic=False, mode="max-autotune-no-cudagraphs", fullgraph=True)
 
 
