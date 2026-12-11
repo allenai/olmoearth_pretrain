@@ -2292,16 +2292,6 @@ class Encoder(FlexiVitBase):
         return x, indices, updated_mask, seq_lengths, max_length
 
     @staticmethod
-    def gather_unmasked(x: Tensor, indices: Tensor, new_mask: Tensor) -> Tensor:
-        """Remove the same masked tokens from ``x``, another tensor over the same tokens.
-
-        ``indices`` and ``new_mask`` are what :meth:`remove_masked_tokens` returned for
-        the tokens; padded positions are zeroed as there.
-        """
-        indices = indices[:, : new_mask.shape[1], None].expand(-1, -1, x.shape[-1])
-        return x.gather(1, indices) * new_mask.unsqueeze(-1)
-
-    @staticmethod
     def add_removed_tokens(
         x: Tensor, indices: Tensor, mask: Tensor
     ) -> tuple[Tensor, Tensor]:
@@ -2596,12 +2586,18 @@ class Encoder(FlexiVitBase):
             self._maybe_remove_masked_tokens(tokens, mask, fast_pass, max_length)
         )
         if positions is not None and bool_mask is not None:
-            positions = self.gather_unmasked(positions, indices, new_mask)
+            positions, _, _, _, _ = self.remove_masked_tokens(
+                positions, bool_mask, max_length
+            )
 
         if exit_ids_seq is not None:
-            exit_ids_seq = self.gather_unmasked(exit_ids_seq, indices, new_mask)
+            exit_ids_seq, _, _, _, _ = self.remove_masked_tokens(
+                exit_ids_seq, bool_mask, max_length
+            )
             # still linear projections
-            exited_tokens = self.gather_unmasked(exited_tokens, indices, new_mask)
+            exited_tokens, _, _, _, _ = self.remove_masked_tokens(
+                exited_tokens, bool_mask, max_length
+            )
 
         # Pack x tokens
         if self.use_flash_attn:
