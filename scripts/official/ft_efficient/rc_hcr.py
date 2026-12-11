@@ -15,7 +15,8 @@ supervision heads, d128/d64 student) with two changes:
   the latent loss). Its gradients reach stage A and the patch embeddings, not stage B or
   the MIM decoder. Dropped at fine-tuning and inference.
 
-``STAGE_A_LOCAL`` (arm HCRL, ``rc_hcrl.py``) restricts stage-A attention to each patch.
+``STAGE_A_LOCAL`` (arm HCRL, ``rc_hcrl.py``) restricts stage-A attention to each patch;
+``stage_a_per_modality`` (arm HCRLM, ``rc_hcrlm.py``) also gives stage A per-modality weights.
 """
 
 import sys
@@ -51,7 +52,9 @@ HC_RECON_LOSS_WEIGHT = 25.0
 
 
 def build_model_config(
-    common: CommonComponents, stage_a_local: bool = STAGE_A_LOCAL
+    common: CommonComponents,
+    stage_a_local: bool = STAGE_A_LOCAL,
+    stage_a_per_modality: bool = False,
 ) -> LatentMIMConfig:
     """MP recipe (mean pooler) with the two-stage CLS encoder and the capture reconstructor."""
     config = _mp_build_model_config(common, depth=STAGE_B_DEPTH)
@@ -62,6 +65,7 @@ def build_model_config(
         stage_a_num_heads=6,
         num_cls=2,
         stage_a_local=stage_a_local,
+        stage_a_per_modality=stage_a_per_modality,
     )
     config.hc_recon_config = HcReconConfig(
         cls_dim=2 * 384,
