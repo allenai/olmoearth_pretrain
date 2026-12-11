@@ -11,6 +11,7 @@ import pytest
 import torch
 from olmo_core.optim.adamw import AdamWConfig
 from torch._dynamo.testing import CompileCounter
+from torch._dynamo.utils import counters
 
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
@@ -249,6 +250,7 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     run must not cost the main graph a compile.
     """
     torch._dynamo.reset()
+    counters.clear()
     # compile_model_forward raises Dynamo's recompile limit process-wide.
     monkeypatch.setattr(
         torch._dynamo.config,
@@ -331,3 +333,7 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
         main_frames,
         head_frames,
     )
+    # model_forward calls the head through the disabled wrapper __init__ built: one
+    # graph break there (building torch._dynamo.disable(head) in the call made two).
+    disable_breaks = [r for r in counters["graph_break"] if "disable" in r]
+    assert len(disable_breaks) == 1, disable_breaks
