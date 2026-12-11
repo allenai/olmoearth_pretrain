@@ -510,7 +510,7 @@ def test_on_attach_checks_only_decode_modalities(
     """The data loader's masking must list the modalities the encoder skips.
 
     The encoder skips embedding the train module's only_decode_modalities, but the
-    masks come from the data loader's masking strategy.
+    masks come from the data loader's masking strategy. Listing more is allowed.
     """
     import copy
 
@@ -542,14 +542,12 @@ def test_on_attach_checks_only_decode_modalities(
             masking_strategy=masking(only_decode_modalities).build(),
         )
 
-    mismatched: list[list[str]] = [
-        [],
-        [Modality.WORLDCOVER.name, Modality.SENTINEL1.name],
-    ]
+    mismatched: list[list[str]] = [[], [Modality.SRTM.name]]
     for only_decode_modalities in mismatched:
         with pytest.raises(ValueError, match="only_decode_modalities"):
             attach(data_loader(only_decode_modalities))
     attach(data_loader([Modality.WORLDCOVER.name]))
+    attach(data_loader([Modality.WORLDCOVER.name, Modality.SRTM.name]))
     # An evaluate job's data loader has no masking strategy.
     mock_data_loader = MockOlmoEarthDataLoader()
     mock_data_loader.min_patch_size = encoder.min_patch_size
