@@ -398,3 +398,57 @@ def test_pre_train_skips_compile_warm_up_when_training_complete(
     with patch.object(train_module, "train_batch") as train_batch:
         train_module.pre_train()
     train_batch.assert_not_called()
+
+
+def test_on_attach_checks_only_decode_modalities(
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """The data loader's masking must list the modalities the encoder skips.
+
+    The encoder skips embedding the train module's only_decode_modalities, but the
+    masks come from the data loader's masking strategy.
+    """
+    import copy
+
+    from olmoearth_pretrain.internal.utils import MockOlmoEarthDataLoader
+
+    def masking(only_decode_modalities: list[str]) -> MaskingConfig:
+        return MaskingConfig(
+            strategy_config={
+                "type": "random_time_with_decode",
+                "only_decode_modalities": only_decode_modalities,
+            }
+        )
+
+    config = copy.deepcopy(train_module_config)
+    config.masking_config = masking([Modality.WORLDCOVER.name])
+    train_module = config.build(latent_mim_model, device=torch.device("cpu"))
+    encoder = latent_mim_model.encoder
+
+    def attach(data_loader: object) -> None:
+        trainer = MagicMock(
+            global_batch_size=3, dp_process_group=None, data_loader=data_loader
+        )
+        train_module._attach_trainer(trainer)
+
+    def data_loader(only_decode_modalities: list[str]) -> MagicMock:
+        return MagicMock(
+            min_patch_size=encoder.min_patch_size,
+            max_patch_size=encoder.max_patch_size,
+            masking_strategy=masking(only_decode_modalities).build(),
+        )
+
+    mismatched: list[list[str]] = [
+        [],
+        [Modality.WORLDCOVER.name, Modality.SENTINEL1.name],
+    ]
+    for only_decode_modalities in mismatched:
+        with pytest.raises(ValueError, match="only_decode_modalities"):
+            attach(data_loader(only_decode_modalities))
+    attach(data_loader([Modality.WORLDCOVER.name]))
+    # An evaluate job's data loader has no masking strategy.
+    mock_data_loader = MockOlmoEarthDataLoader()
+    mock_data_loader.min_patch_size = encoder.min_patch_size
+    mock_data_loader.max_patch_size = encoder.max_patch_size
+    attach(mock_data_loader)
