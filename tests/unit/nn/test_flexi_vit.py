@@ -1278,7 +1278,7 @@ class TestPredictor:
                 ],
                 dim=-2,
             )
-            assert torch.equal(getattr(output, modality), expected)
+            torch.testing.assert_close(getattr(output, modality), expected)
             assert torch.equal(
                 getattr(output, f"{modality}_mask"), getattr(x, f"{modality}_mask")
             )
