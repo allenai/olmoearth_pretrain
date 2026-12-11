@@ -127,6 +127,9 @@ def launch_checkpoint_eval_job(
     # in the shared catalog) rather than the catalog. common.py forwards this onto
     # the spawned Beaker experiment.
     env["OE_LOOP_EVAL_FROM_TRAIN_CONFIG"] = "1"
+    # A task subset exported for a hand-launched split eval must not narrow this
+    # run's in-loop evals (common.py forwards it onto every launch, training too).
+    env.pop("OE_EVAL_TASK_SUBSET", None)
     # Collect all of this training run's eval experiments into one Beaker group so
     # they show up as a single console entry instead of many loose experiments.
     # The launcher subprocess (checkpoint_sweep_evals.py) reads this and adds the
