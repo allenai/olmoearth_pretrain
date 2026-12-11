@@ -388,14 +388,11 @@ class MultiModalPatchEmbeddings(nn.Module):
                 if num_bands > 1:
                     rate: float | Tensor
                     if self.random_band_dropout:
-                        # Kept on device to avoid a host sync. Same draw and the
-                        # same rounding as the former Python-scalar version
-                        # (float64 product, compared in float32), so the keep
-                        # mask is bit-identical.
+                        # Kept on device to avoid a host sync.
                         rate = (
-                            torch.rand(1, device=inp_data.device).double()
+                            torch.rand(1, device=inp_data.device)
                             * self.band_dropout_rate
-                        ).float()
+                        )
                     else:
                         rate = self.band_dropout_rate
                     inp_data = self._apply_band_dropout(inp_data, rate)
