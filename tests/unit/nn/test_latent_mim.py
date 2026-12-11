@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
-from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
+from olmoearth_pretrain.data.constants import BASE_GSD, MISSING_VALUE, Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
 from olmoearth_pretrain.datatypes import MaskValue
 from olmoearth_pretrain.nn.flexi_vit import (
@@ -18,6 +18,10 @@ from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
     LatentMIMConfig,
+)
+from olmoearth_pretrain.nn.pooled_modality_predictor import (
+    EncoderEarlyAttnPoolConfig,
+    PooledModalityPredictorConfig,
 )
 from olmoearth_pretrain.train.masking import MaskingConfig
 
@@ -270,4 +274,76 @@ def test_collated_seq_lengths_match_model(
     for modality in outputs[0].modalities:
         torch.testing.assert_close(
             getattr(outputs[1], modality), getattr(outputs[0], modality), rtol=0, atol=0
+        )
+
+
+def test_pooled_encoder_and_predictor_take_latent_mim_arguments(
+    supported_modality_names: list[str],
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+) -> None:
+    """The pooled encoder and predictor take LatentMIM.forward's arguments.
+
+    They ignore the sequence-length hints; the encoder rejects decode-only modalities.
+    """
+    model = LatentMIMConfig(
+        encoder_config=EncoderEarlyAttnPoolConfig(
+            supported_modality_names=supported_modality_names,
+            embedding_size=64,
+            max_patch_size=8,
+            num_heads=2,
+            mlp_ratio=1.0,
+            depth=2,
+            drop_path=0.1,
+            max_sequence_length=12,
+        ),
+        decoder_config=PooledModalityPredictorConfig(
+            supported_modality_names=supported_modality_names,
+            encoder_embedding_size=64,
+            decoder_embedding_size=64,
+            depth=2,
+            mlp_ratio=1.0,
+            num_heads=2,
+            max_sequence_length=12,
+            drop_path=0.0,
+            output_embedding_size=None,
+        ),
+    ).build()
+    # naip_10 is not a modality of the model.
+    samples = [
+        (patch_size, sample._replace(naip_10=None))
+        for patch_size, sample in samples_without_missing_modalities
+    ]
+    patch_size, masked_batch, seq_lengths = collate_single_masked_batched(
+        samples,
+        transform=None,
+        masking_strategy=MaskingConfig(strategy_config={"type": "random"}).build(),
+    )
+    max_length_of_unmasked_tokens, max_length_of_decoded_tokens = seq_lengths.amax(
+        dim=0
+    ).tolist()
+
+    outputs = []
+    for max_lengths in [
+        {},
+        {
+            "max_length_of_unmasked_tokens": max_length_of_unmasked_tokens,
+            "max_length_of_decoded_tokens": max_length_of_decoded_tokens,
+        },
+    ]:
+        torch.manual_seed(0)
+        outputs.append(model(masked_batch, patch_size, **max_lengths)[1])
+    for modality in outputs[0].modalities:
+        assert torch.equal(getattr(outputs[1], modality), getattr(outputs[0], modality))
+
+    with pytest.raises(NotImplementedError, match="only_decode_modalities"):
+        model(
+            masked_batch, patch_size, only_decode_modalities=[Modality.WORLDCOVER.name]
+        )
+    with pytest.raises(NotImplementedError, match="only_decode_modalities"):
+        model.encoder.apply_attn(
+            model.encoder.patch_embeddings(masked_batch, patch_size),
+            masked_batch.timestamps,
+            patch_size,
+            BASE_GSD,
+            only_decode_modalities=[Modality.WORLDCOVER.name],
         )
