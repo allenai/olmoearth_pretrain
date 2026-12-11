@@ -15,7 +15,8 @@ other coarse blocks, e.g. ``S1-2-3-4-5-6-7-9-10-11`` (dash-separated ids), and a
 ``_w<k>`` suffix windows the fine blocks' attention to k x k tokens (``S_w4``). A ``_pd<N>`` suffix overrides the attention
 pooler depth (e.g. ``A_ps8_pd1``).
 ``P2_f<f>`` = the released model at a native patch size 4 with ALGM cell merging after
-block 0 at merge fraction f (``nn/algm.py``), e.g. ``P2_f0.75``. Each row also reports ``pooler_frac``, the share of
+block 0 at merge fraction f (``nn/algm.py``), e.g. ``P2_f0.75``. ``TM_f<f>`` = the same with
+temporal merging (``nn/tmerge.py``) removing a fraction f of the tokens, e.g. ``TM_f0.5``. Each row also reports ``pooler_frac``, the share of
 forward time spent in the attention pooler (CUDA events around it, separate timed pass).
 """
 
@@ -48,6 +49,7 @@ def build_encoder(
     pooler_depth: int | None = None,
     window: int | None = None,
     algm: bool = False,
+    tmerge: bool = False,
 ):
     """Encoder of ``model_cfg`` at a native patch size, optionally a sandwich."""
     cfg = copy.deepcopy(model_cfg)
@@ -68,6 +70,11 @@ def build_encoder(
             "_CLASS_": "olmoearth_pretrain.nn.algm.AlgmConfig",
             "merge_after_block": 0,
             "factor": 2,
+        }
+    if tmerge:
+        enc["tmerge_config"] = {
+            "_CLASS_": "olmoearth_pretrain.nn.tmerge.TmergeConfig",
+            "merge_after_block": 0,
         }
     for k in ("max_patch_size", "min_patch_size"):
         if k in cfg.get("decoder_config", {}):
@@ -165,6 +172,9 @@ def main() -> None:
         elif base.startswith("P2_f"):
             enc, ps = build_encoder(rc_model, 4, None, pdepth, algm=True), 4
             enc.algm.fraction_override = float(base[len("P2_f") :])
+        elif base.startswith("TM_f"):
+            enc, ps = build_encoder(rc_model, 4, None, pdepth, tmerge=True), 4
+            enc.tmerge.fraction_override = float(base[len("TM_f") :])
         elif base in ("v13_ps4", "v13_ps8"):
             ps = int(base[-1])
             enc = build_encoder(rc_model, ps, None, pdepth)

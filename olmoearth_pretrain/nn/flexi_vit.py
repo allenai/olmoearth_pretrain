@@ -42,6 +42,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
 )
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.sandwich import Sandwich, SandwichConfig
+from olmoearth_pretrain.nn.tmerge import Tmerge, TmergeConfig
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
 
@@ -2090,6 +2091,7 @@ class Encoder(FlexiVitBase):
         conv_skip_config: ConvSkipConfig | None = None,
         sandwich_config: SandwichConfig | None = None,
         algm_config: AlgmConfig | None = None,
+        tmerge_config: TmergeConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2162,6 +2164,8 @@ class Encoder(FlexiVitBase):
                 (``self.sandwich``, see ``nn/sandwich.py``).
             algm_config: If set, merge similar 2x2 token cells after an early block
                 (``self.algm``, see ``nn/algm.py``).
+            tmerge_config: If set, merge similar temporally adjacent tokens after an
+                early block (``self.tmerge``, see ``nn/tmerge.py``).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2289,6 +2293,19 @@ class Encoder(FlexiVitBase):
                     "ALGM supports neither register tokens, flash attention nor sandwich blocks"
                 )
             self.algm = algm_config.build(depth)
+        self.tmerge: Tmerge | None = None
+        if tmerge_config is not None:
+            if (
+                num_register_tokens > 0
+                or use_flash_attn
+                or sandwich_config is not None
+                or algm_config is not None
+            ):
+                raise NotImplementedError(
+                    "temporal merging supports neither register tokens, flash attention, "
+                    "sandwich blocks nor ALGM"
+                )
+            self.tmerge = tmerge_config.build(depth)
 
         self.apply(self._init_weights)
 
@@ -2672,6 +2689,53 @@ class Encoder(FlexiVitBase):
             tokens = tokens * bool_mask.unsqueeze(-1).to(tokens.dtype)
         return tokens, bool_mask
 
+    def _apply_tmerge_blocks(
+        self,
+        tokens: Tensor,
+        mask: Tensor,
+        positions: Tensor | None,
+        modalities_to_dims_dict: dict[str, tuple],
+        fast_pass: bool,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Blocks with temporal merging (``nn/tmerge.py``); returns normed tokens.
+
+        Same contract as :meth:`_apply_algm_blocks`.
+        """
+        tm = self.tmerge
+        assert tm is not None
+        p = tm.plan(modalities_to_dims_dict, tokens.device)
+        fast = fast_pass and not self.use_flash_attn
+        visible = None if fast else mask == MaskValue.ONLINE_ENCODER.value
+        k = tm.merge_after_block + 1
+        tokens = self._run_blocks(tokens, visible, positions, list(range(k)), fast_pass)
+        merged = tm.select(tokens, visible, p, tm.fraction())
+        tokens, positions, dropped, root_of = tm.merge(tokens, positions, merged, p)
+        keep = ~dropped if visible is None else visible & ~dropped
+        tokens, indices, new_mask, seq_lengths, max_seqlen = self.remove_masked_tokens(
+            tokens, keep
+        )
+        if positions is not None:
+            positions, _, _, _, _ = self.remove_masked_tokens(positions, keep)
+        # every sample keeps the same count when all have enough candidate edges
+        # (fine-tuning without missing data): no padding, no attention mask
+        attn_mask = (
+            None if fast or bool((seq_lengths == max_seqlen).all()) else new_mask
+        )
+        for i_blk in range(k, len(self.blocks)):
+            tokens = self.blocks[i_blk](
+                x=tokens,
+                cu_seqlens=None,
+                max_seqlen=max_seqlen,
+                attn_mask=attn_mask,
+                rope_positions=positions,
+            )
+        tokens = self.norm(tokens)
+        tokens, _ = self.add_removed_tokens(tokens, indices, new_mask)
+        tokens = tm.unmerge(tokens, dropped, root_of)
+        if visible is not None:
+            tokens = tokens * visible.unsqueeze(-1).to(tokens.dtype)
+        return tokens, visible
+
     def _apply_algm_blocks(
         self,
         tokens: Tensor,
@@ -2789,7 +2853,16 @@ class Encoder(FlexiVitBase):
 
         tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
 
-        if self.algm is not None:
+        if self.tmerge is not None:
+            if searchlight is not None or exit_ids_seq is not None:
+                raise NotImplementedError(
+                    "temporal merging supports neither searchlight nor token exits"
+                )
+            tokens, bool_mask = self._apply_tmerge_blocks(
+                tokens, mask, positions, modalities_to_dims_dict, fast_pass
+            )
+            token_norm_stats = None
+        elif self.algm is not None:
             if searchlight is not None or exit_ids_seq is not None:
                 raise NotImplementedError(
                     "ALGM supports neither searchlight nor token exits"
@@ -3789,9 +3862,19 @@ class EncoderConfig(Config):
     sandwich_config: SandwichConfig | None = None
     # Trained-in 2x2 cell merging (nn/algm.py); None -> no merging.
     algm_config: AlgmConfig | None = None
+    # Trained-in temporal merging (nn/tmerge.py); None -> no merging.
+    tmerge_config: TmergeConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
+        if isinstance(self.tmerge_config, dict):
+            self.tmerge_config = TmergeConfig(
+                **{
+                    k: v
+                    for k, v in self.tmerge_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
         if isinstance(self.algm_config, dict):
             self.algm_config = AlgmConfig(
                 **{
