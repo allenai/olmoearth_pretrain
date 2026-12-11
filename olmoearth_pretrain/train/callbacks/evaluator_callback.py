@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader, IterableDataset, Subset
 from upath import UPath
 
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.cpu_affinity import main_thread_unpinned
 from olmoearth_pretrain.data.dataloader import _worker_ignore_sigterm
 from olmoearth_pretrain.evals.balanced_trial import (
     BalancedTrialConfig,
@@ -1433,6 +1434,7 @@ class DownstreamEvaluatorCallback(Callback):
             return None
         return checkpointer.save_interval
 
+    @main_thread_unpinned()
     def _launch_beaker_eval_job(self, step: int, task_names: list[str]) -> None:
         """Launch a Beaker job to evaluate the checkpoint at ``step``.
 
@@ -1559,6 +1561,7 @@ class DownstreamEvaluatorCallback(Callback):
             log_dir=os.path.join(save_folder, "loop_eval_launch_logs"),
         )
 
+    @main_thread_unpinned()
     def _perform_eval(self, evaluator: DownstreamEvaluator) -> EvalTaskResult:
         """Run the evaluator."""
         logger.info(f"Running {evaluator.evaluation_name} evaluations...")
