@@ -68,11 +68,15 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
-def _init_worker(worker_id: int, cpus: tuple[int, ...] | None = None) -> None:
+def _init_worker(
+    worker_id: int, cpus: tuple[int, ...] | None = None, nice: int = 0
+) -> None:
     """Worker init: ignore SIGTERM, and pin to ``cpus`` if given (reserved cores)."""
     _worker_ignore_sigterm(worker_id)
     if cpus:
         os.sched_setaffinity(0, cpus)  # type: ignore[attr-defined]
+    if nice:
+        os.nice(nice)
 
 
 def _shutdown_persistent_workers(
@@ -118,6 +122,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         shared_batch_shapes: bool = False,
         reserved_cores_per_rank: int = 0,
         pin_main_thread: bool = False,
+        worker_nice: int = 0,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -192,6 +197,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 dataloader workers may not use (0 = no affinity changes). Each rank
                 gets a block of the node's cores; its workers are pinned to the rest
                 of the block. See :mod:`olmoearth_pretrain.data.cpu_affinity`.
+            worker_nice: Benchmark-only: nice increment for dataloader workers.
             pin_main_thread: With ``reserved_cores_per_rank``, also pin the training
                 process's main thread to the reserved cores (other threads stay
                 unpinned), from the first batch on.
@@ -252,6 +258,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
             raise ValueError("pin_main_thread requires reserved_cores_per_rank > 0")
         self.reserved_cores_per_rank = reserved_cores_per_rank
         self.pin_main_thread = pin_main_thread
+        self.worker_nice = worker_nice
         self._cpu_split: tuple[set[int], set[int]] | None = None
         self._cpu_split_resolved = False
         self._main_thread_pinned = False
@@ -564,9 +571,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
 
     def _worker_init_fn(self) -> Callable[[int], None]:
         split = self._resolve_cpu_split()
-        if split is None:
-            return _init_worker
-        return functools.partial(_init_worker, cpus=tuple(sorted(split[1])))
+        cpus = None if split is None else tuple(sorted(split[1]))
+        nice = getattr(self, "worker_nice", 0)
+        return functools.partial(_init_worker, cpus=cpus, nice=nice)
 
     @property
     def worker_info(self):  # type: ignore
@@ -1160,6 +1167,8 @@ class OlmoEarthDataLoaderConfig(Config):
     reserved_cores_per_rank: int = 0
     # Also pin the training process's main thread to its reserved cores.
     pin_main_thread: bool = False
+    # Benchmark-only: raise dataloader workers' nice value by this much.
+    worker_nice: int = 0
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1244,6 +1253,7 @@ class OlmoEarthDataLoaderConfig(Config):
             shared_batch_shapes=self.shared_batch_shapes,
             reserved_cores_per_rank=self.reserved_cores_per_rank,
             pin_main_thread=self.pin_main_thread,
+            worker_nice=self.worker_nice,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
