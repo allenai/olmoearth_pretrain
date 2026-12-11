@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 import torch
 
-from olmoearth_pretrain.data.collate import collate_single_masked_batched
+from olmoearth_pretrain.data.collate import (
+    collate_single_masked_batched,
+    count_seq_lengths,
+)
 from olmoearth_pretrain.data.constants import BASE_GSD, MISSING_VALUE, Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
 from olmoearth_pretrain.datatypes import MaskValue
@@ -86,7 +89,7 @@ def test_projection_target_matches_exit0_target_encoder(
 ) -> None:
     """FrozenTargetProjection must reproduce the full target encoder at exit 0."""
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    patch_size, masked_batch, _ = collate_single_masked_batched(
+    patch_size, masked_batch = collate_single_masked_batched(
         samples_without_missing_modalities,
         transform=None,
         masking_strategy=masking_strategy,
@@ -157,7 +160,7 @@ def test_projection_target_rejects_nonzero_exits(
 ) -> None:
     """Non-zero token exit depths are not representable by the projection target."""
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    patch_size, masked_batch, _ = collate_single_masked_batched(
+    patch_size, masked_batch = collate_single_masked_batched(
         samples_without_missing_modalities,
         transform=None,
         masking_strategy=masking_strategy,
@@ -209,21 +212,26 @@ def test_collated_seq_lengths_match_model(
     patch_size: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The collator's per-sample token counts give the maxima the model reads from its masks."""
+    """count_seq_lengths' per-sample token counts give the maxima the model reads from its masks."""
     rng = np.random.default_rng(0)
     samples = []
     for _, sample in request.getfixturevalue(samples_fixture):
         # Missing pixels inside patches: the token mask is the first pixel's.
         sentinel2_l2a = sample.sentinel2_l2a.copy()
         sentinel2_l2a[rng.random(sentinel2_l2a.shape[:3]) < 0.2] = MISSING_VALUE
-        # naip_10 is not a modality of the model.
-        samples.append(
-            (patch_size, sample._replace(sentinel2_l2a=sentinel2_l2a, naip_10=None))
-        )
+        # naip_10 stays in: it is not a modality of the model, so it is not counted.
+        samples.append((patch_size, sample._replace(sentinel2_l2a=sentinel2_l2a)))
     masking_strategy = MaskingConfig(strategy_config=strategy_config).build()
     only_decode_modalities = strategy_config.get("only_decode_modalities", [])
-    _, masked_batch, seq_lengths = collate_single_masked_batched(
+    _, masked_batch = collate_single_masked_batched(
         samples, transform=None, masking_strategy=masking_strategy
+    )
+    assert Modality.NAIP_10.name in masked_batch.modalities
+    seq_lengths = count_seq_lengths(
+        masked_batch,
+        patch_size,
+        set(masked_batch.modalities)
+        & set(latent_mim_model.encoder.supported_modality_names),
     )
     max_length_of_unmasked_tokens, max_length_of_decoded_tokens = seq_lengths.amax(
         dim=0
@@ -313,11 +321,12 @@ def test_pooled_encoder_and_predictor_take_latent_mim_arguments(
         (patch_size, sample._replace(naip_10=None))
         for patch_size, sample in samples_without_missing_modalities
     ]
-    patch_size, masked_batch, seq_lengths = collate_single_masked_batched(
+    patch_size, masked_batch = collate_single_masked_batched(
         samples,
         transform=None,
         masking_strategy=MaskingConfig(strategy_config={"type": "random"}).build(),
     )
+    seq_lengths = count_seq_lengths(masked_batch, patch_size, masked_batch.modalities)
     max_length_of_unmasked_tokens, max_length_of_decoded_tokens = seq_lengths.amax(
         dim=0
     ).tolist()

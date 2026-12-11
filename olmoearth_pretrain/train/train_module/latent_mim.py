@@ -16,6 +16,7 @@ from olmo_core.optim import OptimConfig
 from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.common import ReduceType
 
+from olmoearth_pretrain.data.collate import count_seq_lengths
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
@@ -136,6 +137,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         state_dict_load_opts: Override state dict options for loading.
         token_exit_cfg: The token exit configuration for the model.
     """
+
+    # Set on the instance once train_batch has warned that it cannot count the tokens.
+    _warned_seq_lengths = False
 
     def __init__(
         self,
@@ -370,13 +374,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         NOTE: For non contrastive losses, the loss is invariant to the global batch size across GPUS as well
 
         Args:
-            batch: A ``(patch_size, MaskedOlmoEarthSample, seq_lengths,
-                location_query_patch_size)`` tuple from the dataloader
-                (``location_query_patch_size`` None = one location query per token;
-                ``seq_lengths`` as ``collate_single_masked_batched`` returns it). A
-                ``(patch_size, MaskedOlmoEarthSample, location_query_patch_size)`` or
-                2-tuple is read the same way, the model then reading its sequence
-                lengths from the masks on the device.
+            batch: A ``(patch_size, MaskedOlmoEarthSample, location_query_patch_size)`` tuple
+                from the dataloader (``location_query_patch_size`` None = one location query
+                per token; a 2-tuple is read the same way).
             dry_run: If True, skip metric recording and just run forward/backward.
         """
         if not dry_run:
@@ -392,14 +392,25 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             extra_metric_counts: dict[str, int] = {}
             patch_size = batch[0]
             batch_data = batch[1]
-            location_query_patch_size = batch[-1] if len(batch) > 2 else None
-            seq_lengths = batch[2] if len(batch) > 3 else None
-            # The collator counts the tokens of every modality in the batch, the model
-            # those of the modalities it supports.
-            if not set(batch_data.modalities) <= set(
+            location_query_patch_size = batch[2] if len(batch) > 2 else None
+            # The encoder counts the tokens of the batch modalities it supports, the
+            # decoder those of them it supports too: one count serves both only when
+            # these agree.
+            modalities = set(batch_data.modalities) & set(
                 self.model.encoder.supported_modality_names
-            ) & set(self.model.decoder.supported_modality_names):
-                seq_lengths = None
+            )
+            decoder_lacks = modalities - set(
+                self.model.decoder.supported_modality_names
+            )
+            seq_lengths: torch.Tensor | None = None
+            if not decoder_lacks:
+                seq_lengths = count_seq_lengths(batch_data, patch_size, modalities)
+            elif not self._warned_seq_lengths:
+                self._warned_seq_lengths = True
+                logger.warning(
+                    f"The decoder does not support {sorted(decoder_lacks)}: the model reads "
+                    "its sequence lengths from the masks on the device (a host sync)"
+                )
 
             # Split batch into microbatches
             masked_microbatches = split_masked_batch(

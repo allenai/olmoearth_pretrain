@@ -12,7 +12,12 @@ from olmo_core.train.config import TrainerConfig
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.nn.flexi_vit import EncoderConfig, PredictorConfig
+from olmoearth_pretrain.datatypes import MaskValue
+from olmoearth_pretrain.nn.flexi_vit import (
+    EncoderConfig,
+    PredictorBase,
+    PredictorConfig,
+)
 from olmoearth_pretrain.nn.latent_mim import LatentMIM, LatentMIMConfig
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
@@ -155,13 +160,10 @@ def test_train_batch_without_missing_modalities(
     """Test train batch without missing modalities."""
     # Create a fresh masking strategy for collation (MaskingConfig.build() mutates the config)
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = (
-        *collate_single_masked_batched(
-            samples_without_missing_modalities,
-            transform=None,
-            masking_strategy=masking_strategy,
-        ),
-        None,
+    batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
     )
     train_module = train_module_config.build(latent_mim_model, device="cpu")
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
@@ -186,13 +188,10 @@ def test_train_batch_with_missing_modalities(
     """Test train batch with missing modalities."""
     # Create a collated batch with masking (using fresh MaskingConfig since build() mutates)
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = (
-        *collate_single_masked_batched(
-            samples_with_missing_modalities,
-            transform=None,
-            masking_strategy=masking_strategy,
-        ),
-        None,
+    batch = collate_single_masked_batched(
+        samples_with_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
     )
     train_module = train_module_config.build(latent_mim_model, device="cpu")
     with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
@@ -206,6 +205,113 @@ def test_train_batch_with_missing_modalities(
         train_module.train_batch(batch)
         logger.info(mock_trainer._metrics)
         check_loss_is_a_reasonable_value(mock_trainer._metrics["train/PatchDisc"])
+
+
+def test_train_batch_passes_token_counts(
+    samples_with_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """train_batch counts the tokens on the CPU and passes the model their maxima.
+
+    The samples carry naip_10, which the model does not support: it is left out of
+    the count, so the maxima are still the ones the decoder reads from its masks.
+    """
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    # As the dataloader yields it: (patch_size, sample, location_query_patch_size).
+    batch = (
+        *collate_single_masked_batched(
+            samples_with_missing_modalities,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        None,
+    )
+    assert Modality.NAIP_10.name in batch[1].modalities
+    train_module = train_module_config.build(latent_mim_model, device="cpu")
+
+    passed: list[tuple[int | None, int | None]] = []
+    computed: list[tuple[int, int]] = []
+    model_forward = train_module.model_forward
+    split_x_y = PredictorBase.split_x_y
+
+    def recording_model_forward(*args, **kwargs):  # type: ignore[no-untyped-def]
+        passed.append(
+            (
+                kwargs["max_length_of_unmasked_tokens"],
+                kwargs["max_length_of_decoded_tokens"],
+            )
+        )
+        return model_forward(*args, **kwargs)
+
+    def recording_split_x_y(tokens, mask, *max_lengths):  # type: ignore[no-untyped-def]
+        computed.append(
+            (
+                int((mask == MaskValue.ONLINE_ENCODER.value).sum(-1).max()),
+                int((mask == MaskValue.DECODER.value).sum(-1).max()),
+            )
+        )
+        return split_x_y(tokens, mask, *max_lengths)
+
+    monkeypatch.setattr(train_module, "model_forward", recording_model_forward)
+    monkeypatch.setattr(PredictorBase, "split_x_y", staticmethod(recording_split_x_y))
+    with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
+        train_module.on_attach = MagicMock(return_value=None)  # type: ignore
+        train_module._attach_trainer(MockTrainer())
+        train_module.train_batch(batch)
+    assert passed and passed == computed
+
+
+def test_train_batch_warns_once_when_the_decoder_lacks_a_modality(
+    samples_with_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With no count that holds for the encoder and the decoder, the model counts.
+
+    train_batch passes no maxima and says so once, however many batches follow.
+    """
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    batch = collate_single_masked_batched(
+        samples_with_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
+    )
+    train_module = train_module_config.build(latent_mim_model, device="cpu")
+    decoder = train_module.model.decoder
+    monkeypatch.setattr(
+        decoder,
+        "supported_modality_names",
+        [m for m in decoder.supported_modality_names if m != Modality.SENTINEL1.name],
+    )
+
+    class StopStep(Exception):
+        """Ends the step once model_forward has been called."""
+
+    passed: list[tuple[int | None, int | None]] = []
+
+    def stopping_model_forward(*args, **kwargs):  # type: ignore[no-untyped-def]
+        passed.append(
+            (
+                kwargs["max_length_of_unmasked_tokens"],
+                kwargs["max_length_of_decoded_tokens"],
+            )
+        )
+        raise StopStep
+
+    monkeypatch.setattr(train_module, "model_forward", stopping_model_forward)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            with pytest.raises(StopStep):
+                train_module.train_batch(batch, dry_run=True)
+    assert passed == [(None, None)] * 2
+    warnings = [r.getMessage() for r in caplog.records if "decoder" in r.getMessage()]
+    assert len(warnings) == 1 and Modality.SENTINEL1.name in warnings[0], warnings
 
 
 def test_band_dropout_enabled_by_train_module(
@@ -271,13 +377,10 @@ def test_cast_linear_weights_once_matches_autocast(
     from olmo_core.config import DType
 
     masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
-    batch = (
-        *collate_single_masked_batched(
-            samples_without_missing_modalities,
-            transform=None,
-            masking_strategy=masking_strategy,
-        ),
-        None,
+    batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
     )
     results = []
     for cast_once in (False, True):
