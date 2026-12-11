@@ -507,8 +507,16 @@ class EncodeEarlyAttnPool(Encoder):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
-        """Apply the attention to the tokens and masks."""
+        """Apply the attention to the tokens and masks.
+
+        ``only_decode_modalities`` is unsupported and must be empty.
+        """
+        if only_decode_modalities:
+            raise NotImplementedError(
+                "only_decode_modalities is not supported by this encoder"
+            )
         if location_query_patch_size is not None:
             raise ValueError(
                 "location_query_patch_size requires an encoder with an AttentionPooler"
@@ -644,6 +652,7 @@ class EncodeEarlyAttnPool(Encoder):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -656,10 +665,15 @@ class EncodeEarlyAttnPool(Encoder):
             location_query_patch_size: Unsupported (this encoder has no AttentionPooler); must be
                 None.
             searchlight: Unsupported (see ``nn/searchlight.py``); must be None.
+            only_decode_modalities: Unsupported; must be empty.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
         """
+        if only_decode_modalities:
+            raise NotImplementedError(
+                "only_decode_modalities is not supported by this encoder"
+            )
         # TODO: Add step to validate the exit config is valid
         patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
         tokenized_output = TokensAndMasks(**patchified_tokens_and_masks)
