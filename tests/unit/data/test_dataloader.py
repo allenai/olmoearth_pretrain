@@ -920,7 +920,12 @@ class TestCollateDoubleMaskedBatched:
 
 
 def _run_epochs(
-    work_dir: Path, h5py_dir: Path, *, persistent: bool, num_epochs: int
+    work_dir: Path,
+    h5py_dir: Path,
+    *,
+    persistent: bool,
+    num_epochs: int,
+    masking_type: str = "random",
 ) -> tuple[list[list[tuple]], list[list[int]]]:
     """Iterate a 2-worker loader for several epochs the way the trainer does.
 
@@ -932,7 +937,7 @@ def _run_epochs(
         dtype=np.float32,
     )
     dataset.prepare()
-    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    masking_strategy = MaskingConfig(strategy_config={"type": masking_type}).build()
     collator = functools.partial(
         collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
     )
@@ -987,8 +992,10 @@ def _assert_batches_equal(batch_a: tuple, batch_b: tuple) -> None:
             assert item_a == item_b
 
 
+# random_increasing keeps a count of the batches it has masked.
+@pytest.mark.parametrize("masking_type", ["random", "random_increasing"])
 def test_persistent_workers_reuse_processes_and_match_fresh_loaders(
-    tmp_path: Path, setup_h5py_dir_100_samples: Path
+    tmp_path: Path, setup_h5py_dir_100_samples: Path, masking_type: str
 ) -> None:
     """Reusing one torch DataLoader across epochs keeps the same worker processes.
 
@@ -1002,12 +1009,14 @@ def test_persistent_workers_reuse_processes_and_match_fresh_loaders(
         setup_h5py_dir_100_samples,
         persistent=False,
         num_epochs=num_epochs,
+        masking_type=masking_type,
     )
     reused, pids = _run_epochs(
         tmp_path / "reused",
         setup_h5py_dir_100_samples,
         persistent=True,
         num_epochs=num_epochs,
+        masking_type=masking_type,
     )
 
     # Workers were started once and survived every epoch boundary.
