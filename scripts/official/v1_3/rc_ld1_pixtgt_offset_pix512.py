@@ -114,14 +114,7 @@ def build_common_components(
 ) -> CommonComponents:
     """base.py's components, with torch.compile's caches on Weka (COMPILE_CACHE_DIR)."""
     common = _v1_3_build_common_components(script, cmd, run_name, cluster, overrides)
-    if (
-        common.launch is not None
-        and common.launch.weka_buckets
-        and not any(
-            env_var.name == "TORCHINDUCTOR_CACHE_DIR"
-            for env_var in common.launch.env_vars
-        )
-    ):
+    if common.launch is not None and common.launch.weka_buckets:
         common.launch.env_vars.append(
             BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=COMPILE_CACHE_DIR)
         )
@@ -153,13 +146,15 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     # dynamic shapes; Dynamo inlines the per-block compiled blocks. About 15 ms per step
     # faster than per-block compile alone, and within 0.12% of its loss in a 30k-step
     # A/B. Before step 1 the train module compiles every batch shape: about 35 min with
-    # COMPILE_CACHE_DIR warm, about 85 min cold.
+    # COMPILE_CACHE_DIR warm, about 85 min cold. base.py keeps compile off because it
+    # degraded training quality; those A/Bs predate PR #600, which fixed Dynamo skipping
+    # RoPE, and a compiled 30k-step A/B on this recipe since matched eager within seed noise.
     config.compile_model = True
     config.compile_model_forward = True
     return config
 
 
-def _extra_loop_eval_tasks(common: CommonComponents) -> dict:
+def _extra_loop_eval_tasks(catalog: dict) -> dict:
     """The original run's evals beyond base.py's, all at one location query per pixel."""
     interval = Duration.steps(STUDENT_LOOP_EVAL_INTERVAL_STEPS)
     tasks = {}
@@ -174,7 +169,6 @@ def _extra_loop_eval_tasks(common: CommonComponents) -> dict:
                 eval_student_dim=128,
                 eval_interval=interval,
             )
-    catalog = _v1_2_build_trainer_config(common).callbacks["downstream_evaluator"].tasks
     for name in LOCATION_TOKEN_TASKS:
         tasks[name] = replace(
             catalog[name],
@@ -187,11 +181,11 @@ def _extra_loop_eval_tasks(common: CommonComponents) -> dict:
 
 def build_trainer_config(common: CommonComponents):
     """base.py's student evals plus the original run's extra tasks."""
-    trainer_config = set_student_loop_evals(
-        _v1_2_build_trainer_config(common), MODULE_PATH
-    )
+    trainer_config = _v1_2_build_trainer_config(common)
+    catalog = trainer_config.callbacks["downstream_evaluator"].tasks
+    trainer_config = set_student_loop_evals(trainer_config, MODULE_PATH)
     tasks = dict(trainer_config.callbacks["downstream_evaluator"].tasks)
-    tasks.update(_extra_loop_eval_tasks(common))
+    tasks.update(_extra_loop_eval_tasks(catalog))
     trainer_config = route_loop_evals_through_beaker(trainer_config, MODULE_PATH, tasks)
     # The loop-eval jobs rebuild the train module from this recipe. Keep them
     # uncompiled, as every eval of these runs has been: evals never call
