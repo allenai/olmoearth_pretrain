@@ -927,6 +927,9 @@ class CompositeEncodings(nn.Module):
                 raise ValueError(f"Unsupported tokens shape: {modality_tokens.shape}")
 
         device = modality_tokens.device
+        # The encodings are added in fp32, as the fp32 zeros buffer they were once
+        # summed into did, so bf16 tokens or parameters still give fp32 tokens.
+        modality_tokens = modality_tokens.float()
         n = self.embedding_dim_per_embedding_type
         dim = modality_tokens.shape[-1]
         actual_bandsets = modality_tokens.shape[-2]

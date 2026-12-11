@@ -59,8 +59,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             queries are finer than the patch size.
         cast_linear_weights_once: Under bf16 autocast, cast every ``nn.Linear``
             weight to bf16 once per train step instead of once per use, and its
-            gradient back to fp32 in one kernel (see
-            ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
+            gradient back to fp32 in one kernel on the first microbatch (see
+            ``olmoearth_pretrain.train.cast_once``). Same results as autocast (to
+            rounding for a Linear also called outside autocast), fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
         compile_model_forward: ``torch.compile(model_forward, dynamic=True)``: the
             whole training forward (model, targets and losses) as compiled graphs.
@@ -383,98 +384,91 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.update_target_encoder()
         if self.weight_caster is not None:
             self.weight_caster.begin_step()
-        try:
-            # Set the model to train mode
-            self.model.train()
-            total_batch_loss = torch.zeros([], device=self.device)
-            total_batch_reg = torch.zeros([], device=self.device)
-            accumulated_extra_metrics: dict[str, Any] = {}
-            extra_metric_counts: dict[str, int] = {}
-            patch_size = batch[0]
-            batch_data = batch[1]
-            location_query_patch_size = batch[2] if len(batch) > 2 else None
-            # The encoder counts the tokens of the batch modalities it supports, the
-            # decoder those of them it supports too: one count serves both only when
-            # these agree.
-            modalities = set(batch_data.modalities) & set(
-                self.model.encoder.supported_modality_names
+        # Set the model to train mode
+        self.model.train()
+        total_batch_loss = torch.zeros([], device=self.device)
+        total_batch_reg = torch.zeros([], device=self.device)
+        accumulated_extra_metrics: dict[str, Any] = {}
+        extra_metric_counts: dict[str, int] = {}
+        patch_size = batch[0]
+        batch_data = batch[1]
+        location_query_patch_size = batch[2] if len(batch) > 2 else None
+        # The encoder counts the tokens of the batch modalities it supports, the
+        # decoder those of them it supports too: one count serves both only when
+        # these agree.
+        modalities = set(batch_data.modalities) & set(
+            self.model.encoder.supported_modality_names
+        )
+        decoder_lacks = modalities - set(self.model.decoder.supported_modality_names)
+        seq_lengths: torch.Tensor | None = None
+        if not decoder_lacks:
+            seq_lengths = count_seq_lengths(batch_data, patch_size, modalities)
+        elif not self._warned_seq_lengths:
+            self._warned_seq_lengths = True
+            logger.warning(
+                f"The decoder does not support {sorted(decoder_lacks)}: the model reads "
+                "its sequence lengths from the masks on the device (a host sync)"
             )
-            decoder_lacks = modalities - set(
-                self.model.decoder.supported_modality_names
-            )
-            seq_lengths: torch.Tensor | None = None
-            if not decoder_lacks:
-                seq_lengths = count_seq_lengths(batch_data, patch_size, modalities)
-            elif not self._warned_seq_lengths:
-                self._warned_seq_lengths = True
-                logger.warning(
-                    f"The decoder does not support {sorted(decoder_lacks)}: the model reads "
-                    "its sequence lengths from the masks on the device (a host sync)"
+
+        # Split batch into microbatches
+        masked_microbatches = split_masked_batch(batch_data, self.rank_microbatch_size)
+        num_microbatches = len(masked_microbatches)
+        max_lengths = (
+            [
+                microbatch_seq_lengths.amax(dim=0).tolist()
+                for microbatch_seq_lengths in seq_lengths.split(
+                    self.rank_microbatch_size
+                )
+            ]
+            if seq_lengths is not None
+            else [[None, None]] * num_microbatches
+        )
+
+        for microbatch_idx in range(num_microbatches):
+            with self._train_microbatch_context(microbatch_idx, num_microbatches):
+                microbatch_masked = masked_microbatches[microbatch_idx]
+                logger.info(
+                    f"Training microbatch {microbatch_idx} of {num_microbatches} "
+                    f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
+                )
+                masked_batch = microbatch_masked.to_device(self.device)
+                max_length_of_unmasked_tokens, max_length_of_decoded_tokens = (
+                    max_lengths[microbatch_idx]
                 )
 
-            # Split batch into microbatches
-            masked_microbatches = split_masked_batch(
-                batch_data, self.rank_microbatch_size
-            )
-            num_microbatches = len(masked_microbatches)
-            max_lengths = (
-                [
-                    microbatch_seq_lengths.amax(dim=0).tolist()
-                    for microbatch_seq_lengths in seq_lengths.split(
-                        self.rank_microbatch_size
+                # Run Encoder and decoder on the augmented input
+                loss, latent, decoded, target_output, extra_metrics = (
+                    self.model_forward(
+                        masked_batch,
+                        patch_size,
+                        self.token_exit_cfg,
+                        location_query_patch_size=location_query_patch_size,
+                        max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
+                        max_length_of_decoded_tokens=max_length_of_decoded_tokens,
                     )
-                ]
-                if seq_lengths is not None
-                else [[None, None]] * num_microbatches
-            )
-
-            for microbatch_idx in range(num_microbatches):
-                with self._train_microbatch_context(microbatch_idx, num_microbatches):
-                    microbatch_masked = masked_microbatches[microbatch_idx]
-                    logger.info(
-                        f"Training microbatch {microbatch_idx} of {num_microbatches} "
-                        f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
+                )
+                if extra_metrics is not None:
+                    self.accumulate_extra_metrics(
+                        accumulated_extra_metrics, extra_metric_counts, extra_metrics
                     )
-                    masked_batch = microbatch_masked.to_device(self.device)
-                    max_length_of_unmasked_tokens, max_length_of_decoded_tokens = (
-                        max_lengths[microbatch_idx]
+                reg_term = self.compute_regularization(latent)
+                if reg_term is not None:
+                    loss = loss + reg_term
+                    total_batch_reg += (
+                        get_local_tensor(reg_term.detach()) / num_microbatches
                     )
+                # Scale loss by number of microbatches
+                loss = loss / num_microbatches
 
-                    # Run Encoder and decoder on the augmented input
-                    loss, latent, decoded, target_output, extra_metrics = (
-                        self.model_forward(
-                            masked_batch,
-                            patch_size,
-                            self.token_exit_cfg,
-                            location_query_patch_size=location_query_patch_size,
-                            max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
-                            max_length_of_decoded_tokens=max_length_of_decoded_tokens,
-                        )
-                    )
-                    if extra_metrics is not None:
-                        self.accumulate_extra_metrics(
-                            accumulated_extra_metrics,
-                            extra_metric_counts,
-                            extra_metrics,
-                        )
-                    reg_term = self.compute_regularization(latent)
-                    if reg_term is not None:
-                        loss = loss + reg_term
-                        total_batch_reg += (
-                            get_local_tensor(reg_term.detach()) / num_microbatches
-                        )
-                    # Scale loss by number of microbatches
-                    loss = loss / num_microbatches
+                loss_val = get_local_tensor(loss.detach())
+                total_batch_loss += loss_val
 
-                    loss_val = get_local_tensor(loss.detach())
-                    total_batch_loss += loss_val
+                self._backward(loss, microbatch_idx)
+                if self.weight_caster is not None:
+                    self.weight_caster.collect_grads()
 
-                    self._backward(loss, microbatch_idx)
-                    if self.weight_caster is not None:
-                        self.weight_caster.collect_grads()
-        finally:
-            if self.weight_caster is not None:
-                self.weight_caster.end_step()
+        if self.weight_caster is not None:
+            self.weight_caster.end_step()
 
         if dry_run:
             return
