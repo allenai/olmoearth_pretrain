@@ -149,8 +149,14 @@ class LinearWeightCaster:
         self.active = True
 
     def end_step(self) -> None:
-        """Disable the bf16 path (call after the last :meth:`collect_grads`)."""
+        """Disable the bf16 path (call after the last :meth:`collect_grads`).
+
+        Also drops gradients left on the copies by a step that raised in its backward,
+        which the next step's :meth:`collect_grads` would otherwise add in.
+        """
         self.active = False
+        for c in self._grad_copies:
+            c.grad = None
 
     @torch.no_grad()
     def collect_grads(self) -> None:

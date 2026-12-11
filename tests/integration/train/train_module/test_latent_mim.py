@@ -307,6 +307,68 @@ def test_cast_linear_weights_once_matches_autocast(
     assert not mismatched, mismatched
 
 
+def test_cast_linear_weights_once_after_a_failed_step(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """A step that raises leaves cast-once off and no gradient for the next step."""
+    import copy
+
+    from olmo_core.config import DType
+
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    batch = (
+        *collate_single_masked_batched(
+            samples_without_missing_modalities,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        None,
+    )
+    models, modules = [], []
+    for _ in range(2):
+        config = copy.deepcopy(train_module_config)
+        config.autocast_precision = DType.bfloat16
+        config.cast_linear_weights_once = True
+        model = copy.deepcopy(latent_mim_model)
+        with patch(
+            "olmoearth_pretrain.train.train_module.train_module.build_world_mesh"
+        ):
+            train_module = config.build(model, device=torch.device("cpu"))
+            train_module.on_attach = MagicMock(return_value=None)  # type: ignore
+            train_module._attach_trainer(MockTrainer())
+        models.append(model)
+        modules.append(train_module)
+    failed, clean = modules
+
+    def backward_then_raise(loss: torch.Tensor, microbatch_idx: int) -> None:
+        loss.backward()
+        raise RuntimeError("boom")
+
+    with patch.object(failed, "_backward", side_effect=backward_then_raise):
+        with pytest.raises(RuntimeError, match="boom"):
+            failed.train_batch(batch, dry_run=True)
+    caster = failed.weight_caster
+    assert caster is not None
+    assert not caster.active
+    assert all(c.grad is None for c in caster._grad_copies)
+
+    failed.zero_grads()
+    for train_module in modules:
+        torch.manual_seed(0)
+        train_module.train_batch(batch, dry_run=True)
+    grads_failed, grads_clean = (
+        {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+        for model in models
+    )
+    assert grads_failed.keys() == grads_clean.keys()
+    mismatched = [
+        n for n in grads_clean if not torch.equal(grads_failed[n], grads_clean[n])
+    ]
+    assert not mismatched, mismatched
+
+
 def test_pre_train_skips_compile_warm_up_when_training_complete(
     latent_mim_model: LatentMIM,
     train_module_config: LatentMIMTrainModuleConfig,
