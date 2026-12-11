@@ -6,7 +6,6 @@ import functools
 import logging
 import math
 import multiprocessing as mp
-import random
 import signal
 import weakref
 from collections.abc import Callable, Iterable, Iterator
@@ -437,38 +436,29 @@ class OlmoEarthDataLoader(DataLoaderBase):
         and reused for every later one, so the workers (spawned processes that
         re-import torch and this package, then refill the prefetch queue -- ~105 s
         per epoch on 8xH100) are started once per run instead of once per epoch.
-        Each epoch, the epoch number, the resume offset and the worker RNG base
-        seed are written to shared memory, and the workers pick them up when the
-        iteration restarts (see :meth:`_IterableDatasetWrapper._sync_epoch_state`).
+        Each epoch, the epoch number and the resume offset are written to shared
+        memory, and the workers pick them up when the iteration restarts (see
+        :meth:`_IterableDatasetWrapper._sync_epoch_state`).
 
-        Every batch -- order, shapes and masks -- is identical to building a fresh
-        loader per epoch: the base seed is drawn with the same call, from the same
-        generator, at the same point in the run as a fresh iterator would draw it,
-        and the workers reseed exactly as torch seeds new workers.
+        The batch order and the per-batch shapes are the same as with a fresh
+        loader per epoch. Crops, transforms and masks are not: a reused worker's
+        global RNGs carry on from the previous epoch instead of being reseeded.
         """
         if not self._uses_persistent_loader():
             return self._build_torch_loader(_IterableDatasetWrapper(self))
 
         if self._persistent_loader is None:
             ctx = torch.multiprocessing.get_context(self.multiprocessing_context)
-            # [epoch, batches_processed, worker base seed or -1 to keep the seed
-            # torch assigned when it started the workers].
-            self._epoch_state = ctx.RawArray("q", 3)
+            # [epoch, batches_processed]
+            self._epoch_state = ctx.RawArray("q", 2)
             self._persistent_loader = self._build_torch_loader(
                 _IterableDatasetWrapper(self, epoch_state=self._epoch_state)
             )
             # Registered after multiprocessing's own exit handler, so it runs first.
             atexit.register(_shutdown_persistent_workers, weakref.ref(self))
-            # The first iterator draws its own base seed and seeds the new workers.
-            base_seed = -1
-        else:
-            # What torch's _BaseDataLoaderIter.__init__ draws for a fresh iterator
-            # (the loader has no generator, so this is the default CPU generator).
-            base_seed = int(torch.empty((), dtype=torch.int64).random_().item())
 
         self._epoch_state[0] = self.epoch
         self._epoch_state[1] = self.batches_processed
-        self._epoch_state[2] = base_seed
         return self._persistent_loader
 
     def _build_torch_loader(
@@ -771,7 +761,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
 
         Args:
             data_loader: The loader whose data this wraps.
-            epoch_state: Shared-memory ``[epoch, batches_processed, base_seed]``
+            epoch_state: Shared-memory ``[epoch, batches_processed]``
                 written by the main process each epoch when one torch DataLoader is
                 reused across epochs; None when a fresh wrapper is built per epoch.
         """
@@ -809,25 +799,16 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
 
         A persistent worker holds the copy of the loader it was spawned with, so
         the epoch, resume offset and per-epoch generators would otherwise be stale.
-        Rebuilds the shape generators exactly as a fresh wrapper would, and reseeds
-        the worker's global RNGs (used by masking and transforms) exactly as torch
-        seeds a freshly started worker from a new iterator's base seed.
+        Rebuilds the shape generators exactly as a fresh wrapper would. The worker's
+        global RNGs (used by crops, masking and transforms) are left running.
         """
         if self._epoch_state is None:
             return
-        epoch, batches_processed, base_seed = (int(v) for v in self._epoch_state[:])
+        epoch, batches_processed = (int(v) for v in self._epoch_state[:])
         self.data_loader._epoch = epoch
         self.data_loader.batches_processed = batches_processed
         self.data_loader.collator = copy.deepcopy(self._initial_collator)
         self.rngs = self._build_shape_rngs()
-        worker_info = self.worker_info
-        if base_seed >= 0 and worker_info is not None:
-            from torch.utils.data._utils.worker import _generate_state
-
-            seed = base_seed + worker_info.id
-            random.seed(seed)
-            torch.manual_seed(seed)
-            np.random.seed(_generate_state(base_seed, worker_info.id))
 
     def _get_batch_item_params_iterator(
         self,

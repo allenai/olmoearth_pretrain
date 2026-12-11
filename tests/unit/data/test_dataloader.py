@@ -5,7 +5,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -27,7 +27,7 @@ from olmoearth_pretrain.data.dataset import (
     compute_bandset_rates,
 )
 from olmoearth_pretrain.data.transform import FlipAndRotateSpace, NoTransform
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.train.masking import MaskingConfig
 
 
@@ -925,7 +925,7 @@ def _run_epochs(
     *,
     persistent: bool,
     num_epochs: int,
-    masking_type: str = "random",
+    strategy_config: dict[str, Any],
 ) -> tuple[list[list[tuple]], list[list[int]]]:
     """Iterate a 2-worker loader for several epochs the way the trainer does.
 
@@ -937,7 +937,7 @@ def _run_epochs(
         dtype=np.float32,
     )
     dataset.prepare()
-    masking_strategy = MaskingConfig(strategy_config={"type": masking_type}).build()
+    masking_strategy = MaskingConfig(strategy_config=strategy_config).build()
     collator = functools.partial(
         collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
     )
@@ -992,16 +992,51 @@ def _assert_batches_equal(batch_a: tuple, batch_b: tuple) -> None:
             assert item_a == item_b
 
 
-# random_increasing keeps a count of the batches it has masked.
-@pytest.mark.parametrize("masking_type", ["random", "random_increasing"])
-def test_persistent_workers_reuse_processes_and_match_fresh_loaders(
-    tmp_path: Path, setup_h5py_dir_100_samples: Path, masking_type: str
+def _batch_shape(batch: tuple) -> tuple:
+    """What the loader's shape generators drew for a batch.
+
+    Patch size, height, width and number of timesteps, and the location-query patch
+    size.
+    """
+    patch_size, sample, location_query_patch_size = batch
+    _b, height, width, timesteps, _c = sample.sentinel2_l2a.shape
+    return (patch_size, height, width, timesteps, location_query_patch_size)
+
+
+def _mask_value_counts(batch: tuple) -> list[int]:
+    """How many Sentinel-2 mask entries of a batch hold each mask value."""
+    mask = batch[1].sentinel2_l2a_mask.flatten().long()
+    return torch.bincount(mask, minlength=len(MaskValue)).tolist()
+
+
+# random_increasing keeps a count of the batches it has masked: with 6 steps it goes
+# from encoding most tokens to encoding few over the 6 batches a worker masks per
+# epoch, so the number of encoded tokens shows where the count stands.
+@pytest.mark.parametrize(
+    "strategy_config",
+    [
+        {"type": "random"},
+        {
+            "type": "random_increasing",
+            "initial_encode_ratio": 0.9,
+            "final_encode_ratio": 0.1,
+            "initial_decode_ratio": 0.1,
+            "final_decode_ratio": 0.9,
+            "steps": 6,
+        },
+    ],
+    ids=["random", "random_increasing"],
+)
+def test_persistent_workers_reuse_processes_and_keep_epoch_shapes(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path, strategy_config: dict[str, Any]
 ) -> None:
     """Reusing one torch DataLoader across epochs keeps the same worker processes.
 
-    Every batch -- order, shapes and masks -- must equal what a fresh loader per
-    epoch (the previous behaviour, still used when workers are not persistent)
-    produces, across several epochs.
+    Every epoch yields as many batches, with the same per-batch shapes, as a fresh
+    loader built for that epoch (the previous behaviour, still used when workers
+    are not persistent), and a masking strategy that counts batches starts over
+    each epoch. Crops and mask positions are not compared: a reused worker's
+    global RNGs carry on from the previous epoch.
     """
     num_epochs = 3
     fresh, _ = _run_epochs(
@@ -1009,28 +1044,47 @@ def test_persistent_workers_reuse_processes_and_match_fresh_loaders(
         setup_h5py_dir_100_samples,
         persistent=False,
         num_epochs=num_epochs,
-        masking_type=masking_type,
+        strategy_config=strategy_config,
     )
     reused, pids = _run_epochs(
         tmp_path / "reused",
         setup_h5py_dir_100_samples,
         persistent=True,
         num_epochs=num_epochs,
-        masking_type=masking_type,
+        strategy_config=strategy_config,
     )
 
     # Workers were started once and survived every epoch boundary.
     assert len(pids[0]) == 2
     assert all(epoch_pids == pids[0] for epoch_pids in pids)
 
-    assert [len(e) for e in reused] == [len(e) for e in fresh]
-    assert all(len(e) > 1 for e in fresh)
-    for fresh_epoch, reused_epoch in zip(fresh, reused):
-        for batch_fresh, batch_reused in zip(fresh_epoch, reused_epoch):
-            _assert_batches_equal(batch_fresh, batch_reused)
-    # Epochs differ from each other (new order and masks), so the check is not vacuous.
-    with pytest.raises(AssertionError):
-        _assert_batches_equal(fresh[0][0], fresh[1][0])
+    # 100 samples in global batches of 8, the tail dropped.
+    assert [len(e) for e in reused] == [12] * num_epochs
+    assert [len(e) for e in fresh] == [12] * num_epochs
+
+    fresh_shapes = [[_batch_shape(b) for b in epoch] for epoch in fresh]
+    reused_shapes = [[_batch_shape(b) for b in epoch] for epoch in reused]
+    assert reused_shapes == fresh_shapes
+    # Each epoch draws its own shapes, so the comparison above is not vacuous.
+    assert all(len(set(epoch_shapes)) > 1 for epoch_shapes in reused_shapes)
+    assert reused_shapes[0] != reused_shapes[1] != reused_shapes[2]
+
+    # A reused worker does not replay an earlier epoch's crops and masks.
+    for epoch_a, epoch_b in zip(reused, reused[1:]):
+        for batch_a, batch_b in zip(epoch_a, epoch_b):
+            with pytest.raises(AssertionError):
+                _assert_batches_equal(batch_a, batch_b)
+
+    # The masking strategy restarts each epoch, as in a freshly spawned worker.
+    fresh_counts = [[_mask_value_counts(b) for b in epoch] for epoch in fresh]
+    reused_counts = [[_mask_value_counts(b) for b in epoch] for epoch in reused]
+    assert reused_counts == fresh_counts
+    if strategy_config["type"] == "random_increasing":
+        online = MaskValue.ONLINE_ENCODER.value
+        for epoch in reused:
+            first, last = epoch[0][1], epoch[-1][1]
+            assert (first.sentinel2_l2a_mask == online).float().mean() > 0.7
+            assert (last.sentinel2_l2a_mask == online).float().mean() < 0.2
 
 
 def test_process_exits_with_persistent_workers_alive(
