@@ -167,7 +167,7 @@ To cite the OlmoEarth software itself (this repository) rather than a particular
   title     = {{OlmoEarth}: A library for developing earth system foundation models},
   publisher = {Allen Institute for AI},
   url       = {https://github.com/allenai/olmoearth_pretrain},
-  version   = {0.1.2},
+  version   = {0.1.3},
   year      = {2026}
 }
 ```
