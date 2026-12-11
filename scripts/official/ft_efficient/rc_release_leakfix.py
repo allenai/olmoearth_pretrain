@@ -17,7 +17,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rc_ps8 import (  # noqa: E402, F401  (re-exported for tools that build the config)  # noqa: E402
+# build_* and run are re-exported for tools that build the config.
+from rc_ps8 import (  # noqa: E402, F401
     _rc_build_dataloader_config,
     _rc_build_model_config,
     build_common_components,
