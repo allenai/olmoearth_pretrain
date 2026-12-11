@@ -65,7 +65,8 @@ def test_rank_cpu_split_disjoint_and_on_own_socket(tmp_path: Path) -> None:
         seen |= reserved | workers
         socket = 0 if rank < 2 else 1
         assert all(((cpu % 16) // 8) == socket for cpu in reserved | workers)
-    assert rank_cpu_split(0, 4, 1, allowed=allowed, sysfs_cpu=tmp_path)[0] == {0, 16}
+    split = rank_cpu_split(0, 4, 1, allowed=allowed, sysfs_cpu=tmp_path)
+    assert split is not None and split[0] == {0, 16}
 
 
 def test_rank_cpu_split_none_when_too_few_cores(tmp_path: Path) -> None:
@@ -94,8 +95,11 @@ def test_main_thread_pinned_once(monkeypatch: pytest.MonkeyPatch) -> None:
     loader.pin_main_thread = True
     loader._main_thread_pinned = False
     loader._cpu_split = ({0, 16}, {1, 17})
-    assert list(loader._maybe_pin_main_thread([1, 2, 3])) == [1, 2, 3]
-    assert list(loader._maybe_pin_main_thread([4, 5])) == [4, 5]
+    # Any iterable of batches will do here.
+    first: list = [1, 2, 3]
+    second: list = [4, 5]
+    assert list(loader._maybe_pin_main_thread(first)) == first
+    assert list(loader._maybe_pin_main_thread(second)) == second
     assert calls == [{0, 16}]
 
 
@@ -129,7 +133,7 @@ def test_in_loop_evals_and_eval_launches_run_unpinned(
         return EvalTaskResult(val_result=None, test_result=None)
 
     def launch(**kwargs: object) -> None:
-        seen["launch_cpus"] = len(os.sched_getaffinity(0))
+        seen["launch_cpus"] = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
 
     monkeypatch.setattr(loop_eval_launch, "launch_checkpoint_eval_job", launch)
     callback = object.__new__(DownstreamEvaluatorCallback)
@@ -149,22 +153,22 @@ def test_in_loop_evals_and_eval_launches_run_unpinned(
     callback._launch_beaker_eval_job(5000, ["task"])
 
     assert seen == {"eval_n_jobs": 16, "launch_cpus": 180}
-    assert os.sched_getaffinity(0) == reserved
+    assert os.sched_getaffinity(0) == reserved  # type: ignore[attr-defined]
 
 
 @pytest.mark.skipif(
-    not hasattr(os, "sched_setaffinity") or len(os.sched_getaffinity(0)) < 2,
+    not hasattr(os, "sched_setaffinity") or len(os.sched_getaffinity(0)) < 2,  # type: ignore[attr-defined]
     reason="needs Linux CPU affinity and at least 2 CPUs",
 )
 def test_main_thread_unpinned_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     """Threads started in main_thread_unpinned get the pre-pin CPUs; others the pin."""
     monkeypatch.setattr(cpu_affinity, "_unpinned_cpus", None, raising=False)
-    allowed = os.sched_getaffinity(0)
+    allowed = os.sched_getaffinity(0)  # type: ignore[attr-defined]
     pinned = {min(allowed)}
 
     def thread_cpus() -> set[int]:
         seen: list[set[int]] = []
-        thread = threading.Thread(target=lambda: seen.append(os.sched_getaffinity(0)))
+        thread = threading.Thread(target=lambda: seen.append(os.sched_getaffinity(0)))  # type: ignore[attr-defined]
         thread.start()
         thread.join()
         return seen[0]
@@ -174,9 +178,9 @@ def test_main_thread_unpinned_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
         with cpu_affinity.main_thread_unpinned():
             inside = thread_cpus()
         outside = thread_cpus()
-        after = os.sched_getaffinity(0)
+        after = os.sched_getaffinity(0)  # type: ignore[attr-defined]
     finally:
-        os.sched_setaffinity(0, allowed)
+        os.sched_setaffinity(0, allowed)  # type: ignore[attr-defined]
     assert (inside, outside, after) == (allowed, pinned, pinned)
 
 
