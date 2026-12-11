@@ -329,6 +329,11 @@ def _build_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tenso
     return (raw_target != MISSING_VALUE).all(dim=-1)
 
 
+def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
+    """Mean of ``values`` where ``valid`` is True; 0 when nothing is valid."""
+    return values.where(valid, 0.0).sum() / valid.sum().clamp(min=1)
+
+
 def _classification_loss(
     pred: Tensor,
     raw_target: Tensor,
@@ -350,7 +355,7 @@ def _classification_loss(
         pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"
     )
     valid = valid_mask.flatten()
-    return (loss.where(valid, 0.0).sum() / valid.sum().clamp(min=1)).to(pred.dtype)
+    return _masked_mean(loss, valid).to(pred.dtype)
 
 
 def _binary_classification_loss(
@@ -385,10 +390,7 @@ def _binary_classification_loss(
         pos_weight=pos_weight_tensor,
         reduction="none",
     )  # [B, H, W, T, C]
-    return (
-        elementwise_loss.where(valid_expanded, 0.0).sum()
-        / valid_expanded.sum().clamp(min=1)
-    ).to(pred.dtype)
+    return _masked_mean(elementwise_loss, valid_expanded).to(pred.dtype)
 
 
 def _regression_loss(
@@ -415,10 +417,7 @@ def _regression_loss(
         valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
         diff = pred.float() - raw_target.float()
         elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
-        return (
-            elementwise.where(valid_expanded, 0.0).sum()
-            / valid_expanded.sum().clamp(min=1)
-        ).to(pred.dtype)
+        return _masked_mean(elementwise, valid_expanded).to(pred.dtype)
 
     b, h, w, t, c = pred.shape
     mps = max_patch_size
@@ -448,6 +447,4 @@ def _regression_loss(
     valid_full = valid_p_c.expand_as(pred_p)
     diff = pred_p.float() - target_normalized
     elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
-    return (
-        elementwise.where(valid_full, 0.0).sum() / valid_full.sum().clamp(min=1)
-    ).to(pred.dtype)
+    return _masked_mean(elementwise, valid_full).to(pred.dtype)
