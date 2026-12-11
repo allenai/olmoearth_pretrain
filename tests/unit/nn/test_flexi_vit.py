@@ -1612,6 +1612,32 @@ class TestBandDropout:
         encoder.enable_band_dropout()
         assert encoder.patch_embeddings.band_dropout_rate == 0.5
 
+    @pytest.mark.skipif(
+        not torch.backends.mps.is_available(), reason="needs an Apple-silicon GPU"
+    )
+    def test_random_band_dropout_runs_on_mps(self) -> None:
+        """The random rate is drawn without float64, which MPS does not support."""
+        device = torch.device("mps")
+        embed = MultiModalPatchEmbeddings(
+            supported_modality_names=["sentinel2_l2a"],
+            max_patch_size=8,
+            embedding_size=16,
+            band_dropout_rate=0.5,
+            random_band_dropout=True,
+        ).to(device)
+        embed.train()
+        B, H, W, T = 2, 8, 8, 2
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        sample = MaskedOlmoEarthSample(
+            sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
+            sentinel2_l2a_mask=torch.full(
+                (B, H, W, T, num_band_sets), MaskValue.ONLINE_ENCODER.value
+            ),
+            timestamps=torch.zeros(B, T, 3, dtype=torch.long),
+        ).to_device(device)
+        output = embed(sample, patch_size=4)
+        assert output["sentinel2_l2a"].shape == (B, 2, 2, T, num_band_sets, 16)
+
 
 def test_get_modalities_to_process_follows_supported_order() -> None:
     """The order must not depend on PYTHONHASHSEED (it sets the RNG draw order)."""
