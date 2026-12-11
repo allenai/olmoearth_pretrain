@@ -1,9 +1,12 @@
 """Unit tests for dataloader module."""
 
 import functools
+import os
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -989,7 +992,7 @@ def _run_epochs(
         epochs.append(list(dl))
         pids.append(_persistent_worker_pids(dl))
         dl.reset()
-    dl.shutdown_workers()
+    dl._persistent_loader = None  # stop the workers now, not at garbage collection
     return epochs, pids
 
 
@@ -1160,7 +1163,7 @@ def test_persistent_workers_stay_in_step_with_the_loader(
     eighth, eighth_pids = iterate()
     assert len(eighth) == 12
     assert not set(eighth_pids) & set(fifth_pids)
-    dl.shutdown_workers()
+    dl._persistent_loader = None  # stop the workers now, not at garbage collection
 
     # The epochs that reused workers yielded are the ones a fresh loader yields.
     fresh = _build_two_worker_loader(
@@ -1182,8 +1185,8 @@ def test_process_exits_with_persistent_workers_alive(
 ) -> None:
     """A process that stops mid-epoch with the reused loader's workers alive exits.
 
-    The workers ignore SIGTERM, so multiprocessing's exit-time terminate+join used
-    to block forever; the loader's exit handler must stop them first.
+    Nothing stops the workers before multiprocessing's exit-time terminate+join,
+    which blocks forever on a worker that ignores SIGTERM.
     """
     script = textwrap.dedent(
         f"""
@@ -1237,3 +1240,98 @@ def test_process_exits_with_persistent_workers_alive(
     )
     assert result.returncode == 0, result.stderr
     assert "ITERATED" in result.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "setpgid"), reason="needs process groups")
+def test_sigterm_to_the_process_group_does_not_reach_workers(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """A SIGTERM sent to the loader's process group reaches only the main process.
+
+    torchrun starts each rank in a session of its own and signals the rank's
+    process group on preemption. The workers must live on (a dead worker makes
+    torch raise in the main process) and still yield the rest of the epoch, and
+    the process must then exit with them alive.
+    """
+    ready_file = tmp_path / "ready"
+    script = textwrap.dedent(
+        f"""
+        import functools
+        import signal
+        import time
+        from pathlib import Path
+
+        import numpy as np
+
+        from olmoearth_pretrain.data.collate import collate_single_masked_batched
+        from olmoearth_pretrain.data.constants import Modality
+        from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoader
+        from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+        from olmoearth_pretrain.train.masking import MaskingConfig
+
+        if __name__ == "__main__":
+            dataset = OlmoEarthDataset(
+                h5py_dir=Path({str(setup_h5py_dir_100_samples)!r}),
+                training_modalities=[Modality.SENTINEL2_L2A.name],
+                dtype=np.float32,
+            )
+            dataset.prepare()
+            masking = MaskingConfig(strategy_config={{"type": "random"}}).build()
+            dl = OlmoEarthDataLoader(
+                dataset=dataset,
+                work_dir=Path({str(tmp_path)!r}),
+                global_batch_size=8,
+                num_workers=2,
+                persistent_workers=True,
+                collator=functools.partial(
+                    collate_single_masked_batched,
+                    transform=None,
+                    masking_strategy=masking,
+                ),
+                target_device_type="cpu",
+                token_budget=1500,
+                min_patch_size=1,
+                max_patch_size=4,
+                sampled_hw_p_list=[2, 4],
+                masking_strategy=masking,
+            )
+            received = []
+            signal.signal(signal.SIGTERM, lambda signum, frame: received.append(signum))
+            dl.reshuffle(1)
+            iterator = iter(dl)
+            next(iterator)
+            workers = dl._persistent_loader._iterator._workers
+            Path({str(ready_file)!r}).touch()
+            deadline = time.monotonic() + 60
+            while not received and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert received == [signal.SIGTERM], received
+            print("SIGTERM", flush=True)
+            # 12 batches an epoch: more than were prefetched when the signal came.
+            assert len(list(iterator)) == 11
+            assert len(workers) == 2 and all(w.is_alive() for w in workers)
+            print("ITERATED", flush=True)
+        """
+    )
+    # In a session of its own, like a rank under torchrun (and not in pytest's group).
+    process = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not ready_file.exists() and process.poll() is None:
+            assert time.monotonic() < deadline, "the loader never yielded a batch"
+            time.sleep(0.05)
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=120)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert process.returncode == 0, stderr
+    assert "SIGTERM" in stdout and "ITERATED" in stdout
