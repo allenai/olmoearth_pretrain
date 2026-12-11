@@ -567,8 +567,8 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         """Per-group losses for ``num_groups`` same-shaped modalities stacked on dim 0.
 
         Every sample is scored independently, so stacking modalities along the batch
-        dimension computes each modality's loss exactly as on its own; only the final
-        per-modality mean over contributing samples is taken per group.
+        dimension computes each modality's loss as on its own, up to float rounding; only
+        the final per-modality mean over contributing samples is taken per group.
         """
         batch_size, num_tokens, dim = all_preds.shape
         decoder_mask = all_masks == MaskValue.DECODER.value
@@ -671,7 +671,8 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
         Modalities with the same token layout, width, dtype and negative masking are
         scored in one batched pass (the decode-only map modalities share a shape), which
-        cuts the number of kernels launched without changing any per-sample math.
+        cuts the number of kernels launched; losses match per-modality scoring up to float
+        rounding.
         The layout is keyed on what the modality fixes (spatial, multitemporal, tile
         size factor, band sets), not on the token count, so that torch.compile with
         dynamic shapes does not specialize on the count.
