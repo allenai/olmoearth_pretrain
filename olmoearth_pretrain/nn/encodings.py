@@ -260,6 +260,23 @@ def apply_1d_rope(
     return (x * cos) + (rotate_half(x) * sin)
 
 
+def apply_2d_axial_rope(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    base: float = 10000.0,
+) -> torch.Tensor:
+    """Apply axial 2D RoPE to attention query/key tensors.
+
+    Args:
+        x: Attention tensor with shape ``(B, H, N, D)`` or packed shape
+            ``(N, H, D)``.
+        positions: Spatial coordinates with shape ``(B, N, 2)`` or packed shape
+            ``(N, 2)``. The last coordinate dimension is ``(row, col)``.
+        base: RoPE frequency base.
+    """
+    return apply_rope_cos_sin(x, *axial_2d_rope_cos_sin(x, positions, base))
+
+
 def apply_rope_cos_sin(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
@@ -324,23 +341,6 @@ def axial_2d_rope_cos_sin(
     cos = torch.repeat_interleave(torch.cos(angles), repeats=2, dim=-1).to(x.dtype)
     sin = torch.repeat_interleave(torch.sin(angles), repeats=2, dim=-1).to(x.dtype)
     return cos, sin
-
-
-def apply_2d_axial_rope(
-    x: torch.Tensor,
-    positions: torch.Tensor,
-    base: float = 10000.0,
-) -> torch.Tensor:
-    """Apply axial 2D RoPE to attention query/key tensors.
-
-    Args:
-        x: Attention tensor with shape ``(B, H, N, D)`` or packed shape
-            ``(N, H, D)``.
-        positions: Spatial coordinates with shape ``(B, N, 2)`` or packed shape
-            ``(N, 2)``. The last coordinate dimension is ``(row, col)``.
-        base: RoPE frequency base.
-    """
-    return apply_rope_cos_sin(x, *axial_2d_rope_cos_sin(x, positions, base))
 
 
 def axial_3d_dim_split(head_dim: int, temporal_dim_frac: float) -> tuple[int, int, int]:
