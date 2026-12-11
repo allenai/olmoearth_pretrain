@@ -16,15 +16,20 @@ its worker cores. Hyperthread siblings stay together. Linux only.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 SYSFS_CPU = Path("/sys/devices/system/cpu")
+
+# The main thread's CPUs from before pin_main_thread, or None if it is not pinned.
+_unpinned_cpus: set[int] | None = None
 
 
 def physical_cores(
@@ -89,5 +94,31 @@ def pin_main_thread(cpus: set[int]) -> None:
 
     Other threads keep their affinity. Threads the main thread starts afterwards
     inherit the pin, so call this once the long-lived helper threads exist.
+    Processes inherit it too: start them inside :func:`main_thread_unpinned`.
     """
+    global _unpinned_cpus
+    _unpinned_cpus = os.sched_getaffinity(0)  # called from the main thread
     os.sched_setaffinity(threading.main_thread().native_id, cpus)
+
+
+@contextlib.contextmanager
+def main_thread_unpinned() -> Iterator[None]:
+    """Give the main thread back its CPUs from before :func:`pin_main_thread`.
+
+    Threads and processes it starts in the block (eval DataLoader workers, probe
+    thread pools, launcher subprocesses) can then use those CPUs instead of the
+    reserved cores. Does nothing if the main thread is not pinned, or when called
+    from another thread.
+    """
+    if (
+        _unpinned_cpus is None
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    pinned = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, _unpinned_cpus)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, pinned)
