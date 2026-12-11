@@ -2404,12 +2404,11 @@ class Encoder(FlexiVitBase):
     def _maybe_add_removed_tokens(
         self,
         tokens: Tensor,
-        indices: Tensor,
+        indices: Tensor | None,
         mask: Tensor,
-        fast_pass: bool,
     ) -> Tensor:
-        """Add removed tokens to the tokens and masks."""
-        if not fast_pass:
+        """Add back the tokens _maybe_remove_masked_tokens removed, if it removed any."""
+        if indices is not None:
             tokens, _ = self.add_removed_tokens(tokens, indices, mask)
         return tokens
 
@@ -2603,7 +2602,7 @@ class Encoder(FlexiVitBase):
         tokens = self.norm(tokens)
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
-        tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
+        tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask)
 
         location_token_output = None
         if self.attention_pooler is not None:
