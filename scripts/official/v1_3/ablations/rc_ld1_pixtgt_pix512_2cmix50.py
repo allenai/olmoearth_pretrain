@@ -9,8 +9,16 @@ W&B project ``2026_12_11_2c_mix``; trained as ``v1_3_rc_ld1_pixtgt_pix512_2cmix5
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
+
+# DataLoader workers are spawned and read these at startup: big per-sample arrays (the [real | online] S2 is
+# 128x128x12x24) then reuse heap memory instead of a fresh mmap + page faults per temporary. Measured on CPU
+# (2026-12-11): __getitem__ 0.54 -> 0.08 s/sample with the decoded copy, 0.20 -> 0.05 without.
+for _k, _v in (("MALLOC_MMAP_THRESHOLD_", "4294967296"), ("MALLOC_TRIM_THRESHOLD_", "4294967296"),
+               ("MALLOC_TOP_PAD_", "1073741824")):
+    os.environ.setdefault(_k, _v)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

@@ -1040,13 +1040,10 @@ class OlmoEarthDataset(Dataset):
                 spec = Modality.get(modality_name)
                 n_bands = len(spec.band_order)
                 if modality_data.shape[-1] == 2 * n_bands:  # [real | online] S2 copies
-                    normalized_data = np.concatenate(
-                        [
-                            self.normalize_image(spec, modality_data[..., :n_bands]),
-                            self.normalize_image(spec, modality_data[..., n_bands:]),
-                        ],
-                        axis=-1,
-                    )
+                    # Both copies in one pass: [..., 2, n_bands] broadcasts the per-band stats.
+                    normalized_data = self.normalize_image(
+                        spec, modality_data.reshape(*modality_data.shape[:-1], 2, n_bands)
+                    ).reshape(modality_data.shape)
                 else:
                     normalized_data = self.normalize_image(spec, modality_data)
                 # Sentinel Values must be reset after normalization so they can be recognized by missing mask
