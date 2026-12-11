@@ -20,6 +20,12 @@ from olmoearth_pretrain.train.callbacks.evaluator_callback import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _not_on_shared_beaker_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Split as if not on Beaker, also when the tests run in a Beaker job."""
+    monkeypatch.delenv("BEAKER_ASSIGNED_CPU_COUNT", raising=False)
+
+
 def _fake_sysfs(root: Path, sockets: int, cores: int, threads: int) -> set[int]:
     """Linux-style numbering: logical CPU = thread * (sockets * cores) + socket * cores + core."""
     allowed = set()
@@ -172,3 +178,35 @@ def test_main_thread_unpinned_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         os.sched_setaffinity(0, allowed)
     assert (inside, outside, after) == (allowed, pinned, pinned)
+
+
+def test_rank_cpu_split_skipped_on_shared_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Beaker job assigned fewer CPUs than it can run on shares its node."""
+    # A jupiter node: 2 sockets x 48 cores, the first 3 of each socket kept for the
+    # system, so 180 CPUs and 22.5 assigned per GPU.
+    allowed = {
+        cpu
+        for cpu in _fake_sysfs(tmp_path, sockets=2, cores=48, threads=2)
+        if cpu % 48 >= 3
+    }
+    monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", "45")  # 2 of 8 GPUs
+    assert rank_cpu_split(0, 2, 3, allowed=allowed, sysfs_cpu=tmp_path) is None
+    monkeypatch.setenv("BEAKER_ASSIGNED_CPU_COUNT", "180")  # all 8 GPUs
+    split = rank_cpu_split(0, 8, 3, allowed=allowed, sysfs_cpu=tmp_path)
+    assert split is not None and split[0] == {3, 4, 5, 99, 100, 101}
+
+
+def test_cpu_split_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loader resolves its split once, so a None result logs its reason once."""
+    calls = []
+    monkeypatch.setattr(dl_mod, "rank_cpu_split", lambda *args: calls.append(args))
+    loader = object.__new__(dl_mod.OlmoEarthDataLoader)
+    loader.reserved_cores_per_rank = 3
+    loader.num_workers = 2
+    loader._cpu_split = None
+    loader._cpu_split_resolved = False
+    assert loader._resolve_cpu_split() is None
+    assert loader._resolve_cpu_split() is None
+    assert len(calls) == 1

@@ -252,6 +252,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.reserved_cores_per_rank = reserved_cores_per_rank
         self.pin_main_thread = pin_main_thread
         self._cpu_split: tuple[set[int], set[int]] | None = None
+        self._cpu_split_resolved = False
         self._main_thread_pinned = False
         self.collator = collator
         self.seed = seed
@@ -502,7 +503,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
         """This rank's (reserved, worker) CPUs, computed once in the main process."""
         if self.reserved_cores_per_rank <= 0 or self.num_workers == 0:
             return None
-        if self._cpu_split is None:
+        if self._cpu_split is None and not self._cpu_split_resolved:
+            self._cpu_split_resolved = True
             self._cpu_split = rank_cpu_split(
                 get_local_rank(),
                 get_local_world_size(),

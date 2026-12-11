@@ -59,11 +59,24 @@ def rank_cpu_split(
 
     None when CPU affinity is unsupported or a rank's share of cores leaves no
     worker cores after reserving ``reserved_cores``.
+
+    Also None when this Beaker job shares its node. Beaker gives a job a share of
+    the node's CPUs (``BEAKER_ASSIGNED_CPU_COUNT``, 22.5 per GPU on jupiter), not
+    CPUs of its own, so jobs on one node would reserve the same blocks.
     """
     if allowed is None:
         if not hasattr(os, "sched_getaffinity"):
             return None
         allowed = set(os.sched_getaffinity(0))
+    assigned = os.environ.get("BEAKER_ASSIGNED_CPU_COUNT")
+    if assigned is not None and float(assigned) < len(allowed):
+        logger.warning(
+            "Not reserving CPU cores: this Beaker job is assigned %s of the %d CPUs "
+            "it can run on, so it shares the node",
+            assigned,
+            len(allowed),
+        )
+        return None
     sockets = physical_cores(allowed, sysfs_cpu)
     packages = sorted(sockets)
     if local_world_size % len(packages) == 0:
