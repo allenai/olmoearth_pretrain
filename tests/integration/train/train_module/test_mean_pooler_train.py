@@ -223,23 +223,23 @@ def test_encoder_location_tokens_are_the_masked_mean() -> None:
     assert out["student_location_tokens"].shape == (4, HW // PS, HW // PS, 8)
 
 
-def test_hidden_inputs_do_not_leak() -> None:
+@pytest.mark.parametrize("ps", [1, 2, 4, 8])
+def test_hidden_inputs_do_not_leak(ps: int) -> None:
     """+100 on every hidden S2 value changes no location token, decoder output or student.
 
-    At the base patch size (8): below it FlexiPatchEmbed resizes the whole image before
-    patchifying, so neighbouring pixels already bleed into a patch's embedding (true of
-    the released model too, unrelated to the pooler).
+    At every patch size: FlexiPatchEmbed resizes each patch on its own (no cross-patch
+    bleed below the base patch size since the leak fix).
     """
     model = _train_module().model
-    batch = _batch(ps=8, hw=32)
+    batch = _batch(ps=ps, hw=8 * ps if ps > 2 else HW)
     noise = torch.zeros_like(batch.sentinel2_l2a)
     for s, bands in enumerate(Modality.SENTINEL2_L2A.bandsets_as_indices()):
         noise[..., bands] = 100.0 * (batch.sentinel2_l2a_mask[..., s : s + 1] != ONLINE)
     assert noise.any()
     noisy = batch._replace(sentinel2_l2a=batch.sentinel2_l2a + noise)
 
-    a = _forward(model, batch, ps=8)
-    b = _forward(model, noisy, ps=8)
+    a = _forward(model, batch, ps=ps)
+    b = _forward(model, noisy, ps=ps)
     latent_a, decoded_a = a[0], a[1]
     latent_b, decoded_b = b[0], b[1]
     for name in (S2,):
