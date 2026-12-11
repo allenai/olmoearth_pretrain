@@ -45,7 +45,9 @@ from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
 
 STAGE_B_DEPTH = 12
 STAGE_A_LOCAL = False
-HC_RECON_LOSS_WEIGHT = 1.0
+# Smokes at weight 1 (2026-12-11, W&B 2026_12_05_ft_efficient_smoke cy1gl4mm / er0pr0e6): raw L1 0.194 vs latent
+# loss 4.95 over steps 280-320 (both arms), so 25 puts the weighted recon loss at ~1x the latent loss there.
+HC_RECON_LOSS_WEIGHT = 25.0
 
 
 def build_model_config(
