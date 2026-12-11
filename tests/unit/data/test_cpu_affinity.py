@@ -82,7 +82,7 @@ def test_worker_init_fn_pickles_with_cpus() -> None:
     loader.num_workers = 2
     loader._cpu_split = ({0, 16}, {1, 2, 17, 18})
     fn = pickle.loads(pickle.dumps(loader._worker_init_fn()))
-    assert fn.keywords == {"cpus": (1, 2, 17, 18)}
+    assert fn.keywords == {"cpus": (1, 2, 17, 18), "nice": 0}
 
 
 def test_main_thread_pinned_once(monkeypatch: pytest.MonkeyPatch) -> None:
