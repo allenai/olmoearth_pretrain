@@ -266,7 +266,10 @@ class SupervisionHead(nn.Module):
         )
 
     def forward(
-        self, location_tokens: Tensor, batch: MaskedOlmoEarthSample
+        self,
+        location_tokens: Tensor,
+        batch: MaskedOlmoEarthSample,
+        location_valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Produce per-supervised-modality predictions at pixel resolution.
 
@@ -276,6 +279,8 @@ class SupervisionHead(nn.Module):
         Args:
             location_tokens: The encoder location-token grid ``[B, n_h, n_w, pooler_dim]``.
             batch: The original batch (used to determine target spatial dims).
+            location_valid: Optional ``[B, n_h, n_w]`` bool (MeanPooler): the
+                non-spatial heads average only the valid cells.
 
         Returns:
             Dictionary mapping supervised modality name to predictions: ``[B, H, W,
@@ -285,7 +290,14 @@ class SupervisionHead(nn.Module):
         predictions: dict[str, Tensor] = {}
         for sup_name, head in self.heads.items():
             if sup_name in self._non_spatial_modalities:
-                output = head(location_tokens.mean(dim=(1, 2)))  # [B, C]
+                if location_valid is None:
+                    pooled = location_tokens.mean(dim=(1, 2))
+                else:
+                    w = location_valid.to(location_tokens.dtype)[..., None]
+                    pooled = (location_tokens * w).sum(dim=(1, 2)) / w.sum(
+                        dim=(1, 2)
+                    ).clamp(min=1.0)
+                output = head(pooled)  # [B, C]
             else:
                 num_channels = self.modality_configs[sup_name].num_output_channels
                 raw_target = getattr(batch, sup_name, None)
@@ -326,10 +338,29 @@ class SupervisionHead(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _cell_mask_at(location_valid: Tensor, valid_mask: Tensor) -> Tensor:
+    """``location_valid`` ``[B, n_h, n_w]`` resized (nearest) to ``valid_mask``'s (H, W).
+
+    Trailing dims of ``valid_mask`` beyond (B, H, W) are broadcast.
+    """
+    h, w = valid_mask.shape[1], valid_mask.shape[2]
+    cells = location_valid
+    if cells.shape[1:3] != (h, w):
+        cells = (
+            F.interpolate(cells[:, None].float(), size=(h, w), mode="nearest")[:, 0]
+            > 0.5
+        )
+    cells = cells.bool()
+    while cells.ndim < valid_mask.ndim:
+        cells = cells.unsqueeze(-1)
+    return cells
+
+
 def _compute_per_modality_losses(
     predictions: dict[str, Tensor],
     batch: MaskedOlmoEarthSample,
     supervision_head: SupervisionHead,
+    location_valid: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Compute per-modality supervision losses (non-detached, unweighted).
 
@@ -351,6 +382,9 @@ def _compute_per_modality_losses(
             continue
 
         valid_mask = _build_valid_mask(raw_target)
+        if location_valid is not None and pred.ndim >= 3:
+            # MeanPooler: pixels of cells with no visible token are not scored.
+            valid_mask = valid_mask & _cell_mask_at(location_valid, valid_mask)
 
         if not valid_mask.any():
             per_modality_losses[name] = (0 * pred.sum()).to(dtype)
@@ -384,6 +418,7 @@ def compute_supervision_loss(
     predictions: dict[str, Tensor],
     batch: MaskedOlmoEarthSample,
     supervision_head: SupervisionHead,
+    location_valid: Tensor | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Compute the combined supervision loss across all supervised modalities.
 
@@ -391,12 +426,16 @@ def compute_supervision_loss(
         predictions: Per-modality predictions from SupervisionHead.forward.
         batch: The original batch containing raw pixel targets.
         supervision_head: The supervision head (used for configs and cached buffers).
+        location_valid: Optional ``[B, n_h, n_w]`` bool (MeanPooler); pixels of
+            invalid cells are left out of every spatial loss.
 
     Returns:
         total_loss: Weighted sum of per-modality losses.
         per_modality_losses: Dict of unweighted per-modality loss values (detached).
     """
-    raw_losses = _compute_per_modality_losses(predictions, batch, supervision_head)
+    raw_losses = _compute_per_modality_losses(
+        predictions, batch, supervision_head, location_valid
+    )
     modality_configs = supervision_head.modality_configs
     first_pred = next(iter(predictions.values()))
     device = first_pred.device

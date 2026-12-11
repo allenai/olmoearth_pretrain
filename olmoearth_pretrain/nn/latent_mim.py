@@ -244,17 +244,27 @@ class LatentMIM(nn.Module, DistributedMixins):
         # The encoder hands back the location-token grid as [B, n_h, n_w, D]; it is
         # otherwise visible only inside decoder_kwargs.
         location_tokens = decoder_kwargs.get("location_tokens")
+        # MeanPooler only: [B, n_h, n_w] bool, False at cells with no visible token.
+        location_valid = decoder_kwargs.get("location_valid")
         supervision_preds = None
         if self.supervision_head is not None:
             if location_tokens is None:
                 raise ValueError("the supervision head requires an AttentionPooler")
-            supervision_preds = self.supervision_head(location_tokens, x)
+            supervision_preds = self.supervision_head(
+                location_tokens, x, location_valid=location_valid
+            )
 
         student_outputs: dict | None = None
         if location_tokens is not None:
             student_outputs = {
                 "location_tokens": rearrange(location_tokens, "b h w d -> b (h w) d"),
                 "student_location_tokens": None,
+                "location_valid_grid": location_valid,
+                "location_valid": (
+                    rearrange(location_valid, "b h w -> b (h w)")
+                    if location_valid is not None
+                    else None
+                ),
             }
         if student_location_tokens is not None:
             assert student_outputs is not None, (

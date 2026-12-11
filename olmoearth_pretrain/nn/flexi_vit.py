@@ -1210,6 +1210,45 @@ class FlexiVitBase(nn.Module):
         positions, _ = self.collapse_and_combine_hwtc(position_dict)
         return positions
 
+    def _build_cell_index(
+        self,
+        tokens_only_dict: dict[str, Tensor],
+        original_masks_dict: dict[str, Tensor],
+        spatial_grid: tuple[int, int],
+    ) -> Tensor:
+        """``[B, N]`` row-major patch cell of every token in collapsed order (MeanPooler).
+
+        Spatial modalities map token ``(i, j)`` to cell ``i * n_w + j`` of ``spatial_grid``
+        (a coarser modality grid is scaled onto it); non-spatial tokens get ``-1``.
+        """
+        n_h, n_w = spatial_grid
+        available_modalities = return_modalities_from_dict(tokens_only_dict)
+        modalities_to_process = get_modalities_to_process(
+            available_modalities, self.supported_modality_names
+        )
+        index_dict: dict[str, Tensor] = {}
+        for modality_name in modalities_to_process:
+            tokens = tokens_only_dict[modality_name]
+            index = torch.full(
+                (*tokens.shape[:-1], 1), -1.0, dtype=torch.float32, device=tokens.device
+            )
+            if Modality.get(modality_name).is_spatial:
+                h, w = tokens.shape[1], tokens.shape[2]
+                if n_h % h or n_w % w:
+                    raise ValueError(
+                        f"{modality_name} grid {(h, w)} does not divide the patch grid "
+                        f"{(n_h, n_w)}"
+                    )
+                rows = torch.arange(h, device=tokens.device) * (n_h // h)
+                cols = torch.arange(w, device=tokens.device) * (n_w // w)
+                cell = (rows[:, None] * n_w + cols[None, :]).to(torch.float32)
+                view = cell.view(1, h, w, *([1] * (tokens.ndim - 4)), 1)
+                index = view.expand_as(index).contiguous()
+            index_dict[modality_name] = index
+        index_dict.update(original_masks_dict)
+        flat, _ = self.collapse_and_combine_hwtc(index_dict)
+        return flat[..., 0].round().long()
+
     def _patch_grid_hw(self, tokens_only_dict: dict[str, Tensor]) -> tuple[int, int]:
         """Spatial patch grid ``(h, w)`` of the (finest) spatial modality.
 
@@ -1920,6 +1959,151 @@ class AttentionPooler(nn.Module):
         return location_tokens, location_query_positions, student_location_tokens
 
 
+class MeanPooler(nn.Module):
+    """Parameter-free stand-in for :class:`AttentionPooler`: one location token per patch cell.
+
+    The location token of cell ``(i, j)`` is the mean of the encoder's *visible* output tokens
+    at that cell, over every timestep, modality and band set (the pooling v1.2 fine-tuning
+    uses), followed by a LayerNorm (the only parameters besides the optional student). There
+    is no cross-attention and no self-attention over the grid: the grid is the patch grid
+    (one location query per patch, so ``location_query_patch_size`` must be the patch size).
+
+    A cell with no visible token has no mean. Its token is the norm of zero (the LayerNorm
+    bias) and ``location_valid`` is False there; the decoder drops such cells from its
+    cross-attention keys and the supervision / distillation losses skip them.
+
+    Outputs match :meth:`AttentionPooler.forward` plus the validity grid, so the decoder
+    (``use_attention_pooler`` path), the supervision heads, the detached student and its
+    distillation head read it unchanged. (FT-efficient arms MP8 / MP6, 2026-12-11.)
+    """
+
+    is_mean_pooler = True
+
+    def __init__(
+        self,
+        encoder_embedding_size: int,
+        pooler_dim: int,
+        student_dims: list[int] | None = None,
+        student_output_norm: bool = False,
+    ) -> None:
+        """Initialize the MeanPooler (``pooler_dim`` must equal the encoder width)."""
+        super().__init__()
+        if pooler_dim != encoder_embedding_size:
+            raise ValueError(
+                f"MeanPooler needs pooler_dim == encoder width, got {pooler_dim} vs "
+                f"{encoder_embedding_size}"
+            )
+        self.pooler_dim = pooler_dim
+        self.use_2d_rope = True
+        self.norm = nn.LayerNorm(pooler_dim)
+        self.student_dims: list[int] | None = None
+        self.student: nn.Sequential | None = None
+        if student_dims:
+            self.student_dims = sorted(set(student_dims), reverse=True)
+            student_dim = self.student_dims[0]
+            student_layers: list[nn.Module] = [nn.Linear(pooler_dim, student_dim)]
+            if student_output_norm:
+                student_layers.append(nn.LayerNorm(student_dim))
+            self.student = nn.Sequential(*student_layers)
+
+    build_location_query_positions = staticmethod(
+        AttentionPooler.build_location_query_positions
+    )
+
+    @staticmethod
+    def masked_cell_mean(
+        patch_tokens: Tensor,
+        cell_index: Tensor,
+        visible_mask: Tensor,
+        num_cells: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Per-cell mean of the visible tokens.
+
+        Args:
+            patch_tokens: ``[B, N, D]`` encoder output tokens.
+            cell_index: ``[B, N]`` long, row-major cell of each token (``-1`` = no cell,
+                e.g. a non-spatial modality).
+            visible_mask: ``[B, N]`` bool, True for tokens that may be pooled.
+            num_cells: ``n_h * n_w``.
+
+        Returns:
+            ``[B, num_cells, D]`` float32 means (zero in empty cells) and the ``[B, num_cells]``
+            bool validity (at least one visible token).
+        """
+        batch_size, _, dim = patch_tokens.shape
+        keep = visible_mask.bool() & (cell_index >= 0)
+        idx = cell_index.clamp(min=0).long()
+        # where(), not a multiply, so garbage in dropped slots cannot leak in as NaN
+        values = torch.where(keep[..., None], patch_tokens.float(), 0.0)
+        sums = values.new_zeros(batch_size, num_cells, dim).scatter_add_(
+            1, idx[..., None].expand(-1, -1, dim), values
+        )
+        counts = values.new_zeros(batch_size, num_cells).scatter_add_(
+            1, idx, keep.float()
+        )
+        means = sums / counts.clamp(min=1.0)[..., None]
+        return means, counts > 0
+
+    def forward(
+        self,
+        patch_tokens: Tensor,
+        cell_index: Tensor,
+        visible_mask: Tensor,
+        spatial_grid: tuple[int, int],
+        patch_size: int,
+        gsd_ratio: float,
+        location_query_patch_size: int | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
+        """Mean-pool the visible tokens onto the patch grid.
+
+        Returns:
+            location_tokens ``[B, n_h, n_w, D]``, flat ``location_query_positions``
+            ``[B, n_h * n_w, 2]`` (the token coordinates), the student grid (or None) and
+            ``location_valid`` ``[B, n_h, n_w]`` bool.
+        """
+        if (
+            location_query_patch_size is not None
+            and location_query_patch_size != patch_size
+        ):
+            raise ValueError(
+                "MeanPooler has one location token per patch: location_query_patch_size "
+                f"must be None or the patch size ({patch_size}), got "
+                f"{location_query_patch_size}"
+            )
+        n_h, n_w = spatial_grid
+        batch_size = patch_tokens.shape[0]
+        means, valid = self.masked_cell_mean(
+            patch_tokens, cell_index, visible_mask, n_h * n_w
+        )
+        location_tokens = rearrange(
+            self.norm(means.to(patch_tokens.dtype)),
+            "b (h w) d -> b h w d",
+            h=n_h,
+            w=n_w,
+        )
+        location_query_positions = self.build_location_query_positions(
+            batch_size,
+            (n_h, n_w),
+            patch_size,
+            gsd_ratio,
+            patch_tokens.device,
+            patch_size,
+        )
+        student_location_tokens = (
+            self.student(location_tokens.detach()) if self.student is not None else None
+        )
+        return (
+            location_tokens,
+            location_query_positions,
+            student_location_tokens,
+            rearrange(valid, "b (h w) -> b h w", h=n_h, w=n_w),
+        )
+
+    def forward_at_pixels(self, *args: Any, **kwargs: Any) -> Tensor:
+        """Not available: a mean pooler has no sub-patch resolution."""
+        raise NotImplementedError("MeanPooler has no per-pixel location tokens")
+
+
 @dataclass
 class AttentionPoolerConfig(Config):
     """Dense spatial attention pooler on the encoder.
@@ -1972,6 +2156,9 @@ class AttentionPoolerConfig(Config):
     attn_dim: int | None = None
     student_dims: list[int] | None = None
     student_output_norm: bool = False
+    # FT-efficient arms MP8/MP6 (2026-12-11): build a parameter-free MeanPooler (masked
+    # per-cell mean of the visible tokens + LayerNorm) instead of the attention pooler.
+    mean_pool: bool = False
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2025,6 +2212,13 @@ class AttentionPoolerConfig(Config):
         qk_norm: bool,
     ) -> "AttentionPooler":
         """Build the bottleneck module for an encoder with these settings."""
+        if self.mean_pool:
+            return MeanPooler(  # type: ignore[return-value]
+                encoder_embedding_size=encoder_embedding_size,
+                pooler_dim=self.pooler_dim,
+                student_dims=self.sorted_student_dims,
+                student_output_norm=self.student_output_norm,
+            )
         return AttentionPooler(
             encoder_embedding_size=encoder_embedding_size,
             pooler_dim=self.pooler_dim,
@@ -2603,6 +2797,21 @@ class Encoder(FlexiVitBase):
 
         tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
 
+        # MeanPooler: each token's patch cell and the full (pre-removal) visibility.
+        mean_pool_inputs: tuple[Tensor, Tensor, tuple[int, int]] | None = None
+        if (
+            getattr(self.attention_pooler, "is_mean_pooler", False)
+            and not skip_attention_pooler
+        ):
+            mean_pool_grid = self._patch_grid_hw(tokens_only_dict)
+            mean_pool_inputs = (
+                self._build_cell_index(
+                    tokens_only_dict, original_masks_dict, mean_pool_grid
+                ),
+                mask == MaskValue.ONLINE_ENCODER.value,
+                mean_pool_grid,
+            )
+
         if searchlight is not None and positions is None:
             # Searchlight's neighborhoods follow RoPE positions; absolute encodings have none.
             if not self._warned_searchlight_without_rope:
@@ -2734,7 +2943,35 @@ class Encoder(FlexiVitBase):
         tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
 
         location_token_output = None
-        if self.attention_pooler is not None and not skip_attention_pooler:
+        if mean_pool_inputs is not None:
+            if pixel_window is not None:
+                raise NotImplementedError("pixel_window needs the attention pooler")
+            cell_index, pool_visible, spatial_grid = mean_pool_inputs
+            (
+                location_tokens,
+                location_query_positions,
+                student_location_tokens,
+                valid,
+            ) = self.attention_pooler(
+                patch_tokens=tokens,
+                cell_index=cell_index,
+                visible_mask=pool_visible,
+                spatial_grid=spatial_grid,
+                patch_size=patch_size,
+                gsd_ratio=CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
+                * self.rope_coordinate_scale,
+                location_query_patch_size=location_query_patch_size,
+            )
+            location_token_output = {
+                "location_tokens": location_tokens,
+                "location_query_positions": location_query_positions,
+                "location_valid": valid,
+            }
+            if student_location_tokens is not None:
+                location_token_output["student_location_tokens"] = (
+                    student_location_tokens
+                )
+        elif self.attention_pooler is not None and not skip_attention_pooler:
             spatial_grid = self._patch_grid_hw(tokens_only_dict)
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
@@ -2874,6 +3111,8 @@ class Encoder(FlexiVitBase):
                 output_dict["window_location_tokens"] = location_token_output[
                     "window_location_tokens"
                 ]
+            if "location_valid" in location_token_output:
+                output_dict["location_valid"] = location_token_output["location_valid"]
 
         if not fast_pass:
             if self.contrastive_from_location_tokens:
@@ -3266,6 +3505,7 @@ class Predictor(PredictorBase):
         location_tokens: Tensor | None = None,
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        location_valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Apply attention to the tokens."""
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
@@ -3370,6 +3610,16 @@ class Predictor(PredictorBase):
                 cu_seqlens_context = None
             max_length_of_context = num_location_tokens
             context_attn_mask = None
+            if location_valid is not None:
+                # MeanPooler: cells without a visible token are not keys. A sample with
+                # no valid cell keeps all of them (all equal the LayerNorm bias) so the
+                # softmax stays finite; its masked tokens carry no signal either way.
+                if self.use_flash_attn:
+                    raise NotImplementedError(
+                        "location_valid is not supported with flash attention"
+                    )
+                keys = rearrange(location_valid, "b h w -> b (h w)").bool()
+                context_attn_mask = keys | ~keys.any(dim=1, keepdim=True)
         else:
             context = unmasked_tokens
             context_positions = unmasked_positions
@@ -3428,6 +3678,7 @@ class Predictor(PredictorBase):
         query_pixel_shift: Tensor | None = None,
         conv_query: Tensor | None = None,
         return_aux_output: bool = False,
+        location_valid: Tensor | None = None,
     ) -> TokensAndMasks | tuple[TokensAndMasks, TokensAndMasks]:
         """Generate predictions from encoded token representations.
 
@@ -3450,6 +3701,8 @@ class Predictor(PredictorBase):
                 (see ``add_conv_query``).
             return_aux_output: Also return the ``to_aux_output_embed`` predictions
                 (same tokens and masks); requires ``aux_output_head``.
+            location_valid: Optional ``[B, n_h, n_w]`` bool grid (MeanPooler): cells
+                without a visible token are dropped from the cross-attention keys.
 
         Returns:
             TokensAndMasks containing the predicted tokens and their masks; with
@@ -3488,6 +3741,7 @@ class Predictor(PredictorBase):
             location_tokens=location_tokens,
             location_query_positions=location_query_positions,
             query_pixel_shift=query_pixel_shift,
+            location_valid=location_valid,
         )
         # TODO: Factor this out into a more readable function
         output_dict = {}

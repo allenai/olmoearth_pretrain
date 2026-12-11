@@ -97,7 +97,10 @@ class LocationTokenDistillationHead(nn.Module):
         )
 
     def forward(
-        self, location_tokens: Tensor, student_location_tokens: Tensor
+        self,
+        location_tokens: Tensor,
+        student_location_tokens: Tensor,
+        valid: Tensor | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Distill the (detached) teacher location-token grid into the low-dim student.
 
@@ -113,6 +116,8 @@ class LocationTokenDistillationHead(nn.Module):
             student_location_tokens: Student grid ``[B, N, max_d]`` (its input was already
                 detached inside the encoder, so gradients flow into the projection and
                 these heads only).
+            valid: Optional ``[B, N]`` bool (MeanPooler): only these cells enter the
+                cosine and Gram terms.
 
         Returns:
             loss: Sum of the cosine and Gram terms across prefixes.
@@ -122,6 +127,21 @@ class LocationTokenDistillationHead(nn.Module):
         student = student_location_tokens.float()
         metrics: dict[str, Tensor] = {}
         total = torch.zeros([], device=student.device, dtype=student.dtype)
+        if valid is not None:
+            valid = valid.bool()
+            if not valid.any():
+                # Keep every parameter in the graph (DDP) with a zero loss.
+                zero = 0.0 * student.sum()
+                for dim_str, back_projection in self.back_projections.items():
+                    zero = zero + 0.0 * sum(
+                        p.sum() for p in back_projection.parameters()
+                    )
+                    # same metric keys on every rank
+                    metrics[f"student/distill_cosine_d{dim_str}"] = zero.detach()
+                    metrics[f"student/distill_gram_d{dim_str}"] = zero.detach()
+                return zero, metrics
+            teacher = teacher[valid]
+            student = student[valid]
         idx: Tensor | None = None
         flat_teacher = F.normalize(teacher.reshape(-1, teacher.shape[-1]), dim=-1)
         num_tokens = flat_teacher.shape[0]

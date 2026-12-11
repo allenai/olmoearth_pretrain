@@ -806,6 +806,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         supervision_preds,
                         batch,
                         self.model.supervision_head,
+                        location_valid=(
+                            student_outputs.get("location_valid_grid")
+                            if student_outputs is not None
+                            else None
+                        ),
                     )
                     loss = loss + sup_loss
                     for mod_name, mod_loss in per_modality_losses.items():
@@ -825,6 +830,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         self.model.location_token_distillation_head(
                             student_outputs["location_tokens"],
                             student_outputs["student_location_tokens"],
+                            valid=student_outputs.get("location_valid"),
                         )
                     )
                     loss = loss + distill_loss
