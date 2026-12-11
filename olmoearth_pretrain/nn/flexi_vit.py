@@ -2163,6 +2163,12 @@ class HierarchicalClsConfig(Config):
     stage_a_depth: int = 4
     stage_a_num_heads: int = 6
     num_cls: int = 2
+    # Arm HCRL: stage-A attention restricted to one spatial patch. A patch token attends
+    # only to the tokens of its own (spatial patch, modality) (all timesteps and band
+    # sets) and its patch's CLS tokens; a CLS token attends to every visible token of its
+    # patch (all modalities) and its patch's CLS tokens. Run packed per patch (one short
+    # sequence per patch), so stage A costs no cross-patch attention.
+    stage_a_local: bool = False
 
     def validate(
         self,
@@ -2751,6 +2757,109 @@ class Encoder(FlexiVitBase):
         flat, _ = self.collapse_and_combine_hwtc(flag_dict)
         return flat[..., 0] > 0.5
 
+    def _build_modality_index(
+        self,
+        tokens_only_dict: dict[str, Tensor],
+        original_masks_dict: dict[str, Tensor],
+    ) -> Tensor:
+        """``[B, N]`` long in collapsed order: each token's modality (index into the supported modalities)."""
+        available_modalities = return_modalities_from_dict(tokens_only_dict)
+        modalities_to_process = get_modalities_to_process(
+            available_modalities, self.supported_modality_names
+        )
+        index_dict: dict[str, Tensor] = {}
+        for modality_name in modalities_to_process:
+            tokens = tokens_only_dict[modality_name]
+            value = float(self.supported_modality_names.index(modality_name))
+            index_dict[modality_name] = torch.full(
+                (*tokens.shape[:-1], 1),
+                value,
+                dtype=torch.float32,
+                device=tokens.device,
+            )
+        index_dict.update(original_masks_dict)
+        flat, _ = self.collapse_and_combine_hwtc(index_dict)
+        return flat[..., 0].round().long()
+
+    def _hc_stage_a_local(
+        self,
+        tokens: Tensor,
+        valid: Tensor,
+        cell: Tensor,
+        modality: Tensor,
+        positions: Tensor,
+        cls_positions: Tensor,
+        num_cells: int,
+    ) -> Tensor:
+        """Stage A with attention inside each spatial patch (arm HCRL); returns the CLS outputs.
+
+        Args:
+            tokens: ``[B, N, Da]`` stage-A input tokens.
+            valid: ``[B, N]`` bool, tokens that exist and are visible.
+            cell: ``[B, N]`` patch cell of each token (``-1``: non-spatial, left out).
+            modality: ``[B, N]`` modality index of each token.
+            positions: ``[B, N, P]`` RoPE positions of the tokens.
+            cls_positions: ``[B, num_cells, P]`` RoPE position of each cell's CLS tokens.
+            num_cells: cells per sample.
+
+        Returns:
+            ``[B, num_cells, num_cls, Da]`` stage-A CLS outputs.
+
+        Each patch becomes one short sequence (its visible tokens, padded to the longest
+        patch in the batch, then its ``num_cls`` CLS tokens) and every block runs on all
+        of them at once with a per-sequence ``[S, S]`` mask: a patch token sees the tokens
+        of its own modality and the CLS tokens; a CLS token sees every token of the patch
+        and the CLS tokens; padding is never a key (a padding query sees only itself, so
+        no softmax row is empty).
+        """
+        assert self.hcls_config is not None and self.hc_blocks is not None
+        batch_size, _, dim = tokens.shape
+        num_cls = self.hcls_config.num_cls
+        num_groups = batch_size * num_cells
+        keep = valid & (cell >= 0)
+        group = (
+            torch.arange(batch_size, device=tokens.device)[:, None] * num_cells
+            + cell.clamp(min=0)
+        ).flatten()
+        sel = keep.flatten().nonzero().squeeze(1)
+        g = group[sel]
+        order = torch.argsort(g, stable=True)
+        sel, g = sel[order], g[order]
+        counts = torch.bincount(g, minlength=num_groups)
+        starts = torch.cumsum(counts, 0) - counts
+        rank = torch.arange(g.numel(), device=tokens.device) - starts[g]
+        max_len = int(counts.max().item()) if g.numel() else 0
+        seq = max_len + num_cls
+        buf = tokens.new_zeros(num_groups, seq, dim)
+        buf[g, rank] = tokens.flatten(0, 1)[sel]
+        buf[:, max_len:] = self.hc_cls.to(tokens.dtype)[None]
+        pos_buf = positions.new_zeros(num_groups, seq, positions.shape[-1])
+        pos_buf[g, rank] = positions.flatten(0, 1)[sel]
+        pos_buf[:, max_len:] = cls_positions.reshape(num_groups, 1, -1).to(
+            positions.dtype
+        )
+        mod_buf = torch.full(
+            (num_groups, seq), -1, dtype=torch.long, device=tokens.device
+        )
+        mod_buf[g, rank] = modality.flatten()[sel]
+        valid_buf = torch.zeros(num_groups, seq, dtype=torch.bool, device=tokens.device)
+        valid_buf[g, rank] = True
+        valid_buf[:, max_len:] = True
+        is_cls = torch.zeros(seq, dtype=torch.bool, device=tokens.device)
+        is_cls[max_len:] = True
+        rule = (
+            is_cls[None, :, None]
+            | is_cls[None, None, :]
+            | (mod_buf[:, :, None] == mod_buf[:, None, :])
+        )
+        allowed = valid_buf[:, None, :] & rule
+        eye = torch.eye(seq, dtype=torch.bool, device=tokens.device)
+        allowed = allowed | (eye[None] & ~valid_buf[:, :, None])
+        attn_mask = allowed[:, None]
+        for blk in self.hc_blocks:
+            buf = blk(x=buf, attn_mask=attn_mask, rope_positions=pos_buf)
+        return buf[:, max_len:].reshape(batch_size, num_cells, num_cls, dim)
+
     def _apply_attn_hcls(
         self,
         x: dict[str, Tensor],
@@ -2835,46 +2944,65 @@ class Encoder(FlexiVitBase):
             cls_positions = stage_b_positions = cell_rc
 
         # ---- stage A: visible tokens + per-cell CLS tokens ----
-        tokens, indices, new_mask, _, _, bool_mask = self._maybe_remove_masked_tokens(
-            tokens, mask, fast_pass
-        )
-        if bool_mask is not None:
-            positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
         num_cls = self.hcls_config.num_cls
         stage_a_dim = self.hcls_config.stage_a_dim
-        cls_tokens = (
-            self.hc_cls.to(tokens.dtype)[None, None]
-            .expand(batch_size, num_cells, num_cls, stage_a_dim)
-            .reshape(batch_size, num_cells * num_cls, stage_a_dim)
-        )
-        cls_positions = (
-            cls_positions[:, :, None]
-            .expand(-1, -1, num_cls, -1)
-            .reshape(batch_size, num_cells * num_cls, -1)
-        )
-        num_visible = tokens.shape[1]
-        stage_a = torch.cat([tokens, cls_tokens], dim=1)
-        stage_a_positions = torch.cat([positions, cls_positions], dim=1)
-        attn_mask = None
-        if new_mask is not None:
-            attn_mask = torch.cat(
-                [
-                    new_mask.bool(),
-                    new_mask.new_ones(batch_size, num_cells * num_cls, dtype=torch.bool),
-                ],
-                dim=1,
+        if self.hcls_config.stage_a_local:
+            # Per-patch packed attention (arm HCRL). The token -> cell / modality maps are
+            # built in collapsed order, like the positions; only visible tokens enter.
+            modality_index = self._build_modality_index(
+                tokens_only_dict, original_masks_dict
             )
-        for blk in self.hc_blocks:
-            stage_a = blk(
-                x=stage_a, attn_mask=attn_mask, rope_positions=stage_a_positions
+            visible = mask == MaskValue.ONLINE_ENCODER.value
+            bool_mask = None if fast_pass and not self.use_flash_attn else visible
+            cls_out = self._hc_stage_a_local(
+                tokens,
+                visible,
+                cell_index,
+                modality_index,
+                positions,
+                cls_positions,
+                num_cells,
+            ).reshape(batch_size, num_cells, num_cls * stage_a_dim)
+        else:
+            tokens, indices, new_mask, _, _, bool_mask = (
+                self._maybe_remove_masked_tokens(tokens, mask, fast_pass)
+            )
+            if bool_mask is not None:
+                positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+            cls_tokens = (
+                self.hc_cls.to(tokens.dtype)[None, None]
+                .expand(batch_size, num_cells, num_cls, stage_a_dim)
+                .reshape(batch_size, num_cells * num_cls, stage_a_dim)
+            )
+            cls_positions = (
+                cls_positions[:, :, None]
+                .expand(-1, -1, num_cls, -1)
+                .reshape(batch_size, num_cells * num_cls, -1)
+            )
+            num_visible = tokens.shape[1]
+            stage_a = torch.cat([tokens, cls_tokens], dim=1)
+            stage_a_positions = torch.cat([positions, cls_positions], dim=1)
+            attn_mask = None
+            if new_mask is not None:
+                attn_mask = torch.cat(
+                    [
+                        new_mask.bool(),
+                        new_mask.new_ones(
+                            batch_size, num_cells * num_cls, dtype=torch.bool
+                        ),
+                    ],
+                    dim=1,
+                )
+            for blk in self.hc_blocks:
+                stage_a = blk(
+                    x=stage_a, attn_mask=attn_mask, rope_positions=stage_a_positions
+                )
+            cls_out = stage_a[:, num_visible:].reshape(
+                batch_size, num_cells, num_cls * stage_a_dim
             )
 
         # ---- stage B: one token per patch cell ----
-        cell_tokens = self.hc_cls_norm(
-            stage_a[:, num_visible:].reshape(
-                batch_size, num_cells, num_cls * stage_a_dim
-            )
-        )
+        cell_tokens = self.hc_cls_norm(cls_out)
         for blk in self.blocks:
             cell_tokens = blk(
                 x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
