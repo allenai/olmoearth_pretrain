@@ -239,9 +239,10 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.multiprocessing_context = multiprocessing_context
         self.num_dataset_repeats_per_epoch = num_dataset_repeats_per_epoch
         # One torch DataLoader reused across epochs when workers are persistent (see
-        # _iter_batches), plus the shared-memory epoch state its workers read.
+        # _iter_batches), plus the (epoch, batches_processed) its workers will start
+        # their next epoch from, or None when that is not known.
         self._persistent_loader: torch.utils.data.DataLoader | None = None
-        self._epoch_state: Any = None
+        self._persistent_workers_at: tuple[int, int] | None = None
 
         # Dataloader-side masking configuration
         self.transform = transform
@@ -393,15 +394,13 @@ class OlmoEarthDataLoader(DataLoaderBase):
         return np.memmap(self._global_indices_file, mode="r", dtype=np.uint32)
 
     def __getstate__(self) -> dict[str, Any]:
-        """Drop the persistent torch loader and its shared state when pickled.
+        """Drop the persistent torch loader when pickled.
 
         The loader is pickled into each spawned worker (via the dataset wrapper);
-        workers must not carry the torch DataLoader (it owns the worker processes)
-        and get the shared epoch state through the wrapper instead.
+        workers must not carry the torch DataLoader (it owns the worker processes).
         """
         state = self.__dict__.copy()
         state["_persistent_loader"] = None
-        state["_epoch_state"] = None
         return state
 
     def shutdown_workers(self) -> None:
@@ -436,9 +435,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
         and reused for every later one, so the workers (spawned processes that
         re-import torch and this package, then refill the prefetch queue -- ~105 s
         per epoch on 8xH100) are started once per run instead of once per epoch.
-        Each epoch, the epoch number and the resume offset are written to shared
-        memory, and the workers pick them up when the iteration restarts (see
-        :meth:`_IterableDatasetWrapper._sync_epoch_state`).
+        Each worker holds its own copy of this loader and moves that copy on to
+        the next epoch when it has yielded an epoch's last batch (see
+        :meth:`_IterableDatasetWrapper._start_next_epoch`).
 
         The batch order and the per-batch shapes are the same as with a fresh
         loader per epoch. Crops, transforms and masks are not: a reused worker's
@@ -446,20 +445,30 @@ class OlmoEarthDataLoader(DataLoaderBase):
         """
         if not self._uses_persistent_loader():
             return self._build_torch_loader(_IterableDatasetWrapper(self))
+        return self._iter_persistent_loader()
 
-        if self._persistent_loader is None:
-            ctx = torch.multiprocessing.get_context(self.multiprocessing_context)
-            # [epoch, batches_processed]
-            self._epoch_state = ctx.RawArray("q", 2)
+    def _iter_persistent_loader(self) -> Iterator[OlmoEarthSample]:
+        """Iterate one epoch on the torch DataLoader reused across epochs.
+
+        The workers are only where this loader is if the previous epoch was read
+        to its end and this one is the next epoch from its first batch, which is
+        how the trainer drives the loader. Otherwise (the first epoch, an epoch
+        abandoned part-way and iterated again, a jump to another epoch) new workers
+        are started from this loader's current state.
+        """
+        epoch = self.epoch
+        if self._persistent_loader is None or self._persistent_workers_at != (
+            epoch,
+            self.batches_processed,
+        ):
             self._persistent_loader = self._build_torch_loader(
-                _IterableDatasetWrapper(self, epoch_state=self._epoch_state)
+                _IterableDatasetWrapper(self)
             )
             # Registered after multiprocessing's own exit handler, so it runs first.
             atexit.register(_shutdown_persistent_workers, weakref.ref(self))
-
-        self._epoch_state[0] = self.epoch
-        self._epoch_state[1] = self.batches_processed
-        return self._persistent_loader
+        self._persistent_workers_at = None
+        yield from self._persistent_loader
+        self._persistent_workers_at = (epoch + 1, 0)
 
     def _build_torch_loader(
         self, dataset: "_IterableDatasetWrapper"
@@ -756,17 +765,9 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
     This is a modified version of olmo_core.data.data_loader._IterableDatasetWrapper
     """
 
-    def __init__(self, data_loader: OlmoEarthDataLoader, epoch_state: Any = None):
-        """Initialize the IterableDatasetWrapper.
-
-        Args:
-            data_loader: The loader whose data this wraps.
-            epoch_state: Shared-memory ``[epoch, batches_processed]``
-                written by the main process each epoch when one torch DataLoader is
-                reused across epochs; None when a fresh wrapper is built per epoch.
-        """
+    def __init__(self, data_loader: OlmoEarthDataLoader):
+        """Initialize the IterableDatasetWrapper."""
         self.data_loader = data_loader
-        self._epoch_state = epoch_state
         # The collator's masking strategy can count the batches it has masked
         # (RandomIncreasingMaskingStrategy), so a reused worker restarts each epoch
         # from this unused copy, as a freshly spawned worker would.
@@ -794,19 +795,22 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             for i in range(workers)
         ]
 
-    def _sync_epoch_state(self) -> None:
-        """In a reused worker, adopt the epoch the main process just started.
+    def _start_next_epoch(self) -> None:
+        """In a worker, move its copy of the loader on to the next epoch.
 
-        A persistent worker holds the copy of the loader it was spawned with, so
-        the epoch, resume offset and per-epoch generators would otherwise be stale.
-        Rebuilds the shape generators exactly as a fresh wrapper would. The worker's
-        global RNGs (used by crops, masking and transforms) are left running.
+        A persistent worker holds the copy of the loader it was spawned with and
+        hears nothing from the main process between epochs. So once it has yielded
+        an epoch's last batch it does to its copy what the trainer does to the main
+        process's loader: the next epoch number and no resume offset. It also
+        rebuilds the shape generators exactly as a fresh wrapper would and takes an
+        unused collator. The worker's global RNGs (used by crops, masking and
+        transforms) are left running.
         """
-        if self._epoch_state is None:
+        if self.worker_info is None:
+            # The loader is the caller's own, not a copy; the caller moves it on.
             return
-        epoch, batches_processed = (int(v) for v in self._epoch_state[:])
-        self.data_loader._epoch = epoch
-        self.data_loader.batches_processed = batches_processed
+        self.data_loader._epoch = self.data_loader.epoch + 1
+        self.data_loader.batches_processed = 0
         self.data_loader.collator = copy.deepcopy(self._initial_collator)
         self.rngs = self._build_shape_rngs()
 
@@ -986,7 +990,6 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
 
         Transform and masking are applied in the batched collator for better vectorization.
         """
-        self._sync_epoch_state()
         global_indices = self.data_loader.get_global_indices()
         indices = self.data_loader._get_local_instance_indices(global_indices)
 
@@ -1009,7 +1012,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             )
         )
 
-        return (
+        yield from (
             (
                 *self.data_loader.collator([item for item, _ in batch]),
                 batch[0][1],
@@ -1020,6 +1023,8 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 self.data_loader.drop_last,
             )
         )
+        # Reached only when the epoch was yielded to its end.
+        self._start_next_epoch()
 
 
 @dataclass

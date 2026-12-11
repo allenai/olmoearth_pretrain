@@ -919,18 +919,14 @@ class TestCollateDoubleMaskedBatched:
         assert collated_b.sentinel2_l2a_mask is not None
 
 
-def _run_epochs(
+def _build_two_worker_loader(
     work_dir: Path,
     h5py_dir: Path,
     *,
     persistent: bool,
-    num_epochs: int,
     strategy_config: dict[str, Any],
-) -> tuple[list[list[tuple]], list[list[int]]]:
-    """Iterate a 2-worker loader for several epochs the way the trainer does.
-
-    Returns the batches of every epoch and the worker PIDs seen in each epoch.
-    """
+) -> OlmoEarthDataLoader:
+    """Build a 2-worker loader over 100 samples: 12 global batches of 8 per epoch."""
     dataset = OlmoEarthDataset(
         h5py_dir=h5py_dir,
         training_modalities=[Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name],
@@ -941,7 +937,7 @@ def _run_epochs(
     collator = functools.partial(
         collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
     )
-    dl = OlmoEarthDataLoader(
+    return OlmoEarthDataLoader(
         dataset=dataset,
         work_dir=work_dir,
         global_batch_size=8,
@@ -961,17 +957,37 @@ def _run_epochs(
         masking_strategy=masking_strategy,
         num_masked_views=1,
     )
+
+
+def _persistent_worker_pids(dl: OlmoEarthDataLoader) -> list[int]:
+    """PIDs of the workers of the torch DataLoader that ``dl`` reuses, if any."""
+    loader = dl._persistent_loader
+    iterator = getattr(loader, "_iterator", None) if loader is not None else None
+    return sorted(w.pid for w in iterator._workers) if iterator is not None else []
+
+
+def _run_epochs(
+    work_dir: Path,
+    h5py_dir: Path,
+    *,
+    persistent: bool,
+    num_epochs: int,
+    strategy_config: dict[str, Any],
+) -> tuple[list[list[tuple]], list[list[int]]]:
+    """Iterate a 2-worker loader for several epochs the way the trainer does.
+
+    Returns the batches of every epoch and the worker PIDs seen in each epoch.
+    """
+    dl = _build_two_worker_loader(
+        work_dir, h5py_dir, persistent=persistent, strategy_config=strategy_config
+    )
     torch.manual_seed(1234)  # worker base seeds come from the main CPU generator
     epochs: list[list[tuple]] = []
     pids: list[list[int]] = []
     for epoch in range(1, num_epochs + 1):
         dl.reshuffle(epoch)
         epochs.append(list(dl))
-        loader = dl._persistent_loader
-        iterator = getattr(loader, "_iterator", None) if loader is not None else None
-        pids.append(
-            sorted(w.pid for w in iterator._workers) if iterator is not None else []
-        )
+        pids.append(_persistent_worker_pids(dl))
         dl.reset()
     dl.shutdown_workers()
     return epochs, pids
@@ -1085,6 +1101,80 @@ def test_persistent_workers_reuse_processes_and_keep_epoch_shapes(
             first, last = epoch[0][1], epoch[-1][1]
             assert (first.sentinel2_l2a_mask == online).float().mean() > 0.7
             assert (last.sentinel2_l2a_mask == online).float().mean() < 0.2
+
+
+def test_persistent_workers_stay_in_step_with_the_loader(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """Reused workers are at the epoch and offset of the loader in the main process.
+
+    A reused worker works out the next epoch by itself, which is right when the
+    previous epoch was read to its end and the next one follows it -- including
+    after a resume part-way through an epoch. When the loader is driven any other
+    way, new workers must be started rather than yield another epoch's batches.
+    """
+    dl = _build_two_worker_loader(
+        tmp_path / "reused",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        strategy_config={"type": "random"},
+    )
+
+    def iterate(num_batches: int | None = None) -> tuple[list[tuple], list[int]]:
+        """Shapes of the next ``num_batches`` batches (default: all) and worker PIDs."""
+        iterator = iter(dl)
+        batches = list(iterator) if num_batches is None else []
+        batches += [next(iterator) for _ in range(num_batches or 0)]
+        iterator.close()
+        return [_batch_shape(b) for b in batches], _persistent_worker_pids(dl)
+
+    # A run resumed part-way through epoch 2: the rest of it, then all of epoch 3
+    # from the same workers.
+    dl.load_state_dict({**dl.state_dict(), "epoch": 2, "batches_processed": 5})
+    dl.reshuffle(2)
+    resumed, resumed_pids = iterate()
+    dl.reset()
+    dl.reshuffle(3)
+    third, third_pids = iterate()
+    dl.reset()
+    assert len(resumed) == 7 and len(third) == 12
+    assert len(resumed_pids) == 2 and third_pids == resumed_pids
+
+    # Epoch 4 abandoned after 3 batches and iterated again from where it stopped:
+    # new workers yield the rest of it, and go on to epoch 5.
+    dl.reshuffle(4)
+    fourth_start, fourth_start_pids = iterate(3)
+    assert dl.batches_processed == 3
+    fourth_rest, fourth_rest_pids = iterate()
+    dl.reset()
+    dl.reshuffle(5)
+    fifth, fifth_pids = iterate()
+    dl.reset()
+    assert len(fourth_start) == 3 and len(fourth_rest) == 9 and len(fifth) == 12
+    assert fourth_start_pids == resumed_pids
+    assert not set(fourth_rest_pids) & set(resumed_pids)
+    assert fifth_pids == fourth_rest_pids
+
+    # An epoch that does not follow the previous one also gets new workers.
+    dl.reshuffle(8)
+    eighth, eighth_pids = iterate()
+    assert len(eighth) == 12
+    assert not set(eighth_pids) & set(fifth_pids)
+    dl.shutdown_workers()
+
+    # The epochs that reused workers yielded are the ones a fresh loader yields.
+    fresh = _build_two_worker_loader(
+        tmp_path / "fresh",
+        setup_h5py_dir_100_samples,
+        persistent=False,
+        strategy_config={"type": "random"},
+    )
+    for epoch, reused_shapes in ((3, third), (5, fifth)):
+        fresh.reshuffle(epoch)
+        assert reused_shapes == [_batch_shape(b) for b in fresh]
+        fresh.reset()
+    # Epochs draw different shapes, so the comparison tells them apart.
+    assert third != fifth != eighth != third
 
 
 def test_process_exits_with_persistent_workers_alive(
