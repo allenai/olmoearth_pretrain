@@ -74,6 +74,11 @@ def test_cast_once_matches_autocast() -> None:
                     # Used inside and outside autocast: the fp32 and bf16-path
                     # gradients are summed in a different order (rounding only).
                     torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-7)
+                    # Step both models with the same gradient, so the next step
+                    # starts from identical weights.
+                    test_grad = test.get_parameter(name).grad
+                    assert test_grad is not None
+                    test_grad.copy_(a)
                 else:
                     assert torch.equal(a, b), name
         opt_ref.step()
