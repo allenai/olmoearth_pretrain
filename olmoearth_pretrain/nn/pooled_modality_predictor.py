@@ -514,6 +514,8 @@ class EncodeEarlyAttnPool(Encoder):
             )
         if searchlight is not None:
             raise NotImplementedError("Searchlight is not supported by this encoder")
+        if token_exit_cfg:
+            raise NotImplementedError("token_exit_cfg is not supported by this encoder")
         tokens_only_dict, original_masks_dict, pre_pooled_layout = (
             self.split_tokens_masks_and_dims(x)
         )
@@ -531,7 +533,6 @@ class EncodeEarlyAttnPool(Encoder):
         )
         tokens_dict.update(original_masks_dict)
 
-        # TODO: token exit config isn't really meant to be used here but is no-op so leaving it in
         tokens_dict, register_tokens = self.apply_unpooled_attn(
             tokens_dict,
             pre_pooled_layout,
