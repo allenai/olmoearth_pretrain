@@ -1856,6 +1856,28 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         if self.random_ratio > 1:
             raise ValueError(f"Random ratio must be <= 1, got {self.random_ratio}")
 
+    # Hooks for RandomTimeWithDecodeBudgetedMaskingStrategy.
+
+    # Whether the tokens of a visible band set that are not encoded are decoded
+    # (predicted) instead of target-encoder-only.
+    decode_visible_remainder = False
+
+    def _num_encode_bandsets(self, n: int, num_visible: int | None) -> int:
+        """How many of an instance's ``n`` encode-decode band sets are visible."""
+        if num_visible is not None:
+            raise ValueError(
+                "a per-batch num_visible needs random_time_with_decode_budgeted"
+            )
+        return math.ceil(n * self.encode_ratio)
+
+    def _finalize_masks(
+        self,
+        output_dict: dict[str, ArrayTensor | None],
+        batch_size: int,
+        patch_size: int,
+    ) -> None:
+        """Last step of apply_mask, on the finished masks. Nothing here."""
+
     @staticmethod
     def _bandset_has_data_at_timestamps(
         output_dict: dict[str, ArrayTensor | None],
@@ -1875,9 +1897,16 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         )
 
     def apply_mask(
-        self, batch: OlmoEarthSample, patch_size: int | None = None, **kwargs: Any
+        self,
+        batch: OlmoEarthSample,
+        patch_size: int | None = None,
+        num_visible: int | None = None,
+        **kwargs: Any,
     ) -> MaskedOlmoEarthSample:
         """Apply masking to the input data.
+
+        ``num_visible``: per-batch visible band-set count; only
+        RandomTimeWithDecodeBudgetedMaskingStrategy takes one.
 
         This function has three parts:
 
@@ -2010,7 +2039,9 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                 )
             else:
                 np.random.shuffle(encode_decode_bandsets)
-                num_encode = math.ceil(len(encode_decode_bandsets) * self.encode_ratio)
+                num_encode = self._num_encode_bandsets(
+                    len(encode_decode_bandsets), num_visible
+                )
                 encode_bandsets = encode_decode_bandsets[:num_encode]
                 decode_bandsets = encode_decode_bandsets[num_encode:]
 
@@ -2042,7 +2073,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             Modality.get(modality_name),
                             patch_size,
                             self.encode_ratio,
-                            0,
+                            self.decode_ratio if self.decode_visible_remainder else 0,
                         )
                     else:
                         output_dict[masked_modality_name][
@@ -2053,6 +2084,9 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             ],
                             encode_timestamps,
                             MaskValue.ONLINE_ENCODER.value,
+                            decode_timestamps
+                            if self.decode_visible_remainder
+                            else None,
                         )
                 for modality_name, bandset_idx in decode_bandsets:
                     randomly_mask_bandset = (
@@ -2095,19 +2129,170 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             MaskValue.DECODER.value,
                         )
 
+        self._finalize_masks(output_dict, batch.batch_size, patch_size)
         return MaskedOlmoEarthSample(**output_dict)
 
     @staticmethod
     def time_masking_with_missing(
-        mask: torch.Tensor, timestamps: torch.Tensor, mask_value: int
+        mask: torch.Tensor,
+        timestamps: torch.Tensor,
+        mask_value: int,
+        decode_timestamps: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Time masking with missing values."""
+        """Time masking with missing values.
+
+        Tokens at ``timestamps`` get ``mask_value``, tokens at ``decode_timestamps`` (if
+        given) DECODER, and all other non-missing tokens TARGET_ENCODER_ONLY.
+        """
         assert len(mask.shape) == 5  # BHWTC
         missing_mask = mask == MaskValue.MISSING.value
         mask[:] = MaskValue.TARGET_ENCODER_ONLY.value
         mask[:, :, :, timestamps] = mask_value
+        if decode_timestamps is not None:
+            mask[:, :, :, decode_timestamps] = MaskValue.DECODER.value
         mask[missing_mask] = MaskValue.MISSING.value
         return mask
+
+
+@MASKING_STRATEGY_REGISTRY.register("random_time_with_decode_budgeted")
+class RandomTimeWithDecodeBudgetedMaskingStrategy(RandomTimeWithDecodeMaskingStrategy):
+    """random_time_with_decode for a dataloader with an encoder token budget.
+
+    The dataloader (``encoder_token_budget``) draws a visible band-set count ``e`` per
+    batch, sizes the crop for it and passes it to ``apply_mask(..., num_visible=e)``.
+    Differences from the parent:
+
+    * An instance with ``n > e`` present encode-decode band sets has exactly ``e`` of
+      them visible. One with ``n <= e`` draws its own count from ``U{1, ..., n - 1}``,
+      so at least one band set is visible and one hidden (``n = 1``: it is visible).
+    * The tokens of a visible band set that are not encoded are decoded (predicted)
+      instead of target-encoder-only: the other ``decode_ratio`` of its tokens in
+      random mode, its decode timesteps in time mode.
+    * ``max_decode_tokens``: per instance, at most this many DECODER tokens in the
+      encode-decode band sets; a uniform random subset is kept and the rest become
+      TARGET_ENCODER_ONLY. Tokens of only_decode_modalities are not counted and all
+      stay DECODER.
+    """
+
+    decode_visible_remainder = True
+
+    def __init__(
+        self,
+        encode_ratio: float = 0.5,
+        decode_ratio: float = 0.5,
+        random_ratio: float = 0.5,
+        only_decode_modalities: list[str] = [],
+        max_decode_tokens: int | None = None,
+    ):
+        """See the parent. max_decode_tokens: optional per-instance cap on DECODER tokens."""
+        super().__init__(
+            encode_ratio=encode_ratio,
+            decode_ratio=decode_ratio,
+            random_ratio=random_ratio,
+            only_decode_modalities=only_decode_modalities,
+        )
+        if max_decode_tokens is not None and max_decode_tokens < 1:
+            raise ValueError(f"max_decode_tokens must be >= 1, got {max_decode_tokens}")
+        self.max_decode_tokens = max_decode_tokens
+
+    def apply_mask(
+        self,
+        batch: OlmoEarthSample,
+        patch_size: int | None = None,
+        num_visible: int | None = None,
+        **kwargs: Any,
+    ) -> MaskedOlmoEarthSample:
+        """Apply masking with the dataloader's visible band-set count (required)."""
+        if num_visible is None:
+            raise ValueError(
+                "random_time_with_decode_budgeted needs num_visible: use it with a "
+                "dataloader that sets encoder_token_budget"
+            )
+        return super().apply_mask(batch, patch_size, num_visible=num_visible, **kwargs)
+
+    def _num_encode_bandsets(self, n: int, num_visible: int | None) -> int:
+        """``num_visible`` if the instance has more band sets, else U{1..n-1}."""
+        assert num_visible is not None
+        if n <= 1:
+            return n
+        if n > num_visible:
+            return num_visible
+        return int(np.random.randint(1, n))  # U{1..n-1}
+
+    def _finalize_masks(
+        self,
+        output_dict: dict[str, ArrayTensor | None],
+        batch_size: int,
+        patch_size: int,
+    ) -> None:
+        """Apply the decode cap."""
+        if self.max_decode_tokens is None:
+            return
+        skip = frozenset(self.only_decode_modalities)
+        for i in range(batch_size):
+            self._cap_decode_tokens(
+                output_dict, i, patch_size, self.max_decode_tokens, skip
+            )
+
+    @staticmethod
+    def _cap_decode_tokens(
+        output_dict: dict[str, ArrayTensor | None],
+        instance_idx: int,
+        patch_size: int,
+        max_tokens: int,
+        skip_modalities: frozenset[str],
+    ) -> None:
+        """Keep at most ``max_tokens`` DECODER tokens of one instance (uniform subset).
+
+        Modalities in ``skip_modalities`` are neither counted nor demoted.
+
+        Masks are stored per pixel (each token's value repeated over its patch), so
+        tokens are read at the patch stride and written back repeated.
+        """
+        views: list[tuple[str, bool, torch.Tensor, int]] = []
+        counts: list[int] = []
+        for name, mask in output_dict.items():
+            if mask is None or not name.endswith("_mask"):
+                continue
+            modality_name = MaskedOlmoEarthSample.get_unmasked_modality_name(name)
+            if modality_name in skip_modalities:
+                continue
+            modality = Modality.get(modality_name)
+            assert isinstance(mask, torch.Tensor)
+            inst = mask[instance_idx]
+            if modality.is_spatial:
+                stride = patch_size * modality.image_tile_size_factor
+                token_view = inst[::stride, ::stride]
+            else:
+                stride = 1
+                token_view = inst
+            views.append((name, modality.is_spatial, token_view, stride))
+            counts.append(int((token_view == MaskValue.DECODER.value).sum().item()))
+        total = sum(counts)
+        if total <= max_tokens:
+            return
+        demote = torch.zeros(total, dtype=torch.bool)
+        demote[torch.randperm(total)[: total - max_tokens]] = True
+        offset = 0
+        for (name, is_spatial, token_view, stride), count in zip(views, counts):
+            chunk = demote[offset : offset + count]
+            offset += count
+            if count == 0 or not chunk.any():
+                continue
+            token_view = token_view.clone()
+            flat = token_view.reshape(-1)
+            positions = torch.nonzero(flat == MaskValue.DECODER.value).flatten()
+            flat[positions[chunk.to(positions.device)]] = (
+                MaskValue.TARGET_ENCODER_ONLY.value
+            )
+            token_view = flat.view(token_view.shape)
+            mask = output_dict[name]
+            assert isinstance(mask, torch.Tensor)
+            if is_spatial:
+                token_view = token_view.repeat_interleave(
+                    stride, dim=0
+                ).repeat_interleave(stride, dim=1)
+            mask[instance_idx] = token_view
 
 
 def propagate_tokenization_config(
