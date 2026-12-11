@@ -17,7 +17,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rc_ps8 import (  # noqa: E402, F401  (re-exported for tools that build the config)
+from rc_ps8 import (  # noqa: E402, F401  (re-exported for tools that build the config)  # noqa: E402
+    _rc_build_dataloader_config,
+    _rc_build_model_config,
     build_common_components,
     build_dataset_config,
     build_train_module_config,
@@ -25,7 +27,6 @@ from rc_ps8 import (  # noqa: E402, F401  (re-exported for tools that build the 
     build_visualize_config,
     run,
 )
-from rc_ps8 import _rc_build_dataloader_config, _rc_build_model_config  # noqa: E402
 
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
