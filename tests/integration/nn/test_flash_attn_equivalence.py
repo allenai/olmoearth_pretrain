@@ -45,7 +45,7 @@ MODALITIES = [
 ]
 
 
-def _build_model(use_flash_attn: bool) -> LatentMIMConfig:
+def _build_model(use_flash_attn: bool, drop_path: float = 0.0) -> LatentMIMConfig:
     return LatentMIMConfig(
         encoder_config=EncoderConfig(
             supported_modality_names=MODALITIES,
@@ -54,7 +54,7 @@ def _build_model(use_flash_attn: bool) -> LatentMIMConfig:
             num_heads=4,
             mlp_ratio=1.0,
             depth=2,
-            drop_path=0.0,
+            drop_path=drop_path,
             max_sequence_length=12,
             use_flash_attn=use_flash_attn,
         ),
@@ -66,7 +66,7 @@ def _build_model(use_flash_attn: bool) -> LatentMIMConfig:
             mlp_ratio=1.0,
             num_heads=4,
             max_sequence_length=12,
-            drop_path=0.0,
+            drop_path=drop_path,
             use_flash_attn=use_flash_attn,
         ),
     )
@@ -191,4 +191,45 @@ def test_flash_vs_sdpa_eval_encoder_only(patch_size: int) -> None:
     )
     assert torch.allclose(sdpa_tokens, flash_tokens, rtol=1e-3, atol=1e-3), (
         f"Eval encoder patch_size={patch_size}: max_diff={max_diff}, mean_diff={mean_diff}"
+    )
+
+
+@requires_flash
+@pytest.mark.parametrize("patch_size", [1, 2, 4, 8])
+def test_flash_vs_sdpa_train_mode_with_drop_path(patch_size: int) -> None:
+    """Drop-path draws one decision per sample on packed tokens, as on padded ones.
+
+    With the same RNG state, the flash (packed) and SDPA (padded) paths draw the same
+    per-sample drop masks, so their outputs match. Dropping per token on the packed
+    path would make them diverge.
+    """
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    model_sdpa = (
+        _build_model(use_flash_attn=False, drop_path=0.5)
+        .build()
+        .to(device=device, dtype=torch.bfloat16)
+        .train()
+    )
+    model_flash = (
+        _build_model(use_flash_attn=True, drop_path=0.5)
+        .build()
+        .to(device=device, dtype=torch.bfloat16)
+    )
+    model_flash.load_state_dict(copy.deepcopy(model_sdpa.state_dict()))
+    model_flash.train()
+    torch.manual_seed(42)
+    batch = _make_fake_batch(device, all_encoder=False)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        torch.manual_seed(0)
+        decoded_sdpa = model_sdpa(batch, patch_size)[1]
+        torch.manual_seed(0)
+        decoded_flash = model_flash(batch, patch_size)[1]
+    dec_s = decoded_sdpa.flatten_all_tokens_and_masks()[0].float()
+    dec_f = decoded_flash.flatten_all_tokens_and_masks()[0].float()
+    # bf16 kernel differences alone reach ~1e-2 elementwise; per-token drops zero
+    # some tokens and double others, so compare the relative L2 difference.
+    rel_l2 = ((dec_s - dec_f).norm() / dec_s.norm()).item()
+    assert rel_l2 < 0.02, (
+        f"Train mode with drop-path, patch_size={patch_size}: rel_l2={rel_l2}"
     )

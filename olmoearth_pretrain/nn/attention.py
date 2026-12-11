@@ -534,11 +534,16 @@ class DropPath(nn.Module):
         super().__init__()
         self.drop_prob = drop_prob
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, cu_seqlens: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Forward pass applying stochastic depth to input tensor.
 
         Args:
-            x: Input tensor of any shape (B, ...)
+            x: Input tensor of any shape (B, ...), or packed tokens (N_total, ...)
+                when ``cu_seqlens`` is given
+            cu_seqlens: Cumulative sequence lengths of packed tokens (varlen flash
+                attention). Paths are then dropped per sample, not per token.
 
         Returns:
             Tensor with same shape as input, with paths randomly dropped during training
@@ -547,6 +552,18 @@ class DropPath(nn.Module):
             return x
 
         keep_prob = 1 - self.drop_prob
+        if cu_seqlens is not None:
+            # One draw per sample, repeated over that sample's packed tokens.
+            seq_lengths = cu_seqlens.diff()
+            random_tensor = keep_prob + torch.rand(
+                seq_lengths.shape[0], dtype=x.dtype, device=x.device
+            )
+            random_tensor = random_tensor.floor_().repeat_interleave(
+                seq_lengths, output_size=x.shape[0]
+            )
+            return x.div(keep_prob) * random_tensor.view(
+                (x.shape[0],) + (1,) * (x.ndim - 1)
+            )
         shape = (x.shape[0],) + (1,) * (x.ndim - 1)  # (B, 1, 1, ...)
         random_tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
         random_tensor.floor_()  # binarize
@@ -654,7 +671,7 @@ class Block(nn.Module):
         self.ls1 = (
             LayerScale(dim, init_values=init_values) if init_values else nn.Identity()
         )
-        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
+        self.drop_path = DropPath(drop_path)
 
         self.norm2 = norm_layer(dim)
         self.mlp = Mlp(
@@ -701,6 +718,8 @@ class Block(nn.Module):
         Returns:
             Output tensor of shape (B, N, C)
         """
+        # Sample boundaries of x when it holds packed tokens (varlen flash attention).
+        x_cu_seqlens = cu_seqlens if cu_seqlens is not None else cu_seqlens_q
         x = x + self.drop_path(
             self.ls1(
                 self.attn(
@@ -716,10 +735,13 @@ class Block(nn.Module):
                     rope_positions=rope_positions,
                     rope_positions_y=rope_positions_y,
                 )
-            )
+            ),
+            cu_seqlens=x_cu_seqlens,
         )
 
-        x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
+        x = x + self.drop_path(
+            self.ls2(self.mlp(self.norm2(x))), cu_seqlens=x_cu_seqlens
+        )
         return x
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
