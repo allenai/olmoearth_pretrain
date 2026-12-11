@@ -178,6 +178,7 @@ def subset_sample_default(
     tokenization_config: TokenizationConfig | None = None,
     target_t: int | None = None,
     budget_exclude_modalities: frozenset[str] = frozenset(),
+    crop_out: dict[str, int] | None = None,
 ) -> OlmoEarthSample:
     """Subset a OlmoEarthSample using default rectangular cropping.
 
@@ -197,6 +198,8 @@ def subset_sample_default(
             (the historical behaviour).
         budget_exclude_modalities: Modalities not counted against the token budget
             (e.g. decode-only maps that are never encoded).
+        crop_out: If given, filled with the crop (start_t, max_t, start_h, start_w,
+            sampled_hw; base-resolution pixels) so other arrays can be cropped alike.
 
     Returns:
         A subsetted OlmoEarthSample with rectangular cropping applied.
@@ -222,6 +225,14 @@ def subset_sample_default(
     sampled_hw = sampled_hw_p * patch_size
     start_h = np.random.choice(sample.height - sampled_hw + 1)
     start_w = np.random.choice(sample.width - sampled_hw + 1)
+    if crop_out is not None:
+        crop_out.update(
+            start_t=int(start_t),
+            max_t=int(max_t),
+            start_h=int(start_h),
+            start_w=int(start_w),
+            sampled_hw=int(sampled_hw),
+        )
 
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
@@ -930,8 +941,13 @@ class OlmoEarthDataset(Dataset):
         s2_raw_shape: tuple[int, ...] | None,
         missing_modalities: list[str],
         missing_timesteps_masks: dict[str, Any],
+        crop: dict[str, int] | None = None,
     ) -> OlmoEarthSample:
-        """Append the online S2 copy (decoded with probability s2_decoded_prob) to sentinel2_l2a."""
+        """Append the online S2 copy (decoded with probability s2_decoded_prob) to sentinel2_l2a.
+
+        ``crop`` (from subset_sample_default) means ``sample`` is already cropped: the decoded copy is cropped
+        the same way before any conversion, so the per-sample work is on the crop, not the full 128x128 tile.
+        """
         name = Modality.SENTINEL2_L2A.name
         real = sample.sentinel2_l2a
         if real is None:
@@ -947,12 +963,18 @@ class OlmoEarthDataset(Dataset):
                 with path.open("rb") as f, h5py.File(f, "r") as h5file:
                     dec = h5file[name][()]
                 if dec.shape == tuple(s2_raw_shape):
+                    f = Modality.SENTINEL2_L2A.image_tile_size_factor
+                    if crop is not None:
+                        h0, w0, hw = crop["start_h"] * f, crop["start_w"] * f, crop["sampled_hw"] * f
+                        dec = dec[h0 : h0 + hw, w0 : w0 + hw]
                     dec = dec.astype(self.dtype)
                     mask = missing_timesteps_masks.get(name)
                     if mask is not None and (
                         not np.all(mask) or len(mask) < self.max_sequence_length
                     ):
                         dec = self._fill_missing_timesteps(dec, mask)
+                    if crop is not None:
+                        dec = dec[:, :, crop["start_t"] : crop["start_t"] + crop["max_t"]]
                     if dec.shape == real.shape:
                         online = np.where(real == MISSING_VALUE, real, dec).astype(real.dtype)
                 else:
@@ -982,7 +1004,8 @@ class OlmoEarthDataset(Dataset):
         sample, missing_modalities = self.fill_sample_with_missing_values(
             sample_dict, missing_timesteps_masks
         )
-        if self.s2_decoded_h5_dir is not None:
+        attach_s2 = self.s2_decoded_h5_dir is not None
+        if attach_s2 and self.apply_cutmix:  # cutmix: attach to the full tile, then crop both copies
             sample = self._attach_online_s2(
                 sample, index, s2_raw_shape, missing_modalities, missing_timesteps_masks
             )
@@ -1000,6 +1023,7 @@ class OlmoEarthDataset(Dataset):
                 budget_exclude_modalities=args.budget_exclude_modalities,
             )
         else:
+            crop: dict[str, int] = {}
             subset_sample = subset_sample_default(
                 sample,
                 patch_size=args.patch_size,
@@ -1010,7 +1034,17 @@ class OlmoEarthDataset(Dataset):
                 tokenization_config=args.tokenization_config,
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
+                crop_out=crop,
             )
+            if attach_s2:  # attach after the crop (same pixels as attaching first; far less work)
+                subset_sample = self._attach_online_s2(
+                    subset_sample,
+                    index,
+                    s2_raw_shape,
+                    missing_modalities,
+                    missing_timesteps_masks,
+                    crop or None,
+                )
 
         sample_dict = subset_sample.as_dict()
 
