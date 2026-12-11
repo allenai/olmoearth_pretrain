@@ -768,6 +768,12 @@ class TestGetMockBatch:
         assert dataloader.get_mock_batch(8)[-1] == 8
         _, sample, _, _ = dataloader.get_mock_batch(4, 1, 4, 3)
         assert sample.sentinel2_l2a.shape[1:4] == (12, 12, 1)
+        _, sample, _, _ = dataloader.get_mock_batch(4, 3)
+        assert sample.sentinel2_l2a.shape[3] == 3
+        # num_timesteps is a cap: 1,500 tokens fit 10 timesteps of these modalities
+        # (4 band sets) on the 6x6 grid.
+        _, sample, _, _ = dataloader.get_mock_batch(4, 12)
+        assert sample.sentinel2_l2a.shape[3] == 10
 
     def test_get_mock_batch_double_masked(
         self, tmp_path: Path, setup_h5py_dir: Path
