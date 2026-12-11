@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 SYSFS_CPU = Path("/sys/devices/system/cpu")
 
+# A Beaker job assigned less than this fraction of the CPUs it can run on shares its node.
+SHARED_NODE_FRACTION = 0.9
+
 # The main thread's CPUs from before pin_main_thread, or None if it is not pinned.
 _unpinned_cpus: set[int] | None = None
 
@@ -46,6 +49,14 @@ def physical_cores(
     for (package, _), cpus in sorted(cores.items()):
         by_socket[package].append(sorted(cpus))
     return dict(by_socket)
+
+
+def _assigned_cpu_count() -> float | None:
+    """Beaker's CPU count for this job, or None off Beaker or if it is unreadable."""
+    try:
+        return float(os.environ["BEAKER_ASSIGNED_CPU_COUNT"])
+    except (KeyError, ValueError):
+        return None
 
 
 def rank_cpu_split(
@@ -68,8 +79,10 @@ def rank_cpu_split(
         if not hasattr(os, "sched_getaffinity"):
             return None
         allowed = set(os.sched_getaffinity(0))
-    assigned = os.environ.get("BEAKER_ASSIGNED_CPU_COUNT")
-    if assigned is not None and float(assigned) < len(allowed):
+    assigned = _assigned_cpu_count()
+    # A job that shares a jupiter node holds at most 7 of its 8 GPUs' CPUs; the margin
+    # keeps a whole-node job split when Beaker rounds its count just under ours.
+    if assigned is not None and assigned < SHARED_NODE_FRACTION * len(allowed):
         logger.warning(
             "Not reserving CPU cores: this Beaker job is assigned %s of the %d CPUs "
             "it can run on, so it shares the node",
