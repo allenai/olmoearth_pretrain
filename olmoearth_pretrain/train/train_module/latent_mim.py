@@ -41,6 +41,23 @@ from olmoearth_pretrain.train.utils import split_masked_batch
 logger = getLogger(__name__)
 
 
+def split_online_s2(
+    batch: MaskedOlmoEarthSample,
+) -> tuple[MaskedOlmoEarthSample, MaskedOlmoEarthSample, torch.Tensor | None]:
+    """(online batch, real batch, fraction of samples whose online S2 differs from the real one).
+
+    With the dataset's ``s2_decoded_h5_dir`` set, ``sentinel2_l2a`` holds the real bands followed by
+    the online copy (2c-decoded or real, drawn per sample); otherwise both batches are ``batch``.
+    """
+    s2 = batch.sentinel2_l2a
+    n = len(Modality.SENTINEL2_L2A.band_order)
+    if s2 is None or s2.shape[-1] != 2 * n:
+        return batch, batch, None
+    real, online = s2[..., :n].contiguous(), s2[..., n:].contiguous()
+    frac = (real != online).flatten(1).any(1).float().mean().detach()
+    return batch._replace(sentinel2_l2a=online), batch._replace(sentinel2_l2a=real), frac
+
+
 @dataclass
 class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     """A configuration class for building :class:`LatentMIMTrainModule` instances.
@@ -354,6 +371,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         dict[str, Any] | None,
     ]:
         """Run a forward pass."""
+        # Online/target S2 split (dataset s2_decoded_h5_dir): sentinel2_l2a carries
+        # [real | online] bands, online = 2c-decoded S2 for a random half of the samples.
+        # The online encoder reads the online copy; targets (and the MAE loss) read the real one.
+        batch, real_batch, decoded_frac = split_online_s2(batch)
         # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
         # the pixel, so the standard path is already pixel-resolution.
         pixel_offsets: torch.Tensor | dict[str, torch.Tensor] | None = None
@@ -400,7 +421,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
             with torch.no_grad():
                 logger.info("Target Encoder forward pass...")
-                target_input = batch.unmask()
+                target_input = real_batch.unmask()
                 target_patch_size = patch_size
                 target_pe = self.model.target_encoder.patch_embeddings
                 front_ctx: Any = contextlib.nullcontext()
@@ -439,7 +460,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             with torch.autocast(torch.device(self.device).type, enabled=False):
                 loss = self.loss_fn(decoded, target_output)
                 if self.mae_loss is not None:
-                    loss += self.mae_loss.compute(reconstructed, batch)
+                    loss += self.mae_loss.compute(reconstructed, real_batch)
 
                 if (
                     supervision_preds is not None
@@ -475,4 +496,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         extra_metrics = {}
                     extra_metrics.update(distill_metrics)
 
+            if decoded_frac is not None:
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics["s2_decoded_frac"] = decoded_frac
             return loss, latent, decoded, target_output, extra_metrics

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -404,6 +405,8 @@ class OlmoEarthDataset(Dataset):
         seed: int = 0,
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
+        s2_decoded_h5_dir: str | None = None,
+        s2_decoded_prob: float = 0.5,
     ):
         """Initialize the dataset.
 
@@ -429,6 +432,13 @@ class OlmoEarthDataset(Dataset):
             seed: For selecting the dataset percentage.
             apply_cutmix: Whether or not to apply CutMix augmentation during subsetting.
             filter_idx_file: If not None, filters indices by the values in this numpy array
+            s2_decoded_h5_dir: If set, a directory of 2c-decoded S2 side files
+                (``<index // 10000>/sample_<index>.h5`` holding ``sentinel2_l2a`` in the main
+                file's layout). ``sentinel2_l2a`` then carries the real bands followed by an
+                online copy: the decoded S2 with probability ``s2_decoded_prob`` (when the side
+                file exists), the real S2 otherwise. The train module splits the two (online
+                encoder: the copy; targets: the real bands); see ``split_online_s2``.
+            s2_decoded_prob: Probability that a sample's online S2 is the decoded one.
 
         Returns:
             None
@@ -468,6 +478,8 @@ class OlmoEarthDataset(Dataset):
             )
         else:
             self.indices_to_filter = None
+        self.s2_decoded_h5_dir = s2_decoded_h5_dir
+        self.s2_decoded_prob = s2_decoded_prob
 
     @property
     def fingerprint_version(self) -> str:
@@ -900,6 +912,53 @@ class OlmoEarthDataset(Dataset):
             ]
         return timestamps, missing_timesteps_masks
 
+    def _s2_coin_rng(self) -> np.random.Generator:
+        """Per-process RNG for the decoded-S2 coin (fresh OS entropy in each dataloader worker).
+
+        Kept off the global numpy RNG so crops and masks match the plain loader's draws.
+        """
+        pid = os.getpid()
+        if getattr(self, "_s2_rng_pid", None) != pid:
+            self._s2_rng = np.random.default_rng()
+            self._s2_rng_pid = pid
+        return self._s2_rng
+
+    def _attach_online_s2(
+        self,
+        sample: OlmoEarthSample,
+        index: int,
+        s2_raw_shape: tuple[int, ...] | None,
+        missing_modalities: list[str],
+        missing_timesteps_masks: dict[str, Any],
+    ) -> OlmoEarthSample:
+        """Append the online S2 copy (decoded with probability s2_decoded_prob) to sentinel2_l2a."""
+        name = Modality.SENTINEL2_L2A.name
+        real = sample.sentinel2_l2a
+        if real is None:
+            return sample
+        online = real
+        if (
+            name not in missing_modalities
+            and s2_raw_shape is not None
+            and self._s2_coin_rng().random() < self.s2_decoded_prob
+        ):
+            path = UPath(self.s2_decoded_h5_dir) / str(index // 10000) / f"sample_{index}.h5"
+            if path.exists():
+                with path.open("rb") as f, h5py.File(f, "r") as h5file:
+                    dec = h5file[name][()]
+                if dec.shape == tuple(s2_raw_shape):
+                    dec = dec.astype(self.dtype)
+                    mask = missing_timesteps_masks.get(name)
+                    if mask is not None and (
+                        not np.all(mask) or len(mask) < self.max_sequence_length
+                    ):
+                        dec = self._fill_missing_timesteps(dec, mask)
+                    if dec.shape == real.shape:
+                        online = np.where(real == MISSING_VALUE, real, dec).astype(real.dtype)
+                else:
+                    logger.warning(f"decoded S2 shape {dec.shape} != {s2_raw_shape} for sample {index}")
+        return sample._replace(sentinel2_l2a=np.concatenate([real, online], axis=-1))
+
     def __getitem__(self, args: GetItemArgs) -> tuple[int, OlmoEarthSample]:
         """Get the sample at the given index."""
         if hasattr(self, "sample_indices") and self.sample_indices is not None:
@@ -915,9 +974,18 @@ class OlmoEarthDataset(Dataset):
         sample_dict["timestamps"] = timestamps
         sample_dict, current_length = self._pad_timestamps(sample_dict)
         # fill sample currently takes like .08 seconds which may bottleneck smaller models
+        s2_raw_shape = (
+            sample_dict[Modality.SENTINEL2_L2A.name].shape
+            if Modality.SENTINEL2_L2A.name in sample_dict
+            else None
+        )
         sample, missing_modalities = self.fill_sample_with_missing_values(
             sample_dict, missing_timesteps_masks
         )
+        if self.s2_decoded_h5_dir is not None:
+            sample = self._attach_online_s2(
+                sample, index, s2_raw_shape, missing_modalities, missing_timesteps_masks
+            )
 
         if self.apply_cutmix:
             subset_sample = subset_sample_cutmix(
@@ -969,9 +1037,18 @@ class OlmoEarthDataset(Dataset):
                 logger.debug(f"Normalizing {modality_name}")
                 modality_data = sample_dict[modality_name]
                 missing_mask = modality_data == MISSING_VALUE
-                normalized_data = self.normalize_image(
-                    Modality.get(modality_name), modality_data
-                )
+                spec = Modality.get(modality_name)
+                n_bands = len(spec.band_order)
+                if modality_data.shape[-1] == 2 * n_bands:  # [real | online] S2 copies
+                    normalized_data = np.concatenate(
+                        [
+                            self.normalize_image(spec, modality_data[..., :n_bands]),
+                            self.normalize_image(spec, modality_data[..., n_bands:]),
+                        ],
+                        axis=-1,
+                    )
+                else:
+                    normalized_data = self.normalize_image(spec, modality_data)
                 # Sentinel Values must be reset after normalization so they can be recognized by missing mask
                 sample_dict[modality_name] = np.where(
                     missing_mask, modality_data, normalized_data
@@ -994,6 +1071,9 @@ class OlmoEarthDatasetConfig(Config):
     seed: int = 0
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
+    # 2c-decoded S2 on the online side (see OlmoEarthDataset).
+    s2_decoded_h5_dir: str | None = None
+    s2_decoded_prob: float = 0.5
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
