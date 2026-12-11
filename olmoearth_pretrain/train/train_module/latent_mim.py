@@ -251,6 +251,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model, dtype=self.autocast_precision
             )
 
+        # The distillation head as model_forward calls it.
+        self._distillation_head = self.model.location_token_distillation_head
         self.compile_model_forward = compile_model_forward
         if compile_model_forward:
             # Headroom over Dynamo's default of 8 graphs per code object: token
@@ -274,6 +276,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             if self.model.location_token_distillation_head is not None:
                 self.model.location_token_distillation_head.compile(
                     dynamic=True, options=options
+                )
+                self._distillation_head = torch._dynamo.disable(
+                    self.model.location_token_distillation_head
                 )
 
     def on_attach(self) -> None:
@@ -591,16 +596,14 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         extra_metrics[f"supervision/{mod_name}"] = mod_loss
 
                 if (
-                    self.model.location_token_distillation_head is not None
+                    self._distillation_head is not None
                     and student_outputs is not None
                     and student_outputs["student_location_tokens"] is not None
                 ):
                     # Detached-student loss: the head detaches the teacher location tokens and
                     # the student's inputs were detached inside the encoder, so none of
                     # this reaches the encoder or the AttentionPooler.
-                    distill_loss, distill_metrics = torch._dynamo.disable(
-                        self.model.location_token_distillation_head
-                    )(
+                    distill_loss, distill_metrics = self._distillation_head(
                         student_outputs["location_tokens"],
                         student_outputs["student_location_tokens"],
                     )
