@@ -1,5 +1,6 @@
 """Attention Components for OlmoEarth Pretrain."""
 
+from functools import partial
 from logging import getLogger
 from typing import Any
 
@@ -375,30 +376,16 @@ class Attention(nn.Module):
             # In self-attention q and k share positions, so the (cos, sin) tables
             # are built once and applied to both: identical results, about half
             # the RoPE kernels.
-            shares_tables = (
-                k_positions is rope_positions
-                and k.dtype == q.dtype
-                and k.ndim == q.ndim
-                and k.shape[:-2] == q.shape[:-2]
-            )
+            rope_cos_sin = None
             if self.position_encoding == PositionEncoding.AXIAL_2D_ROPE:
-                q_tables = axial_2d_rope_cos_sin(q, rope_positions, self.rope_base)
-                k_tables = (
-                    q_tables
-                    if shares_tables
-                    else axial_2d_rope_cos_sin(k, k_positions, self.rope_base)
-                )
-                q = apply_rope_cos_sin(q, *q_tables)
-                k = apply_rope_cos_sin(k, *k_tables)
+                rope_cos_sin = partial(axial_2d_rope_cos_sin, base=self.rope_base)
             elif self.position_encoding == PositionEncoding.MIXED_3D_ROPE:
-                q_tables = mixed_3d_rope_cos_sin(
-                    q, rope_positions, self.rope_mixed_freqs
+                rope_cos_sin = partial(
+                    mixed_3d_rope_cos_sin, freqs=self.rope_mixed_freqs
                 )
-                k_tables = (
-                    q_tables
-                    if shares_tables
-                    else mixed_3d_rope_cos_sin(k, k_positions, self.rope_mixed_freqs)
-                )
+            if rope_cos_sin is not None:
+                q_tables = rope_cos_sin(q, rope_positions)
+                k_tables = q_tables if y is None else rope_cos_sin(k, k_positions)
                 q = apply_rope_cos_sin(q, *q_tables)
                 k = apply_rope_cos_sin(k, *k_tables)
             elif self.position_encoding == PositionEncoding.MIXED_2D_ROPE:
