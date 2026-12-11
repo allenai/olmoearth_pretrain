@@ -754,6 +754,78 @@ class TestEncoder:
         assert x_new.grad is not None and x_ref.grad is not None
         assert torch.equal(x_new.grad, x_ref.grad)
 
+    @pytest.mark.parametrize("known_max_length", [False, True])
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_gather_unmasked_matches_remove_masked_tokens(
+        self, seed: int, known_max_length: bool
+    ) -> None:
+        """gather_unmasked removes the same tokens as remove_masked_tokens, bit for bit.
+
+        Padded positions are zeroed in both. Checked on floats with negative values
+        (as positions have) and on integers (as exit ids are).
+        """
+        generator = torch.Generator().manual_seed(seed)
+        batch, num_tokens = 4, 37
+        keep = torch.rand(batch, num_tokens, generator=generator) < 0.4
+        keep[:, 0] = True  # at least one kept token per row
+        max_length = int(keep.sum(-1).max()) if known_max_length else None
+        tokens = torch.randn(batch, num_tokens, 8, generator=generator)
+        _, indices, new_mask, _, _ = Encoder.remove_masked_tokens(
+            tokens, keep, max_length
+        )
+        for x in (
+            torch.randn(batch, num_tokens, 3, generator=generator),
+            torch.randint(0, 3, (batch, num_tokens, 8), generator=generator),
+        ):
+            expected, _, _, _, _ = Encoder.remove_masked_tokens(x, keep, max_length)
+            assert torch.equal(Encoder.gather_unmasked(x, indices, new_mask), expected)
+
+    @pytest.mark.parametrize(
+        "token_exit_cfg", [None, {"sentinel2_l2a": 1, "worldcover": 2}]
+    )
+    def test_apply_attn_sorts_the_mask_once(
+        self, token_exit_cfg: dict[str, int] | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The positions, exit ids and exited tokens reuse the tokens' sort."""
+        torch.manual_seed(0)
+        encoder = Encoder(
+            embedding_size=16,
+            max_patch_size=8,
+            min_patch_size=1,
+            num_heads=2,
+            mlp_ratio=4.0,
+            depth=2,
+            drop_path=0.0,
+            supported_modalities=[Modality.SENTINEL2_L2A, Modality.WORLDCOVER],
+            max_sequence_length=12,
+            position_encoding="rope_3d_mixed",
+        ).train()
+        B, H, W, T, p = 2, 8, 8, 2, 4
+        mask = torch.where(
+            torch.rand(B, H, W, T, len(Modality.SENTINEL2_L2A.band_sets)) < 0.5,
+            MaskValue.ONLINE_ENCODER.value,
+            MaskValue.DECODER.value,
+        )
+        sample = MaskedOlmoEarthSample(
+            sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
+            sentinel2_l2a_mask=mask,
+            worldcover=torch.randn(B, H, W, 1, 1),
+            worldcover_mask=torch.full((B, H, W, 1, 1), MaskValue.ONLINE_ENCODER.value),
+            timestamps=torch.tensor([[15, 3, 2021], [15, 7, 2021]]).repeat(B, 1, 1),
+        )
+        calls = []
+        remove_masked_tokens = Encoder.remove_masked_tokens
+
+        def counting_remove_masked_tokens(*args, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(1)
+            return remove_masked_tokens(*args, **kwargs)
+
+        monkeypatch.setattr(
+            Encoder, "remove_masked_tokens", staticmethod(counting_remove_masked_tokens)
+        )
+        encoder(sample, patch_size=p, token_exit_cfg=token_exit_cfg)
+        assert len(calls) == 1
+
     def test_encoder_config(self, supported_modalities: list[ModalitySpec]) -> None:
         """Tests we can build with default args."""
         supported_modality_names = [m.name for m in supported_modalities]
