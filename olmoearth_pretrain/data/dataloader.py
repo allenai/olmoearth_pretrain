@@ -5,7 +5,7 @@ import logging
 import math
 import multiprocessing as mp
 import signal
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,9 @@ from olmoearth_pretrain.train.masking import MaskingConfig, MaskingStrategy
 
 logger = logging.getLogger(__name__)
 
+# All-token budget handed to the dataset when shapes come from an encoder token budget.
+_UNLIMITED_TOKEN_BUDGET = 1 << 30
+
 
 def _worker_ignore_sigterm(worker_id: int) -> None:
     """Make dataloader workers ignore SIGTERM.
@@ -82,6 +85,11 @@ class OlmoEarthDataLoader(DataLoaderBase):
         max_timesteps: int = 12,
         tile_size: int = 128,
         max_location_queries: int | None = None,
+        encoder_token_budget: int | None = None,
+        min_encoder_tokens: int = 0,
+        max_num_visible: int | None = None,
+        encoder_budget_half_t: bool = False,
+        sync_shapes_across_ranks: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -152,6 +160,25 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 ``(sampled_hw_p * patch_size / s) ** 2`` fits the budget (``s ==
                 patch_size``, one location query per token, is always allowed). None leaves
                 it None (one location query per token).
+            encoder_token_budget: If set, budget the ONLINE-ENCODER tokens instead of all
+                tokens (``token_budget`` is then ignored for shapes). Every rank batch draws a
+                visible band-set count ``e ~ U{1..max_num_visible}``, sizes its (grid, t) so
+                ``e * hw^2 * ceil(t / 2) <= encoder_token_budget`` (an upper bound on what a
+                masking strategy that encodes half of each visible band set's tokens, or the
+                encode half of its timesteps, can show the encoder), and hands ``e`` to the
+                masking strategy (``apply_mask(..., num_visible=e)``).
+            min_encoder_tokens: Floor for the same encoder-token count (0 disables).
+            max_num_visible: Largest visible band-set count drawn (the number of
+                encode-decode band sets minus one). Required with encoder_token_budget.
+            encoder_budget_half_t: size shapes by ``e * hw^2 * t / 2`` (no ceil) instead,
+                so ``e = 2`` with budget ``B`` and floor ``F`` gives exactly the all-token
+                shapes of ``hw^2 * t <= B`` / ``>= F`` (time mode with odd ``t`` may then
+                encode up to ``e * hw^2 / 2`` tokens over the budget).
+            sync_shapes_across_ranks: seed the per-batch shape draws (patch size, grid,
+                t, visible count, location-query patch size) without the dp
+                rank, so all ranks use the same shape at each step (data indices and
+                masking stay per rank). Avoids the step waiting on whichever rank drew
+                the most expensive shape.
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -196,6 +223,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 f"max_location_queries must be positive, got {max_location_queries}"
             )
         self.max_location_queries = max_location_queries
+        if encoder_token_budget is not None and (
+            max_num_visible is None or max_num_visible < 1
+        ):
+            raise ValueError("encoder_token_budget needs max_num_visible >= 1")
+        self.encoder_token_budget = encoder_token_budget
+        self.min_encoder_tokens = min_encoder_tokens
+        self.max_num_visible = max_num_visible
+        self.encoder_budget_half_t = encoder_budget_half_t
+        self.sync_shapes_across_ranks = sync_shapes_across_ranks
         self.collator = collator
         self.seed = seed
         self.shuffle = shuffle
@@ -401,11 +437,19 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self, idx: int, patch_size: int, sampled_hw_p: int, target_t: int | None = None
     ) -> tuple[int, OlmoEarthSample]:
         """Get a dataset item."""
+        # With an encoder token budget the sampler's (grid, target_t) already encodes the
+        # budget; an unlimited all-token budget keeps the crop but stops the dataset from
+        # re-capping t by its own all-modality count.
+        token_budget = (
+            self.token_budget
+            if self.encoder_token_budget is None
+            else _UNLIMITED_TOKEN_BUDGET
+        )
         args = GetItemArgs(
             idx=idx,
             patch_size=patch_size,
             sampled_hw_p=sampled_hw_p,
-            token_budget=self.token_budget,
+            token_budget=token_budget,
             tokenization_config=self.tokenization_config,
             target_t=target_t,
             budget_exclude_modalities=self.budget_exclude_modalities,
@@ -661,10 +705,13 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         """Initialize the IterableDatasetWrapper."""
         self.data_loader = data_loader
         workers = data_loader.num_workers or 1
+        # Worker i yields batches i, i + workers, ... on every rank, so dropping the
+        # dp rank from the seed gives every rank the same shape sequence.
+        rank_offset = (
+            0 if data_loader.sync_shapes_across_ranks else data_loader.dp_rank * workers
+        )
         self.rngs = [
-            get_rng(
-                data_loader.seed + data_loader.epoch + data_loader.dp_rank * workers + i
-            )
+            get_rng(data_loader.seed + data_loader.epoch + rank_offset + i)
             for i in range(workers)
         ]
         # Dataloader-side masking configuration
@@ -679,8 +726,11 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         patch_size_list: list[int],
         hw_p_to_sample: list[int],
         rank_batch_size: int,
-    ) -> Iterator[tuple[int, int, int, int, int | None]]:
-        """Yield ``(idx, patch_size, sampled_hw_p, target_t, location_query_patch_size)`` per instance.
+    ) -> Iterator[tuple[int, int, int, int, int | None, int | None]]:
+        """Yield ``(idx, patch_size, sampled_hw_p, target_t, location_query_patch_size, num_visible)`` per instance.
+
+        ``num_visible`` is the rank batch's visible band-set count when the loader has an
+        ``encoder_token_budget`` (see __init__), else None.
 
         See the OlmoEarthDataLoader.__init__ docstring for a description
         of the subsetting behaviour.
@@ -700,6 +750,10 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         temporal_bias = dl.temporal_bias
         min_tokens = dl.min_tokens_per_instance
         max_location_queries = dl.max_location_queries
+        encoder_budget = dl.encoder_token_budget
+        min_encoder_tokens = dl.min_encoder_tokens
+        max_num_visible = dl.max_num_visible
+        encoder_budget_half_t = dl.encoder_budget_half_t
 
         def max_t_for(hw: int) -> int:
             """Largest number of timesteps that fits the budget for this grid."""
@@ -725,6 +779,22 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             if per_t <= 0:  # no time-varying modalities and floor unmet
                 return max_t_data + 1  # unsatisfiable -> grid dropped below
             return int(max(1, -(-(min_tokens - fixed) // per_t)))  # ceil division
+
+        def encoder_window(hw: int, num_visible: int) -> tuple[int, int]:
+            """(min_t, max_t) with num_visible * hw^2 * ceil(t / 2) within the encoder budget/floor."""
+            assert encoder_budget is not None
+            per_half_t = num_visible * hw * hw  # encoder tokens per ceil(t / 2)
+            if encoder_budget_half_t:
+                # num_visible * hw^2 * t <= 2 * budget, >= 2 * floor.
+                hi = min(max_t_data, 2 * encoder_budget // per_half_t)
+                lo = max(1, -(-2 * min_encoder_tokens // per_half_t))
+                return lo, hi
+            hi = min(max_t_data, 2 * (encoder_budget // per_half_t))
+            if min_encoder_tokens <= 0:
+                lo = 1
+            else:
+                lo = max(1, 2 * (-(-min_encoder_tokens // per_half_t)) - 1)
+            return lo, hi
 
         def sample_t(lo: int, hi: int) -> int:
             """Sample a timestep in [lo, hi], biased toward hi by temporal_bias."""
@@ -759,9 +829,13 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         worker_id = self.worker_info.id if self.worker_info is not None else 0
         rng = self.rngs[worker_id]
 
+        num_visible: int | None = None
         for idx in indices:
             if instances_processed % rank_batch_size == 0:
                 patch_size = int(rng.choice(patch_size_array))
+                if encoder_budget is not None:
+                    assert max_num_visible is not None
+                    num_visible = int(rng.integers(1, max_num_visible + 1))
                 # Bound the grid so sampled_hw_p * patch_size fits the tile extent.
                 grid_cap = dl.tile_size // patch_size
                 grids = hw_p_to_sample_array[
@@ -769,9 +843,14 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 ]
                 # A grid is a candidate only if some timestep count satisfies both
                 # the budget ceiling and the token floor: min_t_for <= max_t_for.
-                windows = {
-                    int(h): (min_t_for(int(h)), max_t_for(int(h))) for h in grids
-                }
+                if num_visible is not None:
+                    windows = {
+                        int(h): encoder_window(int(h), num_visible) for h in grids
+                    }
+                else:
+                    windows = {
+                        int(h): (min_t_for(int(h)), max_t_for(int(h))) for h in grids
+                    }
                 candidates = np.array(
                     [h for h in grids if windows[int(h)][0] <= windows[int(h)][1]],
                     dtype=grids.dtype,
@@ -823,6 +902,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 int(sampled_hw_p),
                 int(target_t),
                 location_query_patch_size,
+                num_visible,
             )
             instances_processed += 1
 
@@ -853,15 +933,23 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         indices = self.data_loader._get_local_instance_indices(global_indices)
 
         # Create iterator that fetches samples from the dataset, each carrying the
-        # location-query patch size of its rank batch.
+        # location-query patch size and visible band-set count of its rank batch.
         instance_iterator = (
             (
                 self.data_loader._get_dataset_item(
                     int(idx), patch_size, sampled_hw_p, target_t
                 ),
                 location_query_patch_size,
+                num_visible,
             )
-            for idx, patch_size, sampled_hw_p, target_t, location_query_patch_size in (
+            for (
+                idx,
+                patch_size,
+                sampled_hw_p,
+                target_t,
+                location_query_patch_size,
+                num_visible,
+            ) in (
                 self._get_batch_item_params_iterator(
                     indices,
                     self.data_loader.patch_sizes,
@@ -871,9 +959,16 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             )
         )
 
+        def collate(batch: Sequence[Any]) -> tuple:
+            items = [item for item, _, _ in batch]
+            num_visible = batch[0][2]
+            if num_visible is None:
+                return self.data_loader.collator(items)
+            return self.data_loader.collator(items, num_visible=num_visible)
+
         return (
             (
-                *self.data_loader.collator([item for item, _ in batch]),
+                *collate(batch),
                 batch[0][1],
             )
             for batch in iter_batched(
@@ -916,6 +1011,12 @@ class OlmoEarthDataLoaderConfig(Config):
     # Per-sample location-query budget: if set, each rank batch draws a
     # location_query_patch_size (pixels per location query along each side) that fits it.
     max_location_queries: int | None = None
+    # Budget the online-encoder tokens instead (see OlmoEarthDataLoader.__init__).
+    encoder_token_budget: int | None = None
+    min_encoder_tokens: int = 0
+    max_num_visible: int | None = None
+    encoder_budget_half_t: bool = False
+    sync_shapes_across_ranks: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -997,6 +1098,11 @@ class OlmoEarthDataLoaderConfig(Config):
             max_timesteps=self.max_timesteps,
             tile_size=self.tile_size,
             max_location_queries=self.max_location_queries,
+            encoder_token_budget=self.encoder_token_budget,
+            min_encoder_tokens=self.min_encoder_tokens,
+            max_num_visible=self.max_num_visible,
+            encoder_budget_half_t=self.encoder_budget_half_t,
+            sync_shapes_across_ranks=self.sync_shapes_across_ranks,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
