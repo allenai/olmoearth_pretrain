@@ -57,6 +57,7 @@ from olmoearth_pretrain.evals.metrics import (
     metric_higher_is_better,
 )
 from olmoearth_pretrain.nn.algm import Algm
+from olmoearth_pretrain.nn.tmerge import Tmerge
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 
@@ -274,6 +275,7 @@ def run_finetune_eval(
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
     merge_fraction: float = 0.75,
+    tmerge_fraction: float = 0.5,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -289,6 +291,8 @@ def run_finetune_eval(
     merge_fraction: ALGM merge fraction (nn/algm.py) for FT train and eval, set on
         every Algm module of the model (fine-tuning runs in train mode, where Algm would
         otherwise draw its pretraining fraction); no effect without ALGM.
+    tmerge_fraction: temporal merge fraction (nn/tmerge.py) for FT train and eval, set
+        on every Tmerge module the same way; no effect without temporal merging.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -317,6 +321,9 @@ def run_finetune_eval(
         if isinstance(m, Algm):
             m.fraction_override = merge_fraction
             logger.info(f"ALGM merge fraction {merge_fraction} for fine-tuning")
+        if isinstance(m, Tmerge):
+            m.fraction_override = tmerge_fraction
+            logger.info(f"Temporal merge fraction {tmerge_fraction} for fine-tuning")
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):

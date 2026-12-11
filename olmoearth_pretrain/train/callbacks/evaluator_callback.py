@@ -157,6 +157,9 @@ class DownstreamTaskConfig:
     # ALGM cell merging (nn/algm.py) during FT train + eval: merge fraction f for an
     # encoder with an algm_config (sets Algm.fraction_override); ignored otherwise.
     ft_merge_fraction: float = 0.75
+    # Temporal merging (nn/tmerge.py) during FT train + eval: fraction f of the tokens
+    # removed, for an encoder with a tmerge_config (sets Tmerge.fraction_override).
+    ft_tmerge_fraction: float = 0.5
     # Fraction of training labels to use for low-label evals. Dataset-specific
     # code translates this into fixed partitions or deterministic subsamples.
     label_fraction: float = 1.0
@@ -419,6 +422,7 @@ class DownstreamEvaluator:
         self.location_query_patch_size = task.location_query_patch_size
         self.use_center_token = task.use_center_token
         self.ft_merge_fraction = task.ft_merge_fraction
+        self.ft_tmerge_fraction = task.ft_tmerge_fraction
         self.select_best_by_primary_metric = task.select_best_by_primary_metric
         self.quantize_embeddings = task.quantize_embeddings
         self.quantize_bits = task.quantize_bits
@@ -1121,6 +1125,7 @@ class DownstreamEvaluator:
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
             merge_fraction=self.ft_merge_fraction,
+            tmerge_fraction=self.ft_tmerge_fraction,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
