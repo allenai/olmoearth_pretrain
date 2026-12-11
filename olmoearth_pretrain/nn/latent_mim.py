@@ -163,7 +163,7 @@ class LatentMIM(nn.Module, DistributedMixins):
                 (see ``Encoder.forward``).
             max_length_of_unmasked_tokens: The most ``MaskValue.ONLINE_ENCODER`` tokens
                 in a sample of ``x``, if known on the CPU (see
-                ``collate_single_masked_batched``): the encoder and decoder then cut
+                ``count_seq_lengths``): the encoder and decoder then cut
                 their sequences to it without reading it from the masks (a host
                 sync, and a graph break under torch.compile).
             max_length_of_decoded_tokens: The same for ``MaskValue.DECODER`` tokens.

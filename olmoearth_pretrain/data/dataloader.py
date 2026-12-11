@@ -763,8 +763,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         """Get a mock batch, for dry-run of forward and backward pass.
 
         Returns the appropriate batch format based on num_masked_views:
-        - 1: (patch_size, MaskedOlmoEarthSample, seq_lengths, location_query_patch_size) -
-          single masked view, ``seq_lengths`` as ``collate_single_masked_batched`` returns it
+        - 1: (patch_size, MaskedOlmoEarthSample, location_query_patch_size) - single masked view
         - 2: (patch_size, MaskedOlmoEarthSample, MaskedOlmoEarthSample,
           location_query_patch_size) - double masked
 
@@ -1088,8 +1087,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         """Iterate over the dataset.
 
         Yields batches in one of two formats depending on num_masked_views:
-        - 1: (patch_size, MaskedOlmoEarthSample, seq_lengths, location_query_patch_size) -
-          single masked view, ``seq_lengths`` as ``collate_single_masked_batched`` returns it
+        - 1: (patch_size, MaskedOlmoEarthSample, location_query_patch_size) - single masked view
         - 2: (patch_size, MaskedOlmoEarthSample, MaskedOlmoEarthSample,
           location_query_patch_size) - double masked views
 
