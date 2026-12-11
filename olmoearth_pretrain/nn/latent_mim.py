@@ -19,6 +19,7 @@ from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.conv_skip import PixelReconHead, gather_conv_features
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
+from olmoearth_pretrain.nn.hc_recon import HC_RECON_KEY, HcReconConfig
 from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
@@ -96,6 +97,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         projection_only_target: bool = False,
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
+        hc_recon: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -120,6 +122,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 full copy of the encoder that the train module EMA-updates and runs
                 to full depth for a second latent target, predicted by the
                 decoder's aux output head (in addition to ``target_encoder``).
+            hc_recon: Optional per-patch capture reconstructor (arms HCR / HCRL, see
+                ``nn/hc_recon.py``) reading the HC encoder's stage-A CLS tokens. Its
+                L1 loss and metrics are returned in ``extra_metrics[HC_RECON_KEY]``.
         """
         super().__init__()
         self.encoder = encoder
@@ -130,6 +135,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         # Pixel reconstruction from the decoded tokens (one pixel per cell with pixel
         # targets); its output is returned as ``reconstructed``.
         self.pixel_recon_head = pixel_recon_head
+        self.hc_recon = hc_recon
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -195,12 +201,17 @@ class LatentMIM(nn.Module, DistributedMixins):
                 takes a token sequence.
         """
         # TODO: Input And outputs here are not consistent between encoder and decoder need a tokensandmaks++
+        encoder_kwargs: dict[str, Any] = {}
+        if self.hc_recon is not None:
+            encoder_kwargs["return_hc_cls"] = True
         output_dict = self.encoder(
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
             pixel_window=pixel_window,
+            **encoder_kwargs,
         )
+        hc_cls_tokens = output_dict.pop("hc_cls_tokens", None)
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
             output_dict
@@ -215,6 +226,10 @@ class LatentMIM(nn.Module, DistributedMixins):
         reconstructed = None
         if self.reconstructor:
             reconstructed = self.reconstructor(latent, x.timestamps, patch_size)
+        if self.hc_recon is not None:
+            assert hc_cls_tokens is not None
+            hc_preds, _ = self.hc_recon(hc_cls_tokens, x, patch_size)
+            extra_metrics[HC_RECON_KEY] = self.hc_recon.loss(hc_preds, x)
         if query_pixel_shift is not None:
             decoder_kwargs["query_pixel_shift"] = query_pixel_shift
         conv_skip = getattr(self.encoder, "conv_skip", None)
@@ -314,6 +329,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.reconstructor.apply_fsdp(**fsdp_config)
         if self.pixel_recon_head is not None:
             fully_shard(self.pixel_recon_head, **fsdp_config)
+        if self.hc_recon is not None:
+            self.hc_recon.apply_fsdp(**fsdp_config)
         if self.supervision_head is not None:
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
@@ -359,6 +376,20 @@ class LatentMIMConfig(Config):
     # Second latent target from an EMA copy of the encoder at full depth (predicted by
     # the decoder's aux output head, which this requires); see LatentMIM.
     ema_target_encoder: bool = False
+    # Per-patch capture reconstructor from the HC encoder's stage-A CLS tokens (arms
+    # HCR / HCRL; see nn/hc_recon.py). Training only.
+    hc_recon_config: HcReconConfig | None = None
+
+    def __post_init__(self) -> None:
+        """Coerce a raw dict hc_recon_config (checkpoint configs)."""
+        if isinstance(self.hc_recon_config, dict):
+            self.hc_recon_config = HcReconConfig(
+                **{
+                    k: v
+                    for k, v in self.hc_recon_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -477,4 +508,9 @@ class LatentMIMConfig(Config):
             projection_only_target=self.projection_only_target,
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
+            hc_recon=(
+                self.hc_recon_config.build()
+                if self.hc_recon_config is not None
+                else None
+            ),
         )

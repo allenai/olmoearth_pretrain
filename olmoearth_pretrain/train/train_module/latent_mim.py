@@ -18,6 +18,7 @@ from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import (
     AUX_DECODED_KEY,
+    HC_RECON_KEY,
     FrozenTargetProjection,
     LatentMIM,
 )
@@ -130,6 +131,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
+    # Weight on the HC capture reconstructor's L1 loss (arms HCR / HCRL).
+    hc_recon_loss_weight: float = 1.0
 
     def build(
         self,
@@ -212,6 +215,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
+        hc_recon_loss_weight: float = 1.0,
     ):
         """Initialize the training module.
 
@@ -259,6 +263,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
+            hc_recon_loss_weight: Weight on the model's HC capture reconstructor L1
+                loss (arms HCR / HCRL), if it has one.
         """
         super().__init__(
             model=model,
@@ -312,6 +318,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
         self.ema_target_start, self.ema_target_end = ema_target_decay
         self.ema_target_loss_weight = ema_target_loss_weight
+        self.hc_recon_loss_weight = hc_recon_loss_weight
+        if self.model.hc_recon is not None:
+            self.total_loss_name = f"{self.total_loss_name}+hc_recon"
         self.ema_target_modalities = ema_target_modalities
         if self.model.ema_target_encoder is not None:
             if not ema_target_modalities:
@@ -739,6 +748,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
+            hc_recon = extra_metrics.pop(HC_RECON_KEY, None) if extra_metrics else None
             ema_target = None
             if self.model.ema_target_encoder is not None:
                 ema_target = self.ema_target_forward(batch, patch_size)
@@ -784,6 +794,16 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["projection_target_loss"] = loss.detach()
                     extra_metrics["ema_target_loss"] = ema_loss.detach()
                     loss = loss + self.ema_target_loss_weight * ema_loss
+                if hc_recon is not None:
+                    hc_recon_loss, hc_recon_metrics = hc_recon
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    # the latent loss alone, for the recon weight calibration
+                    extra_metrics["latent_loss"] = loss.detach()
+                    loss = loss + self.hc_recon_loss_weight * hc_recon_loss
+                    extra_metrics["hc_recon_loss"] = hc_recon_loss.detach()
+                    for key, value in hc_recon_metrics.items():
+                        extra_metrics[f"recon/{key}"] = value
                 if self.mae_loss is not None:
                     mae_target = batch
                     if (
