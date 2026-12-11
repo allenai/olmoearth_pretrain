@@ -2489,14 +2489,7 @@ class Encoder(FlexiVitBase):
             patch_size,
             input_res,
         )
-        # Keep composite_encodings' key order: the modality order of
-        # collapse_and_combine_hwtc depends on it and must match the positions'.
-        tokens_dict = {
-            modality: tokens_dict.get(modality, tokens_only_dict[modality])
-            for modality in get_modalities_to_process(
-                list(tokens_only_dict), self.supported_modality_names
-            )
-        }
+        tokens_dict = {**tokens_only_dict, **tokens_dict}
         positions = self.build_rope_positions(
             tokens_only_dict,
             original_masks_dict,
