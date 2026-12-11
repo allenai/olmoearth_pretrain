@@ -71,7 +71,7 @@ def _init_worker(worker_id: int, cpus: tuple[int, ...] | None = None) -> None:
     """Worker init: ignore SIGTERM, and pin to ``cpus`` if given (reserved cores)."""
     _worker_ignore_sigterm(worker_id)
     if cpus:
-        os.sched_setaffinity(0, cpus)
+        os.sched_setaffinity(0, cpus)  # type: ignore[attr-defined]
 
 
 def _shutdown_persistent_workers(
@@ -528,14 +528,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
         split = self._resolve_cpu_split()
         if split is None:
             return batches
+        reserved = split[0]
 
         def pin_after_first() -> Iterator[OlmoEarthSample]:
             iterator = iter(batches)
             for batch in iterator:
                 if not self._main_thread_pinned:
-                    pin_main_thread(split[0])
+                    pin_main_thread(reserved)
                     self._main_thread_pinned = True
-                    logger.info("Pinned the main thread to CPUs %s", sorted(split[0]))
+                    logger.info("Pinned the main thread to CPUs %s", sorted(reserved))
                 yield batch
 
         return pin_after_first()

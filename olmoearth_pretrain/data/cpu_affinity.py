@@ -110,8 +110,11 @@ def pin_main_thread(cpus: set[int]) -> None:
     Processes inherit it too: start them inside :func:`main_thread_unpinned`.
     """
     global _unpinned_cpus
-    _unpinned_cpus = os.sched_getaffinity(0)  # called from the main thread
-    os.sched_setaffinity(threading.main_thread().native_id, cpus)
+    # Called from the main thread.
+    _unpinned_cpus = os.sched_getaffinity(0)  # type: ignore[attr-defined]
+    native_id = threading.main_thread().native_id
+    assert native_id is not None  # the main thread is always started
+    os.sched_setaffinity(native_id, cpus)  # type: ignore[attr-defined]
 
 
 @contextlib.contextmanager
@@ -129,9 +132,9 @@ def main_thread_unpinned() -> Iterator[None]:
     ):
         yield
         return
-    pinned = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, _unpinned_cpus)
+    pinned = os.sched_getaffinity(0)  # type: ignore[attr-defined]
+    os.sched_setaffinity(0, _unpinned_cpus)  # type: ignore[attr-defined]
     try:
         yield
     finally:
-        os.sched_setaffinity(0, pinned)
+        os.sched_setaffinity(0, pinned)  # type: ignore[attr-defined]
