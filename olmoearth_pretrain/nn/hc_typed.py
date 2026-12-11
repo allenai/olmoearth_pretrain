@@ -14,9 +14,13 @@ patch tokens are dropped), so there the modality types are keys / values only: b
 ``last=True`` they keep ``norm1`` / ``k`` / ``v`` and drop ``q``, the out-projection, ``norm2`` and
 the MLP (which would get no gradient), and the block computes queries for the CLS rows only.
 
-Tokens are routed with one permutation per forward pass: the flat token list is sorted by type,
-each type's slice goes through its own ``nn.Linear`` / ``nn.LayerNorm`` / ``Mlp``, and the inverse
-permutation restores the order. No per-token Python loop.
+Two equivalent code paths. ``forward`` (reference, used by the unit tests) routes every op through
+a sort / unsort of the ``[B, S]`` packed layout. ``forward_sorted`` (what the encoder runs) keeps the
+residual stream in type-sorted order for the whole stage, so the per-type norms / projections /
+MLPs act on contiguous slices with no gathers, and gathers into the packed per-patch layout only
+for the attention (one gather of q / k / v in, one of the output back per block). Padding slots of
+the packed layout form their own segment that is never computed (zero q / k / v; their outputs are
+never read). No per-token Python loop.
 """
 
 from typing import Any
@@ -53,6 +57,61 @@ class TypeRouting:
         xs = x.index_select(0, self.perm).split(self.counts, dim=0)
         outs = [m(chunk) for m, chunk, c in zip(modules, xs, self.counts) if c > 0]
         return torch.cat(outs, dim=0).index_select(0, self.inv)
+
+
+class SortedLayout:
+    """A packed ``[G, S]`` layout whose flat tokens are kept sorted by type (``forward_sorted``).
+
+    ``slot_type``: ``[G, S]`` long; ``0 .. num_types - 1`` are computed types (the last of them
+    the CLS type), ``num_types`` marks padding (never computed). The CLS rows are the last
+    ``num_cls`` slots of every sequence.
+    """
+
+    def __init__(self, slot_type: torch.Tensor, num_types: int, num_cls: int) -> None:
+        """Build the sort order once per forward pass (one host sync for the counts)."""
+        g, s = slot_type.shape
+        flat = slot_type.flatten()
+        self.g, self.s, self.num_cls, self.num_types = g, s, num_cls, num_types
+        self.perm = torch.argsort(flat, stable=True)
+        self.inv = torch.argsort(self.perm)
+        self.counts = torch.bincount(flat, minlength=num_types + 1).tolist()
+        self.group = torch.div(
+            self.perm, s, rounding_mode="floor"
+        )  # sorted row -> sequence
+        slot = torch.arange(s - num_cls, s, device=flat.device)
+        cls_flat = (torch.arange(g, device=flat.device)[:, None] * s + slot).flatten()
+        self.cls_sorted = self.inv[
+            cls_flat
+        ]  # [G * num_cls] sorted rows of the CLS slots
+
+    def to_sorted(self, x: torch.Tensor) -> torch.Tensor:
+        """``[G, S, ...]`` -> ``[N, ...]`` in sorted order."""
+        return x.reshape(self.g * self.s, *x.shape[2:]).index_select(0, self.perm)
+
+    def to_layout(self, x: torch.Tensor) -> torch.Tensor:
+        """``[N, ...]`` sorted -> ``[G, S, ...]``."""
+        return x.index_select(0, self.inv).reshape(self.g, self.s, *x.shape[1:])
+
+    def per_type(self, x: torch.Tensor, fns: list, out_dim: int) -> torch.Tensor:
+        """``fns[t]`` on each type's contiguous slice of ``x`` (``[N, ...]``).
+
+        Zeros for the padding segment and ``None`` entries.
+        """
+        outs, start = [], 0
+        for t, c in enumerate(self.counts):
+            if c:
+                fn = fns[t] if t < len(fns) else None
+                chunk = x[start : start + c]
+                outs.append(
+                    fn(chunk) if fn is not None else chunk.new_zeros(c, out_dim)
+                )
+            start += c
+        return torch.cat(outs, dim=0)
+
+    def drop_path_scale(self, p: float, x: torch.Tensor) -> torch.Tensor | None:
+        """DropPath per sequence (as Block's DropPath over the packed ``[G, S, D]``), sorted rows."""
+        keep = (torch.rand(self.g, device=x.device) >= p).to(x.dtype) / (1.0 - p)
+        return keep.index_select(0, self.group)[:, None]
 
 
 class TypedBlock(nn.Module):
@@ -169,6 +228,77 @@ class TypedBlock(nn.Module):
         h = routing.apply(x.reshape(b * s, d), [blk.norm2 for blk in blocks])
         m = routing.apply(h, [blk.mlp for blk in blocks]).reshape(b, s, d)
         return x + self.drop_path(self.ls2(m))
+
+    def _drop(self, y: torch.Tensor, layout: "SortedLayout") -> torch.Tensor:
+        p = getattr(self.drop_path, "drop_prob", 0.0) or 0.0
+        if not self.training or p == 0.0:
+            return y
+        return y * layout.drop_path_scale(p, y)
+
+    def forward_sorted(
+        self,
+        xs: torch.Tensor,
+        layout: SortedLayout,
+        attn_mask: torch.Tensor | None,
+        rope_positions: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """One block on the type-sorted residual ``xs`` (``[N, D]``).
+
+        Returns the new sorted residual, or for a ``last`` block the CLS outputs
+        ``[G, num_cls, D]``. Equal to :meth:`forward` on the packed layout (padding rows aside).
+        """
+        d = xs.shape[-1]
+        hd, nh = self.head_dim, self.num_heads
+        blocks = list(self.types)
+        rope = PositionEncoding.is_rope(self.position_encoding)
+        if rope and rope_positions is None:
+            raise ValueError("rope_positions must be provided when RoPE is enabled")
+
+        def qkv_fn(blk: Block, with_q: bool):
+            def fn(chunk: torch.Tensor) -> torch.Tensor:
+                h = blk.norm1(chunk)
+                n = chunk.shape[0]
+                k = blk.attn.k_norm(blk.attn.k(h).view(n, nh, hd)).reshape(n, d)
+                q = (
+                    blk.attn.q_norm(blk.attn.q(h).view(n, nh, hd)).reshape(n, d)
+                    if with_q
+                    else h.new_zeros(n, d)
+                )
+                return torch.cat([q, k, blk.attn.v(h)], dim=-1)
+
+            return fn
+
+        fns = [
+            qkv_fn(blk, with_q=not self.last or t == self.num_types - 1)
+            for t, blk in enumerate(blocks)
+        ]
+        qkv = layout.to_layout(layout.per_type(xs, fns, 3 * d))  # [G, S, 3D]
+        g, s = layout.g, layout.s
+        q, k, v = qkv.view(g, s, 3, nh, hd).permute(2, 0, 3, 1, 4)
+        if rope:
+            k = self._rope(k, rope_positions)
+        if self.last:
+            nc = layout.num_cls
+            cls_blk = blocks[-1]
+            q = q[:, :, s - nc :]
+            if rope:
+                q = self._rope(q, rope_positions[:, s - nc :])
+            mask = attn_mask[:, :, s - nc :] if attn_mask is not None else None
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            o = cls_blk.attn.proj(o.transpose(1, 2).reshape(g, nc, d))
+            x_q = xs.index_select(0, layout.cls_sorted).view(g, nc, d)
+            x_q = x_q + self.drop_path(self.ls1(o))
+            return x_q + self.drop_path(self.ls2(cls_blk.mlp(cls_blk.norm2(x_q))))
+        if rope:
+            q = self._rope(q, rope_positions)
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        o = layout.to_sorted(o.transpose(1, 2).reshape(g, s, d))
+        y = layout.per_type(o, [blk.attn.proj for blk in blocks], d)
+        xs = xs + self._drop(self.ls1(y), layout)
+        y = layout.per_type(
+            xs, [lambda c, blk=blk: blk.mlp(blk.norm2(c)) for blk in blocks], d
+        )
+        return xs + self._drop(self.ls2(y), layout)
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
         """Apply FSDP to the block."""

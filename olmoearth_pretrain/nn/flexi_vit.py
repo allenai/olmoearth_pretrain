@@ -39,7 +39,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchEmbed,
     FlexiPatchReconstruction,
 )
-from olmoearth_pretrain.nn.hc_typed import TypedBlock, TypeRouting
+from olmoearth_pretrain.nn.hc_typed import SortedLayout, TypedBlock
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
@@ -3021,26 +3021,23 @@ class Encoder(FlexiVitBase):
         allowed = allowed | (eye[None] & ~valid_buf[:, :, None])
         attn_mask = allowed[:, None]
         if self.hcls_config.stage_a_per_modality:
-            # Arm HCRLM: route every slot to its type's weights. Token slots: their
-            # modality's type; CLS and padding slots: the CLS type (padding outputs are
-            # never read).
+            # Arm HCRLM: token slots -> their modality's type, CLS slots -> the CLS type,
+            # padding -> its own never-computed segment. The residual stream stays in
+            # type-sorted order through stage A (see nn/hc_typed.py).
             num_types = len(self.hcls_config.type_modalities()) + 1
+            token_slot = valid_buf & ~is_cls[None]
             slot_type = self.hc_type_of_modality[mod_buf.clamp(min=0)]
-            bad = valid_buf & ~is_cls[None] & (slot_type < 0)
-            if bool(bad.any()):
+            if bool((token_slot & (slot_type < 0)).any()):
                 raise ValueError(
                     "HCRLM: a visible stage-A token's modality has no stage-A weights"
                 )
-            slot_type = torch.where(valid_buf & ~is_cls[None], slot_type, num_types - 1)
-            routing = TypeRouting(slot_type.flatten(), num_types)
+            slot_type = torch.where(token_slot, slot_type, num_types)
+            slot_type[:, max_len:] = num_types - 1
+            layout = SortedLayout(slot_type, num_types, num_cls)
+            xs = layout.to_sorted(buf)
             for blk in self.hc_blocks:
-                buf = blk(
-                    x=buf,
-                    routing=routing,
-                    attn_mask=attn_mask,
-                    rope_positions=pos_buf,
-                    num_cls=num_cls,
-                )
+                xs = blk.forward_sorted(xs, layout, attn_mask, pos_buf)
+            return xs.reshape(batch_size, num_cells, num_cls, dim)
         else:
             for blk in self.hc_blocks:
                 buf = blk(x=buf, attn_mask=attn_mask, rope_positions=pos_buf)

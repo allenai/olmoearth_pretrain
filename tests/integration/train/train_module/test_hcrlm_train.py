@@ -19,7 +19,7 @@ from olmo_core.optim.adamw import AdamWConfig
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.nn.attention import Block
 from olmoearth_pretrain.nn.hc_recon import HC_RECON_KEY
-from olmoearth_pretrain.nn.hc_typed import TypedBlock, TypeRouting
+from olmoearth_pretrain.nn.hc_typed import SortedLayout, TypedBlock, TypeRouting
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
@@ -78,26 +78,31 @@ def _train_module(type_modalities: list[str] | None = None) -> LatentMIMTrainMod
     return train_module
 
 
-def _block0_io(enc, batch_a, batch_b):
-    """Inputs / outputs of stage-A block 0 for two batches, plus the CLS slot flags."""
-    store: dict = {}
+def _record_block0(enc, batch) -> dict:
+    """Run the encoder; record stage-A block 0's rows in packed ``[G, S]`` layout.
 
-    def pre(mod, args, kwargs):
-        store.setdefault("in", []).append(kwargs["x"].detach().clone())
+    Returns its input / output rows and each slot's type (``num_types`` = padding).
+    """
+    blk = enc.hc_blocks[0]
+    orig = blk.forward_sorted
+    rec: dict = {}
 
-    def post(mod, args, kwargs, out):
-        store.setdefault("out", []).append(out.detach().clone())
+    def wrapped(xs, layout, attn_mask, rope_positions):
+        out = orig(xs, layout, attn_mask, rope_positions)
+        rec["in"] = layout.to_layout(xs.detach().clone())
+        rec["out"] = layout.to_layout(out.detach().clone())
+        types = torch.repeat_interleave(
+            torch.arange(len(layout.counts)), torch.tensor(layout.counts)
+        )
+        rec["types"] = layout.to_layout(types)
+        return out
 
-    h1 = enc.hc_blocks[0].register_forward_pre_hook(pre, with_kwargs=True)
-    h2 = enc.hc_blocks[0].register_forward_hook(post, with_kwargs=True)
-    enc(batch_a, patch_size=PS, input_res=10)
-    enc(batch_b, patch_size=PS, input_res=10)
-    h1.remove()
-    h2.remove()
-    seq = store["in"][0].shape[1]
-    is_cls = torch.zeros(seq, dtype=torch.bool)
-    is_cls[-2:] = True
-    return store, is_cls
+    blk.forward_sorted = wrapped
+    try:
+        enc(batch, patch_size=PS, input_res=10)
+    finally:
+        del blk.forward_sorted
+    return rec
 
 
 @pytest.mark.parametrize("last", [False, True])
@@ -145,6 +150,65 @@ def test_typed_block_equals_block_with_shared_weights(pe: str, last: bool) -> No
         torch.testing.assert_close(out[:, :-2], x[:, :-2])
     else:
         torch.testing.assert_close(out, expect)
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_forward_sorted_equals_forward(last: bool) -> None:
+    """The encoder's sorted-residual path == the reference routed path.
+
+    Outputs and gradients, padding rows aside, drop-path off.
+    """
+    torch.manual_seed(0)
+    kw = dict(
+        dim=16,
+        num_heads=2,
+        mlp_ratio=2.0,
+        qkv_bias=True,
+        norm_layer=torch.nn.LayerNorm,
+        position_encoding="rope_3d_mixed",
+    )
+    blk = TypedBlock(3, last=last, **kw)
+    g, s, nc = 5, 9, 2
+    slot_type = torch.randint(0, 3, (g, s))
+    slot_type[:, -nc:] = 2
+    pad = torch.zeros(g, s, dtype=torch.bool)
+    pad[1, 3 : s - nc] = True  # a sequence with padding
+    pad[3, 5 : s - nc] = True
+    slot_type[:, : s - nc][pad[:, : s - nc]] = 3  # padding segment
+    valid = ~pad
+    mask = (torch.rand(g, 1, s, s) < 0.7) & valid[:, None, None, :]
+    mask[:, :, -nc:] = valid[:, None, None, :]  # CLS sees every valid token
+    mask |= torch.eye(s, dtype=torch.bool)[None, None] & ~valid[:, None, :, None]
+    mask |= torch.eye(s, dtype=torch.bool)[None, None]
+    pos = torch.randn(g, s, 3) * 5
+    x = torch.randn(g, s, 16)
+    x[pad] = 0.0
+    x1 = x.clone().requires_grad_(True)
+    x2 = x.clone().requires_grad_(True)
+    # reference: padding rows routed to the CLS type (outputs unused)
+    ref_types = torch.where(slot_type == 3, 2, slot_type)
+    ref = blk(x1, TypeRouting(ref_types.flatten(), 3), mask, pos, num_cls=nc)
+    layout = SortedLayout(slot_type, 3, nc)
+    out = blk.forward_sorted(layout.to_sorted(x2), layout, mask, pos)
+    if last:
+        torch.testing.assert_close(out, ref[:, -nc:])
+        gsum = ref[:, -nc:].pow(2).sum()
+        osum = out.pow(2).sum()
+    else:
+        out = layout.to_layout(out)
+        torch.testing.assert_close(out[valid], ref[valid])
+        gsum = ref[valid].pow(2).sum()
+        osum = out[valid].pow(2).sum()
+    g1 = torch.autograd.grad(gsum, [x1, *blk.parameters()], allow_unused=True)
+    g2 = torch.autograd.grad(osum, [x2, *blk.parameters()], allow_unused=True)
+    torch.testing.assert_close(g1[0][valid], g2[0][valid])
+    for a, b in zip(g1[1:], g2[1:]):
+        if a is None or b is None:
+            assert (a is None or a.abs().sum() == 0) and (
+                b is None or b.abs().sum() == 0
+            )
+        else:
+            torch.testing.assert_close(a, b)
 
 
 @pytest.mark.parametrize("ps", [1, 2, 4, 8])
@@ -203,14 +267,14 @@ def test_tokens_see_only_their_modality() -> None:
     """Block 0: perturbing S1 inputs changes only S1 token rows and CLS rows."""
     model = _train_module().model
     batch = hcr._batch(all_visible=True)
-    store, is_cls = _block0_io(
-        model.encoder, batch, batch._replace(sentinel1=batch.sentinel1 + 3.0)
-    )
-    in_changed = (store["in"][0] - store["in"][1]).abs().amax(-1) > 1e-6
-    out_changed = (store["out"][0] - store["out"][1]).abs().amax(-1) > 1e-6
-    assert in_changed.any() and not (in_changed & is_cls[None]).any()
-    assert (out_changed & is_cls[None]).any()
-    assert not (out_changed & ~in_changed & ~is_cls[None]).any()
+    a = _record_block0(model.encoder, batch)
+    b = _record_block0(model.encoder, batch._replace(sentinel1=batch.sentinel1 + 3.0))
+    is_cls = a["types"] == len(TYPES)
+    in_changed = (a["in"] - b["in"]).abs().amax(-1) > 1e-6
+    out_changed = (a["out"] - b["out"]).abs().amax(-1) > 1e-6
+    assert in_changed.any() and not (in_changed & is_cls).any()
+    assert (out_changed & is_cls).any()
+    assert not (out_changed & ~in_changed & ~is_cls).any()
 
 
 @pytest.mark.parametrize(
@@ -230,27 +294,9 @@ def test_type_weights_act_on_their_tokens_only(type_index: int, param: str) -> N
     w = enc_b.hc_blocks[0].types[type_index].get_parameter(param)
     with torch.no_grad():
         w.add_(torch.randn_like(w))
-    store_a: dict = {}
-    store_b: dict = {}
-    for e, st in ((enc, store_a), (enc_b, store_b)):
-
-        def post(mod, args, kwargs, out, st=st):
-            st["out"] = out.detach().clone()
-
-        def pre(mod, args, kwargs, st=st):
-            st["routing"] = kwargs["routing"]
-
-        h1 = e.hc_blocks[0].register_forward_hook(post, with_kwargs=True)
-        h2 = e.hc_blocks[0].register_forward_pre_hook(pre, with_kwargs=True)
-        e(batch, patch_size=PS, input_res=10)
-        h1.remove()
-        h2.remove()
-    changed = ((store_a["out"] - store_b["out"]).abs().amax(-1) > 1e-6).flatten()
-    routing = store_a["routing"]
-    types = torch.empty_like(routing.perm)
-    types[routing.perm] = torch.repeat_interleave(
-        torch.arange(len(routing.counts)), torch.tensor(routing.counts)
-    )
+    ra, rb = _record_block0(enc, batch), _record_block0(enc_b, batch)
+    changed = (ra["out"] - rb["out"]).abs().amax(-1) > 1e-6
+    types = ra["types"]
     assert changed.any()
     if param == "attn.v.weight":
         allowed = (types == type_index) | (types == 3)
