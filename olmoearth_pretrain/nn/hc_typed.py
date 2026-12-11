@@ -36,10 +36,22 @@ from olmoearth_pretrain.nn.encodings import (
     apply_2d_mixed_rope,
     apply_3d_axial_rope,
     apply_3d_mixed_rope,
-    apply_rope_cos_sin,
-    axial_2d_rope_cos_sin,
-    mixed_3d_rope_cos_sin,
 )
+
+# Rotate exactly as this code base's Attention does: newer branches build cos / sin tables
+# (axial 2D, mixed 3D); older ones (the FT harness branches) apply the rotation directly.
+try:
+    from olmoearth_pretrain.nn.encodings import (
+        apply_rope_cos_sin,
+        axial_2d_rope_cos_sin,
+        mixed_3d_rope_cos_sin,
+    )
+
+    _ROPE_TABLES = True
+except ImportError:  # pragma: no cover - FT harness branches
+    from olmoearth_pretrain.nn.encodings import apply_2d_axial_rope
+
+    _ROPE_TABLES = False
 
 
 class TypeRouting:
@@ -155,10 +167,12 @@ class TypedBlock(nn.Module):
         """Rotate ``x`` (``[B, H, S, D]``) at ``positions`` (``[B, S, P]``) as :class:`Attention` does."""
         pe = self.position_encoding
         if pe == PositionEncoding.AXIAL_2D_ROPE:
+            if not _ROPE_TABLES:
+                return apply_2d_axial_rope(x, positions, base=self.rope_base)
             return apply_rope_cos_sin(
                 x, *axial_2d_rope_cos_sin(x, positions, self.rope_base)
             )
-        if pe == PositionEncoding.MIXED_3D_ROPE:
+        if pe == PositionEncoding.MIXED_3D_ROPE and _ROPE_TABLES:
             return apply_rope_cos_sin(
                 x, *mixed_3d_rope_cos_sin(x, positions, self.rope_mixed_freqs)
             )
