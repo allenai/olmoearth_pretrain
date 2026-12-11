@@ -520,3 +520,33 @@ class TestPrecomputedModality:
         dataset = self.dataset(setup_h5py_dir, tmp_path, [5], values, normalize=True)
         _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
         assert np.all(item.bluetopo == MISSING_VALUE)  # type: ignore
+
+
+def test_filter_skips_modalities_absent_from_metadata(tmp_path: Path) -> None:
+    """A training modality with no metadata column is left out of the filter.
+
+    A concat sub-dataset may lack a modality entirely (NISAR in osm_sampling). Samples
+    are filtered on the modalities the metadata CSV does have.
+    """
+    import pandas as pd
+
+    h5py_dir = UPath(tmp_path)
+    pd.DataFrame(
+        {
+            Modality.SENTINEL2_L2A.name: [1, 0, 3],
+            Modality.SENTINEL1.name: [0, 0, 2],
+        }
+    ).to_csv(h5py_dir / "sample_metadata.csv", index=False)
+    dataset = OlmoEarthDataset(
+        h5py_dir=h5py_dir,
+        training_modalities=[
+            Modality.SENTINEL2_L2A.name,
+            Modality.SENTINEL1.name,
+            Modality.NISAR_ASC.name,
+            Modality.NISAR_DESC.name,
+        ],
+        dtype=np.float32,
+    )
+    dataset.sample_indices = np.arange(3)
+    dataset._filter_sample_indices_for_training()
+    np.testing.assert_array_equal(dataset.sample_indices, [0, 2])
