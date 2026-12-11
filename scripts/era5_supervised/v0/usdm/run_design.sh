@@ -7,6 +7,14 @@
 #   class5 <seed>   five-class draw windows_eval_c<seed> (alt_eval_tables.py
 #                   --mode class5 on dpast26) -> embeddings_c<seed> for the arm
 #                   queue -> probes with both readouts -> reference baselines
+#   classes <5|7> <26|39|52> <seed>
+#                   class-balanced set windows_eval_k<K>w<L>_<seed>: K classes
+#                   of the L-week change, the change the set is scored on
+#                   (alt_eval_tables.py --mode class<K> --balance-target
+#                   dpast<L>) -> embeddings_k<K>w<L>_<seed> -> probes of the
+#                   26-, 39- and 52-week changes with both readouts -> reference
+#                   baselines (ridge on the window summaries among them).
+#                   k5w26_0 / k5w26_1 are the c0 / c1 draws of `class5`.
 #   lags            long-lag targets (39, 52 weeks) on the u0 / u1 draws
 #                   (windows_eval_u<k>_lags) -> probes on their existing
 #                   embeddings with both readouts -> reference baselines with
@@ -31,7 +39,25 @@ probe() {  # probe <emb dir> <table> <results prefix> <tasks>
     --pooling mean --results-dir "${ROOT}/$3" --workers "${WORKERS}" --threads 2
 }
 
-case "${1:?class5 <seed> | lags}" in
+case "${1:?class5 <seed> | classes <5|7> <lag> <seed> | lags}" in
+  classes)
+    k="${2:?5 or 7 classes}"; lag="${3:?26, 39 or 52 weeks}"; seed="${4:?seed 0 or 1}"
+    name="k${k}w${lag}"
+    # Seed 1 excludes seed 0's windows, so it needs that table (deterministic;
+    # built here too if the seed-0 job has not written it yet).
+    python "${U}/alt_eval_tables.py" --root "${ROOT}" --name "windows_eval_${name}_0" --mode "class${k}" \
+      --balance-target "dpast${lag}" --seed 0 --exclude "${PRIOR}"
+    if [[ "${seed}" != "0" ]]; then
+      python "${U}/alt_eval_tables.py" --root "${ROOT}" --name "windows_eval_${name}_${seed}" --mode "class${k}" \
+        --balance-target "dpast${lag}" --seed "${seed}" --exclude "${PRIOR},windows_eval_${name}_0"
+    fi
+    python "${U}/dump_embeddings.py" --root "${ROOT}" --queue "${U}/queues/arms.json" \
+      --table "windows_eval_${name}_${seed}" --out "embeddings_${name}_${seed}"
+    probe "embeddings_${name}_${seed}" "windows_eval_${name}_${seed}" "probe_results_${name}_${seed}" \
+      "[usdm_dpast26_eval,usdm_dpast39_eval,usdm_dpast52_eval]"
+    python "${U}/baselines.py" --root "${ROOT}" --table "windows_eval_${name}_${seed}" \
+      --targets dpast26,dpast39,dpast52 --lag-oracle 26,39,52
+    ;;
   class5)
     seed="${2:?seed 0 or 1}"
     # c1 excludes c0, so it needs c0's table (deterministic; built here too if

@@ -8,8 +8,15 @@ prints for every (design, task), at the task's registry probe LR (or
 * ``F`` / ``F_test``: between-arm variance over seed variance of val / test R2
   across the step-50k arms with at least two seeds (how well the design tells
   pretraining recipes apart), with its p-value;
+* ``seed_sd`` / ``seed_sd_test``: SD of val / test R2 between the seeds of an
+  arm, pooled over the arms;
 * ``floor``: the random-init encoders (``init_*``), ``ref``: the reference arm,
-  ``gain`` = ref - floor and ``gain_z`` = gain over the two groups' seed SD;
+  ``gain`` = ref - floor, ``gain_z`` = gain over the two groups' seed SD, and
+  ``gain_sd`` / ``gain_sd_test`` = gain over ``seed_sd`` / ``seed_sd_test``;
+* ``ridge`` / ``ridge_test`` (``--baselines <draw>=<table>``): val / test R2 of
+  the encoder-free ridge regression on the window summaries (``baselines.py``,
+  ``window/linear``), fitted on the same train windows: what a simple model
+  reaches on that draw and target;
 * ``plateau_lr`` and ``F_plateau``: the LR with the best median val R2 over the
   arms and F there, to see whether the registry LR sits off the plateau;
 * ``n``: windows used per split (targets undefined on some windows).
@@ -29,6 +36,7 @@ Usage (repo root)::
     python scripts/era5_supervised/v0/usdm/compare_designs.py \
         --results u0/last4=probe_results_u0_last4 u0/pooled=probe_results_u0 \
                   c0/last4=probe_results_c0_last4 c0/pooled=probe_results_c0 \
+        --baselines u0=windows_eval_u0_lags c0=windows_eval_c0 \
         --tasks usdm_dpast26_eval,usdm_dpast52_eval --out designs.json
 """
 
@@ -212,11 +220,13 @@ def design_row(frame: pd.DataFrame, task: str, lr: float | None) -> tuple[dict, 
     summary = dict(
         lr=float(values["lr"].iloc[0]) if len(values) else np.nan,
         arms=f_val["arms"], F=f_val["F"], p=f_val["p"], F_test=f_test["F"],
-        seed_sd=f_val["pooled_sd"],
+        seed_sd=f_val["pooled_sd"], seed_sd_test=f_test["pooled_sd"],
         floor=floor_val, floor_sd=floor_sd, ref=ref_val, ref_sd=ref_sd,
         gain=ref_val - floor_val,
         gain_z=(ref_val - floor_val) / np.sqrt((floor_sd**2 + ref_sd**2) / 2),
+        gain_sd=(ref_val - floor_val) / f_val["pooled_sd"],
         floor_test=floor_test, ref_test=ref_test, gain_test=ref_test - floor_test,
+        gain_sd_test=(ref_test - floor_test) / f_test["pooled_sd"],
         best_arm=float(by_arm["val"].mean().max()) if len(arms) else np.nan,
         plateau_lr=plateau_lr, F_plateau=f_plateau["F"],
         n_train=used.get("n_train"), n_val=used.get("n_val"), n_test=used.get("n_test"),
@@ -296,6 +306,12 @@ def main() -> None:
         default="",
         help="comma list of arms to leave out (e.g. an outlier)",
     )
+    ap.add_argument(
+        "--baselines",
+        nargs="*",
+        default=[],
+        help="<draw>=<window table>: add the ridge-on-window-summaries R2 of that table",
+    )
     ap.add_argument("--out", default=None, help="also write everything as JSON here")
     args = ap.parse_args()
     pd.set_option("display.width", 320)
@@ -304,6 +320,12 @@ def main() -> None:
     root = Path(args.root)
     lrs = {k: float(v) for k, v in (item.split("=") for item in args.lr)}
     excluded = {arm for arm in args.exclude_arms.split(",") if arm}
+    ridge: dict[str, dict] = {}
+    for item in args.baselines:
+        draw, _, table_name = item.partition("=")
+        path = root / "meta" / f"baselines_{table_name}.json"
+        if path.exists():
+            ridge[draw] = json.loads(path.read_text())
     rows, means = [], {}
     for item in args.results:
         label, _, sub = item.partition("=")
@@ -315,6 +337,15 @@ def main() -> None:
             if task not in set(frame["task"]):
                 continue
             summary, arm_means = design_row(frame, task, lrs.get(task))
+            target = re.fullmatch(r"usdm_(.+)_eval", task)
+            scores = (
+                ridge.get(draw, {}).get(target.group(1), {}).get("window/linear")
+                if target
+                else None
+            )
+            if draw in ridge:
+                summary["ridge"] = scores["val"] if scores else np.nan
+                summary["ridge_test"] = scores["test"] if scores else np.nan
             rows.append(dict(draw=draw, readout=readout, task=task, **summary))
             means[(draw, readout, task)] = arm_means
     table = pd.DataFrame(rows)
