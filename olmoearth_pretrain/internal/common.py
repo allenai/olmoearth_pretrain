@@ -195,7 +195,7 @@ def build_launch_config(
     # torch.compile's on-disk caches (Inductor-compiled graphs, Triton kernels). On Weka
     # they outlive the job: a restart reuses the compiled kernels.
     inductor_cache_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
-    if inductor_cache_dir is not None:
+    if weka_buckets and inductor_cache_dir is not None:
         logger.info(f"Propagating TORCHINDUCTOR_CACHE_DIR: {inductor_cache_dir}")
         env_vars.append(
             BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=inductor_cache_dir)
