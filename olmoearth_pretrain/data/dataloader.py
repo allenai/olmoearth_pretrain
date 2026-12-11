@@ -1,6 +1,7 @@
 """OlmoEarth Pretrain DataLoader."""
 
 import atexit
+import copy
 import functools
 import logging
 import math
@@ -776,6 +777,12 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         """
         self.data_loader = data_loader
         self._epoch_state = epoch_state
+        # The collator's masking strategy can count the batches it has masked
+        # (RandomIncreasingMaskingStrategy), so a reused worker restarts each epoch
+        # from this unused copy, as a freshly spawned worker would.
+        self._initial_collator = (
+            copy.deepcopy(data_loader.collator) if epoch_state is not None else None
+        )
         self.rngs = self._build_shape_rngs()
         # Dataloader-side masking configuration
         self.transform = data_loader.transform
@@ -813,6 +820,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         epoch, batches_processed, base_seed = (int(v) for v in self._epoch_state[:])
         self.data_loader._epoch = epoch
         self.data_loader.batches_processed = batches_processed
+        self.data_loader.collator = copy.deepcopy(self._initial_collator)
         self.rngs = self._build_shape_rngs()
         worker_info = self.worker_info
         if base_seed >= 0 and worker_info is not None:
