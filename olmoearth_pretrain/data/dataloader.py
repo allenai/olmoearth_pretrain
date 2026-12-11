@@ -780,9 +780,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         # The collator's masking strategy can count the batches it has masked
         # (RandomIncreasingMaskingStrategy), so a reused worker restarts each epoch
         # from this unused copy, as a freshly spawned worker would.
-        self._initial_collator = (
-            copy.deepcopy(data_loader.collator) if epoch_state is not None else None
-        )
+        self._initial_collator = copy.deepcopy(data_loader.collator)
         self.rngs = self._build_shape_rngs()
         # Dataloader-side masking configuration
         self.transform = data_loader.transform
