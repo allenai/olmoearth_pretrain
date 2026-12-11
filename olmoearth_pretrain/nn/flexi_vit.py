@@ -2139,6 +2139,59 @@ class AttentionPoolerConfig(Config):
         )
 
 
+@dataclass
+class HierarchicalClsConfig(Config):
+    """Two-stage encoder with per-patch CLS tokens (FT-efficient arm HC, 2026-12-11).
+
+    Stage A (``stage_a_depth`` blocks at ``stage_a_dim``) runs global attention over the
+    usual visible tokens plus ``num_cls`` CLS tokens per spatial patch. The CLS tokens
+    exist at every patch, even where all its tokens are masked, and start from
+    ``num_cls`` learned vectors shared across patches; their RoPE position is their
+    patch's ``(row, col)``. Stage B (the encoder's own ``blocks``, at ``embedding_size``)
+    runs on one token per patch, ``LayerNorm(concat(CLS_1, ..., CLS_k))``; the stage-A
+    patch tokens are dropped.
+
+    The patch embeddings stay at ``embedding_size`` so the frozen projection-only target
+    (``FrozenTargetProjection``, a copy of the patch embeddings) is unchanged; a learned
+    ``Linear(embedding_size, stage_a_dim)`` and composite encodings at ``stage_a_dim``
+    bring the tokens down to the stage-A width. Requires
+    ``num_cls * stage_a_dim == embedding_size``, a RoPE position encoding and a mean
+    pooler (``AttentionPoolerConfig(mean_pool=True)``).
+    """
+
+    stage_a_dim: int = 384
+    stage_a_depth: int = 4
+    stage_a_num_heads: int = 6
+    num_cls: int = 2
+
+    def validate(
+        self,
+        *,
+        embedding_size: int,
+        position_encoding: str,
+        attention_pooler_config: "AttentionPoolerConfig | None",
+        use_flash_attn: bool,
+        num_register_tokens: int,
+    ) -> None:
+        """Check the HC stages against the encoder they attach to."""
+        if self.num_cls * self.stage_a_dim != embedding_size:
+            raise ValueError(
+                f"num_cls * stage_a_dim ({self.num_cls} * {self.stage_a_dim}) must equal "
+                f"the encoder embedding_size ({embedding_size})"
+            )
+        if self.stage_a_dim % self.stage_a_num_heads != 0:
+            raise ValueError(
+                f"stage_a_dim ({self.stage_a_dim}) must be divisible by "
+                f"stage_a_num_heads ({self.stage_a_num_heads})"
+            )
+        if not PositionEncoding.is_rope(position_encoding):
+            raise ValueError("HC needs a RoPE position encoding for its CLS tokens")
+        if attention_pooler_config is None or not attention_pooler_config.mean_pool:
+            raise ValueError("HC needs AttentionPoolerConfig(mean_pool=True)")
+        if use_flash_attn or num_register_tokens:
+            raise NotImplementedError("HC supports neither flash attn nor registers")
+
+
 class Encoder(FlexiVitBase):
     """Encoder module that processes masked input samples into token representations."""
 
@@ -2182,6 +2235,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
+        hcls_config: HierarchicalClsConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2245,6 +2299,9 @@ class Encoder(FlexiVitBase):
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
             conv_skip_config: If set, add a pixel-resolution conv skip path
                 (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
+            hcls_config: If set, the two-stage per-patch CLS encoder (arm HC); see
+                :class:`HierarchicalClsConfig`. ``depth`` / ``num_heads`` then describe
+                stage B.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2350,7 +2407,58 @@ class Encoder(FlexiVitBase):
             aggregate_then_project=aggregate_then_project,
         )
 
+        # Arm HC: stage-A width projection + composite encodings, stage-A blocks, the
+        # learned CLS init and the norm over the concatenated CLS outputs. Stage B is
+        # ``self.blocks``.
+        self.hcls_config = hcls_config
+        self.hc_blocks: nn.ModuleList | None = None
+        if hcls_config is not None:
+            hcls_config.validate(
+                embedding_size=embedding_size,
+                position_encoding=self.position_encoding,
+                attention_pooler_config=attention_pooler_config,
+                use_flash_attn=use_flash_attn,
+                num_register_tokens=num_register_tokens,
+            )
+            stage_a_dim = hcls_config.stage_a_dim
+            self.hc_in_proj = nn.Linear(embedding_size, stage_a_dim)
+            # replaces the embedding_size-wide encodings built by FlexiVitBase
+            self.composite_encodings = CompositeEncodings(
+                stage_a_dim,
+                self.supported_modalities,
+                None,
+                self.learnable_channel_embeddings,
+                self.random_channel_embeddings,
+                tokenization_config=self._base_tokenization_config,
+                position_encoding=self.position_encoding,
+            )
+            self.hc_blocks = nn.ModuleList(
+                [
+                    Block(
+                        stage_a_dim,
+                        hcls_config.stage_a_num_heads,
+                        mlp_ratio,
+                        qkv_bias=True,
+                        qk_norm=qk_norm,
+                        norm_layer=nn.LayerNorm,
+                        cross_attn=False,
+                        drop_path=drop_path,
+                        use_flash_attn=False,
+                        position_encoding=self.position_encoding,
+                        rope_base=self.rope_base,
+                        rope_mixed_base=self.rope_mixed_base,
+                        temporal_rope_dim_frac=self.temporal_rope_dim_frac,
+                        rope_temporal_base=self.rope_temporal_base,
+                    )
+                    for _ in range(hcls_config.stage_a_depth)
+                ]
+            )
+            self.hc_cls = nn.Parameter(torch.zeros(hcls_config.num_cls, stage_a_dim))
+            self.hc_cls_norm = nn.LayerNorm(hcls_config.num_cls * stage_a_dim)
+
         self.apply(self._init_weights)
+        if hcls_config is not None:
+            nn.init.trunc_normal_(self.hc_cls, std=0.02)
 
         # Optional pixel-resolution conv skip path (see nn/conv_skip.py). Not used by
         # Encoder.forward: LatentMIM calls it for the decoder queries, fine-tuning heads
@@ -2622,6 +2730,198 @@ class Encoder(FlexiVitBase):
             tokens, _ = self.add_removed_tokens(tokens, indices, mask)
         return tokens
 
+    def _build_temporal_flag(
+        self,
+        tokens_only_dict: dict[str, Tensor],
+        original_masks_dict: dict[str, Tensor],
+    ) -> Tensor:
+        """``[B, N]`` bool in collapsed order: True for tokens with a time axis (arm HC)."""
+        available_modalities = return_modalities_from_dict(tokens_only_dict)
+        modalities_to_process = get_modalities_to_process(
+            available_modalities, self.supported_modality_names
+        )
+        flag_dict: dict[str, Tensor] = {}
+        for modality_name in modalities_to_process:
+            tokens = tokens_only_dict[modality_name]
+            value = 1.0 if tokens.ndim in (4, 6) else 0.0
+            flag_dict[modality_name] = torch.full(
+                (*tokens.shape[:-1], 1), value, dtype=torch.float32, device=tokens.device
+            )
+        flag_dict.update(original_masks_dict)
+        flat, _ = self.collapse_and_combine_hwtc(flag_dict)
+        return flat[..., 0] > 0.5
+
+    def _apply_attn_hcls(
+        self,
+        x: dict[str, Tensor],
+        timestamps: Tensor,
+        patch_size: int,
+        input_res: int,
+        fast_pass: bool,
+        location_query_patch_size: int | None,
+        skip_attention_pooler: bool,
+    ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
+        """:meth:`apply_attn` for the two-stage per-patch CLS encoder (arm HC).
+
+        Stage A: the visible tokens (projected to ``stage_a_dim``, composite encodings at
+        that width, full 3D RoPE) plus ``num_cls`` CLS tokens per patch cell, all under
+        global attention. Padding slots are always masked out as keys, so a CLS token
+        reads only visible tokens. CLS position: its patch ``(row, col)``; under 3D RoPE
+        the time coordinate is the sample's mean over its non-missing time-axis tokens
+        (the temporal centre of its acquisitions, independent of the MIM mask; 0 if it
+        has none). Zero would put the CLS tokens at 2000-01-01, centuries of RoPE
+        rotations away from every real token.
+
+        Stage B (``self.blocks``): one token per cell, ``hc_cls_norm(concat(CLS))``, with
+        RoPE at ``(0, row, col)``: one shared time coordinate, so the temporal rotation
+        cancels and the attention is spatial-only. Then ``self.norm`` and the MeanPooler
+        over one all-visible token per cell (``location_valid`` is all True).
+
+        Per-token output: every visible spatial token gets its cell's stage-B output
+        (the mean of a cell's visible tokens is that output); masked and non-spatial
+        tokens get zeros. Returned at ``embedding_size``.
+        """
+        assert self.hcls_config is not None and self.hc_blocks is not None
+        tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
+            self.split_tokens_masks_and_dims(x)
+        )
+        tokens_only_dict = {
+            name: self.hc_in_proj(value) for name, value in tokens_only_dict.items()
+        }
+        tokens_dict = self.composite_encodings.forward(
+            tokens_only_dict, timestamps, patch_size, input_res
+        )
+        positions = self.build_rope_positions(
+            tokens_only_dict,
+            original_masks_dict,
+            patch_size,
+            input_res,
+            timestamps=timestamps,
+        )
+        assert positions is not None
+        is_3d = PositionEncoding.is_3d_rope(self.position_encoding)
+        tokens_dict.update(original_masks_dict)
+        tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        batch_size = tokens.shape[0]
+
+        spatial_grid = self._patch_grid_hw(tokens_only_dict)
+        n_h, n_w = spatial_grid
+        num_cells = n_h * n_w
+        cell_index = self._build_cell_index(
+            tokens_only_dict, original_masks_dict, spatial_grid
+        )
+        gsd_ratio = (
+            CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
+            * self.rope_coordinate_scale
+        )
+        rows = torch.arange(n_h, device=tokens.device, dtype=torch.float32) * gsd_ratio
+        cols = torch.arange(n_w, device=tokens.device, dtype=torch.float32) * gsd_ratio
+        row_g, col_g = torch.meshgrid(rows, cols, indexing="ij")
+        cell_rc = torch.stack([row_g.flatten(), col_g.flatten()], dim=-1)
+        cell_rc = cell_rc[None].expand(batch_size, -1, -1)
+        if is_3d:
+            timed = self._build_temporal_flag(
+                tokens_only_dict, original_masks_dict
+            ) & (mask != MaskValue.MISSING.value)
+            t_sum = (positions[..., 0] * timed).sum(dim=1)
+            t_cls = t_sum / timed.sum(dim=1).clamp(min=1)
+            cls_positions = torch.cat(
+                [t_cls[:, None, None].expand(-1, num_cells, 1), cell_rc], dim=-1
+            )
+            stage_b_positions = torch.cat(
+                [cell_rc.new_zeros(batch_size, num_cells, 1), cell_rc], dim=-1
+            )
+        else:
+            cls_positions = stage_b_positions = cell_rc
+
+        # ---- stage A: visible tokens + per-cell CLS tokens ----
+        tokens, indices, new_mask, _, _, bool_mask = self._maybe_remove_masked_tokens(
+            tokens, mask, fast_pass
+        )
+        if bool_mask is not None:
+            positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+        num_cls = self.hcls_config.num_cls
+        stage_a_dim = self.hcls_config.stage_a_dim
+        cls_tokens = (
+            self.hc_cls.to(tokens.dtype)[None, None]
+            .expand(batch_size, num_cells, num_cls, stage_a_dim)
+            .reshape(batch_size, num_cells * num_cls, stage_a_dim)
+        )
+        cls_positions = (
+            cls_positions[:, :, None]
+            .expand(-1, -1, num_cls, -1)
+            .reshape(batch_size, num_cells * num_cls, -1)
+        )
+        num_visible = tokens.shape[1]
+        stage_a = torch.cat([tokens, cls_tokens], dim=1)
+        stage_a_positions = torch.cat([positions, cls_positions], dim=1)
+        attn_mask = None
+        if new_mask is not None:
+            attn_mask = torch.cat(
+                [
+                    new_mask.bool(),
+                    new_mask.new_ones(batch_size, num_cells * num_cls, dtype=torch.bool),
+                ],
+                dim=1,
+            )
+        for blk in self.hc_blocks:
+            stage_a = blk(
+                x=stage_a, attn_mask=attn_mask, rope_positions=stage_a_positions
+            )
+
+        # ---- stage B: one token per patch cell ----
+        cell_tokens = self.hc_cls_norm(
+            stage_a[:, num_visible:].reshape(
+                batch_size, num_cells, num_cls * stage_a_dim
+            )
+        )
+        for blk in self.blocks:
+            cell_tokens = blk(
+                x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
+            )
+        cell_tokens = self.norm(cell_tokens)
+
+        location_token_output = None
+        if self.attention_pooler is not None and not skip_attention_pooler:
+            location_tokens, location_query_positions, student_location_tokens, valid = (
+                self.attention_pooler(
+                    patch_tokens=cell_tokens,
+                    cell_index=torch.arange(num_cells, device=tokens.device)[
+                        None
+                    ].expand(batch_size, -1),
+                    visible_mask=torch.ones(
+                        batch_size, num_cells, dtype=torch.bool, device=tokens.device
+                    ),
+                    spatial_grid=spatial_grid,
+                    patch_size=patch_size,
+                    gsd_ratio=gsd_ratio,
+                    location_query_patch_size=location_query_patch_size,
+                )
+            )
+            location_token_output = {
+                "location_tokens": location_tokens,
+                "location_query_positions": location_query_positions,
+                "location_valid": valid,
+            }
+            if student_location_tokens is not None:
+                location_token_output["student_location_tokens"] = (
+                    student_location_tokens
+                )
+
+        dim = cell_tokens.shape[-1]
+        per_token = cell_tokens.gather(
+            1, cell_index.clamp(min=0)[..., None].expand(-1, -1, dim)
+        )
+        keep = cell_index >= 0
+        if bool_mask is not None:
+            keep = keep & bool_mask
+        per_token = torch.where(keep[..., None], per_token, 0.0)
+        tokens_per_modality_dict = self.split_and_expand_per_modality(
+            per_token, modalities_to_dims_dict
+        )
+        tokens_per_modality_dict.update(original_masks_dict)
+        return tokens_per_modality_dict, None, location_token_output
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -2642,6 +2942,28 @@ class Encoder(FlexiVitBase):
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
                 "location_query_patch_size requires an encoder with an AttentionPooler"
+            )
+        if self.hcls_config is not None:
+            if token_exit_cfg is not None or searchlight is not None:
+                raise NotImplementedError("HC supports neither token exits nor searchlight")
+            # FT harness (v1.2-style path): one token per patch; the suite's
+            # location_query_patch_size (1) is ignored, as for the MeanPooler arms.
+            if location_query_patch_size not in (None, patch_size) and not getattr(
+                self, "_warned_mean_pool_lqps", False
+            ):
+                self._warned_mean_pool_lqps = True
+                logger.warning(
+                    f"HC: location_query_patch_size={location_query_patch_size} "
+                    f"ignored, one location token per patch (patch size {patch_size})"
+                )
+            return self._apply_attn_hcls(
+                x,
+                timestamps,
+                patch_size,
+                input_res,
+                fast_pass,
+                None,
+                False,
             )
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
             self.split_tokens_masks_and_dims(x)
@@ -3009,6 +3331,9 @@ class Encoder(FlexiVitBase):
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
         """Apply FSDP to the model."""
         super().apply_fsdp(**fsdp_kwargs)
+        if self.hc_blocks is not None:
+            for block in self.hc_blocks:
+                block.apply_fsdp(**fsdp_kwargs)
         # Don't Shard the small layers
         # fully_shard(self.patch_embeddings, **fsdp_kwargs)
         # register_fsdp_forward_method(self.patch_embeddings, "forward")
@@ -3024,6 +3349,9 @@ class Encoder(FlexiVitBase):
         # individual block compile is still a lot slower
         for block in self.blocks:
             block.apply_compile()
+        if self.hc_blocks is not None:
+            for block in self.hc_blocks:
+                block.apply_compile()
         # torch.compile(self.patch_embeddings, dynamic=False, mode="max-autotune-no-cudagraphs", fullgraph=True)
 
 
@@ -3671,6 +3999,8 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
     conv_skip_config: ConvSkipConfig | None = None
+    # Two-stage per-patch CLS encoder (arm HC, see HierarchicalClsConfig); None -> off.
+    hcls_config: HierarchicalClsConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
@@ -3689,6 +4019,14 @@ class EncoderConfig(Config):
                 **{
                     k: v
                     for k, v in self.attention_pooler_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
+        if isinstance(self.hcls_config, dict):
+            self.hcls_config = HierarchicalClsConfig(
+                **{
+                    k: v
+                    for k, v in self.hcls_config.items()
                     if k != Config.CLASS_NAME_FIELD
                 }
             )
@@ -3731,6 +4069,14 @@ class EncoderConfig(Config):
             self.attention_pooler_config.validate(
                 encoder_num_heads=self.num_heads,
                 position_encoding=self.position_encoding,
+            )
+        if self.hcls_config is not None:
+            self.hcls_config.validate(
+                embedding_size=self.embedding_size,
+                position_encoding=self.position_encoding,
+                attention_pooler_config=self.attention_pooler_config,
+                use_flash_attn=self.use_flash_attn,
+                num_register_tokens=self.num_register_tokens,
             )
         if self.rope_mixed_base <= 0:
             raise ValueError(
