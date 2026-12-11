@@ -39,6 +39,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchEmbed,
     FlexiPatchReconstruction,
 )
+from olmoearth_pretrain.nn.hc_typed import TypedBlock, TypeRouting
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
@@ -2266,6 +2267,23 @@ class HierarchicalClsConfig(Config):
     # patch (all modalities) and its patch's CLS tokens. Run packed per patch (one short
     # sequence per patch), so stage A costs no cross-patch attention.
     stage_a_local: bool = False
+    # Arm HCRLM: separate stage-A weights per token type (needs ``stage_a_local``). Each modality
+    # in ``stage_a_type_modalities`` (``None``: Sentinel-2 L2A, Sentinel-1, Landsat) and the CLS
+    # tokens get their own copy of every stage-A block parameter (norms, q/k/v, out-proj, MLP;
+    # RoPE-Mixed frequencies shared within a block) and their own ``hc_in_proj``. Visible tokens of
+    # any other modality are an error (the decode-only maps never reach the encoder).
+    stage_a_per_modality: bool = False
+    stage_a_type_modalities: list[str] | None = None
+
+    def type_modalities(self) -> list[str]:
+        """The modalities with their own stage-A weights (arm HCRLM)."""
+        if self.stage_a_type_modalities is not None:
+            return list(self.stage_a_type_modalities)
+        return [
+            Modality.SENTINEL2_L2A.name,
+            Modality.SENTINEL1.name,
+            Modality.LANDSAT.name,
+        ]
 
     def validate(
         self,
@@ -2293,6 +2311,8 @@ class HierarchicalClsConfig(Config):
             raise ValueError("HC needs AttentionPoolerConfig(mean_pool=True)")
         if use_flash_attn or num_register_tokens:
             raise NotImplementedError("HC supports neither flash attn nor registers")
+        if self.stage_a_per_modality and not self.stage_a_local:
+            raise NotImplementedError("stage_a_per_modality needs stage_a_local")
 
 
 class Encoder(FlexiVitBase):
@@ -2537,7 +2557,27 @@ class Encoder(FlexiVitBase):
                 num_register_tokens=num_register_tokens,
             )
             stage_a_dim = hcls_config.stage_a_dim
-            self.hc_in_proj = nn.Linear(embedding_size, stage_a_dim)
+            if hcls_config.stage_a_per_modality:
+                # Arm HCRLM: one in-projection per typed modality, plus "other" for the
+                # modalities that are never visible to the encoder (decode-only maps).
+                type_mods = hcls_config.type_modalities()
+                self.hc_in_proj = nn.ModuleDict(
+                    {
+                        name: nn.Linear(embedding_size, stage_a_dim)
+                        for name in [*type_mods, "other"]
+                    }
+                )
+                type_of = [
+                    type_mods.index(name) if name in type_mods else -1
+                    for name in self.supported_modality_names
+                ]
+                self.register_buffer(
+                    "hc_type_of_modality",
+                    torch.tensor(type_of, dtype=torch.long),
+                    persistent=False,
+                )
+            else:
+                self.hc_in_proj = nn.Linear(embedding_size, stage_a_dim)
             # replaces the embedding_size-wide encodings built by FlexiVitBase
             self.composite_encodings = CompositeEncodings(
                 stage_a_dim,
@@ -2548,27 +2588,41 @@ class Encoder(FlexiVitBase):
                 tokenization_config=self._base_tokenization_config,
                 position_encoding=self.position_encoding,
             )
-            self.hc_blocks = nn.ModuleList(
-                [
-                    Block(
-                        stage_a_dim,
-                        hcls_config.stage_a_num_heads,
-                        mlp_ratio,
-                        qkv_bias=True,
-                        qk_norm=qk_norm,
-                        norm_layer=nn.LayerNorm,
-                        cross_attn=False,
-                        drop_path=drop_path,
-                        use_flash_attn=False,
-                        position_encoding=self.position_encoding,
-                        rope_base=self.rope_base,
-                        rope_mixed_base=self.rope_mixed_base,
-                        temporal_rope_dim_frac=self.temporal_rope_dim_frac,
-                        rope_temporal_base=self.rope_temporal_base,
-                    )
-                    for _ in range(hcls_config.stage_a_depth)
-                ]
+            stage_a_block_kwargs = dict(
+                dim=stage_a_dim,
+                num_heads=hcls_config.stage_a_num_heads,
+                mlp_ratio=mlp_ratio,
+                qkv_bias=True,
+                qk_norm=qk_norm,
+                norm_layer=nn.LayerNorm,
+                cross_attn=False,
+                drop_path=drop_path,
+                use_flash_attn=False,
+                position_encoding=self.position_encoding,
+                rope_base=self.rope_base,
+                rope_mixed_base=self.rope_mixed_base,
+                temporal_rope_dim_frac=self.temporal_rope_dim_frac,
+                rope_temporal_base=self.rope_temporal_base,
             )
+            if hcls_config.stage_a_per_modality:
+                # types: the typed modalities, then the CLS tokens
+                num_types = len(hcls_config.type_modalities()) + 1
+                depth_a = hcls_config.stage_a_depth
+                self.hc_blocks = nn.ModuleList(
+                    [
+                        TypedBlock(
+                            num_types, last=i == depth_a - 1, **stage_a_block_kwargs
+                        )
+                        for i in range(depth_a)
+                    ]
+                )
+            else:
+                self.hc_blocks = nn.ModuleList(
+                    [
+                        Block(**stage_a_block_kwargs)
+                        for _ in range(hcls_config.stage_a_depth)
+                    ]
+                )
             self.hc_cls = nn.Parameter(torch.zeros(hcls_config.num_cls, stage_a_dim))
             self.hc_cls_norm = nn.LayerNorm(hcls_config.num_cls * stage_a_dim)
 
@@ -2966,8 +3020,30 @@ class Encoder(FlexiVitBase):
         eye = torch.eye(seq, dtype=torch.bool, device=tokens.device)
         allowed = allowed | (eye[None] & ~valid_buf[:, :, None])
         attn_mask = allowed[:, None]
-        for blk in self.hc_blocks:
-            buf = blk(x=buf, attn_mask=attn_mask, rope_positions=pos_buf)
+        if self.hcls_config.stage_a_per_modality:
+            # Arm HCRLM: route every slot to its type's weights. Token slots: their
+            # modality's type; CLS and padding slots: the CLS type (padding outputs are
+            # never read).
+            num_types = len(self.hcls_config.type_modalities()) + 1
+            slot_type = self.hc_type_of_modality[mod_buf.clamp(min=0)]
+            bad = valid_buf & ~is_cls[None] & (slot_type < 0)
+            if bool(bad.any()):
+                raise ValueError(
+                    "HCRLM: a visible stage-A token's modality has no stage-A weights"
+                )
+            slot_type = torch.where(valid_buf & ~is_cls[None], slot_type, num_types - 1)
+            routing = TypeRouting(slot_type.flatten(), num_types)
+            for blk in self.hc_blocks:
+                buf = blk(
+                    x=buf,
+                    routing=routing,
+                    attn_mask=attn_mask,
+                    rope_positions=pos_buf,
+                    num_cls=num_cls,
+                )
+        else:
+            for blk in self.hc_blocks:
+                buf = blk(x=buf, attn_mask=attn_mask, rope_positions=pos_buf)
         return buf[:, max_len:].reshape(batch_size, num_cells, num_cls, dim)
 
     def _apply_attn_hcls(
@@ -3005,9 +3081,17 @@ class Encoder(FlexiVitBase):
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
             self.split_tokens_masks_and_dims(x)
         )
-        tokens_only_dict = {
-            name: self.hc_in_proj(value) for name, value in tokens_only_dict.items()
-        }
+        if self.hcls_config.stage_a_per_modality:
+            tokens_only_dict = {
+                name: self.hc_in_proj[name if name in self.hc_in_proj else "other"](
+                    value
+                )
+                for name, value in tokens_only_dict.items()
+            }
+        else:
+            tokens_only_dict = {
+                name: self.hc_in_proj(value) for name, value in tokens_only_dict.items()
+            }
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict, timestamps, patch_size, input_res
         )
