@@ -2027,19 +2027,20 @@ class MeanPooler(nn.Module):
             num_cells: ``n_h * n_w``.
 
         Returns:
-            ``[B, num_cells, D]`` float32 means (zero in empty cells) and the ``[B, num_cells]``
+            ``[B, num_cells, D]`` means in at least float32 (zero in empty cells) and the ``[B, num_cells]``
             bool validity (at least one visible token).
         """
         batch_size, _, dim = patch_tokens.shape
         keep = visible_mask.bool() & (cell_index >= 0)
         idx = cell_index.clamp(min=0).long()
         # where(), not a multiply, so garbage in dropped slots cannot leak in as NaN
-        values = torch.where(keep[..., None], patch_tokens.float(), 0.0)
+        acc_dtype = torch.promote_types(patch_tokens.dtype, torch.float32)
+        values = torch.where(keep[..., None], patch_tokens.to(acc_dtype), 0.0)
         sums = values.new_zeros(batch_size, num_cells, dim).scatter_add_(
             1, idx[..., None].expand(-1, -1, dim), values
         )
         counts = values.new_zeros(batch_size, num_cells).scatter_add_(
-            1, idx, keep.float()
+            1, idx, keep.to(values.dtype)
         )
         means = sums / counts.clamp(min=1.0)[..., None]
         return means, counts > 0
