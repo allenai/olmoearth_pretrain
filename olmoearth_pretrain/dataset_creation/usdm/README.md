@@ -151,10 +151,34 @@ seeds each) and three random-init encoders; tables only, no new window group
   draw, left out of that target by `emb_probe.py`). Registry entries
   `usdm_dpast39_eval` and `usdm_dpast52_eval` are offline only.
 
-Probe LR 0.003. F = spread between arms over spread between seeds, on val /
-test R2, with all 20 arms and without `1501_ln_d128` (the 128-wide encoder,
-far below the others, carries more than half of F everywhere). Floor = random
-init, ref = `1601_doyc`, gain = ref - floor (val).
+Terms of the table below (they also hold for the follow-up study):
+
+- **Models.** No encoder is trained. The 60 pretrained encoders are 20
+  pretraining recipes ("arms", v1.4 to v1.6) x 3 pretraining seeds at step
+  50,000; the 3 untrained encoders are the reference recipe at random init.
+  What is trained is one linear probe per encoder, draw and target (4000 train
+  windows, 50 epochs, LR 0.003), scored by R2 on the 1500 val and 1500 test
+  windows. Every number in the table is such an R2 or is derived from it.
+- **Readout.** `last4`: mean of the last 4 tokens (the final 35 days), the
+  registry setting of the 26-week target. `pooled`: mean of all 63 tokens (the
+  whole 448-day window).
+- **Draw.** One random sample of 7000 windows (4000 / 1500 / 1500) under a
+  sampling rule and a sampling seed; not a model seed. Draws share no window.
+  `u0` (= `evalu`) and `u1`: natural mix (random, every cell the same number
+  of windows give or take one, no two windows of a cell in one water year).
+  `c0` and `c1`: five-class balance on the 26-week change. `eval` and `s1`:
+  stratified by drought state x 8-week dynamics.
+- **Zeros.** Share of windows whose target is exactly 0.
+- **Floor, ref, gain.** Val R2 of the untrained encoders (mean of 3), of the
+  reference recipe `1601_doyc` (mean of its 3 seeds), and their difference.
+- **Seed SD.** SD of val R2 between the 3 seeds of a recipe, pooled over the
+  recipes.
+- **F.** Variance of R2 between the recipe means over the variance between
+  seeds of one recipe (one-way ANOVA), on val / test. About 1: recipes cannot
+  be told apart; 5 % chance threshold about 1.9; seed noise alone moves an F
+  of 10 between 6 and 15. Given with all 20 recipes and without
+  `1501_ln_d128` (the 128-wide encoder, far below the others, which carries
+  more than half of F everywhere).
 
 | Target, readout | Draw | Zeros | F val / test | F without 1501 | Floor | Ref | Gain | Seed SD |
 |---|---|---|---|---|---|---|---|---|
@@ -181,9 +205,12 @@ init, ref = `1601_doyc`, gain = ref - floor (val).
 | | `c0` | 28 % | 3.7 / 5.5 | 1.3 / 2.3 | 0.036 | 0.128 | 0.091 | 0.024 |
 | | `c1` | 28 % | 4.1 / 2.7 | 2.1 / 1.1 | 0.049 | 0.105 | 0.056 | 0.028 |
 
-- The five-class draw keeps F (two draws of one design differ as much as the
-  two designs; seed noise alone moves an F of 10 between 6 and 15) and the
-  gain over the floor, unlike the first stratified draws. It raises the floor
+- The five-class draw is a modestly better eval than the natural mix: same
+  gain on val, larger on test (0.146 / 0.138 against 0.094 / 0.108), and
+  against the seed SD of the same split the gain is 6.4 / 4.1 (val) and
+  7.6 / 7.1 (test) seed SDs for `c0` / `c1` against 5.6 / 3.7 and 6.0 / 6.8
+  for `u0` / `u1`; F is equal or higher (two draws of one design differ as
+  much as the two designs). It was adopted on 2026-12-10. It raises the floor
   to 0.18-0.21: read the gain, not the score. Arm means correlate 0.78
   between `c0` and `c1` (0.88 between `u0` and `u1`), 0.48-0.83 across the two
   designs; rank agreement with the snow melt evals is 0.51 / 0.31 (`c0` /
@@ -202,6 +229,85 @@ init, ref = `1601_doyc`, gain = ref - floor (val).
   (needing history before the window) add 0.08-0.10 on top of the window and
   end-date anomalies at 52 weeks, 0.02-0.03 at 26 weeks
   (`meta/baselines_windows_eval_{u0,u1}_lags.json`).
+
+### Eval-design follow-up (2026-12-10)
+
+Which change length to score (26, 39 or 52 weeks), and whether seven classes
+beat five. Twelve eval sets: 2 balance rules x 3 change lengths x 2
+independent sets (A = seed 0, B = seed 1, no window in common). Each set is
+balanced on the change it is scored on (`run_design.sh classes <5|7> <lag>
+<seed>`; tables `windows_eval_k<5|7>w<lag>_<0|1>`, with `c0` / `c1` standing
+for `k5w26_0` / `_1`).
+
+- **Five-class balance**: 20 % of each split in each class of the rounded
+  change (<= -2, -1, 0, +1, >= +2). **Seven-class balance**
+  (`alt_eval_tables.py --mode class7`): one seventh in each of <= -3, ..., >=
+  +3, so 3997 / 1498 / 1498 windows.
+- **Ridge**: an encoder-free ridge regression on 100 summaries of the same
+  448-day window (mean of each of the 14 variables over the last 8, 30, 90
+  and 365 days and over the same 8, 30 and 83 days one year earlier, plus the
+  day of year), fitted on the same train windows (`baselines.py`,
+  `window/linear`). What a simple model reaches on that set and target.
+- **Gain / seed SD**: gain over the SD of R2 between seeds on the same split.
+- Other terms as in the first study. Cells give set A / set B.
+
+The +-3 classes are not short of candidates: every class is filled in every
+split, from 214 distinct cells in val and test, and the smallest pool is 2,400
+candidates for 214 wanted (val, >= +3, 26 weeks). Their weakness is the spread
+over years: 47-62 % of the val >= +3 class comes from water year 2024 (25-28 %
+for the unchanged class), and sets A and B share 176-190 of its 214 cells. For
+map dates from 2018 on (the Sentinel era) it would be 97 % from 2024 at 26
+weeks and 75 % at 52 weeks, from 174 and 196 cells.
+
+Readout `last4` (final 35 days):
+
+| Target | Balance | Floor -> ref, val | Ridge, val | Floor -> ref, test | Ridge, test | Gain / seed SD, val | Gain / seed SD, test | F val | F test | F without 1501, val | F without 1501, test |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 26 wk | five | 0.21 -> 0.29 / 0.18 -> 0.25 | 0.36 / 0.36 | 0.18 -> 0.33 / 0.19 -> 0.33 | 0.45 / 0.44 | 6.4 / 4.1 | 7.6 / 7.1 | 15.0 / 7.8 | 12.9 / 10.3 | 7.5 / 3.9 | 4.7 / 3.6 |
+| 26 wk | seven | 0.28 -> 0.36 / 0.27 -> 0.35 | 0.44 / 0.44 | 0.27 -> 0.41 / 0.27 -> 0.40 | 0.55 / 0.53 | 4.2 / 3.8 | 6.3 / 6.0 | 9.6 / 7.9 | 12.3 / 10.5 | 4.2 / 3.9 | 4.4 / 3.0 |
+| 39 wk | five | 0.13 -> 0.20 / 0.12 -> 0.18 | 0.32 / 0.32 | 0.13 -> 0.31 / 0.14 -> 0.32 | 0.44 / 0.42 | 2.9 / 2.4 | 8.9 / 7.6 | 3.8 / 2.7 | 13.3 / 9.0 | 1.5 / 1.3 | 3.9 / 3.3 |
+| 39 wk | seven | 0.15 -> 0.27 / 0.17 -> 0.29 | 0.39 / 0.43 | 0.18 -> 0.39 / 0.16 -> 0.37 | 0.52 / 0.49 | 3.7 / 4.2 | 9.9 / 9.8 | 3.7 / 8.0 | 18.0 / 16.2 | 1.6 / 3.1 | 4.9 / 4.9 |
+| 52 wk | five | 0.03 -> 0.14 / 0.04 -> 0.15 | 0.34 / 0.36 | 0.08 -> 0.25 / 0.07 -> 0.25 | 0.43 / 0.43 | 3.3 / 3.4 | 6.9 / 7.6 | 3.2 / 3.1 | 7.4 / 7.3 | 1.7 / 1.6 | 2.5 / 2.5 |
+| 52 wk | seven | 0.08 -> 0.22 / 0.07 -> 0.19 | 0.45 / 0.46 | 0.11 -> 0.29 / 0.10 -> 0.31 | 0.49 / 0.50 | 3.7 / 3.1 | 6.6 / 7.6 | 3.8 / 4.1 | 6.9 / 9.8 | 1.5 / 1.9 | 2.2 / 2.9 |
+
+Readout `pooled` (whole window; ridge as above):
+
+| Target | Balance | Floor -> ref, val | Floor -> ref, test | Gain / seed SD, val | Gain / seed SD, test | F val | F test | F without 1501, val | F without 1501, test |
+|---|---|---|---|---|---|---|---|---|---|
+| 26 wk | five | 0.15 -> 0.18 / 0.14 -> 0.17 | 0.11 -> 0.15 / 0.12 -> 0.16 | 1.5 / 1.1 | 1.7 / 1.6 | 1.9 / 1.3 | 2.0 / 2.7 | 1.4 / 0.9 | 1.3 / 1.6 |
+| 26 wk | seven | 0.21 -> 0.24 / 0.20 -> 0.22 | 0.17 -> 0.20 / 0.17 -> 0.22 | 1.0 / 0.7 | 1.1 / 1.6 | 1.5 / 1.2 | 3.2 / 2.3 | 1.1 / 1.0 | 2.5 / 1.6 |
+| 39 wk | five | 0.10 -> 0.13 / 0.08 -> 0.13 | 0.09 -> 0.16 / 0.11 -> 0.19 | 1.1 / 2.2 | 2.5 / 2.2 | 2.6 / 3.6 | 3.5 / 2.3 | 1.5 / 2.4 | 2.4 / 1.6 |
+| 39 wk | seven | 0.12 -> 0.18 / 0.13 -> 0.20 | 0.14 -> 0.24 / 0.13 -> 0.22 | 2.3 / 2.2 | 2.7 / 2.3 | 2.6 / 3.6 | 3.0 / 2.6 | 1.6 / 2.0 | 1.6 / 1.6 |
+| 52 wk | five | 0.06 -> 0.12 / 0.07 -> 0.12 | 0.08 -> 0.18 / 0.08 -> 0.19 | 2.1 / 1.9 | 3.6 / 4.5 | 2.8 / 2.2 | 3.2 / 4.3 | 1.2 / 0.8 | 1.7 / 1.8 |
+| 52 wk | seven | 0.10 -> 0.19 / 0.10 -> 0.19 | 0.12 -> 0.25 / 0.12 -> 0.25 | 3.2 / 2.9 | 4.6 / 4.2 | 5.5 / 5.2 | 5.1 / 4.8 | 2.4 / 2.3 | 2.3 / 2.3 |
+
+- The ridge explains about as much of the three targets (0.32-0.36 val on
+  five-class sets, 0.39-0.46 on seven-class sets; 0.42-0.55 test) and no
+  encoder reaches it on any set. The reference recipe gets 71-81 % of the
+  ridge's val R2 at 26 weeks (`last4`), 57-70 % at 39 weeks and 41-49 % at 52
+  weeks (33-43 % `pooled`): the long changes are as predictable from the
+  window, but linear readouts of the embeddings expose less of them.
+- `last4`: the 26-week change separates the recipes best on val (F 7.8-15.0);
+  39 weeks matches or beats it on test (9.0-18.0) but not on val (2.7-8.0);
+  52 weeks is the weakest (3.1-4.1 val, 6.9-9.8 test).
+- `pooled`: the 26-week change cannot be read (F 1.2-1.9 val, gain about one
+  seed SD). The 52-week change on seven-class sets is the only design that
+  separates the recipes on both splits of both sets (F 4.8-5.5; 2.3-2.4
+  without the 128-wide encoder, against a chance threshold of 1.9).
+- The two rules rank the recipes alike for one target and readout (Spearman
+  0.90-0.94 on recipe means averaged over A and B). Seven classes bring
+  nothing at 26 weeks (gain / seed SD 4.2 / 3.8 against 6.4 / 4.1 on val) and
+  help at 39 and 52 weeks, most on `pooled`.
+- 26 weeks on `last4` and 52 weeks on `pooled` rank the recipes differently
+  (Spearman 0.2-0.3, under 0.2 without the 128-wide encoder): two
+  measurements, not substitutes. Rankings replicate between sets A and B at
+  0.75-0.90 for every design.
+- Balancing on the scored change matters: the 52-week change read on `pooled`
+  has F 5.3 / 4.9 (val / test, mean of A and B) on seven-class sets balanced
+  on 52 weeks, 3.7 / 4.1 on sets balanced on 39 weeks and 3.2 / 3.1 on sets
+  balanced on 26 weeks; the 26-week change on `last4` has 11.4 / 11.6 on
+  five-class sets balanced on 26 weeks against 6.2 / 9.7 on sets balanced on
+  52 weeks.
 
 ## Provenance: how the dataset on weka was built (2026-10-27)
 
@@ -223,3 +329,4 @@ Final state: 3,457 cells, `evalu` 7,000 windows (registry), `eval` 7,000 windows
 `meta/label_stats.json` holds the per-split target statistics (registry
 `target_mean` / `target_std`), `meta/baselines_windows_eval.json` the reference
 baselines.
+| Design follow-up: sets balanced on the scored change | 01M9HRNW37X8YPE30F0RP2D3J0, 01M9HRQHCRZF8VDBMR7QB7G004 (five-class, 39 wk); 01M9HRQV8DS6HJMJT889J41YJK, 01M9HRR4ZWVS7BQC6TYEVZJNJ3 (five-class, 52 wk); 01M9HRRFM0HKDJ0AMTB3SRZNAT, 01M9HRRRP2JASAVZY9DEGJE4QP (seven-class, 26 wk); 01M9HRS2Y6MJFVNN3HG72VAAMH, 01M9HRSBV4W80YY9Q3EFYQW3YF (seven-class, 39 wk); 01M9HRSN3WYZGSTV5FRGMCPYET, 01M9HRSYKH06JZKBPWQ0GKRWW8 (seven-class, 52 wk) | 5c09ef0db | Per job: `windows_eval_k<K>w<L>_<seed>`, the 64 arm sets embedded on it (`embeddings_k<K>w<L>_<seed>/`), probes of the 26-, 39- and 52-week changes with both readouts (`probe_results_k<K>w<L>_<seed>{,_last4}/`), baselines. 13-39 min each. |
