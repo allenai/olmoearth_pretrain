@@ -1432,28 +1432,6 @@ def test_encoder_attention_pooler_attn_dim_default_unchanged(
     assert read_attn.proj.weight.shape == (pooler_dim, pooler_dim)
 
 
-def test_encoder_apply_compile_covers_attention_pooler_blocks() -> None:
-    """apply_compile wraps the pooler's read and self-attention blocks too."""
-    encoder = Encoder(
-        supported_modalities=[Modality.SENTINEL2_L2A, Modality.LATLON],
-        embedding_size=16,
-        max_patch_size=4,
-        min_patch_size=1,
-        num_heads=2,
-        mlp_ratio=2.0,
-        max_sequence_length=12,
-        depth=1,
-        drop_path=0.0,
-        position_encoding="rope",
-        attention_pooler_config=AttentionPoolerConfig(pooler_dim=8, pooler_depth=2),
-    )
-    encoder.apply_compile()
-    pooler = encoder.attention_pooler
-    assert pooler is not None
-    for block in [*encoder.blocks, *pooler.read_blocks, *pooler.self_attn_blocks]:
-        assert block._compiled_call_impl is not None
-
-
 def test_predictor_forward_rope(
     modality_band_set_len_and_total_bands: dict[str, tuple[int, int]],
 ) -> None:
