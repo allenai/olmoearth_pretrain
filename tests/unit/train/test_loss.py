@@ -12,6 +12,7 @@ from olmoearth_pretrain.train.loss import (
     KoLeoLoss,
     L1Loss,
     L2Loss,
+    LossConfig,
     ModalityPatchDiscriminationLossNew,
     ModalityPatchDiscriminationLossVec,
     ModalityPatchDiscriminationMaskedNegatives,
@@ -28,6 +29,14 @@ logger = logging.getLogger(__name__)
 # on some CI runners, so the tolerance must sit comfortably above that.
 RTOL = 1e-3
 ATOL = 1e-5
+
+
+def test_loss_config_build_keeps_type() -> None:
+    """Building a loss must not change the config that is saved with the run."""
+    config = LossConfig(loss_config={"type": "l2"})
+    assert isinstance(config.build(), L2Loss)
+    assert config.loss_config == {"type": "l2"}
+    assert isinstance(config.build(), L2Loss)
 
 
 def test_patch_disc_loss() -> None:
