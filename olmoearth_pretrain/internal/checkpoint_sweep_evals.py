@@ -445,13 +445,15 @@ if __name__ == "__main__":
     # too). Gated on an env var set by the in-loop launcher so standalone checkpoint
     # sweeps keep using the full catalog.
     trainer_config_builder = build_trainer_config
+    subset = os.environ.get("OE_EVAL_TASK_SUBSET")
     if os.environ.get("OE_LOOP_EVAL_FROM_TRAIN_CONFIG"):
-        train_eval_tasks = get_train_run_eval_tasks(user_mod, common)
-        subset = os.environ.get("OE_EVAL_TASK_SUBSET")
-        if train_eval_tasks and subset:
+        train_eval_tasks = get_train_run_eval_tasks(user_mod, common) or {}
+        if subset is not None:
             # Evaluate only these tasks (comma-separated names), e.g. to split one
             # checkpoint's evals across several jobs.
             wanted = {name.strip() for name in subset.split(",") if name.strip()}
+            if not wanted:
+                raise ValueError(f"OE_EVAL_TASK_SUBSET names no tasks: {subset!r}")
             missing = wanted - set(train_eval_tasks)
             if missing:
                 raise ValueError(
@@ -469,6 +471,11 @@ if __name__ == "__main__":
             trainer_config_builder = partial(
                 build_trainer_config, eval_tasks=train_eval_tasks
             )
+    elif subset is not None:
+        raise ValueError(
+            "OE_EVAL_TASK_SUBSET picks from the training run's own tasks, so it "
+            "needs OE_LOOP_EVAL_FROM_TRAIN_CONFIG=1"
+        )
 
     config = build_evaluate_config(
         common=common,
