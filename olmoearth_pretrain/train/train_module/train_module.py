@@ -306,6 +306,11 @@ class OlmoEarthTrainModule(TrainModule):
             self.model,
         )
         self._params = list(self.model.parameters())
+        if self._replicate_grad_sync and not all(
+            p.is_contiguous() for p in self._params
+        ):
+            # _all_reduce_grads makes each p.grad a contiguous view of one buffer.
+            raise ValueError("replicated gradient sync needs contiguous parameters")
         self.rank_microbatch_size = rank_microbatch_size
         self.autocast_precision = autocast_precision
         self.max_grad_norm = max_grad_norm
