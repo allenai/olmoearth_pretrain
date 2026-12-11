@@ -54,8 +54,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             queries are finer than the patch size.
         cast_linear_weights_once: Under bf16 autocast, cast every ``nn.Linear``
             weight to bf16 once per train step instead of once per use, and its
-            gradient back to fp32 in one kernel (see
-            ``olmoearth_pretrain.train.cast_once``). Same results, fewer kernel
+            gradient back to fp32 in one kernel on the first microbatch (see
+            ``olmoearth_pretrain.train.cast_once``). Same results as autocast (to
+            rounding for a Linear also called outside autocast), fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
     """
 
