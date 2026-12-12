@@ -75,6 +75,22 @@ def test_multiband(tmp_path: Path) -> None:
     assert np.array_equal(out[:, :, 0], values[0])
 
 
+def test_nan_nodata(tmp_path: Path) -> None:
+    """With nodata=NaN, a pixel with any NaN channel is unlabelled."""
+    values = np.ones((1, 4, 4, 128), dtype=np.float16)
+    values[0, 0, 0, 5] = np.nan
+    values[0, 1] = np.nan
+    path = write_arrays(tmp_path / "tessera_v2", np.array([0]), values)
+    config = PrecomputedModalityConfig(path=path, nodata=float("nan"))
+    out = PrecomputedModality("tessera_v2", config).get(0, 4, 4)
+    assert out is not None
+    assert out.dtype == np.float32
+    assert np.all(out[0, 0] == MISSING_VALUE)
+    assert np.all(out[1] == MISSING_VALUE)
+    assert np.all(out[0, 1:] == 1.0)
+    assert np.all(out[2:] == 1.0)
+
+
 def test_wrong_band_count(bluetopo: PrecomputedModality) -> None:
     """Values whose band count doesn't match the modality are rejected."""
     gse = PrecomputedModality("gse", bluetopo.config)
