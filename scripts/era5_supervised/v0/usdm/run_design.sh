@@ -15,6 +15,13 @@
 #                   26-, 39- and 52-week changes with both readouts -> reference
 #                   baselines (ridge on the window summaries among them).
 #                   k5w26_0 / k5w26_1 are the c0 / c1 draws of `class5`.
+#   scratch <K>:<L>:<seed> ...
+#                   the reference encoder trained from scratch on each named
+#                   class-balanced set against the change it is balanced on
+#                   (sup_scratch.py: both readouts, 3 learning rates, 3 seeds;
+#                   best validation R2 and the test R2 of that epoch) ->
+#                   sup_scratch/<table>__dpast<L>.jsonl. The sets run side by
+#                   side on the job's GPU (launch_gpu.sh).
 #   lags            long-lag targets (39, 52 weeks) on the u0 / u1 draws
 #                   (windows_eval_u<k>_lags) -> probes on their existing
 #                   embeddings with both readouts -> reference baselines with
@@ -39,7 +46,22 @@ probe() {  # probe <emb dir> <table> <results prefix> <tasks>
     --pooling mean --results-dir "${ROOT}/$3" --workers "${WORKERS}" --threads 2
 }
 
-case "${1:?class5 <seed> | classes <5|7> <lag> <seed> | lags}" in
+case "${1:?class5 <seed> | classes <5|7> <lag> <seed> | scratch <K>:<L>:<seed> ... | lags}" in
+  scratch)
+    shift
+    pids=()
+    for spec in "$@"; do
+      IFS=: read -r k lag seed <<< "${spec}"
+      # The five-class 26-week sets predate the k<K>w<L> names.
+      table="windows_eval_k${k}w${lag}_${seed}"
+      if [[ "${k}:${lag}" == "5:26" ]]; then table="windows_eval_c${seed}"; fi
+      python "${U}/sup_scratch.py" --root "${ROOT}" --table "${table}" --target "dpast${lag}" &
+      pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do wait "${pid}" || status=1; done
+    if [[ "${status}" != "0" ]]; then echo "a from-scratch run failed" >&2; exit 1; fi
+    ;;
   classes)
     k="${2:?5 or 7 classes}"; lag="${3:?26, 39 or 52 weeks}"; seed="${4:?seed 0 or 1}"
     name="k${k}w${lag}"
