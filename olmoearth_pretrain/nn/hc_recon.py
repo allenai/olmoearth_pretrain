@@ -14,7 +14,12 @@ Modelled on olmoearth_compress's patch compressor (run e4w384):
   ``q = Linear(z) + Linear(fourier(day of year, relative time)) + modality embedding``
   (additive conditioning; no z token in the sequence);
 * ``depth`` pre-norm self-attention blocks over one cell's queries only (key padding for
-  absent captures; no attention across cells);
+  absent captures; no attention across cells). With ``per_modality`` (arms HCRLM4 /
+  HCRLM4d, 2026-12-12) every block parameter (both LayerNorms, q / k / v, the attention
+  out-projection, the MLP) has one copy per modality, as stage A in arm HCRLM
+  (``nn/hc_typed.py``): each query is normed and projected with its own modality's weights,
+  the attention runs jointly over the cell's queries, and the out-projection and MLP again
+  use the query's modality. Absent captures are not computed there (padding segment);
 * per modality, a ``FlexiPatchReconstruction`` head from each query to its ``p x p x C``
   pixels at the batch's patch size;
 * L1 on the normalized pixel values over every non-missing pixel and band of every
@@ -34,8 +39,13 @@ from torch.distributed.fsdp import fully_shard
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
-from olmoearth_pretrain.nn.encodings import _DAYS_BEFORE_MONTH, timestamps_to_days
+from olmoearth_pretrain.nn.encodings import (
+    _DAYS_BEFORE_MONTH,
+    PositionEncoding,
+    timestamps_to_days,
+)
 from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchReconstruction
+from olmoearth_pretrain.nn.hc_typed import SortedLayout, TypedBlock
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 
 HC_RECON_KEY = "_hc_recon"
@@ -112,19 +122,37 @@ class HcCaptureReconstructor(nn.Module):
         modality_names: list[str],
         max_patch_size: int,
         tokenization_config: TokenizationConfig | None = None,
+        per_modality: bool = False,
     ):
         """Build the reconstructor (see the module docstring)."""
         super().__init__()
         self.modality_names = list(modality_names)
+        self.per_modality = per_modality
         self.tokenization_config = tokenization_config or TokenizationConfig()
         self.z_proj = nn.Linear(cls_dim, z_dim)
         self.z_norm = nn.LayerNorm(z_dim)
         self.query_z = nn.Linear(z_dim, dim)
         self.query_time = nn.Linear(4 * NUM_HARMONICS + 1, dim)
         self.modality_embed = nn.Parameter(torch.zeros(len(self.modality_names), dim))
-        self.blocks = nn.ModuleList(
-            [_ReconBlock(dim, num_heads, mlp_ratio) for _ in range(depth)]
-        )
+        if per_modality:
+            self.blocks = nn.ModuleList(
+                [
+                    TypedBlock(
+                        len(self.modality_names),
+                        dim=dim,
+                        num_heads=num_heads,
+                        mlp_ratio=mlp_ratio,
+                        qkv_bias=True,
+                        norm_layer=nn.LayerNorm,
+                        position_encoding=PositionEncoding.NONE,
+                    )
+                    for _ in range(depth)
+                ]
+            )
+        else:
+            self.blocks = nn.ModuleList(
+                [_ReconBlock(dim, num_heads, mlp_ratio) for _ in range(depth)]
+            )
         self.out_norm = nn.LayerNorm(dim)
         self.heads = nn.ModuleDict(
             {
@@ -218,8 +246,19 @@ class HcCaptureReconstructor(nn.Module):
         h_out = q.new_zeros(q.shape)
         if rows.numel():
             qs, ks = q[rows], k[rows]
-            for blk in self.blocks:
-                qs = blk(qs, ks)
+            if self.per_modality:
+                # slot (t, m) -> its modality's type; absent captures = padding type
+                slot_type = torch.where(
+                    ks, mod_idx.repeat(num_t)[None], len(self.modality_names)
+                )
+                layout = SortedLayout(slot_type, len(self.modality_names), num_cls=0)
+                xs = layout.to_sorted(qs)
+                for blk in self.blocks:
+                    xs = blk.forward_sorted(xs, layout, ks[:, None, None], None)
+                qs = layout.to_layout(xs)
+            else:
+                for blk in self.blocks:
+                    qs = blk(qs, ks)
             h_out = h_out.index_copy(0, rows, self.out_norm(qs).to(h_out.dtype))
         h_out = h_out.view(batch_size, n_h, n_w, num_t, num_m, dim)
         preds = {
@@ -261,7 +300,7 @@ class HcCaptureReconstructor(nn.Module):
 
 @dataclass
 class HcReconConfig(Config):
-    """Config for :class:`HcCaptureReconstructor` (arms HCR / HCRL)."""
+    """Config for :class:`HcCaptureReconstructor` (arms HCR / HCRL / HCRLM, and their ps4 versions)."""
 
     cls_dim: int = 768
     z_dim: int = 768
@@ -278,6 +317,8 @@ class HcReconConfig(Config):
     )
     max_patch_size: int = 8
     tokenization_config: TokenizationConfig | None = None
+    # per-modality decoder block weights (arms HCRLM4 / HCRLM4d)
+    per_modality: bool = False
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for checkpoint configs."""
@@ -304,4 +345,5 @@ class HcReconConfig(Config):
             modality_names=self.modality_names,
             max_patch_size=self.max_patch_size,
             tokenization_config=self.tokenization_config,
+            per_modality=self.per_modality,
         )
