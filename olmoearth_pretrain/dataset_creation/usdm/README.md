@@ -309,6 +309,67 @@ Readout `pooled` (whole window; ridge as above):
   five-class sets balanced on 26 weeks against 6.2 / 9.7 on sets balanced on
   52 weeks.
 
+### Supervised from scratch (2026-12-11)
+
+What the reference encoder reaches when it is trained on the eval set itself:
+the 1601 recipe's encoder from random init, trained end to end with a linear
+head on one readout, on the train windows of each of the twelve follow-up
+sets, against the change the set is balanced on (`sup_scratch.py`, run by
+`run_design.sh scratch`; records in `sup_scratch/<table>__dpast<lag>.jsonl`,
+table from `sup_scratch_summary.py`). It sees the same train windows as the
+probes and the ridge, and nothing else.
+
+- **Training**: AdamW (weight decay 0.02, gradient clipping 1.0), batch 32,
+  MSE on the z-scored target, warmup over the first 5 % of a 40-epoch cosine
+  schedule, stopped after 12 epochs without val improvement (20 epochs on
+  average).
+- **Scores**: val and test R2 after every epoch. A run reports its best val
+  R2 and the test R2 of that same epoch (the checkpoint a selection on val
+  keeps). Three learning rates (1e-4, 3e-4, 1e-3) and three seeds (the inits
+  of the three untrained encoders of the probe queue): 216 runs. The table
+  gives, at the learning rate with the best mean val R2, the mean over the
+  three seeds. Test plays no part in any choice.
+- The val score is a maximum over epochs and learning rates, which the probe
+  and ridge scores are not: the test column is the like-for-like one.
+- **Ref probe**: the pretrained reference recipe (mean of 3 seeds) under the
+  linear probe, as in the tables above. Cells give set A / set B.
+
+Readout `last4` (final 35 days):
+
+| Target | Balance | From scratch, val | From scratch, test | Ref probe, val | Ref probe, test | Ridge, val | Ridge, test |
+|---|---|---|---|---|---|---|---|
+| 26 wk | five | 0.33 / 0.33 | 0.38 / 0.36 | 0.29 / 0.25 | 0.33 / 0.33 | 0.36 / 0.36 | 0.45 / 0.44 |
+| 26 wk | seven | 0.44 / 0.40 | 0.51 / 0.51 | 0.36 / 0.35 | 0.41 / 0.40 | 0.44 / 0.44 | 0.55 / 0.53 |
+| 39 wk | five | 0.28 / 0.26 | 0.41 / 0.43 | 0.20 / 0.18 | 0.31 / 0.32 | 0.32 / 0.32 | 0.44 / 0.42 |
+| 39 wk | seven | 0.33 / 0.41 | 0.47 / 0.51 | 0.27 / 0.29 | 0.39 / 0.37 | 0.39 / 0.43 | 0.52 / 0.49 |
+| 52 wk | five | 0.20 / 0.22 | 0.36 / 0.36 | 0.14 / 0.15 | 0.25 / 0.25 | 0.34 / 0.36 | 0.43 / 0.43 |
+| 52 wk | seven | 0.26 / 0.29 | 0.47 / 0.42 | 0.22 / 0.19 | 0.29 / 0.31 | 0.45 / 0.46 | 0.49 / 0.50 |
+
+Readout `pooled` (whole window):
+
+| Target | Balance | From scratch, val | From scratch, test | Ref probe, val | Ref probe, test | Ridge, val | Ridge, test |
+|---|---|---|---|---|---|---|---|
+| 26 wk | five | 0.21 / 0.19 | 0.18 / 0.17 | 0.18 / 0.17 | 0.15 / 0.16 | 0.36 / 0.36 | 0.45 / 0.44 |
+| 26 wk | seven | 0.32 / 0.30 | 0.24 / 0.25 | 0.24 / 0.22 | 0.20 / 0.22 | 0.44 / 0.44 | 0.55 / 0.53 |
+| 39 wk | five | 0.13 / 0.13 | 0.17 / 0.20 | 0.13 / 0.13 | 0.16 / 0.19 | 0.32 / 0.32 | 0.44 / 0.42 |
+| 39 wk | seven | 0.11 / 0.20 | 0.22 / 0.30 | 0.18 / 0.20 | 0.24 / 0.22 | 0.39 / 0.43 | 0.52 / 0.49 |
+| 52 wk | five | 0.12 / 0.11 | 0.11 / 0.25 | 0.12 / 0.12 | 0.18 / 0.19 | 0.34 / 0.36 | 0.43 / 0.43 |
+| 52 wk | seven | 0.16 / 0.19 | 0.42 / 0.38 | 0.19 / 0.19 | 0.25 / 0.25 | 0.45 / 0.46 | 0.49 / 0.50 |
+
+- `last4`: training from scratch beats the probe of the pretrained reference
+  on every set (+0.04 to +0.12 val, +0.03 to +0.18 test); the probe reaches
+  66-88 % of it on val and 62-91 % on test. It stays under the ridge on val on
+  every set (by 0.01-0.19) and on test on 10 of 12.
+- `pooled`: from scratch is above the reference's probe on val at 26 weeks
+  (+0.02 to +0.08) and level with it at 39 and 52 weeks (-0.07 to +0.01), and
+  far under the ridge on every set (by 0.12-0.29 on val). Its test scores are
+  noisy (seed SD 0.05 on average, against 0.03 for `last4`); on the 52-week
+  seven-class sets it scores 0.42 / 0.38 on test against 0.16 / 0.19 on val.
+- These are lower bounds for the architecture. The lowest learning rate tried
+  (1e-4) was the best in 23 of the 24 cases, and the best epoch came early
+  (epoch 8 on average), while the learning rate was still near its peak.
+  Lower learning rates and shorter schedules were not tried.
+
 ## Provenance: how the dataset on weka was built (2026-10-27)
 
 CPU-only Beaker jobs on one Jupiter node each (48 workers), from
@@ -324,9 +385,10 @@ CPU-only Beaker jobs on one Jupiter node each (48 workers), from
 | Ceiling probes | 01M60VBS6WQ7GAVHGTDHQ19S5J | dfe91bd35 | Supervised-ceiling checkpoints (r2@29250, r3@27000, r3@30000) embedded on `eval` and `evalu` and probed with both poolings: `embeddings_sup{,_u0}/`, `probe_results_sup/`. |
 | Design study: long lags | 01M9ETTR24N4S80E74TM9DHWS3 | fa7a66d3c | `windows_eval_u{0,1}_lags` (39- and 52-week targets), probes of `embeddings_u{0,1}` with both readouts (`probe_results_u{0,1}_lags{,_last4}/`), baselines with the lag oracle. 22 min. |
 | Design study: five-class draws | 01M9ETZS64PNA6DMQ4T7TXNZFX, 01M9EV00DTP1SRN1C8J9H3FRRM | fa7a66d3c | `windows_eval_c0` / `_c1`, the 64 arm sets embedded on each (`embeddings_c{0,1}/`), probes with both readouts (`probe_results_c{0,1}{,_last4}/`), baselines. 27 and 36 min. |
+| Design follow-up: sets balanced on the scored change | 01M9HRNW37X8YPE30F0RP2D3J0, 01M9HRQHCRZF8VDBMR7QB7G004 (five-class, 39 wk); 01M9HRQV8DS6HJMJT889J41YJK, 01M9HRR4ZWVS7BQC6TYEVZJNJ3 (five-class, 52 wk); 01M9HRRFM0HKDJ0AMTB3SRZNAT, 01M9HRRRP2JASAVZY9DEGJE4QP (seven-class, 26 wk); 01M9HRS2Y6MJFVNN3HG72VAAMH, 01M9HRSBV4W80YY9Q3EFYQW3YF (seven-class, 39 wk); 01M9HRSN3WYZGSTV5FRGMCPYET, 01M9HRSYKH06JZKBPWQ0GKRWW8 (seven-class, 52 wk) | 5c09ef0db | Per job: `windows_eval_k<K>w<L>_<seed>`, the 64 arm sets embedded on it (`embeddings_k<K>w<L>_<seed>/`), probes of the 26-, 39- and 52-week changes with both readouts (`probe_results_k<K>w<L>_<seed>{,_last4}/`), baselines. 13-39 min each. |
+| From-scratch supervised runs | 01M9KWVT2W6ZN5RKJJ4DPFT2ZB (five-class: 26 wk A and B, 39 wk A); 01M9KWWC4HRNE1KBZQEPVJ8MF7 (five-class: 39 wk B, 52 wk A and B); 01M9KWWN3Z2E3QEYAS5B8DGMA5 (seven-class: 26 wk A and B, 39 wk A); 01M9KWWYCR837PD7PT7S9WYAK3 (seven-class: 39 wk B, 52 wk A and B) | 56d90e02a | One GPU each on saturn (`launch_gpu.sh`, not CPU-only), three sets side by side per job: `sup_scratch/`, 216 runs of about 2 min. 36-42 min each. |
 
 Final state: 3,457 cells, `evalu` 7,000 windows (registry), `eval` 7,000 windows (first, stratified), `all` 185,772 windows;
 `meta/label_stats.json` holds the per-split target statistics (registry
 `target_mean` / `target_std`), `meta/baselines_windows_eval.json` the reference
 baselines.
-| Design follow-up: sets balanced on the scored change | 01M9HRNW37X8YPE30F0RP2D3J0, 01M9HRQHCRZF8VDBMR7QB7G004 (five-class, 39 wk); 01M9HRQV8DS6HJMJT889J41YJK, 01M9HRR4ZWVS7BQC6TYEVZJNJ3 (five-class, 52 wk); 01M9HRRFM0HKDJ0AMTB3SRZNAT, 01M9HRRRP2JASAVZY9DEGJE4QP (seven-class, 26 wk); 01M9HRS2Y6MJFVNN3HG72VAAMH, 01M9HRSBV4W80YY9Q3EFYQW3YF (seven-class, 39 wk); 01M9HRSN3WYZGSTV5FRGMCPYET, 01M9HRSYKH06JZKBPWQ0GKRWW8 (seven-class, 52 wk) | 5c09ef0db | Per job: `windows_eval_k<K>w<L>_<seed>`, the 64 arm sets embedded on it (`embeddings_k<K>w<L>_<seed>/`), probes of the 26-, 39- and 52-week changes with both readouts (`probe_results_k<K>w<L>_<seed>{,_last4}/`), baselines. 13-39 min each. |
