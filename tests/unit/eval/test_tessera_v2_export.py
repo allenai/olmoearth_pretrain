@@ -19,6 +19,7 @@ from olmoearth_pretrain.evals.datasets.tessera_v2_export import (
     check_names_unique,
     fetch_time_range,
     resolve_spec,
+    s1_db_to_tessera_units,
     s1_raw_to_tessera_units,
     scl_to_valid_mask,
     write_fetch_config,
@@ -53,6 +54,17 @@ def test_s1_raw_to_tessera_units() -> None:
     assert out[2] == out[3] == out[4] == 0.0
     # Clipped to int16 range.
     assert out[6] == 32767.0
+
+
+def test_s1_db_to_tessera_units() -> None:
+    """DB input gives the raw-power encoding (20*log10(raw) = 2*dB); NaN -> 0 in both bands."""
+    raw = np.array([[0.06, 0.01], [1.0, 0.5], [0.2, np.nan]], dtype=np.float32)
+    with np.errstate(invalid="ignore"):
+        db = 10 * np.log10(raw)
+    out = s1_db_to_tessera_units(db)
+    assert out.dtype == np.float32
+    assert np.abs(out[:2] - s1_raw_to_tessera_units(raw[:2])).max() <= 1.0
+    assert out[2].tolist() == [0.0, 0.0]
 
 
 def test_tessera_s2_band_order() -> None:
