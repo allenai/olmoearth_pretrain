@@ -20,6 +20,7 @@ from olmoearth_pretrain.data.dataset import (
     OlmoEarthDataset,
     OlmoEarthSample,
     get_valid_start_ts,
+    mask_s1_noise,
     subset_sample_default,
 )
 from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
@@ -624,3 +625,23 @@ class TestPrecomputedModality:
         dataset = self.dataset(setup_h5py_dir, tmp_path, [5], values, normalize=True)
         _, item = dataset[GetItemArgs(idx=0, patch_size=1, sampled_hw_p=256)]
         assert np.all(item.bluetopo == MISSING_VALUE)  # type: ignore
+
+
+def test_mask_s1_noise_masks_whole_patches_per_timestep() -> None:
+    """One noisy pixel masks its whole patch at that timestep, in both bands."""
+    s1 = np.full((4, 4, 2, 2), -10.0, dtype=np.float32)
+    s1[3, 2, 1, 0] = -50.0  # bottom-right patch, second timestep, VV only
+    s1[0, 0, 0, :] = MISSING_VALUE  # already missing: not noise
+    out = mask_s1_noise(s1, patch_size=2, floor_db=-37.0)
+
+    expected = s1.copy()
+    expected[2:4, 2:4, 1, :] = MISSING_VALUE
+    np.testing.assert_array_equal(out, expected)
+    assert out.dtype == s1.dtype
+    assert s1[3, 2, 1, 0] == -50.0  # input untouched
+
+
+def test_mask_s1_noise_keeps_values_at_the_floor() -> None:
+    """Values at the floor are kept; only values below it are noise."""
+    s1 = np.full((2, 2, 1, 2), -37.0, dtype=np.float32)
+    np.testing.assert_array_equal(mask_s1_noise(s1, 1, -37.0), s1)

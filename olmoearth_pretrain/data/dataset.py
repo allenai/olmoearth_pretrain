@@ -31,7 +31,11 @@ from olmoearth_pretrain.data.constants import (
     Modality,
     ModalitySpec,
 )
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.normalize import (
+    NormalizationConfig,
+    Normalizer,
+    Strategy,
+)
 from olmoearth_pretrain.data.precomputed import (
     PrecomputedModality,
     PrecomputedModalityConfig,
@@ -475,6 +479,29 @@ class GetItemArgs(NamedTuple):
     budget_exclude_modalities: frozenset[str] = frozenset()
 
 
+def mask_s1_noise(s1: np.ndarray, patch_size: int, floor_db: float) -> np.ndarray:
+    """Set every patch holding a Sentinel-1 value below ``floor_db`` to missing.
+
+    The encoder reads a token's mask from its patch's first pixel, so a noisy pixel
+    elsewhere in the patch would reach the patch embedding as MISSING_VALUE. Masking
+    the whole patch, per timestep, keeps the noise out of both inputs and targets.
+
+    Args:
+        s1: Sentinel-1 values in dB, [H, W, T, C], with H and W multiples of
+            ``patch_size``.
+        patch_size: The sample's patch size, in Sentinel-1 pixels.
+        floor_db: Values below this are noise.
+
+    Returns:
+        A copy of ``s1`` with the noisy patches set to MISSING_VALUE.
+    """
+    h, w, t, _ = s1.shape
+    noise = ((s1 != MISSING_VALUE) & (s1 < floor_db)).any(axis=-1)
+    noise = noise.reshape(h // patch_size, patch_size, w // patch_size, patch_size, t)
+    noise = noise.any(axis=(1, 3)).repeat(patch_size, axis=0).repeat(patch_size, axis=1)
+    return np.where(noise[..., None], MISSING_VALUE, s1).astype(s1.dtype)
+
+
 # TODO should training modalities be str or modality_spec
 class OlmoEarthDataset(Dataset):
     """OlmoEarth Pretrain dataset."""
@@ -493,6 +520,8 @@ class OlmoEarthDataset(Dataset):
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
         precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None,
+        normalization: NormalizationConfig | None = None,
+        s1_noise_floor_db: float | None = None,
     ):
         """Initialize the dataset.
 
@@ -520,6 +549,11 @@ class OlmoEarthDataset(Dataset):
             filter_idx_file: If not None, filters indices by the values in this numpy array
             precomputed_modalities: Static modalities read from arrays outside the H5
                 files, by modality name. Only used for training modalities.
+            normalization: Which computed stats to normalize with. Evals must use the
+                same (DownstreamEvaluatorCallbackConfig.input_normalization).
+            s1_noise_floor_db: If set, every patch holding a Sentinel-1 value below
+                this (in dB) is set to MISSING_VALUE for that timestep, so it is
+                neither encoded nor a target.
 
         Returns:
             None
@@ -539,7 +573,10 @@ class OlmoEarthDataset(Dataset):
         self.seed = seed
         if self.normalize:
             self.normalizer_predefined = Normalizer(Strategy.PREDEFINED)
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
+        self.s1_noise_floor_db = s1_noise_floor_db
         self.max_sequence_length = max_sequence_length
 
         if samples_per_sec is None:
@@ -1092,6 +1129,17 @@ class OlmoEarthDataset(Dataset):
                 sample_dict["sentinel2_l2a"], missing_modalities
             )
 
+        if (
+            self.s1_noise_floor_db is not None
+            and Modality.SENTINEL1.name in sample_dict
+            and Modality.SENTINEL1.name not in missing_modalities
+        ):
+            sample_dict[Modality.SENTINEL1.name] = mask_s1_noise(
+                sample_dict[Modality.SENTINEL1.name],
+                args.patch_size,
+                self.s1_noise_floor_db,
+            )
+
         if self.normalize:
             for modality_name in sample_dict.keys():
                 if modality_name == "timestamps":
@@ -1131,6 +1179,8 @@ class OlmoEarthDatasetConfig(Config):
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
     precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
+    normalization: NormalizationConfig | None = None
+    s1_noise_floor_db: float | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
