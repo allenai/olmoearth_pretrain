@@ -3,6 +3,7 @@
 | file | contents |
 |---|---|
 | `nisar_naip_c.py` | "run C": the released v1.3 recipe plus NISAR asc/desc and 2.5 m NAIP inputs, a random number of visible modalities, and an encoder-token shape budget |
+| `nisar_naip_c_one_slot.py` | run C with one `nisar` modality in place of `nisar_asc` + `nisar_desc`: per month, one pass, fixed per (sample, month) by a seed |
 
 ## `nisar_naip_c.py`
 
