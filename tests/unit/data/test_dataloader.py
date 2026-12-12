@@ -146,9 +146,12 @@ def _build_shape_sampling_dataloader(
     global_batch_size: int = 1,
     dp_world_size: int = 1,
     dp_rank: int = 0,
-    shared_batch_shapes: bool = False,
+    shared_batch_shapes: bool | None = None,
 ) -> OlmoEarthDataLoader:
-    """Build a dataloader exercising the (patch_size, hw_p, t) shape sampler."""
+    """Build a dataloader exercising the (patch_size, hw_p, t) shape sampler.
+
+    ``shared_batch_shapes=None`` leaves the loader's default.
+    """
     training_modalities = [
         Modality.SENTINEL2_L2A.name,
         Modality.SENTINEL1.name,
@@ -173,6 +176,11 @@ def _build_shape_sampling_dataloader(
         collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
     )
     dataset.prepare()
+    shared_batch_shapes_kwarg: dict[str, Any] = (
+        {}
+        if shared_batch_shapes is None
+        else {"shared_batch_shapes": shared_batch_shapes}
+    )
     return OlmoEarthDataLoader(
         dataset=dataset,
         work_dir=tmp_path,
@@ -185,7 +193,7 @@ def _build_shape_sampling_dataloader(
         num_workers=0,
         collator=collator,
         target_device_type="cpu",
-        shared_batch_shapes=shared_batch_shapes,
+        **shared_batch_shapes_kwarg,
         token_budget=token_budget,
         min_patch_size=min_patch_size,
         max_patch_size=max_patch_size,
@@ -277,7 +285,7 @@ def test_location_query_patch_size_is_drawn_per_rank_batch_under_the_budget(
 def test_shared_batch_shapes_synchronizes_ranks(
     tmp_path: Path, setup_h5py_dir: Path
 ) -> None:
-    """shared_batch_shapes gives every rank the same shape sequence.
+    """shared_batch_shapes gives every rank the same shape sequence, and is the default.
 
     Without it each rank draws its own shapes; rank 0's sequence is the same
     either way, so turning the flag on does not change what rank 0 trains on.
@@ -285,7 +293,7 @@ def test_shared_batch_shapes_synchronizes_ranks(
     world_size = 4
     rank_batch_size = 4
 
-    def shapes(rank: int, shared: bool) -> list[tuple[int, int, int]]:
+    def shapes(rank: int, shared: bool | None) -> list[tuple[int, int, int]]:
         dl = _build_shape_sampling_dataloader(
             tmp_path / f"rank{rank}_shared{shared}",
             setup_h5py_dir,
@@ -313,6 +321,25 @@ def test_shared_batch_shapes_synchronizes_ranks(
     independent = [shapes(rank, shared=False) for rank in range(world_size)]
     assert independent[0] == shared[0]
     assert any(seq != independent[0] for seq in independent[1:])
+
+    # A loader built without the flag shares shapes, and so does the config.
+    assert [shapes(rank, shared=None) for rank in range(world_size)] == shared
+    config = OlmoEarthDataLoaderConfig(
+        work_dir=str(tmp_path),
+        global_batch_size=world_size * rank_batch_size,
+        min_patch_size=1,
+        max_patch_size=4,
+        sampled_hw_p_list=[2, 4, 8, 16],
+        seed=0,
+        masking_config=MaskingConfig(strategy_config={"type": "random"}),
+    )
+    assert config.shared_batch_shapes is True
+    dataset = OlmoEarthDataset(
+        h5py_dir=setup_h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name],
+        dtype=np.float32,
+    )
+    assert config.build(dataset).shared_batch_shapes is True
 
 
 def test_shape_sampler_emits_target_t_and_respects_budget(

@@ -103,7 +103,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         max_timesteps: int = 12,
         tile_size: int = 128,
         max_location_queries: int | None = None,
-        shared_batch_shapes: bool = False,
+        shared_batch_shapes: bool = True,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -180,8 +180,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 gradient all-reduce for a rank that drew a much larger shape. Each
                 rank's marginal shape distribution is unchanged (rank 0 draws exactly
                 the shapes it drew before); only the cross-rank independence goes
-                away, which changes training. If False (default), each rank draws its
-                own shapes from a rank-seeded generator.
+                away, which changes training. If False, each rank draws its own shapes
+                from a rank-seeded generator. Defaults to True.
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -1046,9 +1046,9 @@ class OlmoEarthDataLoaderConfig(Config):
     # location_query_patch_size (pixels per location query along each side) that fits it.
     max_location_queries: int | None = None
     # Draw the same batch shape on every data-parallel rank so no rank waits at the
-    # gradient all-reduce for one that drew a much larger shape. Changes training
-    # (cross-rank shape independence); see OlmoEarthDataLoader.
-    shared_batch_shapes: bool = False
+    # gradient all-reduce for one that drew a much larger shape. False gives each
+    # rank its own shapes, which changes training; see OlmoEarthDataLoader.
+    shared_batch_shapes: bool = True
 
     def validate(self) -> None:
         """Validate the configuration."""
