@@ -2177,6 +2177,14 @@ class HierarchicalClsConfig(Config):
     # any other modality are an error (the decode-only maps never reach the encoder).
     stage_a_per_modality: bool = False
     stage_a_type_modalities: list[str] | None = None
+    # Arms HCI12 / HCI16: interleave the stages by a block schedule, e.g. "ABABABABABAB" ("A" =
+    # the next stage-A block, "B" = the next stage-B block of ``self.blocks``). The capture
+    # tokens persist through B blocks and resume at the next A block. A -> B: a cell's CLS
+    # residuals are reshaped to one ``num_cls * stage_a_dim`` token (no projection or norm;
+    # every block is pre-norm); B -> A: that token is split back into the CLS slots. Must
+    # start with "A", end with "B", hold ``stage_a_depth`` A's and the encoder's ``depth``
+    # B's. ``None``: all of stage A, then ``hc_cls_norm``, then all of stage B (arm HC).
+    schedule: str | None = None
 
     def type_modalities(self) -> list[str]:
         """The modalities with their own stage-A weights (arm HCRLM)."""
@@ -2216,6 +2224,18 @@ class HierarchicalClsConfig(Config):
             raise NotImplementedError("HC supports neither flash attn nor registers")
         if self.stage_a_per_modality and not self.stage_a_local:
             raise NotImplementedError("stage_a_per_modality needs stage_a_local")
+        if self.schedule is not None:
+            if set(self.schedule) - {"A", "B"}:
+                raise ValueError(f"schedule must hold only A and B: {self.schedule!r}")
+            if not (self.schedule.startswith("A") and self.schedule.endswith("B")):
+                raise ValueError(f"schedule must start with A and end with B: {self.schedule!r}")
+            if self.schedule.count("A") != self.stage_a_depth:
+                raise ValueError(
+                    f"schedule {self.schedule!r} has {self.schedule.count('A')} A blocks, "
+                    f"stage_a_depth is {self.stage_a_depth}"
+                )
+            if self.stage_a_local or self.stage_a_per_modality:
+                raise NotImplementedError("schedule supports only the global stage A")
 
 
 class Encoder(FlexiVitBase):
@@ -2514,7 +2534,13 @@ class Encoder(FlexiVitBase):
                     ]
                 )
             self.hc_cls = nn.Parameter(torch.zeros(hcls_config.num_cls, stage_a_dim))
-            self.hc_cls_norm = nn.LayerNorm(hcls_config.num_cls * stage_a_dim)
+            if hcls_config.schedule is None:
+                self.hc_cls_norm = nn.LayerNorm(hcls_config.num_cls * stage_a_dim)
+            elif hcls_config.schedule.count("B") != depth:
+                raise ValueError(
+                    f"schedule {hcls_config.schedule!r} has "
+                    f"{hcls_config.schedule.count('B')} B blocks, encoder depth is {depth}"
+                )
 
         self.apply(self._init_weights)
         if hcls_config is not None:
@@ -3074,20 +3100,59 @@ class Encoder(FlexiVitBase):
                     ],
                     dim=1,
                 )
-            for blk in self.hc_blocks:
-                stage_a = blk(
-                    x=stage_a, attn_mask=attn_mask, rope_positions=stage_a_positions
+            if self.hcls_config.schedule is None:
+                for blk in self.hc_blocks:
+                    stage_a = blk(
+                        x=stage_a, attn_mask=attn_mask, rope_positions=stage_a_positions
+                    )
+                cls_out = stage_a[:, num_visible:].reshape(
+                    batch_size, num_cells, num_cls * stage_a_dim
                 )
-            cls_out = stage_a[:, num_visible:].reshape(
-                batch_size, num_cells, num_cls * stage_a_dim
-            )
+            else:
+                # Arms HCI: interleaved A / B blocks (see HierarchicalClsConfig.schedule).
+                a_blocks = iter(self.hc_blocks)
+                b_blocks = iter(self.blocks)
+                cell_tokens = None
+                for kind in self.hcls_config.schedule:
+                    if kind == "A":
+                        if cell_tokens is not None:
+                            # B -> A: split each cell token back into its CLS slots
+                            stage_a = torch.cat(
+                                [
+                                    stage_a[:, :num_visible],
+                                    cell_tokens.reshape(
+                                        batch_size, num_cells * num_cls, stage_a_dim
+                                    ),
+                                ],
+                                dim=1,
+                            )
+                            cell_tokens = None
+                        stage_a = next(a_blocks)(
+                            x=stage_a,
+                            attn_mask=attn_mask,
+                            rope_positions=stage_a_positions,
+                        )
+                    else:
+                        if cell_tokens is None:
+                            # A -> B: a cell's CLS residuals as one token
+                            cell_tokens = stage_a[:, num_visible:].reshape(
+                                batch_size, num_cells, num_cls * stage_a_dim
+                            )
+                        cell_tokens = next(b_blocks)(
+                            x=cell_tokens,
+                            attn_mask=None,
+                            rope_positions=stage_b_positions,
+                        )
+                assert cell_tokens is not None
+                cls_out = cell_tokens
 
         # ---- stage B: one token per patch cell ----
-        cell_tokens = self.hc_cls_norm(cls_out)
-        for blk in self.blocks:
-            cell_tokens = blk(
-                x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
-            )
+        if self.hcls_config.schedule is None:
+            cell_tokens = self.hc_cls_norm(cls_out)
+            for blk in self.blocks:
+                cell_tokens = blk(
+                    x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
+                )
         cell_tokens = self.norm(cell_tokens)
 
         location_token_output = None
