@@ -273,6 +273,21 @@ def s1_raw_to_tessera_units(raw: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def s1_db_to_tessera_units(db: np.ndarray) -> np.ndarray:
+    """:func:`s1_raw_to_tessera_units` for S1 already in dB (``10 * log10(raw)``).
+
+    ``20 * log10(raw) = 2 * dB``, so ``int16 = clip((2 * dB + 50) * 200, 0, 32767)``.
+    ``db`` is ``[..., 2]`` (VV, VH); a pixel with a non-finite band is 0 (missing) in
+    both bands.
+    """
+    db = db.astype(np.float32)
+    ok = np.isfinite(db).all(-1, keepdims=True)
+    units = np.clip((2.0 * np.nan_to_num(db) + 50.0) * 200.0, 0, 32767)
+    return np.where(ok, units.astype(np.int16).astype(np.float32), 0.0).astype(
+        np.float32
+    )
+
+
 def _acquisition_times(window: Window, layer_name: str) -> list[datetime]:
     """Per-item-group acquisition start times from the window's items.json."""
     layer_datas = window.load_layer_datas()
@@ -479,8 +494,8 @@ def unobserved_pixels(inputs: dict[str, np.ndarray]) -> np.ndarray:
     """
     observed = inputs["s2_masks"].astype(bool).any(axis=0)
     for key in ("s1_asc_bands", "s1_desc_bands"):
-        bands = inputs[key]
-        if bands.shape[0]:
+        bands = inputs.get(key)
+        if bands is not None and bands.shape[0]:
             observed |= (bands != 0).any(axis=-1).any(axis=0)
     return ~observed
 

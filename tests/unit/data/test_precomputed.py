@@ -75,6 +75,22 @@ def test_multiband(tmp_path: Path) -> None:
     assert np.array_equal(out[:, :, 0], values[0])
 
 
+def test_nan_nodata(tmp_path: Path) -> None:
+    """With nodata=NaN, a pixel with any NaN channel is unlabelled."""
+    values = np.ones((1, 4, 4, 128), dtype=np.float16)
+    values[0, 0, 0, 5] = np.nan
+    values[0, 1] = np.nan
+    path = write_arrays(tmp_path / "tessera_v2", np.array([0]), values)
+    config = PrecomputedModalityConfig(path=path, nodata=float("nan"))
+    out = PrecomputedModality("tessera_v2", config).get(0, 4, 4)
+    assert out is not None
+    assert out.dtype == np.float32
+    assert np.all(out[0, 0] == MISSING_VALUE)
+    assert np.all(out[1] == MISSING_VALUE)
+    assert np.all(out[0, 1:] == 1.0)
+    assert np.all(out[2:] == 1.0)
+
+
 def test_wrong_band_count(bluetopo: PrecomputedModality) -> None:
     """Values whose band count doesn't match the modality are rejected."""
     gse = PrecomputedModality("gse", bluetopo.config)
@@ -109,5 +125,19 @@ def test_pickle_drops_arrays(bluetopo: PrecomputedModality) -> None:
     bluetopo.get(3, 4, 4)
     assert bluetopo._arrays is not None
     restored = pickle.loads(pickle.dumps(bluetopo))
-    assert restored._arrays is None
+    assert restored._arrays is None and restored._rows is None
     assert restored.get(3, 4, 4) is not None
+
+
+def test_pread_matches_memory_map(tmp_path: Path) -> None:
+    """Rows read with pread equal the memory-mapped rows, for every row and dtype."""
+    rng = np.random.default_rng(0)
+    for dtype in (np.int8, np.int16, np.float32):
+        values = rng.integers(-100, 100, size=(5, 4, 4)).astype(dtype)
+        path = write_arrays(tmp_path / np.dtype(dtype).name, np.arange(5) * 2, values)
+        modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+        _, mapped = modality._load()
+        assert modality._rows is not None
+        for pos in range(5):
+            row = modality._row(mapped, pos)
+            assert row.dtype == dtype and np.array_equal(row, values[pos])
