@@ -15,6 +15,7 @@ from torch.utils.data import Dataset
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 from .configs import dataset_to_config
@@ -141,6 +142,7 @@ class GeobenchDataset(Dataset):
         split: str,
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = False,
+        normalization: NormalizationConfig | None = None,
         # Default to 2std no clip - this matches what our model sees in pretraining,
         # so when using dataset stats (e.g. for MADOS) consistency is important.
         norm_method: str = "norm_no_clip_2_std",
@@ -154,6 +156,7 @@ class GeobenchDataset(Dataset):
             split: Split to use
             label_fraction: Fraction of train labels to use; must match a GeoBench partition
             norm_stats_from_pretrained: Whether to use normalization stats from pretrained model
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method to use, only when norm_stats_from_pretrained is False
             visualize_samples: Whether to visualize samples
         """
@@ -184,7 +187,9 @@ class GeobenchDataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
         # GEOBENCH cannot handle remote upath objects
         dataset_dir = geobench_dir / f"{config.task_type.value}_v1.0" / dataset
         task = load_task_specs(dataset_dir)  # Note: Cannot handle remote paths

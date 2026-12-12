@@ -21,6 +21,7 @@ from olmoearth_pretrain.data.constants import (
     WORLDCOVER_CLASSES as WORLDCOVER_CLASS_CODES,
 )
 from olmoearth_pretrain.data.dataset import GetItemArgs, OlmoEarthDataset
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.datatypes import (
     MaskedOlmoEarthSample,
     MaskValue,
@@ -83,6 +84,7 @@ class PretrainSubsetDataset(Dataset):
         test_samples: int = DEFAULT_MAX_SAMPLES,
         split_strategy: str = "random",
         geographic_bin_size_deg: float = 5.0,
+        normalization: NormalizationConfig | None = None,
     ) -> None:
         """Initialize a deterministic pretrain eval subset.
 
@@ -103,6 +105,7 @@ class PretrainSubsetDataset(Dataset):
             split_strategy: ``random`` for shuffled 80/10/10 sample splits or
                 ``geographic`` for shuffled 80/10/10 lat/lon-bin splits.
             geographic_bin_size_deg: Geographic bin size for spatial holdouts.
+            normalization: Computed stats to normalize the inputs with.
         """
         self.patch_size = patch_size
         self.hw_p = hw_p
@@ -114,6 +117,7 @@ class PretrainSubsetDataset(Dataset):
             training_modalities=training_modalities,
             dtype=np.float32,
             normalize=True,
+            normalization=normalization,
         )
         self._dataset.prepare()
         self._label_dataset = None
