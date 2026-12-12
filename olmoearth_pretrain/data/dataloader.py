@@ -123,6 +123,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
         reserved_cores_per_rank: int = 0,
         pin_main_thread: bool = False,
         worker_nice: int = 0,
+        in_order: bool = True,
+        bench_worker_log: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -198,6 +200,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 gets a block of the node's cores; its workers are pinned to the rest
                 of the block. See :mod:`olmoearth_pretrain.data.cpu_affinity`.
             worker_nice: Benchmark-only: nice increment for dataloader workers.
+            in_order: Benchmark-only: torch DataLoader ``in_order``.
+            bench_worker_log: Benchmark-only: log per-batch worker timings.
             pin_main_thread: With ``reserved_cores_per_rank``, also pin the training
                 process's main thread to the reserved cores (other threads stay
                 unpinned), from the first batch on.
@@ -259,6 +263,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.reserved_cores_per_rank = reserved_cores_per_rank
         self.pin_main_thread = pin_main_thread
         self.worker_nice = worker_nice
+        self.in_order = in_order
+        self.bench_worker_log = bench_worker_log
         self._cpu_split: tuple[set[int], set[int]] | None = None
         self._cpu_split_resolved = False
         self._main_thread_pinned = False
@@ -559,6 +565,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
             num_workers=self.num_workers,
             pin_memory=self.target_device_type == "cuda" and self.num_workers > 0,
             prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
+            in_order=getattr(self, "in_order", True),
             persistent_workers=(
                 self.persistent_workers if self.num_workers > 0 else False
             ),
@@ -1112,6 +1119,8 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         self._sync_epoch_state()
         global_indices = self.data_loader.get_global_indices()
         indices = self.data_loader._get_local_instance_indices(global_indices)
+        if getattr(self.data_loader, "bench_worker_log", False):
+            return _bench_timed_batches(self, indices)
 
         # Create iterator that fetches samples from the dataset, each carrying the
         # location-query patch size of its rank batch.
@@ -1143,6 +1152,92 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 self.data_loader.drop_last,
             )
         )
+
+
+def _bench_timed_batches(
+    self: "_IterableDatasetWrapper", indices: Any
+) -> Iterator[Any]:
+    """Benchmark-only twin of ``__iter__``'s batching, logging per-batch build times."""
+    import json
+    import time
+
+    dl = self.data_loader
+    info = self.worker_info
+    wid = info.id if info is not None else 0
+    out_dir = Path(str(dl.work_dir)) / "bench" / "workers"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    f = open(out_dir / f"rank{dl.dp_rank}_w{wid}.jsonl", "a")
+    ds = dl.dataset
+    # [total read s, max single read s, cache misses]; shared across epochs.
+    read_acc = getattr(ds, "_bench_read_acc", None)
+    if read_acc is None:
+        read_acc = ds._bench_read_acc = [0.0, 0.0, 0]
+        orig_read = ds.read_h5_file  # type: ignore[union-attr]
+        cache_dir = getattr(ds, "cache_dir", None)
+
+        def timed_read(path: Any) -> Any:
+            if cache_dir is not None and not (cache_dir / path.name).exists():
+                read_acc[2] += 1
+            t = time.perf_counter()
+            r = orig_read(path)
+            d = time.perf_counter() - t
+            read_acc[0] += d
+            read_acc[1] = max(read_acc[1], d)
+            return r
+
+        ds.read_h5_file = timed_read  # type: ignore[method-assign,union-attr]
+    read_acc[0] = read_acc[1] = 0.0
+    read_acc[2] = 0
+    params = self._get_batch_item_params_iterator(
+        indices,
+        dl.patch_sizes,  # type: ignore[arg-type]
+        dl.sampled_hw_p_list,
+        dl.rank_batch_size,
+    )
+    batch: list = []
+    k = 0
+    t0 = time.perf_counter()
+    item_max = 0.0
+    for idx, patch_size, sampled_hw_p, target_t, lqps in params:
+        ti = time.perf_counter()
+        batch.append(dl._get_dataset_item(int(idx), patch_size, sampled_hw_p, target_t))
+        item_max = max(item_max, time.perf_counter() - ti)
+        if len(batch) == dl.rank_batch_size:
+            t1 = time.perf_counter()
+            out = dl.collator(batch)
+            t2 = time.perf_counter()
+            f.write(
+                json.dumps(
+                    {
+                        "w": wid,
+                        "epoch": dl.epoch,
+                        "k": k,
+                        "ps": patch_size,
+                        "hw": sampled_hw_p,
+                        "t": target_t,
+                        "lq": lqps,
+                        "items": t1 - t0,
+                        "item_max": item_max,
+                        "read": read_acc[0],
+                        "read_max": read_acc[1],
+                        "miss": read_acc[2],
+                        "collate": t2 - t1,
+                        "cpu": time.process_time(),
+                        "done": time.time(),
+                    }
+                )
+                + "\n"
+            )
+            if k % 8 == 0:
+                f.flush()
+            yield (*out, lqps)
+            batch = []
+            k += 1
+            item_max = 0.0
+            read_acc[0] = read_acc[1] = 0.0
+            read_acc[2] = 0
+            t0 = time.perf_counter()
+    f.flush()
 
 
 @dataclass
@@ -1189,6 +1284,10 @@ class OlmoEarthDataLoaderConfig(Config):
     pin_main_thread: bool = False
     # Benchmark-only: raise dataloader workers' nice value by this much.
     worker_nice: int = 0
+    # Benchmark-only: torch DataLoader in_order (False = deliver batches as ready).
+    in_order: bool = True
+    # Benchmark-only: per-batch worker timings to <work_dir>/bench/workers/.
+    bench_worker_log: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1274,6 +1373,8 @@ class OlmoEarthDataLoaderConfig(Config):
             reserved_cores_per_rank=self.reserved_cores_per_rank,
             pin_main_thread=self.pin_main_thread,
             worker_nice=self.worker_nice,
+            in_order=self.in_order,
+            bench_worker_log=self.bench_worker_log,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
