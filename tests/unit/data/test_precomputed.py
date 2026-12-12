@@ -125,5 +125,19 @@ def test_pickle_drops_arrays(bluetopo: PrecomputedModality) -> None:
     bluetopo.get(3, 4, 4)
     assert bluetopo._arrays is not None
     restored = pickle.loads(pickle.dumps(bluetopo))
-    assert restored._arrays is None
+    assert restored._arrays is None and restored._rows is None
     assert restored.get(3, 4, 4) is not None
+
+
+def test_pread_matches_memory_map(tmp_path: Path) -> None:
+    """Rows read with pread equal the memory-mapped rows, for every row and dtype."""
+    rng = np.random.default_rng(0)
+    for dtype in (np.int8, np.int16, np.float32):
+        values = rng.integers(-100, 100, size=(5, 4, 4)).astype(dtype)
+        path = write_arrays(tmp_path / np.dtype(dtype).name, np.arange(5) * 2, values)
+        modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+        _, mapped = modality._load()
+        assert modality._rows is not None
+        for pos in range(5):
+            row = modality._row(mapped, pos)
+            assert row.dtype == dtype and np.array_equal(row, values[pos])

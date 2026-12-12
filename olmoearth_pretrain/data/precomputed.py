@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,11 +55,14 @@ class PrecomputedModality:
         self.spec = spec
         self.config = config
         self._arrays: tuple[np.ndarray, np.ndarray] | None = None
+        # (fd, byte offset of row 0, bytes per row) when rows can be read with pread.
+        self._rows: tuple[int, int, int] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         """Drop the opened arrays so dataloader workers don't receive copies of them."""
         state = self.__dict__.copy()
         state["_arrays"] = None
+        state["_rows"] = None
         return state
 
     def _load(self) -> tuple[np.ndarray, np.ndarray]:
@@ -79,7 +83,29 @@ class PrecomputedModality:
                 f"{name}: {VALUES_FILE} has shape {values.shape}, expected "
                 f"[M, H, W] or [M, H, W, {self.spec.num_bands}]"
             )
+        if (
+            root.protocol in ("", "file")
+            and isinstance(values, np.memmap)
+            and values.flags.c_contiguous
+        ):
+            fd = os.open(os.fspath(root / VALUES_FILE), os.O_RDONLY)
+            self._rows = (fd, values.offset, values[0].nbytes)
         return idx, values
+
+    def _row(self, values: np.ndarray, pos: int) -> np.ndarray:
+        """values[pos], read with one pread when possible.
+
+        Page faults on a memory map of a network filesystem read ahead far more than one
+        row: on WEKA, random rows of a 2 MB-per-row store read ~10x slower through the
+        map than with pread, which starves the dataloader.
+        """
+        if self._rows is None:
+            return np.asarray(values[pos])
+        fd, offset, row_bytes = self._rows
+        buf = os.pread(fd, row_bytes, offset + pos * row_bytes)
+        if len(buf) != row_bytes:
+            raise OSError(f"{self.spec.name}: short read of row {pos}")
+        return np.frombuffer(buf, dtype=values.dtype).reshape(values.shape[1:])
 
     def get(self, index: int, height: int, width: int) -> np.ndarray | None:
         """Values [H, W, 1, C] for H5 sample index, or None if it has no labels.
@@ -92,7 +118,7 @@ class PrecomputedModality:
         pos = int(np.searchsorted(idx, index))
         if pos == len(idx) or idx[pos] != index:
             return None
-        v = np.asarray(values[pos])
+        v = self._row(values, pos)
         if v.ndim == 2:
             v = v[:, :, None]
         if v.shape[:2] != (height, width):
