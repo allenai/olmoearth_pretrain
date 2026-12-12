@@ -1,11 +1,13 @@
 """OlmoEarth v1.3: the AttentionPooler teacher with a distilled 128-d student.
 
 v1.3 is the v1.2 recipe (``scripts/official/v1_2/base.py``: hidden patch-embed
-projection, mixed 3D RoPE, decode-only map modalities) with two additions and a
-faster training stack. Everything below is what the release run
-``regbtl_v1_2_gdyn_d768_proj128lin_sup768_w1_newsamp_psuniform_stunorm_mlpgram1``
-(W&B project ``2026_08_26_student_norm``) trained with; the v1.2 config is imported
-rather than copied so the two versions cannot drift apart silently.
+projection, mixed 3D RoPE, decode-only map modalities) with two additions, per-pixel
+location queries, pixel MIM targets and a faster training stack. Everything below is
+what the released v1.3 Base checkpoint was trained with, as the run
+``v1_3_rc_ld1_pixtgt_pix512`` (W&B project ``20260921_perceiver_shapes``); the v1.2
+config is imported rather than copied so the two versions cannot drift apart silently.
+The one exception is the mixed RoPE base: v1.3 keeps 10000, which v1.2 later changed
+to 10, so it is set here.
 
 **Aggregation -- the AttentionPooler** (``regbtl``). An attention-pooling read of
 the patch tokens into a grid of location tokens that is a purely spatial summary:
@@ -16,7 +18,11 @@ the patch tokens into a grid of location tokens that is a purely spatial summary
   recover their timestep from the additive slot-index + month encodings);
 * a single learned query cloned to match the patch grid at forward time, so
   windowing stays arbitrary;
-* interleaved reads with per-depth read projections, ``[read -> self-attn] x 4``;
+* one ``[read -> self-attn]`` layer with its own read projection;
+* per-pixel location queries: each batch draws a location-query patch size that
+  divides its patch size, uniformly among those whose query count fits a 512 budget
+  per sample (one query per token is always allowed); at inference the caller picks
+  it, e.g. one query per pixel;
 * ``pooler_dim=768`` with attention at ENCODER width (``attn_dim``), so
   the pooler width is purely the storage width;
 * location-token supervision: per-modality heads on the location tokens predict the
@@ -32,6 +38,8 @@ as it would without the student. The student IS the shipped embedding.
 **Training stack.** Single forward pass per batch with the plain LatentMIM train
 module (no instance-contrastive loss), fused AdamW, projection-only target encoder
 (valid because the v1.2 base uses all-zero token exits and ``ema_decay=(1.0, 1.0)``),
+pixel MIM targets (each masked token is scored on one uniformly drawn pixel of its
+patch, ``olmoearth_pretrain.nn.pixel_targets``),
 replicated DP + bf16 autocast, and the decorrelated shape sampler: timesteps drawn
 independently of the grid, biased toward the full year, a token floor, uniform
 patch sizes 1..8, and the decode-only maps excluded from the encoder token budget.
@@ -109,7 +117,9 @@ ENCODER_SIZE_NAME = "base_shallow_decoder"
 POOLER_DIM = 768
 # Self-attention depth over the location tokens; with interleaving this is also the
 # number of cross-attention reads.
-POOLER_DEPTH = 4
+POOLER_DEPTH = 1
+# Mixed 3D RoPE base for the encoder and decoder (v1.2 later moved to 10).
+ROPE_MIXED_BASE = 10000.0
 # The decoder cross-attends the spatial location tokens, so it runs 2D axial RoPE while
 # the encoder keeps 3D.
 DECODER_POSITION_ENCODING = PositionEncoding.AXIAL_2D_ROPE.value
@@ -184,6 +194,9 @@ TIME_PRIORITY_PROB = 0.5
 # naturally carry few timesteps.
 SAMPLED_HW_P_LIST = list(range(1, 17)) + [18, 20, 24, 28, 32]
 RANK_MICROBATCH_SIZE = 64
+# Per-sample location-query budget: the dataloader draws a location-query patch size
+# per batch whose query count fits it.
+MAX_LOCATION_QUERIES = 512
 
 # --- in-loop evals -------------------------------------------------------------------------
 LOOP_EVAL_CLUSTERS = ["ai2/jupiter", "ai2/ceres"]
@@ -232,6 +245,8 @@ def build_attention_pooler_model_config(
     )
     decoder_config.use_attention_pooler = True
     decoder_config.pooler_dim = pooler_dim
+    encoder_config.rope_mixed_base = ROPE_MIXED_BASE
+    decoder_config.rope_mixed_base = ROPE_MIXED_BASE
 
     # The decoder cross-attends the spatial (2D) location tokens; the encoder stays 3D.
     decoder_config.position_encoding = DECODER_POSITION_ENCODING
@@ -327,6 +342,7 @@ def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConf
     config.temporal_bias = TEMPORAL_BIAS
     config.time_priority_prob = TIME_PRIORITY_PROB
     config.sampled_hw_p_list = list(SAMPLED_HW_P_LIST)
+    config.max_location_queries = MAX_LOCATION_QUERIES
     return config
 
 
@@ -364,6 +380,7 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config.dp_config = DataParallelConfig(name=DataParallelType.ddp)
     config.autocast_precision = DType.bfloat16
     config.rank_microbatch_size = RANK_MICROBATCH_SIZE
+    config.pixel_targets = True
     return config
 
 
@@ -430,7 +447,11 @@ def set_student_loop_evals(
 
 def build_trainer_config(common: CommonComponents):
     """v1.2 trainer + the student in-loop evals routed through Beaker."""
-    return set_student_loop_evals(_v1_2_build_trainer_config(common), MODULE_PATH)
+    config = _v1_2_build_trainer_config(common)
+    # Keep every permanent checkpoint. olmo-core's default of 3 would delete a checkpoint
+    # (5k-step saves) before its in-loop eval job (every 80k) reads it.
+    config.callbacks["checkpointer"].max_checkpoints = None
+    return set_student_loop_evals(config, MODULE_PATH)
 
 
 def run() -> None:
