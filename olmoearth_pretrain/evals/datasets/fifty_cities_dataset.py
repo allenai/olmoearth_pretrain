@@ -27,6 +27,7 @@ from torch.utils.data import Dataset
 
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.evals.datasets.constants import (
     EVAL_S2_L2A_BAND_NAMES,
     EVAL_TO_OLMOEARTH_S2_L2A_BANDS,
@@ -170,6 +171,7 @@ class FiftyCitiesDataset(Dataset):
         split_mode: str = "random",
         input_modalities: list[str] = [],
         norm_stats_from_pretrained: bool = True,
+        normalization: NormalizationConfig | None = None,
         norm_method: str = "norm_no_clip_2_std",
         label_fraction: float = 1.0,
         label_fraction_seed: int = 42,
@@ -186,6 +188,7 @@ class FiftyCitiesDataset(Dataset):
                 ``COMPUTED`` stats (S2 raw reflectance, S1 in dB). If False, use
                 this dataset's own committed stats (``S2_BAND_STATS`` /
                 ``S1_BAND_STATS`` here, plus min/max from ``minmax_stats.json``).
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method when not using pretrained stats.
             label_fraction: Fraction of train tiles to keep (low-label evals).
             label_fraction_seed: Seed for the label-fraction subsample.
@@ -235,7 +238,9 @@ class FiftyCitiesDataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
         else:
             self._load_dataset_norm_stats()
 

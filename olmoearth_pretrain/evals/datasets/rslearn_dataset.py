@@ -28,7 +28,7 @@ from olmoearth_pretrain.data.constants import (
     YEAR_NUM_TIMESTEPS,
     Modality,
 )
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.normalize import NormalizationConfig, Normalizer, Strategy
 from olmoearth_pretrain.data.utils import convert_to_db
 from olmoearth_pretrain.datatypes import MaskValue
 from olmoearth_pretrain.evals.constants import (
@@ -287,6 +287,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         target_task_name: str | None = None,
         target_task_type: TaskType | str = TaskType.SEGMENTATION,
         norm_stats_from_pretrained: bool = True,
+        normalization: NormalizationConfig | None = None,
         norm_method: str = NormMethod.NORM_NO_CLIP_2_STD,
         ds_norm_stats_json: str | None = None,
         ds_norm_stats: dict[str, Any] | None = None,
@@ -310,6 +311,7 @@ class RslearnToOlmoEarthDataset(Dataset):
             target_task_type: Type of task ("segmentation" or "classification").
                 Determines how to parse the target dict.
             norm_stats_from_pretrained: Use pretrain normalization stats.
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method when not using pretrain stats.
             ds_norm_stats_json: Path to dataset norm stats JSON.
             ds_norm_stats: Dataset norm stats blob (e.g. from registry entry).
@@ -449,7 +451,9 @@ class RslearnToOlmoEarthDataset(Dataset):
         self._init_band_scatter(declared_bands)
 
         if self.norm_stats_from_pretrained:
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
         else:
             if ds_norm_stats is not None:
                 self.dataset_norm_stats = self._parse_norm_stats(ds_norm_stats)
@@ -465,6 +469,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         split: str = "val",
         input_modalities: list[str] | None = None,
         norm_stats_from_pretrained: bool = True,
+        normalization: NormalizationConfig | None = None,
         norm_method: str = NormMethod.NORM_NO_CLIP_2_STD,
         ds_norm_stats_json: str | None = None,
         ds_norm_stats: dict[str, Any] | None = None,
@@ -494,6 +499,7 @@ class RslearnToOlmoEarthDataset(Dataset):
             split: Dataset split ("train", "val", "test").
             input_modalities: OlmoEarth modality names. If None, derived from config.
             norm_stats_from_pretrained: Use pretrain norm stats.
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method.
             ds_norm_stats_json: Path to dataset norm stats.
             ds_norm_stats: Dataset norm stats blob (e.g. from registry entry).
@@ -587,6 +593,7 @@ class RslearnToOlmoEarthDataset(Dataset):
             target_task_name=task_info["task_name"],
             target_task_type=task_info["task_type"],
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
             ds_norm_stats_json=ds_norm_stats_json,
             ds_norm_stats=ds_norm_stats,
@@ -1204,6 +1211,7 @@ def from_registry_entry(
     split: str = "train",
     norm_method: str = NormMethod.NORM_NO_CLIP_2_STD,
     norm_stats_from_pretrained: bool | None = None,
+    normalization: NormalizationConfig | None = None,
     max_samples: int | None = None,
     input_modalities_override: list[str] | None = None,
     groups_override: list[str] | None = None,
@@ -1231,6 +1239,7 @@ def from_registry_entry(
         split: Dataset split to load ("train", "val", "valid", "test").
         norm_method: Normalization method when not using pretrain stats.
         norm_stats_from_pretrained: Override for entry.use_pretrain_norm.
+        normalization: Computed stats to use with pretrain norm stats.
         max_samples: Optional limit on number of samples.
         input_modalities_override: Override modalities from entry. For multi-modal datasets,
             allows using only a subset (e.g., just S1 or just S2).
@@ -1355,6 +1364,7 @@ def from_registry_entry(
         start_time=entry.start_time or DEFAULT_START_TIME,
         end_time=entry.end_time or DEFAULT_END_TIME,
         norm_stats_from_pretrained=use_pretrain_norm,
+        normalization=normalization,
         norm_method=norm_method,
         ds_norm_stats_json=None,
         ds_norm_stats=entry.norm_stats if not use_pretrain_norm else None,

@@ -355,3 +355,43 @@ def test_build_config_invalid_override_raises() -> None:
             visualize_config_builder=None,
             overrides=invalid_overrides,
         )
+
+
+def _norm_check_config(train_norm: Any, eval_norm: Any) -> Any:
+    """A stand-in experiment config with only what check_eval_normalization reads."""
+    from types import SimpleNamespace
+
+    from olmoearth_pretrain.train.callbacks.evaluator_callback import (
+        DownstreamEvaluatorCallbackConfig,
+    )
+
+    evaluator = DownstreamEvaluatorCallbackConfig(
+        tasks={}, input_normalization=eval_norm
+    )
+    return SimpleNamespace(
+        dataset=SimpleNamespace(normalization=train_norm),
+        trainer=SimpleNamespace(callbacks={"downstream_evaluator": evaluator}),
+    )
+
+
+def test_check_eval_normalization() -> None:
+    """Training refuses an evaluator that normalizes differently."""
+    from olmoearth_pretrain.data.normalize import NormalizationConfig
+    from olmoearth_pretrain.internal.experiment import check_eval_normalization
+
+    new = NormalizationConfig(computed_config="computed_20261211.json")
+    check_eval_normalization(_norm_check_config(None, None))
+    check_eval_normalization(_norm_check_config(None, NormalizationConfig()))
+    check_eval_normalization(_norm_check_config(new, new))
+    with pytest.raises(ValueError, match="input_normalization"):
+        check_eval_normalization(_norm_check_config(new, None))
+    with pytest.raises(ValueError, match="input_normalization"):
+        check_eval_normalization(
+            _norm_check_config(
+                new,
+                NormalizationConfig(
+                    computed_config="computed_20261211.json",
+                    percentile_modalities=["sentinel1"],
+                ),
+            )
+        )

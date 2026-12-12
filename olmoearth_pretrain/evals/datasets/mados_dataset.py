@@ -13,6 +13,7 @@ from torch.utils.data import Dataset
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 from .constants import EVAL_S2_BAND_NAMES, EVAL_TO_OLMOEARTH_S2_BANDS
@@ -218,6 +219,7 @@ class MADOSDataset(Dataset):
         split: str,
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = False,
+        normalization: NormalizationConfig | None = None,
         # Default to 2std no clip - this matches what our model sees in pretraining,
         # so when using dataset stats (e.g. for MADOS) consistency is important.
         norm_method: str = "norm_no_clip_2_std",
@@ -229,6 +231,7 @@ class MADOSDataset(Dataset):
             split: Split to use
             label_fraction: Fraction of train labels to use; must match a precomputed partition file
             norm_stats_from_pretrained: Whether to use normalization stats from pretrained model
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method to use, only when norm_stats_from_pretrained is False
         """
         # NOTE: I imputed bands for this dataset before saving the tensors, so no imputation is necessary
@@ -265,7 +268,9 @@ class MADOSDataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
 
         torch_obj = torch.load(path_to_splits / f"MADOS_{split}.pt")
         self.images = torch_obj["images"]

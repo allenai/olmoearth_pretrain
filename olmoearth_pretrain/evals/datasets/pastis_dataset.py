@@ -11,6 +11,7 @@ from torch.utils.data import Dataset
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.evals.datasets.constants import (
     EVAL_S1_BAND_NAMES,
     EVAL_S2_BAND_NAMES,
@@ -71,6 +72,7 @@ class PASTISRDataset(Dataset):
         split: str = "train",
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = True,
+        normalization: NormalizationConfig | None = None,
         # Default to 2std no clip - this matches what our model sees in pretraining,
         # so when using dataset stats (e.g. for MADOS) consistency is important.
         norm_method: str = "norm_no_clip_2_std",
@@ -84,6 +86,7 @@ class PASTISRDataset(Dataset):
             split: Split to use
             label_fraction: Fraction of train labels to load; must match a precomputed partition file
             norm_stats_from_pretrained: Whether to use normalization stats from pretrained model
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method to use, only when norm_stats_from_pretrained is False
             input_modalities: List of modalities to use, must be a subset of ["sentinel1", "sentinel2_l2a"]
         """
@@ -146,7 +149,9 @@ class PASTISRDataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
 
         self.s2_images_dir = path_to_splits / f"pastis_r_{split}" / "s2_images"
         self.s1_images_dir = path_to_splits / f"pastis_r_{split}" / "s1_images"

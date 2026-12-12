@@ -18,7 +18,7 @@ from torch.utils.data import Dataset
 import olmoearth_pretrain.evals.datasets.paths as paths
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.normalize import NormalizationConfig, Normalizer, Strategy
 from olmoearth_pretrain.evals.datasets.configs import dataset_to_config
 from olmoearth_pretrain.evals.datasets.geobench_v2_loaders import SLUG_TO_DATASET
 from olmoearth_pretrain.evals.datasets.normalize import normalize_bands
@@ -461,6 +461,7 @@ class GeobenchV2Dataset(Dataset):
         split: str,
         partition: str,
         norm_stats_from_pretrained: bool = False,
+        normalization: NormalizationConfig | None = None,
         norm_method: str = "norm_no_clip_2_std",
     ) -> None:
         """Initialize dataset for the given gb2 slug and split.
@@ -473,6 +474,7 @@ class GeobenchV2Dataset(Dataset):
                 OlmoEarth pretraining stats. If False, use the dataset's own
                 published stats *when available* (see ``geobench2_norm_stats.json``),
                 falling back to the pretraining stats otherwise.
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method applied when using dataset stats.
         """
         del partition  # splits are fixed per-dataset; partition is not applicable
@@ -486,7 +488,7 @@ class GeobenchV2Dataset(Dataset):
 
         self.config = dataset_to_config(dataset)
         self._slug = slug
-        self._normalizer = Normalizer(Strategy.COMPUTED)
+        self._normalizer = Normalizer(Strategy.COMPUTED, normalization=normalization)
         self._norm_method = norm_method
         # Use the dataset's own stats only when asked AND we actually have them;
         # otherwise leave None and fall back to OlmoEarth pretraining stats.
