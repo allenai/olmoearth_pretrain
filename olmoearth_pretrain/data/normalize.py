@@ -2,10 +2,12 @@
 
 import json
 import logging
+from dataclasses import dataclass, field
 from enum import Enum
 from importlib.resources import files
 
 import numpy as np
+from olmo_core.config import Config
 
 from olmoearth_pretrain.data.constants import ModalitySpec
 
@@ -24,14 +26,33 @@ def load_predefined_config() -> dict[str, dict[str, dict[str, float]]]:
         return json.load(f)
 
 
-def load_computed_config() -> dict[str, dict]:
+def load_computed_config(name: str = "computed.json") -> dict[str, dict]:
     """Load the computed config.
 
     The normalization config maps from modality -> band name to a dictionary with mean
     and std keys.
+
+    Args:
+        name: File name of the computed config in olmoearth_pretrain/data/norm_configs.
     """
-    with (files("olmoearth_pretrain.data.norm_configs") / "computed.json").open() as f:
+    with (files("olmoearth_pretrain.data.norm_configs") / name).open() as f:
         return json.load(f)
+
+
+@dataclass
+class NormalizationConfig(Config):
+    """Which computed stats to normalize with, shared by training and evals.
+
+    Args:
+        computed_config: File name of the computed config in
+            olmoearth_pretrain/data/norm_configs.
+        percentile_modalities: Modalities scaled so that each band's p1 maps to 0 and
+            its p99 to 1, instead of mean - 2 std to mean + 2 std. Every band of these
+            modalities needs p1 and p99 in the computed config.
+    """
+
+    computed_config: str = "computed.json"
+    percentile_modalities: list[str] = field(default_factory=list)
 
 
 class Strategy(Enum):
@@ -49,6 +70,7 @@ class Normalizer:
         self,
         strategy: Strategy,
         std_multiplier: float | None = 2,
+        normalization: NormalizationConfig | None = None,
     ) -> None:
         """Initialize the normalizer.
 
@@ -56,22 +78,44 @@ class Normalizer:
             strategy: The strategy to use for normalization (predefined or computed).
             std_multiplier: Optional, only for strategy COMPUTED.
                             The multiplier for the standard deviation when using computed values.
+            normalization: Optional, only for strategy COMPUTED. Which computed config
+                to use and which modalities to scale by percentiles. Defaults to
+                computed.json with mean +/- std_multiplier * std for every modality.
 
         Returns:
             None
         """
         self.strategy = strategy
         self.std_multiplier = std_multiplier
+        self.normalization = normalization or NormalizationConfig()
         self.norm_config = self._load_config()
+        if self.strategy == Strategy.COMPUTED:
+            self._check_percentiles()
 
     def _load_config(self) -> dict:
         """Load the appropriate config based on the modality strategy."""
         if self.strategy == Strategy.PREDEFINED:
             return load_predefined_config()
         elif self.strategy == Strategy.COMPUTED:
-            return load_computed_config()
+            return load_computed_config(self.normalization.computed_config)
         else:
             raise ValueError(f"Invalid strategy: {self.strategy}")
+
+    def _check_percentiles(self) -> None:
+        """Fail now, not at the first sample, if a percentile modality lacks p1/p99.
+
+        The training dataset falls back to predefined stats when computed
+        normalization raises, so a missing entry would otherwise switch silently.
+        """
+        for name in self.normalization.percentile_modalities:
+            bands = self.norm_config.get(name)
+            if not bands:
+                raise ValueError(f"{name} is not in the computed config")
+            for band, values in bands.items():
+                if "p1" not in values or "p99" not in values:
+                    raise ValueError(f"{name} {band} has no p1/p99 in the config")
+                if values["p99"] <= values["p1"]:
+                    raise ValueError(f"{name} {band} has p99 <= p1")
 
     def _normalize_predefined(
         self, modality: ModalitySpec, data: np.ndarray
@@ -100,6 +144,12 @@ class Normalizer:
         # Then convert the values to min and max values that cover ~90% of the data
         modality_bands = modality.band_order
         modality_norm_values = self.norm_config[modality.name]
+        if modality.name in self.normalization.percentile_modalities:
+            p1 = np.array([modality_norm_values[band]["p1"] for band in modality_bands])
+            p99 = np.array(
+                [modality_norm_values[band]["p99"] for band in modality_bands]
+            )
+            return (data - p1) / (p99 - p1)
         mean_vals = []
         std_vals = []
         for band in modality_bands:
