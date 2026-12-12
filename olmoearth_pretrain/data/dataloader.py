@@ -1,5 +1,6 @@
 """OlmoEarth Pretrain DataLoader."""
 
+import atexit
 import copy
 import functools
 import logging
@@ -7,6 +8,7 @@ import math
 import multiprocessing as mp
 import os
 import signal
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,28 +67,27 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
-def _worker_own_process_group(worker_id: int) -> None:
-    """Put a dataloader worker in a process group of its own.
+def _shutdown_persistent_workers(
+    loader_ref: "weakref.ref[OlmoEarthDataLoader]",
+) -> None:
+    """Exit handler: stop a loader's live workers before multiprocessing's cleanup.
 
-    On preemption, torchrun delivers SIGTERM to each rank's whole process group,
-    which a rank's dataloader workers would otherwise be part of. If the workers
-    die, PyTorch's SIGCHLD watchdog raises a RuntimeError in the middle of the
-    training step (see :func:`_worker_ignore_sigterm`). In its own group a worker
-    is not signalled, so it stays alive until the parent shuts it down.
-
-    Unlike a worker that ignores SIGTERM, it still honours the SIGTERM that
-    multiprocessing sends its live children at interpreter exit. So a process
-    that ends with workers alive -- always the case for the loader reused across
-    epochs, and for any run that stops mid-epoch -- exits without having to stop
-    them first.
+    At interpreter exit, multiprocessing's own handler SIGTERMs live daemonic
+    children and then joins them. Our workers ignore SIGTERM (see
+    :func:`_worker_ignore_sigterm`), so if any are still alive the join blocks
+    forever and the process never exits. That happens whenever training ends with
+    a loader iterator still open -- always for the loader reused across epochs,
+    and for any run that stops mid-epoch. Shutting the iterator down sends the
+    workers torch's normal stop sentinel instead, which they do honor.
     """
-    if hasattr(os, "setpgid"):  # not on Windows
-        os.setpgid(0, 0)
+    loader = loader_ref()
+    if loader is not None:
+        loader.shutdown_workers()
 
 
 def _init_worker(worker_id: int, cpus: tuple[int, ...] | None = None) -> None:
-    """Worker init: own process group, and pin to ``cpus`` if given (reserved cores)."""
-    _worker_own_process_group(worker_id)
+    """Worker init: ignore SIGTERM, and pin to ``cpus`` if given (reserved cores)."""
+    _worker_ignore_sigterm(worker_id)
     if cpus:
         os.sched_setaffinity(0, cpus)  # type: ignore[attr-defined]
 
@@ -429,6 +430,18 @@ class OlmoEarthDataLoader(DataLoaderBase):
         state["_persistent_loader"] = None
         return state
 
+    def shutdown_workers(self) -> None:
+        """Stop the workers of the loader reused across epochs, if any are running.
+
+        Safe to call more than once; a later epoch starts fresh workers.
+        """
+        loader = self._persistent_loader
+        iterator = getattr(loader, "_iterator", None) if loader is not None else None
+        if iterator is not None:
+            iterator._shutdown_workers()
+            assert loader is not None
+            loader._iterator = None
+
     def _uses_persistent_loader(self) -> bool:
         """Whether to reuse one torch DataLoader (and its workers) across epochs.
 
@@ -480,6 +493,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
             self._persistent_loader = self._build_torch_loader(
                 _IterableDatasetWrapper(self)
             )
+            # Registered after multiprocessing's own exit handler, so it runs first.
+            atexit.register(_shutdown_persistent_workers, weakref.ref(self))
         self._persistent_workers_at = None
         yield from self._persistent_loader
         self._persistent_workers_at = (epoch + 1, 0)
