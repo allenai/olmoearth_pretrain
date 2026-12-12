@@ -410,6 +410,73 @@ def test_cast_linear_weights_once_matches_autocast(
     assert not mismatched, mismatched
 
 
+def test_cast_linear_weights_once_with_full_depth_ema_target(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """Cast-once matches autocast with a full-depth target that the EMA updates.
+
+    The target encoder's Linears get bf16 copies too, refreshed at the start of each
+    step: after an optimizer step and an EMA update, the next step's targets must use
+    the updated target weights, as plain autocast does.
+    """
+    import copy
+
+    from olmo_core.config import DType
+
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
+    )
+    depth = len(latent_mim_model.encoder.blocks)
+    results = []
+    for cast_once in (False, True):
+        config = copy.deepcopy(train_module_config)
+        config.autocast_precision = DType.bfloat16
+        config.cast_linear_weights_once = cast_once
+        config.token_exit_cfg = {modality: depth for modality in config.token_exit_cfg}
+        config.ema_decay = (0.5, 0.5)
+        # The v1.3 recipes' loss, which casts to fp32 itself: the plain
+        # patch_discrimination loss cannot take full-depth targets under autocast.
+        config.loss_config = LossConfig(
+            loss_config={
+                "type": "modality_patch_discrimination_masked_negatives_vec",
+                "tau": 0.1,
+            }
+        )
+        model = copy.deepcopy(latent_mim_model)
+        target_before = copy.deepcopy(model.target_encoder.state_dict())
+        with patch(
+            "olmoearth_pretrain.train.train_module.train_module.build_world_mesh"
+        ):
+            train_module = config.build(model, device=torch.device("cpu"))
+            mock_trainer = MockTrainer()
+            train_module.on_attach = MagicMock(return_value=None)  # type: ignore
+            train_module._attach_trainer(mock_trainer)
+            losses = []
+            for step in range(2):
+                mock_trainer.global_step = step
+                torch.manual_seed(step)
+                train_module.zero_grads()
+                train_module.train_batch(batch)
+                losses.append(
+                    mock_trainer._metrics[f"train/{train_module.total_loss_name}"]
+                )
+                train_module.optim_step()
+        target_after = model.target_encoder.state_dict()
+        assert any(
+            not torch.equal(target_before[k], target_after[k]) for k in target_after
+        ), "the EMA did not move the target encoder"
+        results.append(losses)
+
+    (ref_0, ref_1), (test_0, test_1) = results
+    assert torch.equal(ref_0, test_0)
+    assert torch.equal(ref_1, test_1)
+
+
 def test_pre_train_skips_compile_warm_up_when_training_complete(
     latent_mim_model: LatentMIM,
     train_module_config: LatentMIMTrainModuleConfig,
