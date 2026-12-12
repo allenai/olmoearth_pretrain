@@ -21,12 +21,156 @@ from olmoearth_pretrain.nn.flexi_vit import (
     Predictor,
     PredictorConfig,
     ProjectAndAggregate,
+    TokenLayout,
     TokensAndMasks,
+    get_modalities_to_process,
 )
 from olmoearth_pretrain.nn.pooling import pool_unmasked_tokens
 from olmoearth_pretrain.train.masking import MaskValue
 
 logger = logging.getLogger(__name__)
+
+
+def test_get_modalities_to_process_order() -> None:
+    """Modalities come back in supported order however they are listed."""
+    supported = [
+        "sentinel2_l2a",
+        "sentinel1",
+        "landsat",
+        "worldcover",
+        "srtm",
+        "openstreetmap_raster",
+        "wri_canopy_height_map",
+        "cdl",
+        "worldcereal",
+    ]
+    available = ["latlon", *reversed(supported)]
+    assert get_modalities_to_process(available, supported) == supported
+    assert get_modalities_to_process(["landsat", "sentinel2_l2a"], supported) == [
+        "sentinel2_l2a",
+        "landsat",
+    ]
+
+
+def test_apply_attn_splits_in_collapse_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Encoder outputs stay under their own modality even if each order query disagrees.
+
+    apply_attn collapses tokens into one sequence and slices it back per modality.
+    Both steps must use one order; here every call to get_modalities_to_process
+    returns a different rotation, so only the order fixed at the split is shared.
+    """
+    torch.manual_seed(0)
+    modalities = [Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT]
+    encoder = Encoder(
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=2.0,
+        depth=1,
+        drop_path=0.0,
+        supported_modalities=modalities,
+        max_sequence_length=12,
+        position_encoding="rope",
+    ).eval()
+    B, H, W, T, D = 1, 2, 2, 2, 16
+    x: dict[str, torch.Tensor] = {}
+    for modality in modalities:
+        # Band-set counts differ across modalities, so a slice cut in the wrong order
+        # also straddles modality boundaries.
+        S = len(modality.band_sets)
+        x[modality.name] = torch.randn(B, H, W, T, S, D)
+        x[f"{modality.name}_mask"] = torch.full(
+            (B, H, W, T, S), MaskValue.ONLINE_ENCODER.value
+        )
+    timestamps = torch.tensor([[[1, 0, 2023], [1, 6, 2023]]], dtype=torch.long)
+
+    with torch.no_grad():
+        expected, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    calls = 0
+
+    def rotating_order(available: list[str], supported: list[str]) -> list[str]:
+        nonlocal calls
+        order = get_modalities_to_process(available, supported)
+        calls += 1
+        shift = calls % len(order)
+        return order[shift:] + order[:shift]
+
+    monkeypatch.setattr(
+        "olmoearth_pretrain.nn.flexi_vit.get_modalities_to_process", rotating_order
+    )
+    with torch.no_grad():
+        actual, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    assert calls > 1
+    for modality in modalities:
+        torch.testing.assert_close(
+            actual[modality.name], expected[modality.name], atol=1e-5, rtol=1e-5
+        )
+
+
+def test_apply_attn_ignores_unsupported_modalities() -> None:
+    """A modality the encoder doesn't support is dropped, not rejected."""
+    torch.manual_seed(0)
+    encoder = Encoder(
+        embedding_size=16,
+        max_patch_size=8,
+        min_patch_size=1,
+        num_heads=2,
+        mlp_ratio=2.0,
+        depth=1,
+        drop_path=0.0,
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.SENTINEL1],
+        max_sequence_length=12,
+    ).eval()
+    x: dict[str, torch.Tensor] = {}
+    for modality in [Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT]:
+        S = len(modality.band_sets)
+        x[modality.name] = torch.randn(1, 2, 2, 2, S, 16)
+        x[f"{modality.name}_mask"] = torch.zeros(1, 2, 2, 2, S)
+    timestamps = torch.tensor([[[1, 0, 2023], [1, 6, 2023]]], dtype=torch.long)
+
+    with torch.no_grad():
+        out, _, _ = encoder.apply_attn(x, timestamps, patch_size=4, input_res=10)
+
+    assert "landsat" not in out
+    assert out["sentinel2_l2a"].shape == x["sentinel2_l2a"].shape
+
+
+def test_token_layout_collapse_split_round_trip() -> None:
+    """Tokens, masks and positions all collapse in layout order and split back unchanged."""
+    layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
+    for B, trailing in [(2, (8,)), (2, ()), (2, (3,)), (0, (8,))]:
+        # tokens, masks, 3D RoPE positions, and an empty batch
+        x = {
+            "sentinel2_l2a": torch.randn(B, 2, 2, 3, 2, *trailing),
+            "latlon": torch.randn(B, 1, *trailing),
+        }
+        collapsed = layout.collapse(x)
+        assert collapsed.shape == (B, 25, *trailing)
+        assert torch.equal(collapsed[:, -1], x["latlon"][:, 0])
+        restored = layout.split(collapsed)
+        assert list(restored) == layout.modalities
+        for modality in layout.modalities:
+            assert torch.equal(restored[modality], x[modality])
+
+
+def test_token_layout_rejects_mismatched_inputs() -> None:
+    """Inputs that don't match the layout raise instead of being sliced."""
+    layout = TokenLayout({"sentinel2_l2a": (2, 2, 3, 2), "latlon": (1,)})
+    s2 = torch.randn(1, 2, 2, 3, 2, 8)
+    latlon = torch.randn(1, 1, 8)
+    with pytest.raises(ValueError, match="do not match the token layout"):
+        layout.collapse({"sentinel2_l2a": s2})
+    with pytest.raises(ValueError, match="do not match the token layout"):
+        layout.collapse(
+            {"sentinel2_l2a": s2, "latlon": latlon, "sentinel1": torch.randn(1, 1, 8)}
+        )
+    with pytest.raises(ValueError, match="expects token grid"):
+        layout.collapse({"sentinel2_l2a": s2[:, :1], "latlon": latlon})
+    with pytest.raises(ValueError, match="the token layout has 25"):
+        layout.split(torch.randn(1, 24, 8))
 
 
 class TestCompositeEncodings:
@@ -208,29 +352,30 @@ class TestFlexiVitBase:
             "latlon": latlon,
             "latlon_mask": latlon_mask,
         }
-        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(x)
+        layout = TokenLayout({"sentinel2_l2a": (2, 1, 1, 2), "latlon": (1,)})
+        tokens, masks = flexi_helios_base.collapse_and_combine_hwtc(x, layout)
         assert tokens.shape == (B, 5, D)
         assert masks.shape == (B, 5)
 
-    def test_split_and_expand_per_modality(self) -> None:
+    def test_token_layout_split(self) -> None:
         """Test splitting combined tensor back into per-modality tensors."""
         B, D = 2, 4  # Batch size and embedding dimension
         modality_1_channel_groups = 3
         modality_2_channel_groups = 5
-        modalities_to_dims_dict: dict[str, tuple[int, ...]] = {
-            "modality1": (B, 2, 2, 1, modality_1_channel_groups, D),
-            "modality2": (B, 1, 1, 2, modality_2_channel_groups, D),
-        }
+        layout = TokenLayout(
+            {
+                "modality1": (2, 2, 1, modality_1_channel_groups),
+                "modality2": (1, 1, 2, modality_2_channel_groups),
+            }
+        )
 
         modality1_data = torch.randn(B, 4 * modality_1_channel_groups, D)
-        modality2_data = torch.randn(B, 4 * modality_2_channel_groups, D)
+        modality2_data = torch.randn(B, 2 * modality_2_channel_groups, D)
 
         x = torch.cat([modality1_data, modality2_data], dim=1)
 
         # Now call the function
-        modality_tokens_dict = FlexiVitBase.split_and_expand_per_modality(
-            x, modalities_to_dims_dict
-        )
+        modality_tokens_dict = layout.split(x)
 
         modality1_tokens = modality_tokens_dict["modality1"]
         modality2_tokens = modality_tokens_dict["modality2"]
@@ -281,6 +426,9 @@ class TestFlexiVitBase:
             patch_size=4,
             input_res=10,
             timestamps=timestamps,
+            layout=TokenLayout(
+                {"sentinel2_l2a": (1, 1, 3, 1), "landsat": (1, 1, 3, 1)}
+            ),
         )
 
         assert positions is not None
@@ -311,6 +459,7 @@ class TestFlexiVitBase:
                 patch_size=4,
                 input_res=10,
                 timestamps=None,
+                layout=TokenLayout({"sentinel2_l2a": (1, 1, 3, 1)}),
             )
 
 
@@ -1023,6 +1172,27 @@ class TestTokensAndMasks:
         )
         assert pooled_max.shape == (b, h, w, d)
         assert (pooled_max == 2).all()  # check the 3 tokens have been ignored
+
+    def test_spatial_pool_ignores_modality_missing_for_one_sample(self) -> None:
+        """A modality missing for one sample must not scale down that sample."""
+        b, h, w, t, b_s, d = 2, 4, 4, 3, 3, 8
+        sentinel_2 = torch.ones((b, h, w, t, b_s, d))
+        sentinel_2_mask = torch.zeros((b, h, w, t, b_s)).long()
+        landsat = torch.ones((b, h, w, t, b_s, d)) * 3
+        landsat_mask = torch.zeros((b, h, w, t, b_s)).long()
+        landsat_mask[1] = MaskValue.MISSING.value
+        t_and_m = TokensAndMasks(
+            sentinel2_l2a=sentinel_2,
+            sentinel2_l2a_mask=sentinel_2_mask,
+            landsat=landsat,
+            landsat_mask=landsat_mask,
+        )
+
+        pooled_mean = pool_unmasked_tokens(
+            t_and_m, PoolingType.MEAN, spatial_pooling=True
+        )
+        assert (pooled_mean[0] == 2).all()  # mean of s2 (1) and landsat (3)
+        assert (pooled_mean[1] == 1).all()  # s2 only
 
     def test_missing_modalities_ignored(self) -> None:
         """Test TokensAndMasks.modalities does not return missing modalities."""

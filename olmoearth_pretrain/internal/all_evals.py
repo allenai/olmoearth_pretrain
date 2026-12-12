@@ -4,12 +4,14 @@ import importlib.util
 import json
 import os
 import sys
+from dataclasses import replace
 from logging import getLogger
 from typing import Any
 
 from olmo_core.config import Config
 from olmo_core.train.callbacks import (
     BeakerCallback,
+    CheckpointerCallback,
     ConfigSaverCallback,
     GarbageCollectorCallback,
     GPUMemoryMonitorCallback,
@@ -20,6 +22,7 @@ from olmo_core.train.config import TrainerConfig
 from upath import UPath
 
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.evals.balanced_trial import BalancedTrialConfig
 from olmoearth_pretrain.evals.datasets.normalize import NormMethod
 from olmoearth_pretrain.evals.metrics import EvalMetric
 from olmoearth_pretrain.internal.constants import EVAL_WANDB_PROJECT, WANDB_ENTITY
@@ -383,6 +386,67 @@ EVAL_TASKS = {
         )
         for name in PLANTEUR_LOIO_DATASETS
     },
+    # PANGAEA-bench datasets exported with their original imagery
+    # (evals/datasets/pangaea_rslearn_export.py).
+    "pangaea_ai4smallfarms": DownstreamTaskConfig(
+        dataset="pangaea_ai4smallfarms",
+        embedding_batch_size=32,
+        probe_batch_size=8,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=True,
+        probe_lr=0.1,
+        eval_interval=Duration.epochs(50),
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.MIOU,
+        window_size=128,
+        tile_samples=True,
+    ),
+    **{
+        f"pangaea_croptypemapping_{suffix}": DownstreamTaskConfig(
+            dataset="pangaea_croptypemapping",
+            embedding_batch_size=32,
+            probe_batch_size=8,
+            num_workers=2,
+            pooling_type=PoolingType.MEAN,
+            norm_stats_from_pretrained=True,
+            probe_lr=0.1,
+            eval_interval=Duration.epochs(50),
+            input_modalities=modalities,
+            epochs=50,
+            eval_mode=EvalMode.LINEAR_PROBE,
+            primary_metric=EvalMetric.MIOU,
+        )
+        for suffix, modalities in {
+            "sentinel2": [Modality.SENTINEL2_L2A.name],
+            "sentinel1": [Modality.SENTINEL1.name],
+            "sentinel1_sentinel2": [
+                Modality.SENTINEL1.name,
+                Modality.SENTINEL2_L2A.name,
+            ],
+        }.items()
+    },
+    # GeoPathfinder: are two dots on a Landsat patch connected by land? The
+    # probe sees the tokens under both dots plus the pooled patch. The imagery
+    # is Level-2 surface reflectance while pretraining saw Level-1, so it is
+    # normalized with the dataset's own stats.
+    "geopathfinder": DownstreamTaskConfig(
+        dataset="geopathfinder",
+        embedding_batch_size=32,
+        probe_batch_size=32,
+        num_workers=4,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=False,
+        probe_lr=0.01,
+        eval_interval=Duration.epochs(50),
+        input_modalities=[Modality.LANDSAT.name],
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.ACCURACY,
+        label_at_point_pair=True,
+    ),
     # 50Cities: single-timestep S2+S1 land-cover segmentation, 64x64 tiles.
     # Three split modes (random / by_city / by_continent), each with an S2-only,
     # an S1-only, and an S1+S2 task. The split mode is carried by the dataset
@@ -1365,6 +1429,24 @@ AEF_SUPPLEMENTAL_DATASETS = (
     "us_trees",
 )
 
+# Year-aligned re-exports (2026-08-04): the same labels and windows, but the
+# imagery is twelve ASCENDING 30-day Sentinel-1 + Sentinel-2 layers spanning the
+# calendar year of the label, matching what AEF and Tessera are built over. The
+# parents feed OlmoEarth a trailing year from the observation date (canada,
+# ethiopia, us_trees) or a fixed Sep-Aug year (pastis), so the published
+# comparisons were not input-matched. See
+# scripts/archived/year_aligned_evals/reanchor_year_aligned_dataset.py.
+AEF_SUPPLEMENTAL_YEAR_ALIGNED = (
+    "ethiopia_crops_year_aligned",  # 2 530 windows
+    "africa_crop_mask_year_aligned",  # 2 556
+    "canada_crops_fine_year_aligned",  # 14 566
+    "canada_crops_coarse_year_aligned",  # 16 079
+    "descals_year_aligned",  # 17 477
+    "lcmap_lu_year_aligned",  # 26 513
+    "glance_year_aligned",  # 34 885
+    "us_trees_year_aligned",  # 45 382
+)
+
 # Window size the embedding evals run at: the ws16 embedding-product convention
 # (a 16x16 window around the labeled pixel), shared with the precomputed baselines.
 EMBEDDING_EVAL_WINDOW_SIZES = (16,)
@@ -1381,6 +1463,30 @@ def _embedding_eval_batch_scale(window_size: int) -> int:
     return (16 // window_size) ** 2
 
 
+# AEF's per-dataset "Max Trial Size (n)" column (their Table 1, read per class),
+# used directly as our per-class draw size. Keyed by dataset-name prefix so the
+# _year_aligned re-exports inherit their parent's value.
+AEF_MAX_TRIAL_CAPS = {
+    "ethiopia_crops": 49,
+    "canada_crops_fine": 75,
+    "canada_crops_coarse": 68,
+    "africa_crop_mask": 200,
+    "descals": 200,
+    "lcmap_lu": 300,
+    "glance": 300,
+    "us_trees": 300,
+}
+DEFAULT_AEF_MAX_TRIAL_CAP = 300
+
+
+def _aef_max_trial_cap(dataset: str) -> int:
+    """AEF's per-class draw cap for a dataset (300 unless Table 1 says otherwise)."""
+    for prefix, cap in AEF_MAX_TRIAL_CAPS.items():
+        if dataset.startswith(prefix):
+            return cap
+    return DEFAULT_AEF_MAX_TRIAL_CAP
+
+
 def _aef_ps1_task(
     name: str,
     eval_mode: EvalMode,
@@ -1395,6 +1501,17 @@ def _aef_ps1_task(
     token is kept — the task runs as center-pixel classification
     (label_at_center_pixel + use_center_token). Balanced accuracy is the AEF
     paper's protocol metric.
+
+    The KNN twin additionally runs AEF's balanced-trial protocol (their S4) on
+    the embeddings it already materializes: a class-balanced draw from the
+    pooled splits, scored on the remainder, repeated over AEF's k draws. It is
+    hosted here rather than on the LP tasks because the KNN twin is the only
+    single-instance job (embedding_eval_sweep.py emits one KNN job but eight LP
+    jobs, one per swept LR), so the trials compute once instead of eight
+    redundant times, and a neighbor lookup is the cheapest job to hang
+    millisecond-scale closed-form fits off. The precomputed baselines (AEF,
+    Tessera) run these same task objects, so they inherit the trials and stay
+    directly comparable.
     """
     scale = _embedding_eval_batch_scale(window_size)
     return DownstreamTaskConfig(
@@ -1416,6 +1533,11 @@ def _aef_ps1_task(
         quantize_embeddings=True,
         use_center_token=True,
         label_at_center_pixel=True,
+        balanced_trial=(
+            BalancedTrialConfig(cap=_aef_max_trial_cap(name))
+            if eval_mode == EvalMode.KNN
+            else None
+        ),
     )
 
 
@@ -1470,6 +1592,47 @@ def _planteur_ps1_task(
 # point (cost scales with train x query pixels), unlike the LP which compresses
 # them into a single weight matrix.
 #
+# The PASTIS tasks run on `pastis_rslearn`, an rslearn export that mirrors the
+# pretraining dataset (12 monthly Planetary Computer mosaics per sensor on the
+# native PASTIS patch grid; see
+# olmoearth_pretrain/evals/datasets/pastis_rslearn_export.py) rather than the
+# imagery shipped with the PASTIS benchmark. Each 128x128 patch is tiled into
+# 16x16 windows (tile_samples). The gse/tessera layers are baked into the
+# windows like any other eval dataset's (embedding materializer /
+# tessera_v2_export.py) and registered under embedding_products.
+
+
+def _pastis_ps1_task(
+    input_modalities: list[str], window_size: int = 16
+) -> DownstreamTaskConfig:
+    """PASTIS (rslearn export) under the per-pixel embedding-product convention."""
+    scale = _embedding_eval_batch_scale(window_size)
+    return DownstreamTaskConfig(
+        dataset="pastis_rslearn",
+        # At ws16, 64 = one full 128x128 stored sample (8x8 tiles of 16x16)
+        # per batch, so each DataLoader worker's batch maps to exactly one
+        # base-sample load with the tiled-__getitem__ cache; the (16/ws)^2
+        # scaling preserves both that mapping and the tokens per batch at
+        # smaller window sizes. Peak GPU memory at ws16 batch 32 was ~7.6GB,
+        # so 64 stays far from OOM.
+        embedding_batch_size=64 * scale,
+        probe_batch_size=8 * scale,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=True,
+        probe_lr=0.1,
+        eval_interval=Duration.epochs(50),
+        input_modalities=input_modalities,
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+        primary_metric=EvalMetric.MIOU,
+        window_size=window_size,
+        patch_size=1,
+        tile_samples=True,
+        quantize_embeddings=True,
+    )
+
+
 # The _pretrain_export suffix marks that the PASTIS tasks read the
 # pastis_rslearn pretraining-mirror export, distinguishing their metrics from
 # earlier pastis_ws16_ps1_* runs on the benchmark-shipped imagery. One task
@@ -1478,6 +1641,15 @@ EMBEDDING_EVAL_TASKS = {}
 for _ws in EMBEDDING_EVAL_WINDOW_SIZES:
     EMBEDDING_EVAL_TASKS.update(
         {
+            f"pastis_ws{_ws}_ps1_sentinel2_pretrain_export": _pastis_ps1_task(
+                [Modality.SENTINEL2_L2A.name], window_size=_ws
+            ),
+            f"pastis_ws{_ws}_ps1_sentinel1_sentinel2_pretrain_export": (
+                _pastis_ps1_task(
+                    [Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name],
+                    window_size=_ws,
+                )
+            ),
             **{
                 f"{name}_ws{_ws}_ps1": _aef_ps1_task(
                     name, EvalMode.LINEAR_PROBE, window_size=_ws
@@ -1504,6 +1676,63 @@ for _ws in EMBEDDING_EVAL_WINDOW_SIZES:
             },
         }
     )
+
+# Year-aligned tasks, ws16 only, on the full Sentinel-1 + Sentinel-2 + Landsat
+# input (the sensor-fair match to AEF, which fuses Landsat internally). Same
+# naming convention as the pastis embedding tasks.
+#
+# Each gets a linear-probe and a kNN variant, like its parent task above: the
+# AEF paper scores every dataset as best-of-{kNN-1, kNN-3, linear}, so dropping
+# kNN here would compare our linear-probe number against their best-of-three.
+_YEAR_ALIGNED_MODALITIES = {
+    "sentinel1_sentinel2_landsat": [
+        Modality.SENTINEL1.name,
+        Modality.SENTINEL2_L2A.name,
+        Modality.LANDSAT.name,
+    ],
+}
+for _suffix, _modalities in _YEAR_ALIGNED_MODALITIES.items():
+    EMBEDDING_EVAL_TASKS.update(
+        {
+            f"{name}_ws16_ps1_{_suffix}": _aef_ps1_task(
+                name,
+                EvalMode.LINEAR_PROBE,
+                window_size=16,
+                input_modalities=_modalities,
+            )
+            for name in AEF_SUPPLEMENTAL_YEAR_ALIGNED
+        }
+    )
+    EMBEDDING_EVAL_TASKS.update(
+        {
+            f"{name}_ws16_ps1_{_suffix}_knn": _aef_ps1_task(
+                name,
+                EvalMode.KNN,
+                window_size=16,
+                input_modalities=_modalities,
+            )
+            for name in AEF_SUPPLEMENTAL_YEAR_ALIGNED
+        }
+    )
+
+# pastis_year_aligned keeps the pastis conventions (128x128 stored samples,
+# tile_samples, mIoU) rather than the AEF center-pixel ones, so it reuses the
+# pastis helper with its dataset name overridden.
+EMBEDDING_EVAL_TASKS.update(
+    {
+        "pastis_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat": replace(
+            _pastis_ps1_task(
+                [
+                    Modality.SENTINEL1.name,
+                    Modality.SENTINEL2_L2A.name,
+                    Modality.LANDSAT.name,
+                ],
+                window_size=16,
+            ),
+            dataset="pastis_year_aligned",
+        ),
+    }
+)
 
 EMBED_DIAG_TASKS = {
     "pretrain_subset": DownstreamTaskConfig(
@@ -1823,6 +2052,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             checkpointer=checkpointer_config,
         )
         .with_callback("wandb", wandb_callback)
+        .with_callback("checkpointer", CheckpointerCallback(enabled=False))
         .with_callback("gpu_memory_monitor", GPUMemoryMonitorCallback())
         .with_callback("config_saver", ConfigSaverCallback())
         .with_callback(

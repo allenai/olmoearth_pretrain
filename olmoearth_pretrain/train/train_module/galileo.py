@@ -15,7 +15,6 @@ from olmo_core.train.common import ReduceType
 from olmoearth_pretrain.data.constants import (
     Modality,
 )
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.galileo import Galileo
@@ -114,7 +113,6 @@ class GalileoTrainModule(OlmoEarthTrainModule):
         self,
         model: Galileo,
         optim_config: OptimConfig,
-        transform_config: TransformConfig,
         masking_config_a: MaskingConfig,
         masking_config_b: MaskingConfig,
         loss_config_a: LossConfig,
@@ -142,7 +140,6 @@ class GalileoTrainModule(OlmoEarthTrainModule):
         Args:
             model: The transformer model to train.
             optim_config: The corresponding optimizer config.
-            transform_config: The transform configuration for the model.
             masking_config_a: The masking configuration for the model.
             masking_config_b: The masking configuration for the model.
             loss_config_a: The loss configuration for the model.
@@ -168,7 +165,6 @@ class GalileoTrainModule(OlmoEarthTrainModule):
         super().__init__(
             model=model,
             optim_config=optim_config,
-            transform_config=transform_config,
             rank_microbatch_size=rank_microbatch_size,
             compile_model=compile_model,
             dp_config=dp_config,
@@ -301,7 +297,7 @@ class GalileoTrainModule(OlmoEarthTrainModule):
                 loss = loss / num_microbatches
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
-                loss.backward()
+                self._backward(loss, microbatch_idx)
 
         if dry_run:
             return

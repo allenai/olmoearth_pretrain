@@ -12,7 +12,7 @@ from einops import rearrange
 from torch.distributions import Beta
 
 from olmoearth_pretrain.config import Config
-from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.datatypes import OlmoEarthSample
 from olmoearth_pretrain.types import ArrayTensor
 
@@ -120,8 +120,8 @@ class Mixup(Transform):
     https://arxiv.org/abs/1710.09412
 
     To run this, use the following kwargs when launching a training job:
-    --train_module.transform_config.transform_type=mixup
-    --train_module.transform_config.transform_kwargs={"alpha": 1.3}
+    --data_loader.transform_config.transform_type=mixup
+    --data_loader.transform_config.transform_kwargs.alpha=1.3
     """
 
     def __init__(self, alpha: float) -> None:
@@ -134,7 +134,10 @@ class Mixup(Transform):
         self.dist = Beta(torch.tensor([alpha]), torch.tensor([alpha]))
 
     def apply(self, batch: OlmoEarthSample) -> OlmoEarthSample:
-        """Apply mixup."""
+        """Apply mixup.
+
+        A value that is missing in either of the two mixed samples stays missing.
+        """
         other_microbatch = batch.rotate()
 
         lam = float(self.dist.sample())
@@ -142,7 +145,13 @@ class Mixup(Transform):
             ts_to_keep = other_microbatch.timestamps
         else:
             ts_to_keep = batch.timestamps
-        return batch.scale(1 - lam).add(other_microbatch.scale(lam), ts_to_keep)
+        mixed = batch.scale(1 - lam).add(other_microbatch.scale(lam), ts_to_keep)
+        for modality in mixed.modalities:
+            missing = (getattr(batch, modality) == MISSING_VALUE) | (
+                getattr(other_microbatch, modality) == MISSING_VALUE
+            )
+            getattr(mixed, modality)[missing] = MISSING_VALUE
+        return mixed
 
 
 @dataclass

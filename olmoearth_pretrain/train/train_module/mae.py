@@ -13,7 +13,6 @@ from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.common import ReduceType
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.transform import TransformConfig
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.mae import MAE
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
@@ -100,7 +99,6 @@ class MAETrainModule(OlmoEarthTrainModule):
         self,
         model: MAE,
         optim_config: OptimConfig,
-        transform_config: TransformConfig,
         masking_config: MaskingConfig,
         rank_microbatch_size: int,
         token_exit_cfg: dict[str, int],
@@ -123,7 +121,6 @@ class MAETrainModule(OlmoEarthTrainModule):
         Args:
             model: The transformer model to train.
             optim_config: The corresponding optimizer config.
-            transform_config: The transform configuration for the model.
             masking_config: The masking configuration for the model.
             mae_loss_config: The loss configuration for mae.
             latent_mim_loss_config: The loss configuration for latent mim.
@@ -146,7 +143,6 @@ class MAETrainModule(OlmoEarthTrainModule):
         super().__init__(
             model=model,
             optim_config=optim_config,
-            transform_config=transform_config,
             rank_microbatch_size=rank_microbatch_size,
             compile_model=compile_model,
             dp_config=dp_config,
@@ -252,14 +248,7 @@ class MAETrainModule(OlmoEarthTrainModule):
                 loss_val = get_local_tensor(loss.detach())
                 total_batch_loss += loss_val
 
-                # Skip bad batches
-                if torch.isnan(loss).any() or torch.isinf(loss).any():
-                    logger.warning(
-                        f"NaN or Inf detected in loss at microbatch {microbatch_idx}, stopping training for this batch."
-                    )
-                    break
-
-                loss.backward()
+                self._backward(loss, microbatch_idx)
 
         if dry_run:
             return

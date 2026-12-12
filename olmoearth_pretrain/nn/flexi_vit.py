@@ -50,11 +50,13 @@ logger = logging.getLogger(__name__)
 def get_modalities_to_process(
     available_modalities: list[str], supported_modality_names: list[str]
 ) -> list[str]:
-    """Get the modalities to process."""
-    modalities_to_process = set(supported_modality_names).intersection(
-        set(available_modalities)
-    )
-    return list(modalities_to_process)
+    """Get the modalities to process, in supported-modality order.
+
+    Callers concatenate and split tokens by this order, so it must not depend
+    on set iteration order, which varies with the Python hash seed.
+    """
+    available = set(available_modalities)
+    return [m for m in supported_modality_names if m in available]
 
 
 def return_modalities_from_dict(
@@ -64,6 +66,70 @@ def return_modalities_from_dict(
     return [
         key for key in per_modality_input_tokens.keys() if not key.endswith("_mask")
     ]
+
+
+class TokenLayout:
+    """Each modality's token grid, in the order a forward pass collapses its tokens.
+
+    Collapse a forward pass's per-token tensors with :meth:`collapse` and split them
+    back with :meth:`split`, so both use one order.
+    """
+
+    def __init__(self, grids: dict[str, tuple[int, ...]]) -> None:
+        """Create a layout.
+
+        Args:
+            grids: Token grid of each modality (its shape without the batch and
+                embedding dimensions), in collapse order.
+        """
+        self.grids = grids
+
+    @property
+    def modalities(self) -> list[str]:
+        """The modalities, in collapse order."""
+        return list(self.grids)
+
+    def collapse(self, x: dict[str, Tensor]) -> Tensor:
+        """Collapse ``x[m]`` (``[B, *grid, ...]``) for every modality into ``[B, N, ...]``.
+
+        ``*_mask`` keys in ``x`` are ignored; every other key must be a modality of
+        the layout, and every modality of the layout must be in ``x``.
+        """
+        if set(return_modalities_from_dict(x)) != set(self.grids):
+            raise ValueError(
+                f"modalities {return_modalities_from_dict(x)} do not match the "
+                f"token layout {self.modalities}"
+            )
+        parts = []
+        for modality, grid in self.grids.items():
+            x_modality = x[modality]
+            num_grid_dims = len(grid)
+            if tuple(x_modality.shape[1 : 1 + num_grid_dims]) != grid:
+                raise ValueError(
+                    f"{modality} has shape {tuple(x_modality.shape)}, but the token "
+                    f"layout expects token grid {grid}"
+                )
+            parts.append(
+                x_modality.reshape(
+                    x_modality.shape[0],
+                    math.prod(grid),
+                    *x_modality.shape[1 + num_grid_dims :],
+                )
+            )
+        return torch.cat(parts, dim=1)
+
+    def split(self, x: Tensor) -> dict[str, Tensor]:
+        """Split ``x`` (``[B, N, ...]``) from :meth:`collapse` into ``[B, *grid, ...]`` per modality."""
+        sizes = [math.prod(grid) for grid in self.grids.values()]
+        if x.shape[1] != sum(sizes):
+            raise ValueError(
+                f"got {x.shape[1]} tokens, but the token layout has {sum(sizes)}"
+            )
+        parts = x.split(sizes, dim=1)
+        return {
+            modality: part.view(x.shape[0], *grid, *x.shape[2:])
+            for (modality, grid), part in zip(self.grids.items(), parts)
+        }
 
 
 # TokensAndMasks is imported from datatypes and re-exported here for backwards compatibility
@@ -1074,25 +1140,20 @@ class FlexiVitBase(nn.Module):
         return modality_data.shape[1:-2] if modality_data.ndim > 3 else ()
 
     # is naming here confusing if one of these channels can be missing?
-    def collapse_and_combine_hwtc(self, x: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
-        """Collapse the tokens and masks, respectively, into two tensors."""
-        tokens, masks = [], []
-        available_modalities = return_modalities_from_dict(x)
-        modalities_to_process = get_modalities_to_process(
-            available_modalities, self.supported_modality_names
-        )
-        for modality in modalities_to_process:
-            masked_modality_name = MaskedOlmoEarthSample.get_masked_modality_name(
-                modality
-            )
-            x_modality = x[modality]
-            x_modality_mask = x[masked_modality_name]
-            tokens.append(rearrange(x_modality, "b ... d -> b (...) d"))
-            masks.append(rearrange(x_modality_mask, "b ... -> b (...)"))
-        tokens = torch.cat(tokens, dim=1)
-        masks = torch.cat(masks, dim=1)
+    def collapse_and_combine_hwtc(
+        self, x: dict[str, Tensor], layout: TokenLayout
+    ) -> tuple[Tensor, Tensor]:
+        """Collapse the tokens and masks, respectively, into two tensors.
 
-        return tokens, masks
+        Args:
+            x: Per-modality tokens and their ``*_mask`` entries.
+            layout: The token layout of this forward pass.
+        """
+        masks = {
+            modality: x[MaskedOlmoEarthSample.get_masked_modality_name(modality)]
+            for modality in layout.modalities
+        }
+        return layout.collapse(x), layout.collapse(masks)
 
     def build_rope_positions(
         self,
@@ -1102,6 +1163,8 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        *,
+        layout: TokenLayout,
     ) -> Tensor | None:
         """Build per-token coordinates for RoPE.
 
@@ -1127,10 +1190,6 @@ class FlexiVitBase(nn.Module):
         if is_3d and query_pixel_shift is not None:
             raise NotImplementedError("query_pixel_shift supports 2D RoPE only")
 
-        available_modalities = return_modalities_from_dict(tokens_only_dict)
-        modalities_to_process = get_modalities_to_process(
-            available_modalities, self.supported_modality_names
-        )
         gsd_ratio = (
             CompositeEncodings.calculate_gsd_ratio(input_res, patch_size)
             * self.rope_coordinate_scale
@@ -1154,7 +1213,7 @@ class FlexiVitBase(nn.Module):
             )
 
         position_dict = {}
-        for modality_name in modalities_to_process:
+        for modality_name in layout.modalities:
             tokens = tokens_only_dict[modality_name]
             modality = Modality.get(modality_name)
             if is_3d:
@@ -1176,7 +1235,7 @@ class FlexiVitBase(nn.Module):
             position_dict[modality_name] = positions
 
         position_dict.update(original_masks_dict)
-        positions, _ = self.collapse_and_combine_hwtc(position_dict)
+        positions, _ = self.collapse_and_combine_hwtc(position_dict, layout)
         return positions
 
     def _patch_grid_hw(self, tokens_only_dict: dict[str, Tensor]) -> tuple[int, int]:
@@ -1390,11 +1449,11 @@ class FlexiVitBase(nn.Module):
 
     def split_tokens_masks_and_dims(
         self, x: dict[str, Tensor]
-    ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict[str, tuple]]:
-        """Split the tokens, masks, and dimensions out into separate dicts."""
+    ) -> tuple[dict[str, Tensor], dict[str, Tensor], TokenLayout]:
+        """Split out the tokens, the masks, and the token layout of this forward pass."""
         tokens_only_dict = {}
         original_masks_dict = {}
-        modalities_to_dims_dict = {}
+        grids = {}
         available_modalities = return_modalities_from_dict(x)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
@@ -1402,45 +1461,12 @@ class FlexiVitBase(nn.Module):
         for modality in modalities_to_process:
             x_modality = x[modality]
             tokens_only_dict[modality] = x_modality
-            modalities_to_dims_dict[modality] = x_modality.shape
+            grids[modality] = tuple(x_modality.shape[1:-1])
             masked_modality_name = MaskedOlmoEarthSample.get_masked_modality_name(
                 modality
             )
             original_masks_dict[masked_modality_name] = x[masked_modality_name]
-        return tokens_only_dict, original_masks_dict, modalities_to_dims_dict
-
-    @staticmethod
-    def split_and_expand_per_modality(
-        x: Tensor, modalities_to_dims_dict: dict
-    ) -> dict[str, Tensor]:
-        """Split and expand the tokens per modality.
-
-        Args:
-            x: Tokens to split and expand (b n d)
-            modalities_to_dims_dict: Dictionary mapping modalities to their dimensions
-        Returns:
-            tokens_only_dict: mapping modalities to their tokens
-        """
-        tokens_only_dict = {}
-        tokens_reshaped = 0
-        for modality, dims in modalities_to_dims_dict.items():
-            # Skip batch (first) and embedding (last) dimensions
-            middle_dims = dims[1:-1]
-            num_tokens_for_modality = math.prod(middle_dims)
-
-            # Extract tokens for this modality (b n d)
-            modality_tokens = x[
-                :, tokens_reshaped : tokens_reshaped + num_tokens_for_modality
-            ]
-
-            # TODO: see if there  is a general and clean einops way to do this
-            # Reshape to original dimensions (e.g., for 4D spatial dims: b d1 d2 d3 d4 e)
-            x_modality = modality_tokens.view(x.shape[0], *middle_dims, x.shape[-1])
-
-            tokens_reshaped += num_tokens_for_modality
-            tokens_only_dict[modality] = x_modality
-
-        return tokens_only_dict
+        return tokens_only_dict, original_masks_dict, TokenLayout(grids)
 
     @staticmethod
     def pack_tokens(tokens: Tensor, mask: Tensor) -> Tensor:
@@ -2277,10 +2303,10 @@ class Encoder(FlexiVitBase):
     def create_exit_seqs(
         self,
         tokens_only_dict: dict[str, Tensor],
-        mask_only_dict: dict[str, Tensor],
         token_exit_cfg: dict[str, int] | None,
-    ) -> tuple[Tensor | None]:
-        """Create the exit sequences and tokens."""
+        layout: TokenLayout,
+    ) -> Tensor | None:
+        """Create the exit sequences and tokens, collapsed with ``layout``."""
         # Check that tokens_only_dict doesn't contain any mask keys
         assert all(not key.endswith("_mask") for key in tokens_only_dict), (
             "tokens_only_dict should not contain mask keys"
@@ -2289,9 +2315,8 @@ class Encoder(FlexiVitBase):
             exit_ids_per_modality = self.create_token_exit_ids(
                 tokens_only_dict, token_exit_cfg
             )
-            exit_ids_per_modality.update(mask_only_dict)
             # Exit ids seqs tells us which layer to exit each token
-            exit_ids_seq, _ = self.collapse_and_combine_hwtc(exit_ids_per_modality)
+            exit_ids_seq = layout.collapse(exit_ids_per_modality)
         else:
             exit_ids_seq = None
         return exit_ids_seq
@@ -2302,10 +2327,11 @@ class Encoder(FlexiVitBase):
         fast_pass: bool,
     ) -> Tensor | None:
         """Get the attention mask or None if we should pass None to the transformer."""
-        if fast_pass or not self.training:
+        if fast_pass:
             return None
-        else:
-            return new_mask
+        if not self.training and (self.use_flash_attn or new_mask.all()):
+            return None
+        return new_mask
 
     def add_register_tokens_and_masks(
         self,
@@ -2433,15 +2459,13 @@ class Encoder(FlexiVitBase):
             raise ValueError(
                 "location_query_patch_size requires an encoder with an AttentionPooler"
             )
-        tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
+        tokens_only_dict, original_masks_dict, layout = (
             self.split_tokens_masks_and_dims(x)
         )
         # already a no-op but we could remove entirely
-        exit_ids_seq = self.create_exit_seqs(
-            tokens_only_dict, original_masks_dict, token_exit_cfg
-        )
+        exit_ids_seq = self.create_exit_seqs(tokens_only_dict, token_exit_cfg, layout)
         # exited tokens are just the linear projection
-        exited_tokens, _ = self.collapse_and_combine_hwtc(x)
+        exited_tokens = layout.collapse(tokens_only_dict)
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -2455,6 +2479,7 @@ class Encoder(FlexiVitBase):
             patch_size,
             input_res,
             timestamps=timestamps,
+            layout=layout,
         )
         # Full (pre-masking) positions in collapsed order, kept for the AttentionPooler
         # read so the location queries attend over the encoded *visible* patch tokens
@@ -2472,7 +2497,7 @@ class Encoder(FlexiVitBase):
 
         tokens_dict.update(original_masks_dict)
 
-        tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        tokens, mask = self.collapse_and_combine_hwtc(tokens_dict, layout)
 
         if searchlight is not None and positions is None:
             # Searchlight's neighborhoods follow RoPE positions; absolute encodings have none.
@@ -2505,7 +2530,7 @@ class Encoder(FlexiVitBase):
                 positions,
                 tokens_only_dict,
                 original_masks_dict,
-                modalities_to_dims_dict,
+                layout,
                 patch_size,
                 input_res,
                 location_query_patch_size,
@@ -2630,9 +2655,7 @@ class Encoder(FlexiVitBase):
                     student_location_tokens
                 )
 
-        tokens_per_modality_dict = self.split_and_expand_per_modality(
-            tokens, modalities_to_dims_dict
-        )
+        tokens_per_modality_dict = layout.split(tokens)
         # merge original masks and the processed tokens
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict, token_norm_stats, location_token_output
@@ -3047,7 +3070,7 @@ class Predictor(PredictorBase):
         query_pixel_shift: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Apply attention to the tokens."""
-        tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
+        tokens_only_dict, original_masks_dict, layout = (
             self.split_tokens_masks_and_dims(x)
         )
         tokens_dict = self.composite_encodings(
@@ -3060,9 +3083,10 @@ class Predictor(PredictorBase):
             input_res,
             timestamps=timestamps,
             query_pixel_shift=query_pixel_shift,
+            layout=layout,
         )
         tokens_dict.update(original_masks_dict)
-        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict)
+        all_tokens, mask = self.collapse_and_combine_hwtc(tokens_dict, layout)
         # X contains the tokens to decode, Y contains the tokens to attend to for context
         (
             tokens_to_decode,
@@ -3190,9 +3214,7 @@ class Predictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
-        tokens_per_modality_dict = self.split_and_expand_per_modality(
-            x, modalities_to_dims_dict
-        )
+        tokens_per_modality_dict = layout.split(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
 

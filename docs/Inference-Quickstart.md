@@ -153,6 +153,7 @@ from olmoearth_pretrain.model_loader import ModelID, load_model_from_id
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 
 model = load_model_from_id(ModelID.OLMOEARTH_V1_BASE)
+model.eval()
 device = torch.device("cuda")
 model.to(device)
 

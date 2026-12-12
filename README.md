@@ -78,7 +78,7 @@ The v1.1 models were trained using the scripts in [`scripts/official/v1_1`](scri
 
 </details>
 
-<details open>
+<details>
 <summary> v1.2 </summary>
 
 The v1.2 models were trained using the scripts in [`scripts/official/v1_2`](scripts/official/v1_2/). We describe this model in the [OlmoEarth v1.2 tech report](https://allenai.org/papers/olmoearth-v1-2).
@@ -91,6 +91,18 @@ The v1.2 models were trained using the scripts in [`scripts/official/v1_2`](scri
 | Base | [link](https://huggingface.co/allenai/OlmoEarth-v1_2-Base) | 114M | 30M |
 
 </details>
+
+<details open>
+<summary> v1.3 </summary>
+
+The v1.3 model was trained using the scripts in [`scripts/official/v1_3`](scripts/official/v1_3/). We describe this model in the [OlmoEarth v1.3 tech report](https://allenai.org/papers/olmoearth-v1-3).
+
+| Model Size | Weights | Encoder Params | Decoder Params |
+| --- | --- | --- | --- |
+| Base | [link](https://huggingface.co/allenai/OlmoEarth-v1_3-Base) | 128M | 30M |
+
+</details>
+
 
 ## Using OlmoEarth
 
@@ -155,7 +167,7 @@ To cite the OlmoEarth software itself (this repository) rather than a particular
   title     = {{OlmoEarth}: A library for developing earth system foundation models},
   publisher = {Allen Institute for AI},
   url       = {https://github.com/allenai/olmoearth_pretrain},
-  version   = {0.1.2},
+  version   = {0.1.3},
   year      = {2026}
 }
 ```

@@ -33,7 +33,7 @@ def eval_cls(
         label = label.to(device=device)
         masked = to_device(masked, device)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-            logits, _ = module(masked, label, is_train=False)  # (B, C)
+            logits, label = module(masked, label, is_train=False)  # (B, C)
         logits_all.append(logits.float().cpu())
         labels_all.append(label.cpu())
     logits = torch.cat(logits_all, 0)
