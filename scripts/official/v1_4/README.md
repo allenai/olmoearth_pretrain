@@ -20,7 +20,6 @@ Checks against the trained run, all on CPU:
 - The built config matches the trained `config.json`, except:
   - new defaults that change nothing (`mask_negatives=False`, `subpatch_offset_loss_weight=0`, `no_transform`);
   - the W&B project;
-  - `max_checkpoints` (main's default, 3);
   - the in-loop eval set, which is `../v1_3/base.py`'s 18 student tasks instead of run C's 32.
 - The model's 472 state-dict keys and shapes match the step667200 checkpoint exactly.
 - On a fixed batch (S2, S1, Landsat, NISAR asc/desc, NAIP; patch sizes 1, 2, 4; location queries per patch

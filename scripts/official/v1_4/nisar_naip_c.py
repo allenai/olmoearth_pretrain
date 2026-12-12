@@ -207,14 +207,24 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     return config
 
 
-def build_trainer_config(common: CommonComponents):
-    """v1.3's student in-loop evals re-importing THIS module, own W&B project, 667,200 steps."""
+def build_trainer_config_for(common: CommonComponents, module_path: str):
+    """v1.3's student in-loop evals re-importing ``module_path``, own W&B project, 667,200 steps.
+
+    Keeps every permanent checkpoint (5k steps, ~2.9 GB each), as run C did: the in-loop
+    eval jobs and later evals at matched steps load them after training has moved on.
+    """
     trainer_config = set_student_loop_evals(
-        _v1_2_build_trainer_config(common), MODULE_PATH
+        _v1_2_build_trainer_config(common), module_path
     )
     trainer_config.callbacks["wandb"].project = WANDB_PROJECT
+    trainer_config.callbacks["checkpointer"].max_checkpoints = None
     trainer_config.max_duration = Duration.steps(MAX_STEPS)
     return trainer_config
+
+
+def build_trainer_config(common: CommonComponents):
+    """The trainer, with in-loop evals re-importing THIS module."""
+    return build_trainer_config_for(common, MODULE_PATH)
 
 
 def run() -> None:
