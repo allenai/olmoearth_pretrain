@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 from .constants import EVAL_S1_BAND_NAMES, EVAL_TO_OLMOEARTH_S1_BANDS
@@ -198,6 +199,7 @@ class Sen1Floods11Dataset(Dataset):
         split: str,
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = False,
+        normalization: NormalizationConfig | None = None,
         # Default to 2std no clip - this matches what our model sees in pretraining,
         # so when using dataset stats (e.g. for MADOS) consistency is important.
         norm_method: str = "norm_no_clip_2_std",
@@ -264,7 +266,9 @@ class Sen1Floods11Dataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
 
         if mode != "s1":
             raise ValueError(f"Modes other than s1 not yet supported, got {mode}")

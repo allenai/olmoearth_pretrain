@@ -9,6 +9,7 @@ import torch
 from einops import repeat
 from torch.utils.data import ConcatDataset, Dataset
 
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.train.masking import (
     MaskedOlmoEarthSample,
     Modality,
@@ -58,6 +59,7 @@ class BreizhCropsDataset(Dataset):
         split: str,
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = False,
+        normalization: NormalizationConfig | None = None,
         # Default to 2std no clip - this matches what our model sees in pretraining,
         # so when using dataset stats (e.g. for MADOS) consistency is important.
         norm_method: str = "norm_no_clip_2_std",
@@ -79,6 +81,7 @@ class BreizhCropsDataset(Dataset):
             split: Split to use
             label_fraction: Fraction of train labels to use; only 1.0 is currently supported
             norm_stats_from_pretrained: Whether to use normalization stats from pretrained model
+            normalization: Computed stats to use with pretrain norm stats.
             norm_method: Normalization method to use, only when norm_stats_from_pretrained is False
             monthly_average: Whether to compute a monthly average of the timesteps
         """
@@ -151,7 +154,9 @@ class BreizhCropsDataset(Dataset):
         if self.norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
 
     @staticmethod
     def _get_norm_stats(

@@ -23,6 +23,7 @@ from upath import UPath
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataloader import _worker_ignore_sigterm
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.evals.balanced_trial import (
     BalancedTrialConfig,
     run_balanced_trials,
@@ -257,6 +258,7 @@ class DownstreamEvaluator:
         run_on_test: bool = False,
         n_bootstrap: int = 0,
         bootstrap_seed: int = 42,
+        input_normalization: NormalizationConfig | None = None,
     ) -> None:
         """Initialize the downstream evaluator.
 
@@ -269,8 +271,11 @@ class DownstreamEvaluator:
                 only (=False) or on the test and val set (=True)
             n_bootstrap: Number of bootstrap samples for uncertainty estimation (0 = no bootstrap)
             bootstrap_seed: Random seed for bootstrap sampling
+            input_normalization: Computed stats for tasks with
+                norm_stats_from_pretrained.
         """
         self.evaluation_name = evaluation_name
+        self.input_normalization = input_normalization
         self.config = dataset_to_config(task.dataset)
         # Registry-backed datasets are the ones dataset_to_config resolves via
         # the dynamic registry rather than the hardcoded config table.
@@ -573,6 +578,7 @@ class DownstreamEvaluator:
             norm_stats_from_pretrained=self.norm_stats_from_pretrained,
             input_modalities=self.input_modalities,
             norm_method=self.norm_method,
+            normalization=self.input_normalization,
             **extra_kwargs,
         )
         is_iterable = isinstance(eval_ds, IterableDataset)
@@ -1658,6 +1664,10 @@ class DownstreamEvaluatorCallbackConfig(CallbackConfig):
     beaker_eval_priority: str | None = None
     # Extra CLI overrides appended verbatim to the eval launch command.
     beaker_eval_extra_overrides: list[str] | None = None
+    # Computed stats for tasks with norm_stats_from_pretrained. Must match the
+    # training dataset's (OlmoEarthDatasetConfig.normalization), or evals see inputs
+    # scaled differently from training.
+    input_normalization: NormalizationConfig | None = None
 
     def verify_input_modalities(
         self, task: DownstreamTaskConfig, config: EvalDatasetConfig
@@ -1735,6 +1745,7 @@ class DownstreamEvaluatorCallbackConfig(CallbackConfig):
                     run_on_test=self.run_on_test,
                     n_bootstrap=self.n_bootstrap,
                     bootstrap_seed=self.bootstrap_seed,
+                    input_normalization=self.input_normalization,
                 )
             )
         return DownstreamEvaluatorCallback(
