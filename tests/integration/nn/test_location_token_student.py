@@ -1,11 +1,22 @@
 """Tests for the detached low-dim student projection ("student")."""
 
+import functools
 import logging
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
+from olmo_core.optim.adamw import AdamWConfig
+from torch._dynamo.testing import CompileCounter
+from torch._dynamo.utils import counters
 
+from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoader
+from olmoearth_pretrain.data.dataset import OlmoEarthDataset
 from olmoearth_pretrain.nn.flexi_vit import (
     AttentionPoolerConfig,
     EncoderConfig,
@@ -21,7 +32,10 @@ from olmoearth_pretrain.nn.supervision_head import (
     SupervisionModalityConfig,
     SupervisionTaskType,
 )
-from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, MaskingConfig
+from olmoearth_pretrain.train.train_module.latent_mim import (
+    LatentMIMTrainModuleConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,3 +237,103 @@ def test_attention_pooler_config_rejects_empty_student_dims() -> None:
     config.attention_pooler_config.student_dims = []
     with pytest.raises(ValueError, match="student_dims"):
         config.validate()
+
+
+def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
+    tmp_path: Path, setup_h5py_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the warm-up, neither the main graph nor the head's graph recompiles.
+
+    The distillation head is compiled as its own graph, specialized on whether a
+    microbatch's location tokens exceed gram_max_tokens. Here the warm-up's 6x6 grids
+    give 4 x 36 = 144 tokens, over 100, so it must add a grid under it, and that dry
+    run must not cost the main graph a compile.
+    """
+    torch._dynamo.reset()
+    counters.clear()
+    # compile_model_forward raises Dynamo's recompile limit process-wide.
+    monkeypatch.setattr(
+        torch._dynamo.config,
+        "recompile_limit",
+        torch._dynamo.config.recompile_limit,
+    )
+    model = _latent_mim_config(True, with_supervision=False).build()
+    head = model.location_token_distillation_head
+    assert head is not None
+    head.gram_max_tokens = 100
+
+    dataset = OlmoEarthDataset(
+        h5py_dir=setup_h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name, Modality.WORLDCOVER.name],
+        dtype=np.float32,
+    )
+    dataset.prepare()
+    masking_config = MaskingConfig(strategy_config={"type": "random"})
+    masking_strategy = masking_config.build()
+    data_loader = OlmoEarthDataLoader(
+        dataset=dataset,
+        work_dir=tmp_path,
+        global_batch_size=4,
+        min_patch_size=1,
+        max_patch_size=2,
+        sampled_hw_p_list=[6],
+        token_budget=1000000,
+        seed=42,
+        collator=functools.partial(
+            collate_single_masked_batched,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        num_masked_views=1,
+        masking_strategy=masking_strategy,
+        max_location_queries=512,
+    )
+    train_module = LatentMIMTrainModuleConfig(
+        optim_config=AdamWConfig(lr=1e-4),
+        rank_microbatch_size=4,
+        masking_config=masking_config,
+        token_exit_cfg={modality: 0 for modality in Modality.names()},
+        compile_model_forward=True,
+    ).build(model, device=torch.device("cpu"))
+
+    # The same compiles with counting backends: one count per graph Dynamo builds.
+    main_counter, head_counter = CompileCounter(), CompileCounter()
+    train_module.model_forward = torch.compile(  # type: ignore[method-assign]
+        type(train_module).model_forward.__get__(train_module),
+        dynamic=True,
+        backend=main_counter,
+    )
+    head.compile(dynamic=True, backend=head_counter)
+
+    # Main-graph count when each warm-up batch is requested.
+    calls: list[tuple[tuple, int]] = []
+    get_mock_batch = data_loader.get_mock_batch
+
+    def recording_get_mock_batch(*args: int) -> Any:
+        calls.append((args, main_counter.frame_count))
+        return get_mock_batch(*args)
+
+    monkeypatch.setattr(data_loader, "get_mock_batch", recording_get_mock_batch)
+    trainer = MagicMock(training_complete=False, data_loader=data_loader)
+    train_module.on_attach = MagicMock(return_value=None)  # type: ignore[method-assign]
+    train_module._attach_trainer(trainer)
+    train_module.pre_train()
+
+    # The last warm-up batch is the head's: a 5x5 grid (4 x 25 = 100 tokens), on an
+    # already compiled shape, so it adds no main-graph compile.
+    args, main_frames_before = calls[-1]
+    assert args == (1, 1, 1, 5)
+    assert main_counter.frame_count == main_frames_before
+    assert head_counter.frame_count > 0
+
+    main_frames, head_frames = main_counter.frame_count, head_counter.frame_count
+    for sampled_hw_p in (3, 4, 5, 7):  # 36, 64, 100 tokens; 196
+        train_module.train_batch(get_mock_batch(1, 1, 1, sampled_hw_p), dry_run=True)
+    assert (main_counter.frame_count, head_counter.frame_count) == (
+        main_frames,
+        head_frames,
+    )
+    # model_forward calls the head through the disabled wrapper __init__ built: one
+    # graph break there (building torch._dynamo.disable(head) in the call made two).
+    disable_breaks = [r for r in counters["graph_break"] if "disable" in r]
+    assert len(disable_breaks) == 1, disable_breaks
