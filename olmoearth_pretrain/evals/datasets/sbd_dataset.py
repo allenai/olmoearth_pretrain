@@ -24,6 +24,7 @@ from torch.utils.data import Dataset
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
 from .constants import EVAL_S2_L2A_BAND_NAMES, EVAL_TO_OLMOEARTH_S2_L2A_BANDS
@@ -45,6 +46,7 @@ class SBDDataset(Dataset):
         split: str,
         label_fraction: float = 1.0,
         norm_stats_from_pretrained: bool = True,
+        normalization: NormalizationConfig | None = None,
         norm_method: str = NormMethod.NORM_NO_CLIP_2_STD,
     ):
         """Init the SBD dataset.
@@ -56,6 +58,7 @@ class SBDDataset(Dataset):
             norm_stats_from_pretrained: if True, normalize with the pretrained model's
                 stats (Normalizer COMPUTED); else use this dataset's committed stats.
             norm_method: normalization method used only when not using pretrained stats.
+            normalization: Computed stats to use with pretrain norm stats.
         """
         assert split in ["train", "val", "valid", "test"]
         if split == "valid":
@@ -73,7 +76,9 @@ class SBDDataset(Dataset):
         if norm_stats_from_pretrained:
             from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
         else:
             stats = json.loads((path_to_splits / "norm_stats.json").read_text())
             self.means, self.stds, self.mins, self.maxs = self._stats_arrays(stats)

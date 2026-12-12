@@ -8,6 +8,7 @@ from torch.utils.data import Dataset
 from upath import UPath
 
 import olmoearth_pretrain.evals.datasets.paths as paths
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.evals.metrics import ExtraTestMetrics
 from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
@@ -51,6 +52,7 @@ def get_eval_dataset(
     eval_dataset: str,
     split: str,
     norm_stats_from_pretrained: bool = False,
+    normalization: NormalizationConfig | None = None,
     input_modalities: list[str] = [],
     label_fraction: float = 1.0,
     # Default to 2std no clip - this matches what our model sees in pretraining,
@@ -64,6 +66,7 @@ def get_eval_dataset(
         eval_dataset: Registry name or built-in dataset key.
         split: Split to load: ``train``, ``valid``/``val``, or ``test``.
         norm_stats_from_pretrained: Whether to use pretraining normalization stats.
+        normalization: Computed stats to use with pretrain norm stats.
         input_modalities: Optional modality override for multimodal datasets.
         label_fraction: Fraction of training labels to use for low-label evals.
         norm_method: Dataset normalization strategy when not using pretrain stats.
@@ -91,6 +94,7 @@ def get_eval_dataset(
             test_samples=kwargs.get("pretrain_test_samples", 512),
             split_strategy=kwargs.get("pretrain_split_strategy", "random"),
             geographic_bin_size_deg=kwargs.get("pretrain_geographic_bin_size_deg", 5.0),
+            normalization=normalization,
         )
     elif eval_dataset.startswith("gb2-"):
         return GeobenchV2Dataset(
@@ -98,6 +102,7 @@ def get_eval_dataset(
             split=split,
             partition=kwargs.get("partition", ""),
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     elif eval_dataset.startswith("m-"):
@@ -108,6 +113,7 @@ def get_eval_dataset(
             split=split,
             label_fraction=label_fraction,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     elif eval_dataset == "mados":
@@ -120,6 +126,7 @@ def get_eval_dataset(
             split=split,
             label_fraction=label_fraction,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     elif eval_dataset == "sen1floods11":
@@ -128,6 +135,7 @@ def get_eval_dataset(
             split=split,
             label_fraction=label_fraction,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     elif eval_dataset in ("pastis", "pastis128"):
@@ -135,6 +143,7 @@ def get_eval_dataset(
             "split": split,
             "label_fraction": label_fraction,
             "norm_stats_from_pretrained": norm_stats_from_pretrained,
+            "normalization": normalization,
             "input_modalities": input_modalities,
             "norm_method": norm_method,
             "dir_partition": paths.PASTIS_DIR_PARTITION,
@@ -160,6 +169,7 @@ def get_eval_dataset(
             split_mode=split_mode,
             input_modalities=input_modalities,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
             label_fraction=label_fraction,
         )
@@ -169,6 +179,7 @@ def get_eval_dataset(
             split=split,
             label_fraction=label_fraction,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     elif eval_dataset == "similar_but_different":
@@ -177,6 +188,7 @@ def get_eval_dataset(
             split=split,
             label_fraction=label_fraction,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
         )
     else:
@@ -185,6 +197,7 @@ def get_eval_dataset(
             entry=eval_dataset_entry,
             split=split,
             norm_stats_from_pretrained=norm_stats_from_pretrained,
+            normalization=normalization,
             norm_method=norm_method,
             input_modalities_override=input_modalities if input_modalities else None,
             label_fraction=label_fraction,

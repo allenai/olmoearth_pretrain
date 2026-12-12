@@ -29,6 +29,7 @@ from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
 from olmoearth_pretrain.data.dataset import (
     OlmoEarthDatasetConfig,
 )
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.data.visualize import visualize_sample
 from olmoearth_pretrain.inference_benchmarking.run_throughput_benchmark import (
     ThroughputBenchmarkRunnerConfig,
@@ -38,6 +39,9 @@ from olmoearth_pretrain.internal.utils import (
     MockOlmoEarthDataLoader,
 )
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
+from olmoearth_pretrain.train.callbacks.evaluator_callback import (
+    DownstreamEvaluatorCallbackConfig,
+)
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModuleConfig,
 )
@@ -326,8 +330,27 @@ def _drop_async_checkpoint_duration_metric() -> None:
     Trainer.record_metric = record_metric  # type: ignore[method-assign]
 
 
+def check_eval_normalization(config: OlmoEarthExperimentConfig) -> None:
+    """Require the evaluator to normalize with the training dataset's stats.
+
+    Evals that use pretrain norm stats would otherwise see inputs scaled differently
+    from what the model trained on.
+    """
+    evaluator = config.trainer.callbacks.get("downstream_evaluator")
+    if not isinstance(evaluator, DownstreamEvaluatorCallbackConfig):
+        return
+    train_norm = getattr(config.dataset, "normalization", None) or NormalizationConfig()
+    eval_norm = evaluator.input_normalization or NormalizationConfig()
+    if train_norm != eval_norm:
+        raise ValueError(
+            f"Training normalizes with {train_norm} but the downstream evaluator "
+            f"with {eval_norm}; set input_normalization to the dataset's normalization."
+        )
+
+
 def train(config: OlmoEarthExperimentConfig) -> None:
     """Train an experiment."""
+    check_eval_normalization(config)
     _drop_async_checkpoint_duration_metric()
 
     # Set RNG states on all devices. Also, done in prepare_training_environment
