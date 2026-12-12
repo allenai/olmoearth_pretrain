@@ -174,7 +174,7 @@ def get_valid_start_ts(
     return sorted(valid_start_ts)
 
 
-def _draw_default_crop(
+def _choose_default_crop(
     modalities: Iterable[str],
     height: int,
     width: int,
@@ -188,9 +188,9 @@ def _draw_default_crop(
     target_t: int | None = None,
     budget_exclude_modalities: frozenset[str] = frozenset(),
 ) -> tuple[int, int, int, int]:
-    """Draw the rectangular crop that subset_sample_default applies.
+    """Choose the rectangular crop that subset_sample_default applies.
 
-    The draw reads the sample's modalities and size but none of its values, so it
+    The choice reads the sample's modalities and size but none of its values, so it
     can be made before the sample is filled.
 
     Args:
@@ -268,7 +268,7 @@ def subset_sample_default(
     if missing_timesteps_masks is None:
         missing_timesteps_masks = {}
 
-    start_t, max_t, start_h, start_w = _draw_default_crop(
+    start_t, max_t, start_h, start_w = _choose_default_crop(
         sample.as_dict().keys(),
         sample.height,
         sample.width,
@@ -1025,7 +1025,7 @@ class OlmoEarthDataset(Dataset):
                 sample_dict
             )
             sampled_hw = args.sampled_hw_p * args.patch_size
-            start_t, max_t, start_h, start_w = _draw_default_crop(
+            start_t, max_t, start_h, start_w = _choose_default_crop(
                 # the filled sample has every training modality
                 {*sample_dict, *self.training_modalities},
                 height,
