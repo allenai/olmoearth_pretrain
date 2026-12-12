@@ -1,8 +1,11 @@
 """Unit tests for dataloader module."""
 
 import functools
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -24,7 +27,7 @@ from olmoearth_pretrain.data.dataset import (
     compute_bandset_rates,
 )
 from olmoearth_pretrain.data.transform import FlipAndRotateSpace, NoTransform
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.train.masking import MaskingConfig
 
 
@@ -137,8 +140,15 @@ def _build_shape_sampling_dataloader(
     max_patch_size: int = 1,
     tile_size: int = 256,
     max_location_queries: int | None = None,
+    global_batch_size: int = 1,
+    dp_world_size: int = 1,
+    dp_rank: int = 0,
+    shared_batch_shapes: bool | None = None,
 ) -> OlmoEarthDataLoader:
-    """Build a dataloader exercising the (patch_size, hw_p, t) shape sampler."""
+    """Build a dataloader exercising the (patch_size, hw_p, t) shape sampler.
+
+    ``shared_batch_shapes=None`` leaves the loader's default.
+    """
     training_modalities = [
         Modality.SENTINEL2_L2A.name,
         Modality.SENTINEL1.name,
@@ -163,18 +173,24 @@ def _build_shape_sampling_dataloader(
         collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
     )
     dataset.prepare()
+    shared_batch_shapes_kwarg: dict[str, Any] = (
+        {}
+        if shared_batch_shapes is None
+        else {"shared_batch_shapes": shared_batch_shapes}
+    )
     return OlmoEarthDataLoader(
         dataset=dataset,
         work_dir=tmp_path,
-        global_batch_size=1,
-        dp_world_size=1,
-        dp_rank=0,
+        global_batch_size=global_batch_size,
+        dp_world_size=dp_world_size,
+        dp_rank=dp_rank,
         fs_local_rank=0,
         seed=0,
         shuffle=True,
         num_workers=0,
         collator=collator,
         target_device_type="cpu",
+        **shared_batch_shapes_kwarg,
         token_budget=token_budget,
         min_patch_size=min_patch_size,
         max_patch_size=max_patch_size,
@@ -261,6 +277,66 @@ def test_location_query_patch_size_is_drawn_per_rank_batch_under_the_budget(
             np.arange(40), dl_off.patch_sizes, dl_off.sampled_hw_p_list, 4
         )
     )
+
+
+def test_shared_batch_shapes_synchronizes_ranks(
+    tmp_path: Path, setup_h5py_dir: Path
+) -> None:
+    """shared_batch_shapes gives every rank the same shape sequence, and is the default.
+
+    Without it each rank draws its own shapes; rank 0's sequence is the same
+    either way, so turning the flag on does not change what rank 0 trains on.
+    """
+    world_size = 4
+    rank_batch_size = 4
+
+    def shapes(rank: int, shared: bool | None) -> list[tuple[int, int, int]]:
+        dl = _build_shape_sampling_dataloader(
+            tmp_path / f"rank{rank}_shared{shared}",
+            setup_h5py_dir,
+            token_budget=4096,
+            sampled_hw_p_list=[2, 4, 8, 16],
+            time_priority_prob=0.5,
+            temporal_bias=2.0,
+            max_patch_size=4,
+            global_batch_size=world_size * rank_batch_size,
+            dp_world_size=world_size,
+            dp_rank=rank,
+            shared_batch_shapes=shared,
+        )
+        dl.reshuffle()
+        items = _IterableDatasetWrapper(dl)._get_batch_item_params_iterator(
+            np.arange(200), dl.patch_sizes, dl.sampled_hw_p_list, rank_batch_size
+        )
+        return [(ps, hw, t) for _idx, ps, hw, t, _lps in items]
+
+    shared = [shapes(rank, shared=True) for rank in range(world_size)]
+    assert all(seq == shared[0] for seq in shared[1:])
+    # The sequence is not degenerate: shapes vary across batches.
+    assert len(set(shared[0])) > 1
+
+    independent = [shapes(rank, shared=False) for rank in range(world_size)]
+    assert independent[0] == shared[0]
+    assert any(seq != independent[0] for seq in independent[1:])
+
+    # A loader built without the flag shares shapes, and so does the config.
+    assert [shapes(rank, shared=None) for rank in range(world_size)] == shared
+    config = OlmoEarthDataLoaderConfig(
+        work_dir=str(tmp_path),
+        global_batch_size=world_size * rank_batch_size,
+        min_patch_size=1,
+        max_patch_size=4,
+        sampled_hw_p_list=[2, 4, 8, 16],
+        seed=0,
+        masking_config=MaskingConfig(strategy_config={"type": "random"}),
+    )
+    assert config.shared_batch_shapes is True
+    dataset = OlmoEarthDataset(
+        h5py_dir=setup_h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name],
+        dtype=np.float32,
+    )
+    assert config.build(dataset).shared_batch_shapes is True
 
 
 def test_shape_sampler_emits_target_t_and_respects_budget(
@@ -868,3 +944,323 @@ class TestCollateDoubleMaskedBatched:
         assert isinstance(collated_b, MaskedOlmoEarthSample)
         assert collated_a.sentinel2_l2a_mask is not None
         assert collated_b.sentinel2_l2a_mask is not None
+
+
+def _build_two_worker_loader(
+    work_dir: Path,
+    h5py_dir: Path,
+    *,
+    persistent: bool,
+    strategy_config: dict[str, Any],
+) -> OlmoEarthDataLoader:
+    """Build a 2-worker loader over 100 samples: 12 global batches of 8 per epoch."""
+    dataset = OlmoEarthDataset(
+        h5py_dir=h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name],
+        dtype=np.float32,
+    )
+    dataset.prepare()
+    masking_strategy = MaskingConfig(strategy_config=strategy_config).build()
+    collator = functools.partial(
+        collate_single_masked_batched, transform=None, masking_strategy=masking_strategy
+    )
+    return OlmoEarthDataLoader(
+        dataset=dataset,
+        work_dir=work_dir,
+        global_batch_size=8,
+        dp_world_size=1,
+        dp_rank=0,
+        fs_local_rank=0,
+        seed=0,
+        shuffle=True,
+        num_workers=2,
+        persistent_workers=persistent,
+        collator=collator,
+        target_device_type="cpu",
+        token_budget=1500,
+        min_patch_size=1,
+        max_patch_size=4,
+        sampled_hw_p_list=[2, 4, 6],
+        masking_strategy=masking_strategy,
+        num_masked_views=1,
+    )
+
+
+def _persistent_worker_pids(dl: OlmoEarthDataLoader) -> list[int]:
+    """PIDs of the workers of the torch DataLoader that ``dl`` reuses, if any."""
+    loader = dl._persistent_loader
+    iterator = getattr(loader, "_iterator", None) if loader is not None else None
+    return sorted(w.pid for w in iterator._workers) if iterator is not None else []
+
+
+def _run_epochs(
+    work_dir: Path,
+    h5py_dir: Path,
+    *,
+    persistent: bool,
+    num_epochs: int,
+    strategy_config: dict[str, Any],
+) -> tuple[list[list[tuple]], list[list[int]]]:
+    """Iterate a 2-worker loader for several epochs the way the trainer does.
+
+    Returns the batches of every epoch and the worker PIDs seen in each epoch.
+    """
+    dl = _build_two_worker_loader(
+        work_dir, h5py_dir, persistent=persistent, strategy_config=strategy_config
+    )
+    torch.manual_seed(1234)  # worker base seeds come from the main CPU generator
+    epochs: list[list[tuple]] = []
+    pids: list[list[int]] = []
+    for epoch in range(1, num_epochs + 1):
+        dl.reshuffle(epoch)
+        epochs.append(list(dl))
+        pids.append(_persistent_worker_pids(dl))
+        dl.reset()
+    dl.shutdown_workers()
+    return epochs, pids
+
+
+def _assert_batches_equal(batch_a: tuple, batch_b: tuple) -> None:
+    assert len(batch_a) == len(batch_b)
+    for item_a, item_b in zip(batch_a, batch_b):
+        if isinstance(item_a, MaskedOlmoEarthSample):
+            for field_a, field_b in zip(item_a, item_b):
+                if field_a is None or field_b is None:
+                    assert field_a is None and field_b is None
+                else:
+                    assert torch.equal(
+                        torch.as_tensor(field_a), torch.as_tensor(field_b)
+                    )
+        else:
+            assert item_a == item_b
+
+
+def _batch_shape(batch: tuple) -> tuple:
+    """What the loader's shape generators drew for a batch.
+
+    Patch size, height, width and number of timesteps, and the location-query patch
+    size.
+    """
+    patch_size, sample, location_query_patch_size = batch
+    _b, height, width, timesteps, _c = sample.sentinel2_l2a.shape
+    return (patch_size, height, width, timesteps, location_query_patch_size)
+
+
+def _mask_value_counts(batch: tuple) -> list[int]:
+    """How many Sentinel-2 mask entries of a batch hold each mask value."""
+    mask = batch[1].sentinel2_l2a_mask.flatten().long()
+    return torch.bincount(mask, minlength=len(MaskValue)).tolist()
+
+
+# random_increasing keeps a count of the batches it has masked: with 6 steps it goes
+# from encoding most tokens to encoding few over the 6 batches a worker masks per
+# epoch, so the number of encoded tokens shows where the count stands.
+@pytest.mark.parametrize(
+    "strategy_config",
+    [
+        {"type": "random"},
+        {
+            "type": "random_increasing",
+            "initial_encode_ratio": 0.9,
+            "final_encode_ratio": 0.1,
+            "initial_decode_ratio": 0.1,
+            "final_decode_ratio": 0.9,
+            "steps": 6,
+        },
+    ],
+    ids=["random", "random_increasing"],
+)
+def test_persistent_workers_reuse_processes_and_keep_epoch_shapes(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path, strategy_config: dict[str, Any]
+) -> None:
+    """Reusing one torch DataLoader across epochs keeps the same worker processes.
+
+    Every epoch yields as many batches, with the same per-batch shapes, as a fresh
+    loader built for that epoch (the previous behaviour, still used when workers
+    are not persistent), and a masking strategy that counts batches starts over
+    each epoch. Crops and mask positions are not compared: a reused worker's
+    global RNGs carry on from the previous epoch.
+    """
+    num_epochs = 3
+    fresh, _ = _run_epochs(
+        tmp_path / "fresh",
+        setup_h5py_dir_100_samples,
+        persistent=False,
+        num_epochs=num_epochs,
+        strategy_config=strategy_config,
+    )
+    reused, pids = _run_epochs(
+        tmp_path / "reused",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        num_epochs=num_epochs,
+        strategy_config=strategy_config,
+    )
+
+    # Workers were started once and survived every epoch boundary.
+    assert len(pids[0]) == 2
+    assert all(epoch_pids == pids[0] for epoch_pids in pids)
+
+    # 100 samples in global batches of 8, the tail dropped.
+    assert [len(e) for e in reused] == [12] * num_epochs
+    assert [len(e) for e in fresh] == [12] * num_epochs
+
+    fresh_shapes = [[_batch_shape(b) for b in epoch] for epoch in fresh]
+    reused_shapes = [[_batch_shape(b) for b in epoch] for epoch in reused]
+    assert reused_shapes == fresh_shapes
+    # Each epoch draws its own shapes, so the comparison above is not vacuous.
+    assert all(len(set(epoch_shapes)) > 1 for epoch_shapes in reused_shapes)
+    assert reused_shapes[0] != reused_shapes[1] != reused_shapes[2]
+
+    # A reused worker does not replay an earlier epoch's crops and masks.
+    for epoch_a, epoch_b in zip(reused, reused[1:]):
+        for batch_a, batch_b in zip(epoch_a, epoch_b):
+            with pytest.raises(AssertionError):
+                _assert_batches_equal(batch_a, batch_b)
+
+    # The masking strategy restarts each epoch, as in a freshly spawned worker.
+    fresh_counts = [[_mask_value_counts(b) for b in epoch] for epoch in fresh]
+    reused_counts = [[_mask_value_counts(b) for b in epoch] for epoch in reused]
+    assert reused_counts == fresh_counts
+    if strategy_config["type"] == "random_increasing":
+        online = MaskValue.ONLINE_ENCODER.value
+        for epoch in reused:
+            first, last = epoch[0][1], epoch[-1][1]
+            assert (first.sentinel2_l2a_mask == online).float().mean() > 0.7
+            assert (last.sentinel2_l2a_mask == online).float().mean() < 0.2
+
+
+def test_persistent_workers_stay_in_step_with_the_loader(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """Reused workers are at the epoch and offset of the loader in the main process.
+
+    A reused worker works out the next epoch by itself, which is right when the
+    previous epoch was read to its end and the next one follows it -- including
+    after a resume part-way through an epoch. When the loader is driven any other
+    way, new workers must be started rather than yield another epoch's batches.
+    """
+    dl = _build_two_worker_loader(
+        tmp_path / "reused",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        strategy_config={"type": "random"},
+    )
+
+    def iterate(num_batches: int | None = None) -> tuple[list[tuple], list[int]]:
+        """Shapes of the next ``num_batches`` batches (default: all) and worker PIDs."""
+        iterator = iter(dl)
+        batches = list(iterator) if num_batches is None else []
+        batches += [next(iterator) for _ in range(num_batches or 0)]
+        iterator.close()
+        return [_batch_shape(b) for b in batches], _persistent_worker_pids(dl)
+
+    # A run resumed part-way through epoch 2: the rest of it, then all of epoch 3
+    # from the same workers.
+    dl.load_state_dict({**dl.state_dict(), "epoch": 2, "batches_processed": 5})
+    dl.reshuffle(2)
+    resumed, resumed_pids = iterate()
+    dl.reset()
+    dl.reshuffle(3)
+    third, third_pids = iterate()
+    dl.reset()
+    assert len(resumed) == 7 and len(third) == 12
+    assert len(resumed_pids) == 2 and third_pids == resumed_pids
+
+    # Epoch 4 abandoned after 3 batches and iterated again from where it stopped:
+    # new workers yield the rest of it, and go on to epoch 5.
+    dl.reshuffle(4)
+    fourth_start, fourth_start_pids = iterate(3)
+    assert dl.batches_processed == 3
+    fourth_rest, fourth_rest_pids = iterate()
+    dl.reset()
+    dl.reshuffle(5)
+    fifth, fifth_pids = iterate()
+    dl.reset()
+    assert len(fourth_start) == 3 and len(fourth_rest) == 9 and len(fifth) == 12
+    assert fourth_start_pids == resumed_pids
+    assert not set(fourth_rest_pids) & set(resumed_pids)
+    assert fifth_pids == fourth_rest_pids
+
+    # An epoch that does not follow the previous one also gets new workers.
+    dl.reshuffle(8)
+    eighth, eighth_pids = iterate()
+    assert len(eighth) == 12
+    assert not set(eighth_pids) & set(fifth_pids)
+    dl.shutdown_workers()
+
+    # The epochs that reused workers yielded are the ones a fresh loader yields.
+    fresh = _build_two_worker_loader(
+        tmp_path / "fresh",
+        setup_h5py_dir_100_samples,
+        persistent=False,
+        strategy_config={"type": "random"},
+    )
+    for epoch, reused_shapes in ((3, third), (5, fifth)):
+        fresh.reshuffle(epoch)
+        assert reused_shapes == [_batch_shape(b) for b in fresh]
+        fresh.reset()
+    # Epochs draw different shapes, so the comparison tells them apart.
+    assert third != fifth != eighth != third
+
+
+def test_process_exits_with_persistent_workers_alive(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """A process that stops mid-epoch with the reused loader's workers alive exits.
+
+    The workers ignore SIGTERM, so multiprocessing's exit-time terminate+join used
+    to block forever; the loader's exit handler must stop them first.
+    """
+    script = textwrap.dedent(
+        f"""
+        import functools
+        from pathlib import Path
+
+        import numpy as np
+
+        from olmoearth_pretrain.data.collate import collate_single_masked_batched
+        from olmoearth_pretrain.data.constants import Modality
+        from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoader
+        from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+        from olmoearth_pretrain.train.masking import MaskingConfig
+
+        if __name__ == "__main__":
+            dataset = OlmoEarthDataset(
+                h5py_dir=Path({str(setup_h5py_dir_100_samples)!r}),
+                training_modalities=[Modality.SENTINEL2_L2A.name],
+                dtype=np.float32,
+            )
+            dataset.prepare()
+            masking = MaskingConfig(strategy_config={{"type": "random"}}).build()
+            dl = OlmoEarthDataLoader(
+                dataset=dataset,
+                work_dir=Path({str(tmp_path)!r}),
+                global_batch_size=8,
+                num_workers=2,
+                persistent_workers=True,
+                collator=functools.partial(
+                    collate_single_masked_batched,
+                    transform=None,
+                    masking_strategy=masking,
+                ),
+                target_device_type="cpu",
+                token_budget=1500,
+                min_patch_size=1,
+                max_patch_size=4,
+                sampled_hw_p_list=[2, 4],
+                masking_strategy=masking,
+            )
+            dl.reshuffle(1)
+            next(iter(dl))  # stop mid-epoch, like a run ending at max_duration
+            print("ITERATED", flush=True)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ITERATED" in result.stdout
