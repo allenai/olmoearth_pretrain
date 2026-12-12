@@ -28,6 +28,11 @@ from olmoearth_pretrain.data.constants import (
     YEAR_NUM_TIMESTEPS,
     Modality,
 )
+from olmoearth_pretrain.data.dataset import (
+    NISAR_PASS_MODALITIES,
+    merge_nisar_passes,
+    nisar_pass_choice,
+)
 from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 from olmoearth_pretrain.data.utils import convert_to_db
 from olmoearth_pretrain.datatypes import MaskValue
@@ -258,6 +263,49 @@ def _window_key(metadata: Any) -> str | None:
     return f"{group}/{name}" if group else str(name)
 
 
+# Linear backscatter inputs, converted to dB as in pretraining (convert_to_h5py).
+SAR_DB_MODALITIES = (
+    Modality.SENTINEL1.name,
+    Modality.NISAR_ASC.name,
+    Modality.NISAR_DESC.name,
+    Modality.NISAR.name,
+)
+# convert_to_db clips linear values at 1e-10, so an all-zero image loads as -100 dB.
+SAR_DB_FLOOR = -100.0
+
+
+# Foreign bands that may be fed through a modality's slot, mapped to the canonical
+# band they stand in for: NISAR HH/HV through the Sentinel-1 vv/vh slot (the
+# *_as_s1 eval configs, for models pretrained without NISAR).
+SLOT_BAND_ALIASES: dict[str, dict[str, str]] = {
+    "sentinel1": {"HHHH": "vv", "HVHV": "vh"},
+}
+
+
+def nisar_window_seed(window_key: str) -> int:
+    """A stable integer seed for a window's NISAR pass choice.
+
+    sha256 of the "group/name" key, not Python's per-process salted ``hash()``, so
+    the choice is the same in every run, worker and split.
+    """
+    return int.from_bytes(hashlib.sha256(window_key.encode()).digest()[:8], "big")
+
+
+def sar_missing_slots(arr: np.ndarray) -> np.ndarray:
+    """Timesteps of a dB SAR (H, W, T, C) array that pretraining would not have.
+
+    NISAR GCOV marks pixels outside the swath as NaN, and pretraining drops every
+    month with any NaN pixel (multitemporal_raster.NAN_NODATA_MODALITIES). It also
+    skips every all-blank (all-zero) image (multitemporal_raster's
+    all_images_blank check), which after dB conversion is the constant
+    SAR_DB_FLOOR (e.g. NISAR months that cover the window only as zeros, or the
+    zero placeholders of a missing period).
+    """
+    nan = np.isnan(arr).any(axis=(0, 1, 3))
+    blank = (arr <= SAR_DB_FLOOR).all(axis=(0, 1, 3))
+    return np.flatnonzero(nan | blank)
+
+
 class RslearnToOlmoEarthDataset(Dataset):
     """Convert rslearn ModelDataset to OlmoEarth Pretrain MaskedOlmoEarthSample dataset.
 
@@ -273,6 +321,11 @@ class RslearnToOlmoEarthDataset(Dataset):
         Modality.SENTINEL2_L2A.name,
         Modality.SENTINEL1.name,
         Modality.LANDSAT.name,
+        Modality.NISAR_ASC.name,
+        Modality.NISAR_DESC.name,
+        # One NISAR slot, built per window from the nisar_asc / nisar_desc inputs
+        # (see _merged_nisar).
+        Modality.NISAR.name,
         # Precomputed embedding products, baked in as layers by the embedding
         # materializer (olmoearth_pretrain/evals/embedding_materializer) or a
         # dataset export/inference script (tessera_v2).
@@ -396,12 +449,21 @@ class RslearnToOlmoEarthDataset(Dataset):
                 f"Unsupported target task type: {self.target_task_type.value}"
             )
 
-        if (
-            window_size is not None or label_at_center_pixel
-        ) and self.target_task_type != TaskType.SEGMENTATION:
+        # Cropping/tiling (window_size) only slices the (H, W) label raster, so
+        # it works for dense regression too; label_at_center_pixel needs the
+        # segmentation ignore label to find the labeled pixel.
+        if window_size is not None and self.target_task_type not in {
+            TaskType.SEGMENTATION,
+            TaskType.PER_PIXEL_REGRESSION,
+        }:
             raise ValueError(
-                "window_size and label_at_center_pixel require a segmentation "
+                "window_size requires a segmentation or per-pixel regression "
                 f"target, got {self.target_task_type.value}"
+            )
+        if label_at_center_pixel and self.target_task_type != TaskType.SEGMENTATION:
+            raise ValueError(
+                "label_at_center_pixel requires a segmentation target, "
+                f"got {self.target_task_type.value}"
             )
         self.window_size = window_size
         self.label_at_center_pixel = label_at_center_pixel
@@ -786,7 +848,20 @@ class RslearnToOlmoEarthDataset(Dataset):
         # temporal axis before normalization.
         raw: dict[str, np.ndarray] = {}
         absent: list[str] = []
+        # Slots known to be missing before alignment (the one-slot NISAR merge).
+        premissing: dict[str, list[int]] = {}
         for modality in self.input_modalities:
+            if modality == Modality.NISAR.name and modality not in input_dict:
+                merged = self._merged_nisar(
+                    input_dict, crop_rows, crop_cols, window_key
+                )
+                if merged is None:
+                    absent.append(modality)
+                    continue
+                raw[modality], ranges, premissing[modality] = merged
+                if ranges is not None:
+                    stored_time_ranges[modality] = ranges
+                continue
             x = input_dict.get(modality)
             if x is None:
                 # Optional imagery (landsat) is simply absent on windows with
@@ -812,7 +887,7 @@ class RslearnToOlmoEarthDataset(Dataset):
             if crop_rows is not None and crop_cols is not None:
                 arr = arr[crop_rows, crop_cols]
 
-            if modality == Modality.SENTINEL1.name:
+            if modality in SAR_DB_MODALITIES:
                 arr = convert_to_db(arr)
             if modality in self.band_scatter:
                 arr = self._scatter_bands(modality, arr)
@@ -856,6 +931,39 @@ class RslearnToOlmoEarthDataset(Dataset):
                 canonical_t,
             )
             ragged_missing[modality] = missing
+        for modality, slots in premissing.items():
+            ragged_missing[modality] = sorted(
+                set(ragged_missing.get(modality, [])) | set(slots)
+            )
+
+        # NISAR GCOV marks pixels outside the swath as NaN. Pretraining drops every
+        # month with any NaN pixel (multitemporal_raster.NAN_NODATA_MODALITIES), so
+        # do the same here: such timesteps become MISSING instead of NaN inputs.
+        for modality in imagery:
+            nan_slots = np.flatnonzero(np.isnan(raw[modality]).any(axis=(0, 1, 3)))
+            if len(nan_slots) == 0:
+                continue
+            raw[modality][:, :, nan_slots] = 0.0
+            ragged_missing[modality] = sorted(
+                set(ragged_missing.get(modality, [])) | set(nan_slots.tolist())
+            )
+
+        # Pretraining also skips every all-blank (all-zero) image when converting
+        # (multitemporal_raster's all_images_blank check). For the SAR modalities a
+        # zero image is the constant convert_to_db floor (-100 dB) after loading, so
+        # mark such timesteps MISSING too instead of feeding a frame never seen in
+        # pretraining (e.g. NISAR GCOV months that cover the window only as zeros).
+        for modality in imagery:
+            if modality not in SAR_DB_MODALITIES:
+                continue
+            blank_slots = np.flatnonzero(
+                (raw[modality] <= SAR_DB_FLOOR).all(axis=(0, 1, 3))
+            )
+            if len(blank_slots) == 0:
+                continue
+            ragged_missing[modality] = sorted(
+                set(ragged_missing.get(modality, [])) | set(blank_slots.tolist())
+            )
 
         for modality in self.input_modalities:
             x = raw[modality]
@@ -905,6 +1013,92 @@ class RslearnToOlmoEarthDataset(Dataset):
             mask[:, :, slots, :] = MaskValue.MISSING.value
 
         return masked_sample, label
+
+    def _merged_nisar(
+        self,
+        input_dict: dict,
+        crop_rows: slice | None,
+        crop_cols: slice | None,
+        window_key: str | None,
+    ) -> tuple[np.ndarray, list[tuple[datetime, datetime]] | None, list[int]] | None:
+        """Build the one-slot ``nisar`` input from a window's nisar_asc / nisar_desc.
+
+        Same rule as pretraining (``merge_nisar_passes``): each timestep takes the
+        pass present; where both are, a fixed seeded choice
+        (``nisar_pass_choice``), seeded per window by ``nisar_window_seed`` so
+        every tile, run and worker sees the same pass. A pass is present at a
+        timestep unless pretraining would have dropped it (``sar_missing_slots``).
+
+        Returns:
+            (the (H, W, T, C) dB array (timesteps neither pass has are filler),
+            per-timestep acquisition ranges of the pass taken (None if a pass has
+            no stored times), timesteps neither pass has), or None if the window
+            has neither pass.
+        """
+        passes = [m for m in NISAR_PASS_MODALITIES if m in input_dict]
+        if not passes:
+            return None
+        if window_key is None:
+            raise ValueError(
+                "the one-slot nisar input needs the window key to seed its pass choice"
+            )
+        arrays: dict[str, np.ndarray] = {}
+        masks: dict[str, np.ndarray] = {}
+        pass_ranges: dict[str, list[tuple[datetime, datetime]] | None] = {}
+        for m in passes:
+            x = input_dict[m]
+            if not isinstance(x, RasterImage):
+                raise TypeError(
+                    f"Input modality '{m}' must be RasterImage, got {type(x).__name__}"
+                )
+            img = x.image
+            if isinstance(img, torch.Tensor):
+                img = img.numpy()
+            arr = rearrange(img, "c t h w -> h w t c")
+            if crop_rows is not None and crop_cols is not None:
+                arr = arr[crop_rows, crop_cols]
+            arr = convert_to_db(arr)
+            missing = sar_missing_slots(arr)
+            # NaN timesteps are zeroed whole, as for the pass slots (see
+            # _transform_sample), so a one-pass window loads exactly like run C's.
+            arr[:, :, np.isnan(arr).any(axis=(0, 1, 3))] = 0.0
+            present = np.ones(arr.shape[2], dtype=bool)
+            present[missing] = False
+            arrays[m] = arr
+            masks[m] = present
+            pass_ranges[m] = list(x.timestamps) if x.timestamps is not None else None
+        num_t = arrays[passes[0]].shape[2]
+        if any(a.shape != arrays[passes[0]].shape for a in arrays.values()):
+            raise ValueError(
+                "nisar_asc / nisar_desc shapes differ: "
+                f"{ {m: a.shape for m, a in arrays.items()} }"
+            )
+        take_desc = nisar_pass_choice(nisar_window_seed(window_key))
+        if num_t > len(take_desc):
+            raise ValueError(f"{num_t} NISAR timesteps > {len(take_desc)} pass choices")
+        take_desc = take_desc[:num_t]
+        result = merge_nisar_passes(arrays, masks, take_desc)
+        assert result is not None
+        merged, union = result
+        # Which pass each present timestep took: the same rule, on pass indices.
+        index_arrays = {
+            m: np.full((1, 1, num_t, 1), i, dtype=np.int64)
+            for i, m in enumerate(passes)
+        }
+        picks = merge_nisar_passes(index_arrays, masks, take_desc)
+        assert picks is not None
+        picked = picks[0][0, 0, :, 0]
+
+        present_slots = np.flatnonzero(union)
+        # Timesteps neither pass has keep the first pass's (masked) values.
+        dense = arrays[passes[0]].copy()
+        dense[:, :, present_slots] = merged
+        ranges: list[tuple[datetime, datetime]] | None = None
+        if all(pass_ranges[m] is not None for m in passes):
+            ranges = list(pass_ranges[passes[0]])  # type: ignore[arg-type]
+            for i, t in enumerate(present_slots):
+                ranges[t] = pass_ranges[passes[picked[i]]][t]  # type: ignore[index]
+        return dense, ranges, np.flatnonzero(~union).tolist()
 
     def _warn_ragged_once(self, reason: str) -> None:
         """Warn about ragged/absent optional imagery once per dataset instance."""
@@ -1050,10 +1244,23 @@ class RslearnToOlmoEarthDataset(Dataset):
         """
         self.band_scatter: dict[str, list[int]] = {}
         self.absent_bands: dict[str, list[int]] = {}
+        if Modality.NISAR.name in self.input_modalities:
+            # The one-slot nisar input is built from the passes' arrays as read, so
+            # they must carry exactly its bands, in order.
+            nisar_bands = list(Modality.NISAR.band_order)
+            for modality in NISAR_PASS_MODALITIES:
+                bands = (declared_bands or {}).get(modality)
+                if bands is not None and list(bands) != nisar_bands:
+                    raise ValueError(
+                        f"'{modality}' declares bands {bands}; the nisar input "
+                        f"needs {nisar_bands}"
+                    )
         for modality, bands in (declared_bands or {}).items():
             if modality not in self.input_modalities:
                 continue
             canonical = list(Modality.get(modality).band_order)
+            aliases = SLOT_BAND_ALIASES.get(modality, {})
+            bands = [aliases.get(band, band) for band in bands]
             unknown = [band for band in bands if band not in canonical]
             if unknown:
                 raise ValueError(

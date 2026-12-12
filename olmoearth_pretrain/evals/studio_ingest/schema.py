@@ -34,7 +34,7 @@ from pydantic import (
 if TYPE_CHECKING:
     from olmoearth_pretrain.evals.datasets.configs import EvalDatasetConfig
 
-from olmoearth_pretrain.data.constants import ModalitySpec
+from olmoearth_pretrain.data.constants import Modality, ModalitySpec
 from olmoearth_pretrain.evals.constants import (
     RSLEARN_TO_OLMOEARTH,
     resolve_rslearn_layer_name,
@@ -279,9 +279,19 @@ class EvalDatasetEntry(BaseModel):
 
     @property
     def supported_modalities(self) -> list[str]:
-        """Imagery modalities plus the live precomputed embedding products."""
+        """Imagery modalities plus derived inputs and live embedding products.
+
+        A dataset with a NISAR pass (nisar_asc / nisar_desc) also supports the
+        one-slot ``nisar`` input, which the eval loader builds from the passes.
+        """
         extra = [m for m in self.embedding_products if m not in self.modalities]
-        return [*self.modalities, *sorted(extra)]
+        derived = []
+        if Modality.NISAR.name not in self.modalities and any(
+            m in self.modalities
+            for m in (Modality.NISAR_ASC.name, Modality.NISAR_DESC.name)
+        ):
+            derived.append(Modality.NISAR.name)
+        return [*self.modalities, *derived, *sorted(extra)]
 
     @property
     def model_yaml_path(self) -> str:
