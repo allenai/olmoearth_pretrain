@@ -6,9 +6,11 @@ decode-only map modality: the decoder predicts it and the patch-discrimination l
 scores it against the frozen random-projection target, like worldcover. There is no
 supervision head for it.
 
-TESSERA embeddings exist for 345,281 of the 1,138,828 samples (30.3%), read from a
-precomputed store keyed by H5 sample index; the other samples are missing the modality.
-The store's ``PROVENANCE.md`` says how it was made.
+TESSERA embeddings exist for 1,133,592 of the 1,138,828 samples (99.5%), computed from
+every S2 and S1 capture in each sample's ~1-year window (the all-captures dataset) and
+read from an int8 precomputed store keyed by H5 sample index; the other samples, and
+pixels with no valid observation, are missing the modality. The store's
+``PROVENANCE.md`` says how it was made.
 """
 
 import logging
@@ -52,8 +54,11 @@ WANDB_PROJECT = "2026_12_11_vnext_tessera"
 
 TESSERA_V2 = Modality.TESSERA_V2.name
 # idx.npy + values.npy keyed by the v1.3 H5's sample index (1,138,828 samples); built by
-# scripts/tools/build_tessera_v2_precomputed.py.
-TESSERA_V2_DIR = "/weka/dfive-default/helios/dataset/osm_sampling/precomputed/tessera_v2_large/1138828"
+# scripts/tools/build_tessera_v2_precomputed.py. int8: value = round(32 * embedding),
+# -128 = no observation.
+TESSERA_V2_DIR = "/weka/dfive-default/helios/dataset/osm_sampling/precomputed/tessera_v2_large_int8/1138828"
+TESSERA_V2_SCALE = 1 / 32
+TESSERA_V2_NODATA = -128
 
 
 def build_common_components(*args, **kwargs) -> CommonComponents:
@@ -88,10 +93,12 @@ def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConf
 
 
 def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
-    """The v1.3 H5 + tessera_v2 from its precomputed store (NaN = no observation)."""
+    """The v1.3 H5 + tessera_v2 from its int8 precomputed store."""
     config = _v1_3_build_dataset_config(common)
     config.precomputed_modalities = {
-        TESSERA_V2: PrecomputedModalityConfig(path=TESSERA_V2_DIR, nodata=float("nan"))
+        TESSERA_V2: PrecomputedModalityConfig(
+            path=TESSERA_V2_DIR, scale=TESSERA_V2_SCALE, nodata=TESSERA_V2_NODATA
+        )
     }
     return config
 
