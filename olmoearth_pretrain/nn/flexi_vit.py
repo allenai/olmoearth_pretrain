@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 from torch import Tensor, nn
 from torch.distributed.fsdp import fully_shard
@@ -413,6 +414,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         modality: str,
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
+        only_decode: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Apply embedding to a modality."""
         logger.debug(f"applying embedding to modality:{modality}")
@@ -439,6 +441,16 @@ class MultiModalPatchEmbeddings(nn.Module):
                 ]
                 modality_specific_kwargs = {"patch_size": patch_size}
 
+            if only_decode:
+                modality_tokens.append(
+                    token_mask.new_zeros(
+                        (*token_mask.shape, self.embedding_size),
+                        dtype=next(self.per_modality_embeddings.parameters()).dtype,
+                    )
+                )
+                modality_masks.append(token_mask)
+                continue
+
             buffer_name = self._get_buffer_name(modality, idx)
             inp_data = torch.index_select(modality_data, -1, getattr(self, buffer_name))
 
@@ -451,9 +463,11 @@ class MultiModalPatchEmbeddings(nn.Module):
                 num_bands = inp_data.shape[-1]
                 # Only apply band dropout if there are more than 1 band
                 if num_bands > 1:
+                    rate: float | Tensor
                     if self.random_band_dropout:
+                        # Kept on device to avoid a host sync.
                         rate = (
-                            torch.rand(1, device=inp_data.device).item()
+                            torch.rand(1, device=inp_data.device)
                             * self.band_dropout_rate
                         )
                     else:
@@ -470,12 +484,13 @@ class MultiModalPatchEmbeddings(nn.Module):
         return torch.stack(modality_tokens, dim=-2), torch.stack(modality_masks, dim=-1)
 
     @staticmethod
-    def _apply_band_dropout(patchified_data: Tensor, rate: float) -> Tensor:
+    def _apply_band_dropout(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
         """Randomly zero out band channels to force cross-spectral learning.
 
         Args:
             patchified_data: Input tensor with bands in the last dimension.
-            rate: Probability of dropping each band (per sample).
+            rate: Probability of dropping each band (per sample): a float, or a
+                one-element float32 tensor on the data's device.
 
         Returns:
             Tensor with randomly zeroed bands, at least 1 band kept per sample.
@@ -487,11 +502,12 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         # If no bands are kept, randomly select one band to keep
         no_bands_kept = ~keep_mask.any(dim=1)
-        if no_bands_kept.any():
-            rand_idx = torch.randint(
-                num_bands, (no_bands_kept.sum(),), device=keep_mask.device
-            )
-            keep_mask[no_bands_kept, rand_idx] = True
+        # Drawn for every sample (no host sync on no_bands_kept.any() under compile),
+        # so this consumes different random numbers than drawing only for those rows.
+        rand_idx = torch.randint(num_bands, (batch_size,), device=keep_mask.device)
+        keep_mask = keep_mask | (
+            no_bands_kept[:, None] & F.one_hot(rand_idx, num_bands).bool()
+        )
         # Broadcast: [B, 1, 1, ..., num_bands]
         view_shape = [batch_size] + [1] * (patchified_data.dim() - 2) + [num_bands]
         return patchified_data * keep_mask.view(*view_shape).to(patchified_data.dtype)
@@ -509,6 +525,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         self,
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
+        only_decode_modalities: list[str] = [],
     ) -> dict[str, Tensor]:
         """Return flexibly patchified embeddings for each modality of the input data.
 
@@ -521,6 +538,8 @@ class MultiModalPatchEmbeddings(nn.Module):
         [1, 1, 0, 0]
         [1, 1, 0, 0]
         for the H, W dimensions
+
+        ``only_decode_modalities`` get zero tokens instead of their embeddings.
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
@@ -528,7 +547,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
-                modality, input_data, patch_size
+                modality, input_data, patch_size, modality in only_decode_modalities
             )
             output_dict[modality] = modality_tokens
             modality_mask_name = input_data.get_masked_modality_name(modality)
@@ -912,8 +931,11 @@ class CompositeEncodings(nn.Module):
                 raise ValueError(f"Unsupported tokens shape: {modality_tokens.shape}")
 
         device = modality_tokens.device
-        modality_embed = torch.zeros(modality_tokens.shape, device=device)
+        # The encodings are added in fp32, as the fp32 zeros buffer they were once
+        # summed into did, so bf16 tokens or parameters still give fp32 tokens.
+        modality_tokens = modality_tokens.float()
         n = self.embedding_dim_per_embedding_type
+        dim = modality_tokens.shape[-1]
         actual_bandsets = modality_tokens.shape[-2]
 
         # Channel embeddings
@@ -927,9 +949,9 @@ class CompositeEncodings(nn.Module):
                     "consistently passed to the encoder/decoder and masking strategy."
                 )
             channel_embed = repeat(
-                channel_embed, f"b_s d -> {ein_string}", **ein_dict
+                F.pad(channel_embed, (0, dim - n)), f"b_s d -> {ein_string}", **ein_dict
             ).to(device)
-            modality_embed[..., :n] += channel_embed
+            modality_tokens = modality_tokens + channel_embed
 
         if modality.is_multitemporal and use_temporal_encodings:
             # Slot-index temporal encoding (additive). Skipped when 3D RoPE
@@ -940,16 +962,24 @@ class CompositeEncodings(nn.Module):
                     torch.arange(t, device=device),
                     self.embedding_dim_per_embedding_type,
                 )
-                time_embed = repeat(pos_embed, f"t d -> {ein_string}", **ein_dict)
-                modality_embed[..., n : n * 2] += time_embed
+                time_embed = repeat(
+                    F.pad(pos_embed, (n, dim - n * 2)),
+                    f"t d -> {ein_string}",
+                    **ein_dict,
+                )
+                modality_tokens = modality_tokens + time_embed
 
             # Month encodings stay additive in all modes (calendar/seasonal
             # signal is orthogonal to slot-index).
             assert timestamps is not None
             months = timestamps[:, :, 1]
             month_embed = self.month_embed(months)
-            month_embed = repeat(month_embed, f"b t d -> {ein_string}", **ein_dict)
-            modality_embed[..., n * 2 : n * 3] += month_embed.to(device)
+            month_embed = repeat(
+                F.pad(month_embed, (n * 2, dim - n * 3)),
+                f"b t d -> {ein_string}",
+                **ein_dict,
+            )
+            modality_tokens = modality_tokens + month_embed.to(device)
         if modality.is_spatial and self.position_encoding == PositionEncoding.ABSOLUTE:
             # Spatial encodings
             assert input_res is not None
@@ -963,10 +993,12 @@ class CompositeEncodings(nn.Module):
             )
             spatial_embed = rearrange(spatial_embed, "b (h w) d -> b h w d", h=h, w=w)
             spatial_embed = repeat(
-                spatial_embed, f"b h w d -> {ein_string}", **ein_dict
+                F.pad(spatial_embed, (n * 3, dim - n * 4)),
+                f"b h w d -> {ein_string}",
+                **ein_dict,
             )
-            modality_embed[..., n * 3 : n * 4] += spatial_embed
-        return modality_tokens + modality_embed
+            modality_tokens = modality_tokens + spatial_embed
+        return modality_tokens
 
     def forward(
         self,
@@ -1163,6 +1195,7 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        only_decode_modalities: list[str] = [],
         *,
         layout: TokenLayout,
     ) -> Tensor | None:
@@ -1181,6 +1214,8 @@ class FlexiVitBase(nn.Module):
         ``query_pixel_shift`` (``[B, h_p, w_p, 2]``, patch units, 2D RoPE only)
         moves every spatial token of cell ``(i, j)`` off its patch coordinate by that
         cell's shift -- see ``olmoearth_pretrain.nn.pixel_targets``.
+
+        ``only_decode_modalities`` get zero coordinates.
         """
         if not PositionEncoding.is_rope(self.position_encoding):
             if query_pixel_shift is not None:
@@ -1216,7 +1251,9 @@ class FlexiVitBase(nn.Module):
         for modality_name in layout.modalities:
             tokens = tokens_only_dict[modality_name]
             modality = Modality.get(modality_name)
-            if is_3d:
+            if modality_name in only_decode_modalities:
+                positions = self._zero_rope_positions(tokens, 3 if is_3d else 2)
+            elif is_3d:
                 positions = self._build_3d_rope_positions_for_modality(
                     modality_name=modality_name,
                     modality=modality,
@@ -2276,24 +2313,26 @@ class Encoder(FlexiVitBase):
         assert x.shape[1] > 0, (
             "x must have at least one token we should not mask all tokens"
         )
-        masked_tokens = repeat(
-            torch.zeros_like(x[0, 0, :]), "d -> b t d", b=x.shape[0], t=indices.shape[1]
-        )
+        num_removed = indices.shape[1] - x.shape[1]
         full_mask = torch.cat(
             (
                 mask,
                 torch.zeros(
-                    (x.shape[0], indices.shape[1] - x.shape[1]),
+                    (x.shape[0], num_removed),
                     device=x.device,
                     dtype=mask.dtype,
                 ),
             ),
             dim=-1,
         )
-        # can't set value on leaf variable
-        out = masked_tokens.clone()
-        # put tokens in full masked tensor (at the first N positions in every row)
-        out[full_mask] = x[mask]
+        # Put the kept tokens at the first positions of every row, zeros elsewhere.
+        # Equivalent to ``out[full_mask] = x[mask]`` on a zero tensor, but with an
+        # elementwise select + pad instead of boolean indexing, which costs a
+        # nonzero() host sync per call and an expensive index_put backward.
+        out = F.pad(
+            torch.where(mask.bool().unsqueeze(-1), x, torch.zeros_like(x)),
+            (0, 0, 0, num_removed),
+        )
         # then move them to their original positions
         out = out.scatter(1, indices[:, :, None].expand_as(out), out)
         full_mask = full_mask.scatter(1, indices.expand_as(full_mask), full_mask)
@@ -2448,12 +2487,14 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
         ``location_query_patch_size`` sets the AttentionPooler's location-query grid
         (see :meth:`AttentionPooler.forward`); it requires an AttentionPooler. ``searchlight`` runs the
         attention under a sliding neighborhood (``nn/searchlight.py``).
+        ``only_decode_modalities`` keep their (zero) tokens and get zero positions.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2468,17 +2509,23 @@ class Encoder(FlexiVitBase):
         exited_tokens = layout.collapse(tokens_only_dict)
 
         tokens_dict = self.composite_encodings.forward(
-            tokens_only_dict,
+            {
+                modality: tokens
+                for modality, tokens in tokens_only_dict.items()
+                if modality not in only_decode_modalities
+            },
             timestamps,
             patch_size,
             input_res,
         )
+        tokens_dict = {**tokens_only_dict, **tokens_dict}
         positions = self.build_rope_positions(
             tokens_only_dict,
             original_masks_dict,
             patch_size,
             input_res,
             timestamps=timestamps,
+            only_decode_modalities=only_decode_modalities,
             layout=layout,
         )
         # Full (pre-masking) positions in collapsed order, kept for the AttentionPooler
@@ -2669,6 +2716,7 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        only_decode_modalities: list[str] = [],
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2686,6 +2734,10 @@ class Encoder(FlexiVitBase):
                 instead of the window it was cropped to. None = the stock forward.
                 See ``nn/searchlight.py``; ``searchlight.embed_domain`` runs large
                 areas in pieces.
+            only_decode_modalities: Modalities with no ``MaskValue.ONLINE_ENCODER``
+                token, as the masking strategy's ``only_decode_modalities`` guarantees.
+                Their tokens are removed before the first block, so they are not
+                embedded: zero tokens and positions stand in for them.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2693,7 +2745,9 @@ class Encoder(FlexiVitBase):
         if fast_pass and token_exit_cfg is not None:
             raise ValueError("token_exit_cfg cannot be set when fast_pass is True")
 
-        patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
+        patchified_tokens_and_masks = self.patch_embeddings.forward(
+            x, patch_size, only_decode_modalities
+        )
 
         location_token_output: dict[str, Any] | None = None
         token_norm_stats: dict[str, Any] | None = None
@@ -2710,6 +2764,7 @@ class Encoder(FlexiVitBase):
                     fast_pass=fast_pass,
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
+                    only_decode_modalities=only_decode_modalities,
                 )
             )
         else:
@@ -3214,6 +3269,7 @@ class Predictor(PredictorBase):
             unmasked_tokens_mask=unmasked_tokens_mask,
             indices=indices,
         )
+        x = self.to_output_embed(self.norm(x))
         tokens_per_modality_dict = layout.split(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
@@ -3256,6 +3312,13 @@ class Predictor(PredictorBase):
         )
         for modality in modalities_to_process:
             x_modality = getattr(x, modality)
+            if location_tokens is not None:
+                # The decoder reads only the location tokens; the patch tokens survive
+                # only at the positions it does not decode, so zeros stand in for them.
+                decoder_emedded_dict[modality] = x_modality.new_zeros(
+                    (*x_modality.shape[:-1], self.embedding_size)
+                )
+                continue
             # Although, we do not account for missing tokens both proj and normalize are on token dimension so there is no mixing with real tokens
             x_modality = self.input_norm(x_modality)
             x_modality = self.encoder_to_decoder_embed(x_modality)
@@ -3287,16 +3350,7 @@ class Predictor(PredictorBase):
                 modality
             )
             modality_mask = tokens_and_masks[masked_modality_name]
-            # patchify masked data
-            per_modality_output_tokens = []
-            modality_data = tokens_and_masks[modality]
-
-            num_band_sets = self.tokenization_config.get_num_bandsets(modality)
-            for idx in range(num_band_sets):
-                per_channel_modality_data = modality_data[..., idx, :]
-                output_data = self.to_output_embed(self.norm(per_channel_modality_data))
-                per_modality_output_tokens.append(output_data)
-            output_dict[modality] = torch.stack(per_modality_output_tokens, dim=-2)
+            output_dict[modality] = tokens_and_masks[modality]
             output_dict[masked_modality_name] = modality_mask
         return TokensAndMasks(**output_dict)
 

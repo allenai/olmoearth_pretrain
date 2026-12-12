@@ -1,5 +1,6 @@
 """Attention Components for OlmoEarth Pretrain."""
 
+from functools import partial
 from logging import getLogger
 from typing import Any
 
@@ -12,13 +13,14 @@ from torch.jit import Final
 
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
-    apply_2d_axial_rope,
     apply_2d_mixed_rope,
     apply_3d_axial_rope,
-    apply_3d_mixed_rope,
+    apply_rope_cos_sin,
+    axial_2d_rope_cos_sin,
     axial_3d_dim_split,
     init_2d_mixed_rope_freqs,
     init_3d_mixed_rope_freqs,
+    mixed_3d_rope_cos_sin,
     resolve_position_encoding,
 )
 
@@ -370,9 +372,21 @@ class Attention(nn.Module):
                 raise ValueError(
                     "rope_positions_y must be provided for cross attention with RoPE"
                 )
+            # In self-attention q and k share positions, so the (cos, sin) tables
+            # are built once and applied to both: identical results, about half
+            # the RoPE kernels.
+            rope_cos_sin = None
             if self.position_encoding == PositionEncoding.AXIAL_2D_ROPE:
-                q = apply_2d_axial_rope(q, rope_positions, base=self.rope_base)
-                k = apply_2d_axial_rope(k, k_positions, base=self.rope_base)
+                rope_cos_sin = partial(axial_2d_rope_cos_sin, base=self.rope_base)
+            elif self.position_encoding == PositionEncoding.MIXED_3D_ROPE:
+                rope_cos_sin = partial(
+                    mixed_3d_rope_cos_sin, freqs=self.rope_mixed_freqs
+                )
+            if rope_cos_sin is not None:
+                q_tables = rope_cos_sin(q, rope_positions)
+                k_tables = q_tables if y is None else rope_cos_sin(k, k_positions)
+                q = apply_rope_cos_sin(q, *q_tables)
+                k = apply_rope_cos_sin(k, *k_tables)
             elif self.position_encoding == PositionEncoding.MIXED_2D_ROPE:
                 q = apply_2d_mixed_rope(q, rope_positions, self.rope_mixed_freqs)
                 k = apply_2d_mixed_rope(k, k_positions, self.rope_mixed_freqs)
@@ -391,9 +405,6 @@ class Attention(nn.Module):
                     temporal_dim_frac=self.temporal_rope_dim_frac,
                     temporal_base=self.rope_temporal_base,
                 )
-            else:
-                q = apply_3d_mixed_rope(q, rope_positions, self.rope_mixed_freqs)
-                k = apply_3d_mixed_rope(k, k_positions, self.rope_mixed_freqs)
         x = self.sdpa(
             q,
             k,
