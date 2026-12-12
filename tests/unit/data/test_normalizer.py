@@ -1,9 +1,15 @@
 """Test the normalizer."""
 
 import numpy as np
+import pytest
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.normalize import (
+    NormalizationConfig,
+    Normalizer,
+    Strategy,
+    load_computed_config,
+)
 
 
 def test_normalize_predefined() -> None:
@@ -32,3 +38,40 @@ def test_normalize_computed() -> None:
     normalized_data = normalizer.normalize(modality, data)
     assert normalized_data.shape == data.shape
     assert normalized_data.dtype == np.float64
+
+
+def test_default_normalization_is_computed_json_mean_2std() -> None:
+    """No NormalizationConfig keeps computed.json and mean +/- 2 std."""
+    stats = load_computed_config()["sentinel1"]
+    data = np.array(
+        [[stats["vv"]["mean"], stats["vh"]["mean"] + 2 * stats["vh"]["std"]]]
+    )
+    normalized = Normalizer(Strategy.COMPUTED).normalize(Modality.SENTINEL1, data)
+    np.testing.assert_allclose(normalized, [[0.5, 1.0]])
+
+
+def test_percentile_modalities_map_p1_p99_to_0_1() -> None:
+    """Percentile modalities use p1/p99; the others keep mean +/- 2 std."""
+    config = NormalizationConfig(
+        computed_config="computed_20261211.json", percentile_modalities=["sentinel1"]
+    )
+    normalizer = Normalizer(Strategy.COMPUTED, normalization=config)
+    stats = load_computed_config("computed_20261211.json")
+    s1 = stats["sentinel1"]
+    data = np.array([[s1["vv"]["p1"], s1["vh"]["p99"]]])
+    np.testing.assert_allclose(
+        normalizer.normalize(Modality.SENTINEL1, data), [[0.0, 1.0]]
+    )
+    srtm = stats["srtm"]["srtm"]
+    np.testing.assert_allclose(
+        normalizer.normalize(Modality.SRTM, np.array([[srtm["mean"]]])), [[0.5]]
+    )
+
+
+def test_percentile_modality_without_p1_p99_fails_at_init() -> None:
+    """A modality with no percentiles raises at init, not at the first sample."""
+    with pytest.raises(ValueError, match="p1/p99"):
+        Normalizer(
+            Strategy.COMPUTED,
+            normalization=NormalizationConfig(percentile_modalities=["sentinel1"]),
+        )
