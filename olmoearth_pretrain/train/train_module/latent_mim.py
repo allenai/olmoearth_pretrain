@@ -293,6 +293,31 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     self.model.location_token_distillation_head
                 )
 
+    def on_attach(self) -> None:
+        """Check that the data loader masks this module's only_decode_modalities.
+
+        The encoder skips embedding them, but the masks come from the data loader's
+        masking strategy: a modality it lets into the encoder would be zeros. The data
+        loader may list more (the encoder then embeds their tokens only to drop them). A
+        data loader without a masking strategy (an evaluate job's mock) is not checked.
+        """
+        super().on_attach()
+        masking_strategy = getattr(self.trainer.data_loader, "masking_strategy", None)
+        if masking_strategy is None:
+            return
+        data_loader_modalities = (
+            getattr(masking_strategy, "only_decode_modalities", None) or []
+        )
+        modalities = (
+            getattr(self.masking_strategy, "only_decode_modalities", None) or []
+        )
+        if not set(modalities) <= set(data_loader_modalities):
+            raise ValueError(
+                f"only_decode_modalities of train module ({sorted(modalities)}) must "
+                "all be only_decode_modalities of dataloader "
+                f"({sorted(data_loader_modalities)})"
+            )
+
     def pre_train(self) -> None:
         """Under ``compile_model_forward``, compile the graphs before the first step.
 
