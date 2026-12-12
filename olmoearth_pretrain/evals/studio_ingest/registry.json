@@ -3487,6 +3487,674 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/nigeria_settlement",
       "window_size": 64
     },
+    "nisar_osm_building": {
+      "classes": [
+        "background",
+        "building"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "nisar_asc"
+      ],
+      "name": "nisar_osm_building",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_building",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/building",
+      "split_stats": {
+        "test": {
+          "count": 343
+        },
+        "train": {
+          "count": 1266
+        },
+        "val": {
+          "count": 277
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/building",
+      "window_size": 64
+    },
+    "nisar_osm_building_as_s1": {
+      "classes": [
+        "background",
+        "building"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_building_as_s1",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_building_as_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/building",
+      "split_stats": {
+        "test": {
+          "count": 343
+        },
+        "train": {
+          "count": 1266
+        },
+        "val": {
+          "count": 277
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/building",
+      "window_size": 64
+    },
+    "nisar_osm_building_s1": {
+      "classes": [
+        "background",
+        "building"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_building_s1",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_building_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_building",
+      "split_stats": {
+        "test": {
+          "count": 355
+        },
+        "train": {
+          "count": 1305
+        },
+        "val": {
+          "count": 292
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_building",
+      "window_size": 64
+    },
+    "nisar_osm_building_s1nisar": {
+      "classes": [
+        "background",
+        "building"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "nisar_asc",
+        "nisar_desc"
+      ],
+      "name": "nisar_osm_building_s1nisar",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_building_s1nisar",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_building",
+      "split_stats": {
+        "test": {
+          "count": 355
+        },
+        "train": {
+          "count": 1305
+        },
+        "val": {
+          "count": 292
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_building",
+      "window_size": 64
+    },
+    "nisar_osm_canopy_height": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "78b9eeab46d96aa793535610eff23120fddcbdfe71c1416f034acea41c4b9fe5",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "nisar_asc"
+      ],
+      "name": "nisar_osm_canopy_height",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_canopy_height",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/canopy_height",
+      "split_stats": {
+        "test": {
+          "count": 318
+        },
+        "train": {
+          "count": 1232
+        },
+        "val": {
+          "count": 328
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/canopy_height",
+      "window_size": 64
+    },
+    "nisar_osm_canopy_height_as_s1": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "78b9eeab46d96aa793535610eff23120fddcbdfe71c1416f034acea41c4b9fe5",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_canopy_height_as_s1",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_canopy_height_as_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/canopy_height",
+      "split_stats": {
+        "test": {
+          "count": 318
+        },
+        "train": {
+          "count": 1232
+        },
+        "val": {
+          "count": 328
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/canopy_height",
+      "window_size": 64
+    },
+    "nisar_osm_canopy_height_s1": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "52230e27271cc40e90df6add75d581b27a60e045c41b79c84c542b6c3d6ab6e2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_canopy_height_s1",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_canopy_height_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_canopy_height",
+      "split_stats": {
+        "test": {
+          "count": 335
+        },
+        "train": {
+          "count": 1273
+        },
+        "val": {
+          "count": 342
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_canopy_height",
+      "window_size": 64
+    },
+    "nisar_osm_canopy_height_s1nisar": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "52230e27271cc40e90df6add75d581b27a60e045c41b79c84c542b6c3d6ab6e2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "nisar_asc",
+        "nisar_desc"
+      ],
+      "name": "nisar_osm_canopy_height_s1nisar",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_canopy_height_s1nisar",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_canopy_height",
+      "split_stats": {
+        "test": {
+          "count": 335
+        },
+        "train": {
+          "count": 1273
+        },
+        "val": {
+          "count": 342
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_canopy_height",
+      "window_size": 64
+    },
+    "nisar_osm_elevation_s1": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_elevation_s1",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_elevation_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_elevation",
+      "split_stats": {
+        "test": {
+          "count": 1007
+        },
+        "train": {
+          "count": 3762
+        },
+        "val": {
+          "count": 895
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_elevation",
+      "window_size": 64
+    },
+    "nisar_osm_elevation_s1nisar": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "nisar_asc",
+        "nisar_desc"
+      ],
+      "name": "nisar_osm_elevation_s1nisar",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_elevation_s1nisar",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_elevation",
+      "split_stats": {
+        "test": {
+          "count": 1007
+        },
+        "train": {
+          "count": 3762
+        },
+        "val": {
+          "count": 895
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_elevation",
+      "window_size": 64
+    },
+    "nisar_osm_lfmc_s1": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "70ed86d4fed32e79316aba532db4046dabe130d0cbdbd4ace8ada979f78e16f7",
+      "end_time": "2026-11-06",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_lfmc_s1",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_lfmc_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/lfmc_nisar_2026",
+      "split_stats": {
+        "test": {
+          "count": 874
+        },
+        "train": {
+          "count": 2949
+        },
+        "val": {
+          "count": 762
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-02-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_lfmc",
+      "window_size": 32
+    },
+    "nisar_osm_lfmc_s1nisar": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "70ed86d4fed32e79316aba532db4046dabe130d0cbdbd4ace8ada979f78e16f7",
+      "end_time": "2026-11-06",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "nisar_asc",
+        "nisar_desc"
+      ],
+      "name": "nisar_osm_lfmc_s1nisar",
+      "norm_stats": {},
+      "num_classes": 1,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_lfmc_s1nisar",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/lfmc_nisar_2026",
+      "split_stats": {
+        "test": {
+          "count": 874
+        },
+        "train": {
+          "count": 2949
+        },
+        "val": {
+          "count": 762
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-02-17",
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_lfmc",
+      "window_size": 32
+    },
+    "nisar_osm_storage_tank": {
+      "classes": [
+        "background",
+        "storage_tank"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "nisar_asc"
+      ],
+      "name": "nisar_osm_storage_tank",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_storage_tank",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/storage_tank",
+      "split_stats": {
+        "test": {
+          "count": 297
+        },
+        "train": {
+          "count": 1244
+        },
+        "val": {
+          "count": 325
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/storage_tank",
+      "window_size": 64
+    },
+    "nisar_osm_storage_tank_as_s1": {
+      "classes": [
+        "background",
+        "storage_tank"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_storage_tank_as_s1",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_storage_tank_as_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/storage_tank",
+      "split_stats": {
+        "test": {
+          "count": 297
+        },
+        "train": {
+          "count": 1244
+        },
+        "val": {
+          "count": 325
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/storage_tank",
+      "window_size": 64
+    },
+    "nisar_osm_wind_turbine": {
+      "classes": [
+        "background",
+        "wind_turbine"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "nisar_asc"
+      ],
+      "name": "nisar_osm_wind_turbine",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_wind_turbine",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/wind_turbine",
+      "split_stats": {
+        "test": {
+          "count": 336
+        },
+        "train": {
+          "count": 1279
+        },
+        "val": {
+          "count": 283
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/wind_turbine",
+      "window_size": 64
+    },
+    "nisar_osm_wind_turbine_as_s1": {
+      "classes": [
+        "background",
+        "wind_turbine"
+      ],
+      "config_json_sha256": "66452c4353f65b4d7240d22a9e524235a9bb554fe5a69f5b3d4f1b723e75974b",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_wind_turbine_as_s1",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_wind_turbine_as_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/wind_turbine",
+      "split_stats": {
+        "test": {
+          "count": 336
+        },
+        "train": {
+          "count": 1279
+        },
+        "val": {
+          "count": 283
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/wind_turbine",
+      "window_size": 64
+    },
+    "nisar_osm_wind_turbine_s1": {
+      "classes": [
+        "background",
+        "wind_turbine"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1"
+      ],
+      "name": "nisar_osm_wind_turbine_s1",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_wind_turbine_s1",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_wind_turbine",
+      "split_stats": {
+        "test": {
+          "count": 340
+        },
+        "train": {
+          "count": 1289
+        },
+        "val": {
+          "count": 288
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_wind_turbine",
+      "window_size": 64
+    },
+    "nisar_osm_wind_turbine_s1nisar": {
+      "classes": [
+        "background",
+        "wind_turbine"
+      ],
+      "config_json_sha256": "7f2224f2fcab32ae229792e9d6a4a02948b766a2f6752ca6407ca37a808961d2",
+      "end_time": "2026-10-15",
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "nisar_asc",
+        "nisar_desc"
+      ],
+      "name": "nisar_osm_wind_turbine_s1nisar",
+      "norm_stats": {},
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "packaged_config": "nisar_osm_wind_turbine_s1nisar",
+      "source_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_wind_turbine",
+      "split_stats": {
+        "test": {
+          "count": 340
+        },
+        "train": {
+          "count": 1289
+        },
+        "val": {
+          "count": 288
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": "2026-06-17",
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s1nisar_wind_turbine",
+      "window_size": 64
+    },
     "oil_spill_detection": {
       "classes": [
         "0",
