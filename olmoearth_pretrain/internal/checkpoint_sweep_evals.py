@@ -154,9 +154,16 @@ def evaluate_checkpoints(
     for step_num, step_path in checkpoints:
         logger.info(f"=== Evaluating checkpoint step {step_num}: {step_path} ===")
 
-        # Load model weights from the distributed checkpoint
+        # Load model weights from the distributed checkpoint, or from the flat
+        # weights.pth that convert_legacy_checkpoint.py writes for older runs.
         train_module_dir = os.path.join(step_path, "model_and_optim")
-        load_model_and_optim_state(train_module_dir, model)
+        weights_path = os.path.join(step_path, "weights.pth")
+        if not os.path.isdir(train_module_dir) and os.path.isfile(weights_path):
+            model.load_state_dict(
+                torch.load(weights_path, map_location="cpu", weights_only=True)
+            )
+        else:
+            load_model_and_optim_state(train_module_dir, model)
         model.to(device)
 
         for evaluator in eval_callback.evaluators:
@@ -322,6 +329,23 @@ def get_train_run_eval_tasks(
     return tasks or None
 
 
+def select_eval_task_subset(tasks: dict[str, Any], subset: str) -> dict[str, Any]:
+    """Keep only the tasks named in ``subset`` (comma-separated names).
+
+    Used to split one checkpoint's evals across several jobs. Raises if the
+    subset names no task, or a task the run does not have.
+    """
+    wanted = {name.strip() for name in subset.split(",") if name.strip()}
+    if not wanted:
+        raise ValueError(f"OE_EVAL_TASK_SUBSET names no tasks: {subset!r}")
+    missing = wanted - set(tasks)
+    if missing:
+        raise ValueError(
+            f"OE_EVAL_TASK_SUBSET names not in the run's tasks: {sorted(missing)}"
+        )
+    return {k: v for k, v in tasks.items() if k in wanted}
+
+
 def add_experiment_to_loop_eval_group(
     config: OlmoEarthEvaluateConfig, workload: BeakerWorkload
 ) -> None:
@@ -438,8 +462,11 @@ if __name__ == "__main__":
     # too). Gated on an env var set by the in-loop launcher so standalone checkpoint
     # sweeps keep using the full catalog.
     trainer_config_builder = build_trainer_config
+    subset = os.environ.get("OE_EVAL_TASK_SUBSET")
     if os.environ.get("OE_LOOP_EVAL_FROM_TRAIN_CONFIG"):
-        train_eval_tasks = get_train_run_eval_tasks(user_mod, common)
+        train_eval_tasks = get_train_run_eval_tasks(user_mod, common) or {}
+        if subset is not None:
+            train_eval_tasks = select_eval_task_subset(train_eval_tasks, subset)
         if train_eval_tasks:
             logger.info(
                 "In-loop eval: using %d tasks from the training run's config: %s",
@@ -449,6 +476,11 @@ if __name__ == "__main__":
             trainer_config_builder = partial(
                 build_trainer_config, eval_tasks=train_eval_tasks
             )
+    elif subset is not None:
+        raise ValueError(
+            "OE_EVAL_TASK_SUBSET picks from the training run's own tasks, so it "
+            "needs OE_LOOP_EVAL_FROM_TRAIN_CONFIG=1"
+        )
 
     config = build_evaluate_config(
         common=common,

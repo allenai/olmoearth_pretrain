@@ -183,6 +183,15 @@ def build_launch_config(
                 value=loop_eval_from_train_config,
             )
         )
+    # Optional comma-separated subset of eval task names (see checkpoint_sweep_evals).
+    eval_task_subset = os.environ.get("OE_EVAL_TASK_SUBSET")
+    if eval_task_subset is not None:
+        logger.info(
+            f"Propagating OE_EVAL_TASK_SUBSET to experiment: {eval_task_subset}"
+        )
+        env_vars.append(
+            BeakerEnvVar(name="OE_EVAL_TASK_SUBSET", value=eval_task_subset)
+        )
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
     if finetune is not None:
