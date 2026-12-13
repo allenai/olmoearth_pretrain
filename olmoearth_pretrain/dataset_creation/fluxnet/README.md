@@ -104,6 +104,67 @@ a `label` point with the defined targets as properties. The task configs read
 one property each with `allow_invalid: false`, so a missing target fails
 instead of reading as 0.
 
+## Imagery version (10 m windows with Sentinel-1 and Sentinel-2)
+
+To score the eval with OlmoEarth's imagery inputs as well, the eval samples are
+written again as 32 x 32 px UTM windows at 10 m centred on the tower, in
+`/weka/dfive-default/rslearn-eai/datasets/fluxnet/rslearn_dataset_10m`:
+1,000 windows per split, anchors from 2017 on (Sentinel era), same towers and
+tower splits, round-robin over towers (`n750`, `n500` tag the smaller balanced
+subsets inside the draw). Each window holds the same `era5_daily` series and
+`label` point as the ERA5-only eval, plus `sentinel2` and `sentinel1`: up to 12
+mosaics of 30 days before the anchor from Planetary Computer, most recent first.
+A window keeps a Sentinel layer as soon as one period holds an image, so towers
+above about 60 N still get Sentinel-2 outside midwinter.
+
+| File | Role |
+|---|---|
+| `imagery_windows.py` | draws the samples and writes the windows (ERA5 series and label) with rslearn |
+| `imagery_dataset.json` | the rslearn dataset config, copied to `config.json`; rslearn's own Planetary Computer sources |
+| `fetch_imagery.sh` | `prepare` (writes the windows if needed, then searches the scenes), `materialize` (writes the mosaics), `check` |
+| `../check_layers.py` | per layer: windows prepared, windows materialized, windows per mosaic count; exits 1 if a window is undone |
+
+Run as CPU-only Beaker jobs from a pushed commit: one `prepare` job, then two
+`materialize` jobs on two different nodes, each over the whole dataset (rslearn
+shuffles the windows and skips what is done, so the two share the work):
+
+```bash
+gantry run --name fluxnet_imagery_prepare --priority urgent --gpus 0 \
+  --hostname <node> --min-runtime 45m --retries 3 \
+  --workspace ai2/earth-systems --budget ai2/atec-olmoearth \
+  --beaker-image tylerr/olmo-core-tch291cu128-2025-11-25 \
+  --weka dfive-default:/weka/dfive-default --ref <full sha> --branch <branch> \
+  --gh-token-secret <account>_GITHUB_TOKEN --env OMP_NUM_THREADS=1 \
+  --install "uv sync --locked --all-extras" \
+  --post-setup "uv pip install planetary-computer==1.0.0 pystac==1.13.0 pystac-client==0.8.6" \
+  -- bash olmoearth_pretrain/dataset_creation/fluxnet/fetch_imagery.sh prepare <root>
+# then the same command twice, on two other nodes, with "materialize"
+```
+
+The Planetary Computer client is not in the lock; pystac is pinned below 1.16,
+which the client cannot import. No `--cpus` / `--memory`: either puts a CPU job
+on a GPU slot.
+
+**Why two materialize jobs, not ten.** The downloads need a Planetary Computer
+access key, and its endpoint is rate-limited per network address, which all of
+AI2's clusters share. Eight jobs of 64 workers blocked it for every AI2 job for
+about 20 minutes and ran no faster than one. The scene search is rate-limited
+the same way, hence 16 search workers with rslearn's retries.
+
+**Reading the check.** `bash fetch_imagery.sh check <root>` prints one line
+per layer: `prepared` and `materialized` should equal the window count, and the
+histogram gives how many windows got 0, 1, ..., 12 mosaics (0 means no image in
+any period, not an error). If a count falls short once every job has ended,
+rerun that stage; it only does the windows left.
+
+**Known gap.** Six Sentinel-1 scenes of 2021 and 2023 in Planetary Computer
+have invalid footprints, and rslearn 0.1.5 fails the scene search of a window
+whose candidates include one. 26 of the 3,000 windows are affected, all at
+European towers (IT-Bsn, IT-BsB, AT-Zoe, IT-Tor, IT-NiG, ES-Pzb, IT-TrF,
+DE-RuS, IT-Niv). The dataset on weka was prepared with a footprint repair
+since removed, so those windows have their Sentinel-1; a rebuild with plain
+rslearn would leave them without it.
+
 ## Provenance: how the dataset on weka was built (2026-10-26/27)
 
 All builds are CPU-only Beaker jobs from `scripts/era5_supervised/v0/fluxnet/launch_build.sh`

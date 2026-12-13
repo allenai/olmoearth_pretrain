@@ -1,0 +1,110 @@
+{
+  "layers": {
+    "era5_daily": {
+      "band_sets": [
+        {
+          "bands": [
+            "d2m",
+            "e",
+            "pev",
+            "ro",
+            "sp",
+            "ssr",
+            "ssrd",
+            "str",
+            "swvl1",
+            "swvl2",
+            "t2m",
+            "tp",
+            "u10",
+            "v10"
+          ],
+          "dtype": "float32",
+          "format": {
+            "class_path": "rslearn.utils.raster_format.NumpyRasterFormat"
+          },
+          "nodata_value": -9999.0,
+          "spatial_size": [
+            1,
+            1
+          ]
+        }
+      ],
+      "type": "raster"
+    },
+    "label": {
+      "type": "vector"
+    },
+    "sentinel1": {
+      "band_sets": [
+        {
+          "bands": [
+            "vv",
+            "vh"
+          ],
+          "dtype": "float32"
+        }
+      ],
+      "data_source": {
+        "class_path": "rslearn.data_sources.planetary_computer.Sentinel1",
+        "ingest": false,
+        "init_args": {
+          "query": {
+            "sar:instrument_mode": {
+              "eq": "IW"
+            },
+            "sar:polarizations": {
+              "eq": [
+                "VV",
+                "VH"
+              ]
+            }
+          }
+        },
+        "query_config": {
+          "max_matches": 12,
+          "min_matches": 1,
+          "period_duration": "30d",
+          "space_mode": "PER_PERIOD_MOSAIC"
+        }
+      },
+      "type": "raster"
+    },
+    "sentinel2": {
+      "band_sets": [
+        {
+          "bands": [
+            "B02",
+            "B03",
+            "B04",
+            "B08",
+            "B05",
+            "B06",
+            "B07",
+            "B8A",
+            "B11",
+            "B12",
+            "B01",
+            "B09"
+          ],
+          "dtype": "uint16"
+        }
+      ],
+      "data_source": {
+        "class_path": "rslearn.data_sources.planetary_computer.Sentinel2",
+        "ingest": false,
+        "init_args": {
+          "harmonize": true,
+          "sort_by": "eo:cloud_cover"
+        },
+        "query_config": {
+          "max_matches": 12,
+          "min_matches": 1,
+          "period_duration": "30d",
+          "space_mode": "PER_PERIOD_MOSAIC"
+        }
+      },
+      "type": "raster"
+    }
+  }
+}

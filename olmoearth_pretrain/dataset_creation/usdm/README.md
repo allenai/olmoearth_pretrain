@@ -131,6 +131,72 @@ float32 `NumpyRasterFormat` with per-day timestamps and nodata -9999 in raw
 ECMWF units, and a `label` point (at the pixel centre) with every target as a
 property.
 
+## Imagery version (10 m windows with Sentinel-1 and Sentinel-2)
+
+To score the eval with OlmoEarth's imagery inputs as well, a new eval subset is
+written as 32 x 32 px UTM windows at 10 m on the cell centre, with the same
+`era5_daily` series and a `label` point carrying every target, plus
+`sentinel2` and `sentinel1`: up to 12 mosaics of 30 days before the anchor
+from Planetary Computer, most recent first.
+
+A 320 m window cannot carry a severity averaged over a 9 km cell, so only
+cell-weeks where the whole cell holds one USDM class, on the anchor map and 26
+weeks earlier, are kept. The headline target `dpast26` (class change over 26
+weeks) is then the same whole number for the window and the cell. The draw is
+the seven-class design of the USDM design study:
+
+- anchors from 2018 on (Sentinel era), same cell and water-year splits;
+- the change clipped to +-3 gives seven classes, each 1/7 of every split
+  (142 per class, 994 per split);
+- within a class, one sample per cell, round-robin over US states;
+- two samples of the same cell at least 26 weeks apart;
+- if a class comes up short, every class of that split is cut to its count.
+
+Window options add `us_state` and `change_class`; `n750` and `n500` tag the
+smaller balanced subsets inside the draw. `--dry-run` draws and logs the
+summary (windows, cells and US states per class, smallest gap per cell)
+without writing windows.
+
+| File | Role |
+|---|---|
+| `imagery_windows.py` | draws the samples and writes the windows (ERA5 series and label) with rslearn |
+| `imagery_dataset.json` | the rslearn dataset config, copied to `config.json`; rslearn's own Planetary Computer sources |
+| `fetch_imagery.sh` | `prepare` (writes the windows if needed, then searches the scenes), `materialize` (writes the mosaics), `check` |
+| `../check_layers.py` | per layer: windows prepared, windows materialized, windows per mosaic count; exits 1 if a window is undone |
+
+Run as CPU-only Beaker jobs from a pushed commit: one `prepare` job, then two
+`materialize` jobs on two different nodes, each over the whole dataset (rslearn
+shuffles the windows and skips what is done, so the two share the work):
+
+```bash
+gantry run --name usdm_imagery_prepare --priority urgent --gpus 0 \
+  --hostname <node> --min-runtime 45m --retries 3 \
+  --workspace ai2/earth-systems --budget ai2/atec-olmoearth \
+  --beaker-image tylerr/olmo-core-tch291cu128-2025-11-25 \
+  --weka dfive-default:/weka/dfive-default --ref <full sha> --branch <branch> \
+  --gh-token-secret <account>_GITHUB_TOKEN --env OMP_NUM_THREADS=1 \
+  --install "uv sync --locked --all-extras" \
+  --post-setup "uv pip install planetary-computer==1.0.0 pystac==1.13.0 pystac-client==0.8.6" \
+  -- bash olmoearth_pretrain/dataset_creation/usdm/fetch_imagery.sh prepare <root>
+# then the same command twice, on two other nodes, with "materialize"
+```
+
+The Planetary Computer client is not in the lock; pystac is pinned below 1.16,
+which the client cannot import. No `--cpus` / `--memory`: either puts a CPU job
+on a GPU slot.
+
+**Why two materialize jobs, not ten.** The downloads need a Planetary Computer
+access key, and its endpoint is rate-limited per network address, which all of
+AI2's clusters share. Eight jobs of 64 workers blocked it for every AI2 job for
+about 20 minutes and ran no faster than one. The scene search is rate-limited
+the same way, hence 16 search workers with rslearn's retries.
+
+**Reading the check.** `bash fetch_imagery.sh check <root>` prints one line
+per layer: `prepared` and `materialized` should equal the window count, and the
+histogram gives how many windows got 0, 1, ..., 12 mosaics (0 means no image in
+any period, not an error). If a count falls short once every job has ended,
+rerun that stage; it only does the windows left.
+
 ## Provenance: how the dataset on weka was built (2026-10-27)
 
 CPU-only Beaker jobs on one Jupiter node each (48 workers), from
