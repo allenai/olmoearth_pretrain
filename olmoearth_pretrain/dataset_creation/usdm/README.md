@@ -148,14 +148,27 @@ the seven-class design of the USDM design study:
 - anchors from 2018 on (Sentinel era), same cell and water-year splits;
 - the change clipped to +-3 gives seven classes, each 1/7 of every split
   (142 per class, 994 per split);
-- within a class, one sample per cell, round-robin over US states;
-- two samples of the same cell at least 26 weeks apart;
-- if a class comes up short, every class of that split is cut to its count.
+- the unchanged class has the same severity mix in every split: half
+  drought-free, 1/8 each at D0, D1, D2 and D3 (71 / 18 / 18 / 18 / 17 of 142).
+  Without it, unchanged samples are mostly drought-free in train and
+  validation but mostly in drought in test (2022, a persistent-drought year);
+- a cell gives at most one sample per class, and two samples of the same cell
+  are at least 26 weeks apart;
+- each class is spread over US states: the samples of a split are chosen in
+  one exact assignment (a small integer program, scipy `milp`, seconds per
+  split) that minimises the samples above an even share per (class, state).
+  Drawing class by class can leave test short; the joint assignment does not;
+- if a class comes up short, every class of that split is cut to the largest
+  size that can be met.
+
+Dry run (2026-12-12, seed 0): 142 per class in every split; train 790 cells
+over 48 states (largest state 2.8%), validation 447 cells over 24 states
+(Colorado 10.9%), test 568 cells over 36 states (Texas 9.6%).
 
 Window options add `us_state` and `change_class`; `n750` and `n500` tag the
-smaller balanced subsets inside the draw. `--dry-run` draws and logs the
-summary (windows, cells and US states per class, smallest gap per cell)
-without writing windows.
+smaller balanced subsets inside the draw, which keep each class's severity
+mix. `--dry-run` draws and logs the summary (windows, cells, US states and
+severity mix per class, smallest gap per cell) without writing windows.
 
 | File | Role |
 |---|---|

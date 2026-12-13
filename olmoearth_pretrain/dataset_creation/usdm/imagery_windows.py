@@ -10,19 +10,22 @@ of the ERA5 cell has the same USDM class, both on the anchor map and on the map
 weeks) is then the same whole number for the window and for the cell, so the
 imagery arms and the ERA5 arm answer the same question.
 
-Sampling (the seven-class draw of the USDM design study):
+Sampling (the seven-class design of the USDM design study):
 
 * anchors on or after ``--first-anchor`` (Sentinel era), same cell splits and
   water-year splits as the ERA5-only dataset;
 * the change over ``LAG_WEEKS`` weeks, clipped to +-3, gives seven classes
   (<= -3, -2, -1, 0, +1, +2, >= +3), each 1/7 of every split;
-* within a class, one sample per cell, round-robin over US states (a new random
-  state order each round, a random cell of the state, a random week of the
-  cell), so every state contributes before any contributes twice;
-* two samples of the same cell (in different classes) are at least
-  ``LAG_WEEKS`` weeks apart;
-* classes are drawn from the one with the fewest cells up, and when one comes
-  up short every class of that split is cut to its count.
+* the unchanged class has the same severity mix in every split
+  (``UNCHANGED_SEVERITY_MIX``: half drought-free, 1/8 each at D0 to D3);
+* a cell gives at most one sample per class, and two samples of the same cell
+  are at least ``LAG_WEEKS`` weeks apart;
+* within those rules, each class is spread over US states: the samples are
+  chosen in one exact assignment per split (a small integer program) that
+  minimises the samples above an even share per (class, state). A class-by-
+  class draw can leave test short; the joint assignment does not.
+* if ``--per-class`` cannot be met, every class of that split is cut to the
+  largest size that can.
 
 Each sample is written as a ``WINDOW_PX`` x ``WINDOW_PX`` px rslearn window at
 10 m on the cell centre, with:
@@ -73,6 +76,8 @@ from rslearn.utils.get_utm_ups_crs import get_utm_ups_projection
 from rslearn.utils.raster_array import RasterArray, RasterMetadata
 from rslearn.utils.raster_format import NumpyRasterFormat
 from rslearn.utils.vector_format import GeojsonCoordinateMode, GeojsonVectorFormat
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csr_matrix
 from shapely.geometry import Point
 from upath import UPath
 
@@ -108,6 +113,14 @@ PER_CLASS = 142
 NESTED_SIZES = (750, 500)
 # Fewest days between two samples of the same cell.
 MIN_GAP_DAYS = 7 * LAG_WEEKS
+# Unchanged class: share of each severity at the anchor (0 = none, 1 = D0 ..
+# 5 = D4), the same in every split. Without it, unchanged samples are mostly
+# drought-free in train and validation but mostly in drought in test (2022).
+UNCHANGED_SEVERITY_MIX = (0.5, 0.125, 0.125, 0.125, 0.125, 0.0)
+# Candidates kept per (cell, class, severity), at random, before the assignment:
+# bounds the size of the integer program.
+MAX_PER_STRATUM = 8
+SOLVER_SECONDS = 900
 
 
 def uniform_cells(
@@ -208,53 +221,152 @@ def change_class(delta: pd.Series) -> pd.Series:
     )
 
 
-def draw_class(
-    part: pd.DataFrame,
-    n: int,
-    taken: dict[str, list[int]],
-    rng: np.random.Generator,
-) -> pd.DataFrame:
-    """Up to ``n`` rows of one class: one per cell, round-robin over US states.
+def unchanged_quota(n: int) -> np.ndarray:
+    """Samples of the unchanged class per severity, for ``n`` samples in all.
 
     Args:
-        part: Candidates of one class in one split.
-        n: Rows wanted.
-        taken: Anchors already drawn per cell in this split (any class);
-            updated with the rows drawn here.
+        n: Samples of the class.
+
+    Returns:
+        Count per severity 0..5 following ``UNCHANGED_SEVERITY_MIX``, rounded
+        so they sum to ``n`` (142 gives 71, 18, 18, 18, 17, 0).
+    """
+    share = np.asarray(UNCHANGED_SEVERITY_MIX)
+    exact = n * share
+    quota = np.floor(exact).astype(int)
+    for level in np.argsort(-(exact - quota), kind="stable"):
+        if quota.sum() >= n:
+            break
+        if share[level] > 0:
+            quota[level] += 1
+    return quota
+
+
+def solve_split(part: pd.DataFrame, n: int | None, cap: int) -> tuple[int, np.ndarray]:
+    """Joint assignment of one split, as a mixed-integer program.
+
+    One binary per candidate. Constraints: every class gets ``n`` samples; the
+    unchanged class meets :func:`unchanged_quota`; a cell gives at most one
+    sample per class; two samples of a cell are at least ``MIN_GAP_DAYS``
+    apart. With ``n`` given, the objective is the number of samples above an
+    even share per (class, US state), which spreads every class over states.
+    With ``n`` None, the class size is maximised up to ``cap`` instead.
+
+    Args:
+        part: Candidates of one split, in random order, with ``change_class``
+            and ``sev_level``.
+        n: Samples per class, or None to find the largest feasible one.
+        cap: Upper bound of the class size when it is maximised.
+
+    Returns:
+        ``(samples per class, chosen flag per row of part)``.
+    """
+    n_rows = len(part)
+    klass = part["change_class"].to_numpy()
+    level = part["sev_level"].to_numpy()
+    rows: list[np.ndarray] = []
+    low: list[float] = []
+    high: list[float] = []
+    extra: list[tuple[int, int, float]] = []  # (row, column, coefficient)
+
+    def add(idx: np.ndarray, lo: float, hi: float, more: tuple = ()) -> None:
+        extra.extend((len(low), col, coef) for col, coef in more)
+        rows.append(np.asarray(idx))
+        low.append(lo)
+        high.append(hi)
+
+    n_col = n_rows  # column of the class size when it is maximised
+    n_vars = n_rows + (n is None)
+    upper = np.ones(n_rows)
+    for value in CLASSES:
+        idx = np.flatnonzero(klass == value)
+        if n is None:
+            add(idx, 0, 0, ((n_col, -1.0),))
+        else:
+            add(idx, n, n)
+    quota = None if n is None else unchanged_quota(n)
+    for lv, share in enumerate(UNCHANGED_SEVERITY_MIX):
+        idx = np.flatnonzero((klass == 0) & (level == lv))
+        if share == 0:
+            upper[idx] = 0
+        elif quota is None:  # within one sample of share x n
+            add(idx, -0.999, 0.999, ((n_col, -share),))
+        else:
+            add(idx, quota[lv], quota[lv])
+    index = pd.Series(np.arange(n_rows), index=part.index)
+    for _, group in part.groupby(["cell_id", "change_class"]):
+        if len(group) > 1:
+            add(index[group.index].to_numpy(), -np.inf, 1)
+    for _, group in part.sort_values("anchor").groupby("cell_id"):
+        # Anchors closer than MIN_GAP_DAYS form cliques: at most one of each.
+        anchors, idx = group["anchor"].to_numpy(), index[group.index].to_numpy()
+        ends = np.searchsorted(anchors, anchors + MIN_GAP_DAYS, "left")
+        reach = 0
+        for j, stop in enumerate(ends):
+            if stop - j >= 2 and stop > reach:
+                add(idx[j:stop], -np.inf, 1)
+            reach = max(reach, stop)
+    if n is not None:
+        n_states = part.groupby("change_class")["us_state"].nunique()
+        for (value, _), group in part.groupby(["change_class", "us_state"]):
+            share = int(np.ceil(n / n_states[value]))
+            add(index[group.index].to_numpy(), -np.inf, share, ((n_vars, -1.0),))
+            n_vars += 1
+    r = np.concatenate([np.full(len(idx), i) for i, idx in enumerate(rows)])
+    c = np.concatenate(rows)
+    if extra:
+        er, ec, ev = (np.array(v) for v in zip(*extra))
+        r, c = np.concatenate([r, er]), np.concatenate([c, ec])
+        vals = np.concatenate([np.ones(len(r) - len(ev)), ev])
+    else:
+        vals = np.ones(len(r))
+    matrix = csr_matrix((vals, (r, c)), shape=(len(low), n_vars))
+    cost = np.zeros(n_vars)
+    lower = np.zeros(n_vars)
+    upper_all = np.full(n_vars, np.inf)
+    upper_all[:n_rows] = upper
+    integrality = np.zeros(n_vars)
+    integrality[:n_rows] = 1
+    if n is None:
+        cost[n_col], upper_all[n_col], integrality[n_col] = -1, cap, 1
+    else:
+        cost[n_rows:] = 1
+    res = milp(
+        cost,
+        constraints=LinearConstraint(matrix, np.array(low), np.array(high)),
+        integrality=integrality,
+        bounds=Bounds(lower, upper_all),
+        options={"time_limit": SOLVER_SECONDS},
+    )
+    if res.x is None:
+        return 0, np.zeros(n_rows, bool)
+    if res.status != 0:
+        logger.warning(
+            "solver stopped early (%s); using its best assignment", res.message
+        )
+    size = int(round(res.x[n_col])) if n is None else n
+    return size, res.x[:n_rows] > 0.5
+
+
+def draw_order(chosen: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
+    """Rank of every sample within its class, for the nested subsets.
+
+    Samples are interleaved across severities in proportion to their counts
+    (random order within a severity), so the first ``m`` of a class keep its
+    severity mix, including the unchanged class's quota.
+
+    Args:
+        chosen: Selected rows of one split.
         rng: Random generator.
 
     Returns:
-        The drawn rows, in draw order.
+        Rank within the class, 0 first.
     """
-    by_cell = dict(tuple(part.groupby("cell_id", sort=True)))
-    by_state: dict[str, list[str]] = {}
-    for cell_id, rows in by_cell.items():
-        by_state.setdefault(rows["us_state"].iloc[0], []).append(cell_id)
-    for cell_ids in by_state.values():
-        rng.shuffle(cell_ids)
-    picks: list[pd.Series] = []
-    while len(picks) < n and by_state:
-        states = list(by_state)
-        rng.shuffle(states)
-        for state in states:
-            if len(picks) == n:
-                break
-            cell_ids = by_state[state]
-            while cell_ids:
-                cell_id = cell_ids.pop()
-                rows = by_cell[cell_id]
-                anchors = rows["anchor"].to_numpy()
-                ok = np.ones(len(rows), bool)
-                for prev in taken.get(cell_id, []):
-                    ok &= np.abs(anchors - prev) >= MIN_GAP_DAYS
-                if ok.any():
-                    row = rows[ok].iloc[rng.integers(ok.sum())]
-                    taken.setdefault(cell_id, []).append(int(row["anchor"]))
-                    picks.append(row)
-                    break
-            if not cell_ids:
-                del by_state[state]
-    return pd.DataFrame(picks)
+    key = pd.Series(rng.random(len(chosen)), index=chosen.index)
+    strata = chosen.groupby(["change_class", "sev_level"])
+    position = key.groupby([chosen["change_class"], chosen["sev_level"]]).rank() - 0.5
+    key = position / strata["cell_id"].transform("size") + 1e-9 * key
+    return key.groupby(chosen["change_class"]).rank(method="first").to_numpy() - 1
 
 
 def select_eval(pool: pd.DataFrame, per_class: int, seed: int) -> pd.DataFrame:
@@ -266,32 +378,30 @@ def select_eval(pool: pd.DataFrame, per_class: int, seed: int) -> pd.DataFrame:
         seed: Sampling seed.
 
     Returns:
-        Selected rows with their ``change_class`` and their position in that
-        class's draw (``class_rank``).
+        Selected rows with their ``change_class``, ``sev_level`` and their
+        rank within the class (``class_rank``).
     """
-    pool = pool.assign(change_class=change_class(pool[HEADLINE_TARGET]))
+    pool = pool.assign(
+        change_class=change_class(pool[HEADLINE_TARGET]),
+        sev_level=pool["sev"].round().astype(int),
+    )
     parts = []
     for split in ("train", "val", "test"):
         rng = np.random.default_rng(seed)
-        split_pool = pool[pool["split"] == split]
-        cells_per_class = split_pool.groupby("change_class")["cell_id"].nunique()
-        taken: dict[str, list[int]] = {}
-        drawn = {}
-        # Matching a class on the starting severity (sev_m26) would draw it here
-        # per severity stratum; not done (no decision yet).
-        for value in sorted(CLASSES, key=lambda k: cells_per_class.get(k, 0)):
-            part = split_pool[split_pool["change_class"] == value]
-            drawn[value] = draw_class(part, per_class, taken, rng)
-        n = min(len(rows) for rows in drawn.values())
-        if n < per_class:
-            short = {f"{k:+d}": len(v) for k, v in drawn.items() if len(v) < per_class}
-            logger.warning(
-                "%s: classes short of %d (%s); every class cut to %d",
-                split, per_class, short, n,
-            )  # fmt: skip
-        for value in CLASSES:
-            rows = drawn[value].head(n)
-            parts.append(rows.assign(class_rank=np.arange(len(rows))))
+        part = pool[pool["split"] == split]
+        part = part.sample(frac=1.0, random_state=rng.integers(2**31))
+        part = part.groupby(["cell_id", "change_class", "sev_level"]).head(
+            MAX_PER_STRATUM
+        )
+        n, chosen = solve_split(part, per_class, per_class)
+        if not chosen.any():
+            n, _ = solve_split(part, None, per_class)
+            logger.warning("%s: %d per class is infeasible; every class cut to %d",
+                           split, per_class, n)  # fmt: skip
+            n, chosen = solve_split(part, n, per_class)
+        rows = part[chosen]
+        logger.info("%s: %d candidates, %d per class", split, len(part), n)
+        parts.append(rows.assign(class_rank=draw_order(rows, rng)))
     return pd.concat(parts, ignore_index=True)
 
 
@@ -302,9 +412,10 @@ def summarize(selected: pd.DataFrame) -> dict[str, Any]:
         selected: Rows from :func:`select_eval`.
 
     Returns:
-        Per split: windows, cells, water years, windows / cells / US states per
-        class, the smallest gap between two samples of a cell, and the means of
-        the headline target and of the current severity.
+        Per split: windows, cells, water years, per class the windows, cells,
+        US states and severity mix (whole draw and ``n500`` subset), the
+        largest US-state shares, the smallest gap between two samples of a
+        cell, and the means of the headline target and of the severity.
     """
     stats = {}
     for split, part in selected.groupby("split"):
@@ -314,11 +425,22 @@ def summarize(selected: pd.DataFrame) -> dict[str, Any]:
             "windows": len(part), "cells": int(part["cell_id"].nunique()),
             "water_years": sorted(int(y) for y in part["wy"].unique()),
             "classes": {
-                f"{int(k):+d}": dict(windows=len(g), cells=int(g["cell_id"].nunique()),
-                                     us_states=int(g["us_state"].nunique()))
+                f"{int(k):+d}": dict(
+                    windows=len(g), cells=int(g["cell_id"].nunique()),
+                    us_states=int(g["us_state"].nunique()),
+                    sev_mean=round(float(g["sev_level"].mean()), 2),
+                    sev_counts=np.bincount(g["sev_level"], minlength=6).tolist(),
+                    n500_sev_counts=np.bincount(
+                        g.loc[g["class_rank"] < 500 // len(CLASSES), "sev_level"],
+                        minlength=6).tolist(),
+                )
                 for k, g in by_class
             },
             "us_states": int(part["us_state"].nunique()),
+            "top_us_states": {
+                k: round(float(v), 3)
+                for k, v in part["us_state"].value_counts(normalize=True).head(4).items()
+            },
             "min_gap_days_same_cell": None if gaps.isna().all() else int(gaps.min()),
             HEADLINE_TARGET: dict(mean=float(part[HEADLINE_TARGET].mean()),
                                   std=float(part[HEADLINE_TARGET].std())),
