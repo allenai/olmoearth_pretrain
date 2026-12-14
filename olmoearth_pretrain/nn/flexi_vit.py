@@ -1593,6 +1593,7 @@ class AttentionPooler(nn.Module):
         attn_dim: int | None = None,
         student_dims: list[int] | None = None,
         student_output_norm: bool = False,
+        local_read: bool = False,
     ) -> None:
         """Initialize the AttentionPooler.
 
@@ -1641,6 +1642,10 @@ class AttentionPooler(nn.Module):
         self.pooler_dim = pooler_dim
         self.use_2d_rope = use_2d_rope
         self.attn_dim = attn_dim
+        # Arm HC12-SPP-L (2026-12-14): with one patch token per cell (the HC encoder's
+        # stage-B grid), each cell's location queries read only the 3x3 neighbourhood of
+        # cell tokens and self-attend only within their cell, packed per cell.
+        self.local_read = local_read
         if not use_2d_rope:
             # With a single cloned query the cells are identical at init and stay
             # symmetric without a per-cell positional signal; RoPE is what breaks it.
@@ -1807,6 +1812,68 @@ class AttentionPooler(nn.Module):
             )
         return location_queries
 
+    def _local_read_and_self_attend(
+        self,
+        location_queries: Tensor,
+        location_query_positions: Tensor | None,
+        patch_tokens: Tensor,
+        patch_positions: Tensor | None,
+        spatial_grid: tuple[int, int],
+        r: int,
+    ) -> Tensor:
+        """Local ``[read -> self-attend]``: per cell, its ``r x r`` queries read the 3x3
+        neighbourhood of cell tokens (out-of-grid neighbours masked) and self-attend among
+        themselves. ``patch_tokens`` must hold exactly one token per cell, row-major."""
+        n_h, n_w = spatial_grid
+        num_cells = n_h * n_w
+        batch_size, n_tok, _ = patch_tokens.shape
+        if n_tok != num_cells:
+            raise ValueError(
+                f"local_read needs one token per cell ({num_cells}), got {n_tok}"
+            )
+        device = patch_tokens.device
+        ii, jj = torch.meshgrid(
+            torch.arange(n_h, device=device), torch.arange(n_w, device=device), indexing="ij"
+        )
+        d = torch.tensor([-1, 0, 1], device=device)
+        ni = ii.reshape(-1, 1, 1) + d.view(1, 3, 1)
+        nj = jj.reshape(-1, 1, 1) + d.view(1, 1, 3)
+        ni, nj = torch.broadcast_tensors(ni, nj)
+        valid = ((ni >= 0) & (ni < n_h) & (nj >= 0) & (nj < n_w)).reshape(num_cells, 9)
+        idx = (ni.clamp(0, n_h - 1) * n_w + nj.clamp(0, n_w - 1)).reshape(num_cells, 9)
+
+        def gather(x: Tensor) -> Tensor:  # [B, C, D] -> [B * C, 9, D]
+            return x[:, idx].reshape(batch_size * num_cells, 9, x.shape[-1])
+
+        def pack(x: Tensor) -> Tensor:  # [B, (n_h r)(n_w r), D] -> [B * C, r * r, D]
+            return rearrange(
+                x, "b (h r1 w r2) d -> (b h w) (r1 r2) d", h=n_h, w=n_w, r1=r, r2=r
+            )
+
+        q = pack(location_queries)
+        q_pos = pack(location_query_positions) if location_query_positions is not None else None
+        k_pos = gather(patch_positions) if patch_positions is not None else None
+        read_mask = valid[None].expand(batch_size, -1, -1).reshape(-1, 9)
+        shared_kv = (
+            None
+            if self.per_depth_read_proj
+            else gather(self.kv_proj(self.input_norm(patch_tokens)))
+        )
+        for i, read_blk in enumerate(self.read_blocks):
+            kv = (
+                shared_kv
+                if shared_kv is not None
+                else gather(self.kv_projs[i](self.input_norms[i](patch_tokens)))
+            )
+            q = read_blk(
+                x=q, y=kv, attn_mask=read_mask, rope_positions=q_pos, rope_positions_y=k_pos
+            )
+            del kv
+            q = self.self_attn_blocks[i](x=q, rope_positions=q_pos)
+        return rearrange(
+            q, "(b h w) (r1 r2) d -> b (h r1 w r2) d", b=batch_size, h=n_h, w=n_w, r1=r, r2=r
+        )
+
     def forward_at_pixels(
         self,
         patch_tokens: Tensor,
@@ -1937,13 +2004,23 @@ class AttentionPooler(nn.Module):
                 reference_tokens.device,
                 location_query_patch_size,
             )
-        location_queries = self._read_and_self_attend(
-            location_queries,
-            location_query_positions,
-            patch_tokens,
-            patch_positions,
-            visible_mask,
-        )
+        if self.local_read:
+            location_queries = self._local_read_and_self_attend(
+                location_queries,
+                location_query_positions,
+                patch_tokens,
+                patch_positions,
+                spatial_grid,
+                patch_size // location_query_patch_size,
+            )
+        else:
+            location_queries = self._read_and_self_attend(
+                location_queries,
+                location_query_positions,
+                patch_tokens,
+                patch_positions,
+                visible_mask,
+            )
         # After every read + self-attention layer and the final norm, the location
         # queries are the location tokens.
         location_tokens = rearrange(
@@ -2160,6 +2237,9 @@ class AttentionPoolerConfig(Config):
     # FT-efficient arms MP8/MP6 (2026-12-11): build a parameter-free MeanPooler (masked
     # per-cell mean of the visible tokens + LayerNorm) instead of the attention pooler.
     mean_pool: bool = False
+    # Arm HC12-SPP-L (2026-12-14): local per-cell reads (3x3 cell neighbourhood) and
+    # within-cell self-attention; needs one encoder token per cell (the HC encoder).
+    local_read: bool = False
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2233,6 +2313,7 @@ class AttentionPoolerConfig(Config):
             attn_dim=self.attn_dim,
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
+            local_read=self.local_read,
         )
 
 
@@ -2289,8 +2370,8 @@ class HierarchicalClsConfig(Config):
             )
         if not PositionEncoding.is_rope(position_encoding):
             raise ValueError("HC needs a RoPE position encoding for its CLS tokens")
-        if attention_pooler_config is None or not attention_pooler_config.mean_pool:
-            raise ValueError("HC needs AttentionPoolerConfig(mean_pool=True)")
+        if attention_pooler_config is None:
+            raise ValueError("HC needs an AttentionPoolerConfig (mean_pool or attention)")
         if use_flash_attn or num_register_tokens:
             raise NotImplementedError("HC supports neither flash attn nor registers")
 
@@ -3121,7 +3202,33 @@ class Encoder(FlexiVitBase):
         cell_tokens = self.norm(cell_tokens)
 
         location_token_output = None
-        if self.attention_pooler is not None and not skip_attention_pooler:
+        if (
+            self.attention_pooler is not None
+            and not skip_attention_pooler
+            and not getattr(self.attention_pooler, "is_mean_pooler", False)
+        ):
+            # Arm HC12-SPP (2026-12-14): the release AttentionPooler (sub-patch location
+            # queries) reading the stage-B cell tokens at their 2D cell positions.
+            location_tokens, location_query_positions, student_location_tokens = (
+                self.attention_pooler(
+                    patch_tokens=cell_tokens,
+                    patch_positions=cell_rc,
+                    visible_mask=None,
+                    spatial_grid=spatial_grid,
+                    patch_size=patch_size,
+                    gsd_ratio=gsd_ratio,
+                    location_query_patch_size=location_query_patch_size,
+                )
+            )
+            location_token_output = {
+                "location_tokens": location_tokens,
+                "location_query_positions": location_query_positions,
+            }
+            if student_location_tokens is not None:
+                location_token_output["student_location_tokens"] = (
+                    student_location_tokens
+                )
+        elif self.attention_pooler is not None and not skip_attention_pooler:
             (
                 location_tokens,
                 location_query_positions,
