@@ -500,7 +500,11 @@ def set_student_loop_evals(
 
 def build_trainer_config(common: CommonComponents):
     """v1.2 trainer + the student in-loop evals routed through Beaker."""
-    return set_student_loop_evals(_v1_2_build_trainer_config(common), MODULE_PATH)
+    config = _v1_2_build_trainer_config(common)
+    # Keep every permanent checkpoint. olmo-core's default of 3 would delete a checkpoint
+    # (5k-step saves) before its in-loop eval job (every 80k) reads it.
+    config.callbacks["checkpointer"].max_checkpoints = None
+    return set_student_loop_evals(config, MODULE_PATH)
 
 
 def run() -> None:
