@@ -156,7 +156,17 @@ def evaluate_checkpoints(
 
         # Load model weights from the distributed checkpoint
         train_module_dir = os.path.join(step_path, "model_and_optim")
-        load_model_and_optim_state(train_module_dir, model)
+        weights_path = os.path.join(step_path, "weights.pth")
+        if not os.path.isdir(train_module_dir) and os.path.exists(weights_path):
+            # A converted (flat) checkpoint, e.g. from convert_legacy_checkpoint.py.
+            state_dict = torch.load(weights_path, map_location="cpu")
+            model.load_state_dict(state_dict, strict=True)
+            logger.info(f"Loaded {len(state_dict)} tensors from {weights_path}")
+        else:
+            load_model_and_optim_state(train_module_dir, model)
+            logger.info(
+                f"Loaded {len(model.state_dict())} tensors from {train_module_dir}"
+            )
         model.to(device)
 
         for evaluator in eval_callback.evaluators:
