@@ -302,9 +302,5 @@ def test_config_round_trip_and_validation() -> None:
         _config(
             hcls_config=HierarchicalClsConfig(stage_a_dim=8, num_cls=2)
         ).validate()
-    with pytest.raises(ValueError, match="mean_pool"):
-        _config(
-            attention_pooler_config=AttentionPoolerConfig(pooler_dim=D)
-        ).validate()
     with pytest.raises(NotImplementedError):
         _config(num_register_tokens=2).validate()

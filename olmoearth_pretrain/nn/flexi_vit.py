@@ -23,7 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskValue,
     TokensAndMasks,
 )
-from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.attention import Block, Mlp
 from olmoearth_pretrain.nn.conv_skip import ConvSkip, ConvSkipConfig
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
@@ -1549,6 +1549,9 @@ class AttentionPooler(nn.Module):
     a baked hyperparameter (it follows the input).
     """
 
+    # Cells per attention call in the local read (see _local_read_and_self_attend).
+    LOCAL_CHUNK_CELLS = 2048
+
     def __init__(
         self,
         encoder_embedding_size: int,
@@ -1563,6 +1566,8 @@ class AttentionPooler(nn.Module):
         attn_dim: int | None = None,
         student_dims: list[int] | None = None,
         student_output_norm: bool = False,
+        local_read: bool = False,
+        kv_mlp_hidden: int | None = None,
     ) -> None:
         """Initialize the AttentionPooler.
 
@@ -1611,6 +1616,12 @@ class AttentionPooler(nn.Module):
         self.pooler_dim = pooler_dim
         self.use_2d_rope = use_2d_rope
         self.attn_dim = attn_dim
+        # Arm HC12-SPP-L (2026-12-14): with one patch token per cell (the HC encoder's
+        # stage-B grid), each cell's location queries read only the 3x3 neighbourhood of
+        # cell tokens and self-attend only within their cell, packed per cell.
+        self.local_read = local_read
+        if kv_mlp_hidden is not None and per_depth_read_proj and pooler_depth > 1:
+            raise ValueError("kv_mlp_hidden needs the shared read projection")
         if not use_2d_rope:
             # With a single cloned query the cells are identical at init and stay
             # symmetric without a per-cell positional signal; RoPE is what breaks it.
@@ -1644,6 +1655,17 @@ class AttentionPooler(nn.Module):
                 if attn_dim is not None
                 else nn.Linear(encoder_embedding_size, pooler_dim)
             )
+            if kv_mlp_hidden is not None:
+                # Arm HC12-SPP384 (2026-12-14): the read's K/V source is brought to
+                # pooler_dim by an MLP (encoder -> kv_mlp_hidden -> pooler_dim, GELU)
+                # after input_norm, instead of the single Linear.
+                if attn_dim is not None:
+                    raise ValueError("kv_mlp_hidden cannot be combined with attn_dim")
+                self.kv_proj = Mlp(
+                    encoder_embedding_size,
+                    hidden_features=kv_mlp_hidden,
+                    out_features=pooler_dim,
+                )
         # The location-token grid is a purely spatial map, so the reads and the
         # self-attention both rotate over (row, col) only.
         read_position_encoding = (
@@ -1737,6 +1759,178 @@ class AttentionPooler(nn.Module):
         grid = torch.stack([grid_h, grid_w], dim=-1).reshape(-1, 2)
         return grid.unsqueeze(0).expand(batch_size, -1, -1)
 
+    def _read_and_self_attend(
+        self,
+        location_queries: Tensor,
+        location_query_positions: Tensor | None,
+        patch_tokens: Tensor,
+        patch_positions: Tensor | None,
+        visible_mask: Tensor | None,
+    ) -> Tensor:
+        """The ``[read -> self-attend]`` layers (before the final norm)."""
+        # With per-depth projections, each read's K/V is built inside the loop below
+        # and freed after that read, so only one token-sized copy is alive at a time.
+        shared_kv = (
+            None
+            if self.per_depth_read_proj
+            else self.kv_proj(self.input_norm(patch_tokens))
+        )
+        # Read mask: the [B, N] key-visibility mask.
+        read_attn_mask: Tensor | None = (
+            visible_mask.bool() if visible_mask is not None else None
+        )
+        for i, read_blk in enumerate(self.read_blocks):
+            kv = (
+                shared_kv
+                if shared_kv is not None
+                else self.kv_projs[i](self.input_norms[i](patch_tokens))
+            )
+            location_queries = read_blk(
+                x=location_queries,
+                y=kv,
+                attn_mask=read_attn_mask,
+                rope_positions=location_query_positions,
+                rope_positions_y=patch_positions,
+            )
+            del kv
+            location_queries = self.self_attn_blocks[i](
+                x=location_queries,
+                rope_positions=location_query_positions,
+            )
+        return location_queries
+
+    def _local_read_and_self_attend(
+        self,
+        location_queries: Tensor,
+        location_query_positions: Tensor | None,
+        patch_tokens: Tensor,
+        patch_positions: Tensor | None,
+        spatial_grid: tuple[int, int],
+        r: int,
+    ) -> Tensor:
+        """Local ``[read -> self-attend]``: per cell, its ``r x r`` queries read the 3x3
+        neighbourhood of cell tokens (out-of-grid neighbours masked) and self-attend among
+        themselves. ``patch_tokens`` must hold exactly one token per cell, row-major."""
+        n_h, n_w = spatial_grid
+        num_cells = n_h * n_w
+        batch_size, n_tok, _ = patch_tokens.shape
+        if n_tok != num_cells:
+            raise ValueError(
+                f"local_read needs one token per cell ({num_cells}), got {n_tok}"
+            )
+        device = patch_tokens.device
+        ii, jj = torch.meshgrid(
+            torch.arange(n_h, device=device), torch.arange(n_w, device=device), indexing="ij"
+        )
+        d = torch.tensor([-1, 0, 1], device=device)
+        ni = ii.reshape(-1, 1, 1) + d.view(1, 3, 1)
+        nj = jj.reshape(-1, 1, 1) + d.view(1, 1, 3)
+        ni, nj = torch.broadcast_tensors(ni, nj)
+        valid = ((ni >= 0) & (ni < n_h) & (nj >= 0) & (nj < n_w)).reshape(num_cells, 9)
+        idx = (ni.clamp(0, n_h - 1) * n_w + nj.clamp(0, n_w - 1)).reshape(num_cells, 9)
+
+        def gather(x: Tensor) -> Tensor:  # [B, C, D] -> [B * C, 9, D]
+            return x[:, idx].reshape(batch_size * num_cells, 9, x.shape[-1])
+
+        def pack(x: Tensor) -> Tensor:  # [B, (n_h r)(n_w r), D] -> [B * C, r * r, D]
+            return rearrange(
+                x, "b (h r1 w r2) d -> (b h w) (r1 r2) d", h=n_h, w=n_w, r1=r, r2=r
+            )
+
+        q = pack(location_queries)
+        q_pos = pack(location_query_positions) if location_query_positions is not None else None
+        k_pos = gather(patch_positions) if patch_positions is not None else None
+        read_mask = valid[None].expand(batch_size, -1, -1).reshape(-1, 9)
+        shared_kv = (
+            None
+            if self.per_depth_read_proj
+            else gather(self.kv_proj(self.input_norm(patch_tokens)))
+        )
+        # The packed batch is B * cells; CUDA scaled_dot_product_attention fails with
+        # "invalid configuration argument" once batch * heads passes 2^16, so the blocks
+        # run on chunks of the packed batch (cells are independent, so this is exact).
+        chunk = self.LOCAL_CHUNK_CELLS
+        for i, read_blk in enumerate(self.read_blocks):
+            kv = (
+                shared_kv
+                if shared_kv is not None
+                else gather(self.kv_projs[i](self.input_norms[i](patch_tokens)))
+            )
+            outs = []
+            for lo in range(0, q.shape[0], chunk):
+                sl = slice(lo, lo + chunk)
+                q_c = read_blk(
+                    x=q[sl],
+                    y=kv[sl],
+                    attn_mask=read_mask[sl],
+                    rope_positions=q_pos[sl] if q_pos is not None else None,
+                    rope_positions_y=k_pos[sl] if k_pos is not None else None,
+                )
+                outs.append(
+                    self.self_attn_blocks[i](
+                        x=q_c, rope_positions=q_pos[sl] if q_pos is not None else None
+                    )
+                )
+            del kv
+            q = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+        return rearrange(
+            q, "(b h w) (r1 r2) d -> b (h r1 w r2) d", b=batch_size, h=n_h, w=n_w, r1=r, r2=r
+        )
+
+    def forward_at_pixels(
+        self,
+        patch_tokens: Tensor,
+        patch_positions: Tensor,
+        visible_mask: Tensor | None,
+        patch_size: int,
+        gsd_ratio: float,
+        rows0: Tensor,
+        cols0: Tensor,
+        window: int,
+    ) -> Tensor:
+        """Per-pixel location tokens on one ``window x window`` pixel window per sample.
+
+        The same reads + self-attention as :meth:`forward` with
+        ``location_query_patch_size=1``, but the location queries cover only pixels
+        ``[rows0[b], rows0[b] + window) x [cols0[b], cols0[b] + window)`` of sample
+        ``b`` (the self-attention runs over the window's queries; the reads still see
+        every token). Used to distill a fine-patch teacher's per-pixel tokens on a
+        window (``LatentMIMTrainModuleConfig.distill_*``).
+
+        Returns:
+            ``[B, window, window, pooler_dim]`` normalized location tokens.
+        """
+        if not self.use_2d_rope:
+            raise ValueError("forward_at_pixels requires the RoPE AttentionPooler")
+        batch_size = patch_tokens.shape[0]
+        k = torch.arange(window, device=patch_tokens.device, dtype=torch.float32)
+
+        def axis(start: Tensor) -> Tensor:
+            # Pixel y's centre: ((y + 0.5) / p - 0.5) * gsd_ratio (s = 1 in
+            # build_location_query_positions).
+            pix = start.to(torch.float32)[:, None] + k[None, :]
+            return ((pix + 0.5) / patch_size - 0.5) * gsd_ratio
+
+        rows, cols = axis(rows0), axis(cols0)
+        positions = torch.stack(
+            [
+                rows[:, :, None].expand(-1, -1, window),
+                cols[:, None, :].expand(-1, window, -1),
+            ],
+            dim=-1,
+        ).reshape(batch_size, window * window, 2)
+        location_queries = (
+            self.learned_query.unsqueeze(0)
+            .expand(batch_size, window * window, -1)
+            .contiguous()
+        )
+        location_queries = self._read_and_self_attend(
+            location_queries, positions, patch_tokens, patch_positions, visible_mask
+        )
+        return rearrange(
+            self.norm(location_queries), "b (h w) d -> b h w d", h=window, w=window
+        )
+
     def forward(
         self,
         patch_tokens: Tensor,
@@ -1777,13 +1971,6 @@ class AttentionPooler(nn.Module):
             student_location_tokens: ``[B, n_h, n_w, max(student_dims)]`` -- the detached
                 student's readout of ``location_tokens`` -- or None without a student.
         """
-        # With per-depth projections, each read's K/V is built inside the loop below
-        # and freed after that read, so only one token-sized copy is alive at a time.
-        shared_kv = (
-            None
-            if self.per_depth_read_proj
-            else self.kv_proj(self.input_norm(patch_tokens))
-        )
         reference_tokens = patch_tokens
         batch_size = reference_tokens.shape[0]
         if location_query_patch_size is None:
@@ -1820,32 +2007,22 @@ class AttentionPooler(nn.Module):
                 reference_tokens.device,
                 location_query_patch_size,
             )
-        # Read mask: the [B, N] key-visibility mask.
-        read_attn_mask: Tensor | None = (
-            visible_mask.bool() if visible_mask is not None else None
-        )
-
-        def read(queries: Tensor, i: int, blk: nn.Module, kv: Tensor) -> Tensor:
-            out = blk(
-                x=queries,
-                y=kv,
-                attn_mask=read_attn_mask,
-                rope_positions=location_query_positions,
-                rope_positions_y=patch_positions,
+        if self.local_read:
+            location_queries = self._local_read_and_self_attend(
+                location_queries,
+                location_query_positions,
+                patch_tokens,
+                patch_positions,
+                spatial_grid,
+                patch_size // location_query_patch_size,
             )
-            return out
-
-        for i, read_blk in enumerate(self.read_blocks):
-            kv = (
-                shared_kv
-                if shared_kv is not None
-                else self.kv_projs[i](self.input_norms[i](patch_tokens))
-            )
-            location_queries = read(location_queries, i, read_blk, kv)
-            del kv
-            location_queries = self.self_attn_blocks[i](
-                x=location_queries,
-                rope_positions=location_query_positions,
+        else:
+            location_queries = self._read_and_self_attend(
+                location_queries,
+                location_query_positions,
+                patch_tokens,
+                patch_positions,
+                visible_mask,
             )
         # After every read + self-attention layer and the final norm, the location
         # queries are the location tokens.
@@ -2063,6 +2240,12 @@ class AttentionPoolerConfig(Config):
     # FT-efficient arms MP8/MP6 (2026-12-11): build a parameter-free MeanPooler (masked
     # per-cell mean of the visible tokens + LayerNorm) instead of the attention pooler.
     mean_pool: bool = False
+    # Arm HC12-SPP-L (2026-12-14): local per-cell reads (3x3 cell neighbourhood) and
+    # within-cell self-attention; needs one encoder token per cell (the HC encoder).
+    local_read: bool = False
+    # Arm HC12-SPP384 (2026-12-14): read K/V projection is an MLP with this hidden width
+    # (encoder -> kv_mlp_hidden -> pooler_dim) instead of one Linear.
+    kv_mlp_hidden: int | None = None
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2136,6 +2319,8 @@ class AttentionPoolerConfig(Config):
             attn_dim=self.attn_dim,
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
+            local_read=self.local_read,
+            kv_mlp_hidden=self.kv_mlp_hidden,
         )
 
 
@@ -2192,8 +2377,8 @@ class HierarchicalClsConfig(Config):
             )
         if not PositionEncoding.is_rope(position_encoding):
             raise ValueError("HC needs a RoPE position encoding for its CLS tokens")
-        if attention_pooler_config is None or not attention_pooler_config.mean_pool:
-            raise ValueError("HC needs AttentionPoolerConfig(mean_pool=True)")
+        if attention_pooler_config is None:
+            raise ValueError("HC needs an AttentionPoolerConfig (mean_pool or attention)")
         if use_flash_attn or num_register_tokens:
             raise NotImplementedError("HC supports neither flash attn nor registers")
 
@@ -3010,21 +3195,50 @@ class Encoder(FlexiVitBase):
         cell_tokens = self.norm(cell_tokens)
 
         location_token_output = None
-        if self.attention_pooler is not None and not skip_attention_pooler:
-            location_tokens, location_query_positions, student_location_tokens, valid = (
+        if (
+            self.attention_pooler is not None
+            and not skip_attention_pooler
+            and not getattr(self.attention_pooler, "is_mean_pooler", False)
+        ):
+            # Arm HC12-SPP (2026-12-14): the release AttentionPooler (sub-patch location
+            # queries) reading the stage-B cell tokens at their 2D cell positions.
+            location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
                     patch_tokens=cell_tokens,
-                    cell_index=torch.arange(num_cells, device=tokens.device)[
-                        None
-                    ].expand(batch_size, -1),
-                    visible_mask=torch.ones(
-                        batch_size, num_cells, dtype=torch.bool, device=tokens.device
-                    ),
+                    patch_positions=cell_rc,
+                    visible_mask=None,
                     spatial_grid=spatial_grid,
                     patch_size=patch_size,
                     gsd_ratio=gsd_ratio,
                     location_query_patch_size=location_query_patch_size,
                 )
+            )
+            location_token_output = {
+                "location_tokens": location_tokens,
+                "location_query_positions": location_query_positions,
+            }
+            if student_location_tokens is not None:
+                location_token_output["student_location_tokens"] = (
+                    student_location_tokens
+                )
+        elif self.attention_pooler is not None and not skip_attention_pooler:
+            (
+                location_tokens,
+                location_query_positions,
+                student_location_tokens,
+                valid,
+            ) = self.attention_pooler(
+                patch_tokens=cell_tokens,
+                cell_index=torch.arange(num_cells, device=tokens.device)[None].expand(
+                    batch_size, -1
+                ),
+                visible_mask=torch.ones(
+                    batch_size, num_cells, dtype=torch.bool, device=tokens.device
+                ),
+                spatial_grid=spatial_grid,
+                patch_size=patch_size,
+                gsd_ratio=gsd_ratio,
+                location_query_patch_size=location_query_patch_size,
             )
             location_token_output = {
                 "location_tokens": location_tokens,
@@ -3074,23 +3288,28 @@ class Encoder(FlexiVitBase):
         if self.hcls_config is not None:
             if token_exit_cfg is not None or searchlight is not None:
                 raise NotImplementedError("HC supports neither token exits nor searchlight")
-            # FT harness (v1.2-style path): one token per patch; the suite's
+            # FT harness. Mean pooler (v1.2-style path): one token per patch; the suite's
             # location_query_patch_size (1) is ignored, as for the MeanPooler arms.
-            if location_query_patch_size not in (None, patch_size) and not getattr(
-                self, "_warned_mean_pool_lqps", False
-            ):
-                self._warned_mean_pool_lqps = True
-                logger.warning(
-                    f"HC: location_query_patch_size={location_query_patch_size} "
-                    f"ignored, one location token per patch (patch size {patch_size})"
-                )
+            # AttentionPooler (arms HC12-SPP*): the release path, sub-patch location
+            # queries at the suite's location_query_patch_size.
+            if getattr(self.attention_pooler, "is_mean_pooler", False):
+                if location_query_patch_size not in (
+                    None,
+                    patch_size,
+                ) and not getattr(self, "_warned_mean_pool_lqps", False):
+                    self._warned_mean_pool_lqps = True
+                    logger.warning(
+                        f"HC: location_query_patch_size={location_query_patch_size} "
+                        f"ignored, one location token per patch (patch size {patch_size})"
+                    )
+                location_query_patch_size = None
             return self._apply_attn_hcls(
                 x,
                 timestamps,
                 patch_size,
                 input_res,
                 fast_pass,
-                None,
+                location_query_patch_size,
                 False,
             )
         tokens_only_dict, original_masks_dict, modalities_to_dims_dict = (
