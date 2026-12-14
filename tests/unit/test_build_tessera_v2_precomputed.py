@@ -1,6 +1,8 @@
 """Unit tests for scripts/tools/build_tessera_v2_precomputed.py (pure logic, no model)."""
 
+import argparse
 import importlib.util
+import json
 from pathlib import Path
 from types import ModuleType
 
@@ -136,3 +138,55 @@ def test_read_inputs(builder: ModuleType, tmp_path: Path) -> None:
     assert np.all(inp["s1_asc_bands"] == (2 * -10.0 + 50) * 200)
     assert builder.read_inputs(6, str(s2_dir), str(s1_dir), captures) is None
     assert builder.read_inputs(3, str(s2_dir), str(s1_dir), captures) is None
+
+
+def init_args(tmp_path: Path, out: Path) -> argparse.Namespace:
+    """Arguments for init with a 5-sample id map (samples 1 and 3 unmapped)."""
+    id_map = tmp_path / "id_map.npy"
+    np.save(id_map, np.array([7, -1, 2, -1, 4]))
+    return argparse.Namespace(
+        out_dir=str(out),
+        id_map=str(id_map),
+        s2_dir="s2",
+        s1_dir="s1",
+        s1_captures="captures.npz",
+        ckpt="student.pt",
+        dtype="int8",
+    )
+
+
+def test_init_writes_store_and_inputs(builder: ModuleType, tmp_path: Path) -> None:
+    """Init writes the sorted index, an empty values file and the inputs run reads."""
+    out = tmp_path / "store"
+    args = init_args(tmp_path, out)
+    builder.cmd_init(args)
+    assert np.load(out / "idx.npy").tolist() == [2, 4, 7]
+    values = np.load(out / "values.npy", mmap_mode="r")
+    assert values.shape == (3, *builder.SHAPE) and values.dtype == np.int8
+    inputs = json.loads((out / "build.json").read_text())
+    assert inputs == {k: getattr(args, k) for k in builder.INPUT_ARGS}
+
+
+@pytest.mark.parametrize(
+    "existing", ["idx.npy", "values.npy", "build.json", ".progress"]
+)
+def test_init_refuses_existing_store(
+    builder: ModuleType, tmp_path: Path, existing: str
+) -> None:
+    """Init never overwrites any part of a store, so run cannot skip stale chunks."""
+    out = tmp_path / "store"
+    out.mkdir()
+    (out / existing).touch()
+    with pytest.raises(FileExistsError):
+        builder.cmd_init(init_args(tmp_path, out))
+    assert (out / existing).stat().st_size == 0
+
+
+def test_init_needs_all_inputs(builder: ModuleType, tmp_path: Path) -> None:
+    """Init fails before writing anything if an input argument is missing."""
+    out = tmp_path / "store"
+    args = init_args(tmp_path, out)
+    args.ckpt = None
+    with pytest.raises(ValueError, match="--ckpt"):
+        builder.cmd_init(args)
+    assert not out.exists()

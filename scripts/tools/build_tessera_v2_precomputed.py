@@ -29,21 +29,22 @@ S2 in TESSERA band order with the SCL cloud mask, S1 in their int16 dB units, as
 and descending as separate inputs, day of year per capture. A sample whose S1 fetch
 failed is written as no observation rather than embedded from S2 alone.
 
-``init`` writes ``idx.npy`` and an empty ``values.npy``; ``run`` processes chunks of
-1000 sample ids, writing each row in place, and records them under ``<out_dir>/.progress``,
-so it resumes after interruption and several jobs (one GPU each) can fill one store::
+``init`` starts a new store: it writes ``idx.npy``, an empty ``values.npy`` and
+``build.json`` (the inputs), and refuses a directory that already holds a store. ``run``
+takes its inputs from ``build.json`` and processes chunks of 1000 sample ids, writing each
+row in place and recording them under ``<out_dir>/.progress``, so it resumes after
+interruption and several jobs (one GPU each) can fill one store::
 
     ALLCAP=/weka/dfive-default/helios/dataset/osm_allcaptures_full/h5py_data_w_missing_timesteps_zstd_3_128_x_4_tchunk
     STORE=/weka/dfive-default/helios/dataset/osm_sampling/precomputed/tessera_v2_large_int8/1138828
     ID_MAP=/weka/dfive-default/favyen/olmoearth_compress/s2full_ids/s2full_to_osm_sampling.npy
     python scripts/tools/build_tessera_v2_precomputed.py init --out_dir $STORE \
-        --id_map $ID_MAP
-    python scripts/tools/build_tessera_v2_precomputed.py run --out_dir $STORE \
         --s2_dir $ALLCAP/sentinel2_l2a_sentinel2_scl/1136812 \
         --s1_dir $ALLCAP/sentinel1/1136812 \
         --s1_captures $ALLCAP/sentinel1/1136812/sentinel1_captures.npz \
         --id_map $ID_MAP \
         --ckpt /weka/dfive-default/helios/models/tessera_v2/ckpt/student_large.pt
+    python scripts/tools/build_tessera_v2_precomputed.py run --out_dir $STORE
 """
 
 import argparse
@@ -57,18 +58,28 @@ import time
 from pathlib import Path
 from typing import Any
 
+import h5py
+import hdf5plugin  # noqa: F401  (registers the zstd filter)
 import numpy as np
+import torch
+from torch.utils.data import DataLoader
 
 from olmoearth_pretrain.evals.datasets.tessera_v2_export import (
     s1_db_to_tessera_units,
     scl_to_valid_mask,
     unobserved_pixels,
 )
+from olmoearth_pretrain.evals.models.tessera.tessera_v2_infer import encode_tile
+from olmoearth_pretrain.evals.models.tessera.tessera_v2_model import load_model
 
 logger = logging.getLogger("build_tessera_v2_precomputed")
 
 INDEX_FILE = "idx.npy"
 VALUES_FILE = "values.npy"
+BUILD_FILE = "build.json"
+PROGRESS_DIR = ".progress"
+# Arguments of init that run reads back from build.json.
+INPUT_ARGS = ("id_map", "s2_dir", "s1_dir", "s1_captures", "ckpt", "dtype")
 CHUNK = 1000
 SHAPE = (128, 128, 128)
 INT8_SCALE = 32.0
@@ -136,9 +147,6 @@ def read_inputs(
     sample_id: int, s2_dir: str, s1_dir: str, captures: S1Captures
 ) -> dict[str, np.ndarray] | None:
     """TESSERA inputs for one sample; None if it has no S2 or its S1 fetch failed."""
-    import h5py
-    import hdf5plugin  # noqa: F401  (registers the zstd filter)
-
     s2_path = os.path.join(s2_dir, f"sample_{sample_id}.h5")
     if not os.path.exists(s2_path) or captures.fetch_failed(sample_id):
         return None
@@ -192,12 +200,26 @@ def empty_row(dtype: str) -> bytes:
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    """Write idx.npy and an empty values.npy for every mapped sample."""
+    """Start a new store: idx.npy, an empty values.npy and build.json."""
+    out = Path(args.out_dir)
+    existing = [
+        n
+        for n in (INDEX_FILE, VALUES_FILE, BUILD_FILE, PROGRESS_DIR)
+        if (out / n).exists()
+    ]
+    if existing:
+        raise FileExistsError(
+            f"{out} already holds a store ({', '.join(existing)}); init only starts "
+            "a new one"
+        )
+    inputs = {k: getattr(args, k) for k in INPUT_ARGS}
+    missing = [k for k, v in inputs.items() if v is None]
+    if missing:
+        raise ValueError(f"init needs --{', --'.join(missing)}")
     id_map = np.load(args.id_map)
     h5_indices = id_map[id_map >= 0]
     if len(np.unique(h5_indices)) != len(h5_indices):
         raise ValueError("id map is not one-to-one")
-    out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     idx = np.sort(h5_indices).astype(np.int64)
     np.save(out / INDEX_FILE, idx)
@@ -205,6 +227,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         out / VALUES_FILE, mode="w+", dtype=args.dtype, shape=(len(idx), *SHAPE)
     )
     del values
+    (out / BUILD_FILE).write_text(json.dumps(inputs, indent=2) + "\n")
     logger.info("%s: %d rows of %s %s", out, len(idx), SHAPE, args.dtype)
 
 
@@ -227,9 +250,9 @@ def _claim(path: Path, stale_seconds: float) -> bool:
 class _Samples:
     """Map-style dataset of one chunk's inputs (read in DataLoader workers)."""
 
-    def __init__(self, ids: list[int], args: argparse.Namespace) -> None:
-        self.ids, self.args = ids, args
-        self.captures = S1Captures(args.s1_captures)
+    def __init__(self, ids: list[int], inputs: dict[str, str]) -> None:
+        self.ids, self.inputs = ids, inputs
+        self.captures = S1Captures(inputs["s1_captures"])
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -238,32 +261,32 @@ class _Samples:
         sid = self.ids[i]
         try:
             return sid, read_inputs(
-                sid, self.args.s2_dir, self.args.s1_dir, self.captures
+                sid, self.inputs["s2_dir"], self.inputs["s1_dir"], self.captures
             )
         except Exception as e:  # noqa: BLE001  (recorded per chunk; row left empty)
             return sid, repr(e)[:300]
 
 
+def _first(batch: list[Any]) -> Any:
+    """Collate a batch of one sample (a function, so spawned workers can pickle it)."""
+    return batch[0]
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """Embed chunks of samples until every chunk is done."""
-    import torch
-    from torch.utils.data import DataLoader
-
-    from olmoearth_pretrain.evals.models.tessera.tessera_v2_infer import encode_tile
-    from olmoearth_pretrain.evals.models.tessera.tessera_v2_model import load_model
-
     out = Path(args.out_dir)
-    claims, done = out / ".progress" / "claims", out / ".progress" / "done"
+    inputs = json.loads((out / BUILD_FILE).read_text())
+    claims, done = out / PROGRESS_DIR / "claims", out / PROGRESS_DIR / "done"
     claims.mkdir(parents=True, exist_ok=True)
     done.mkdir(parents=True, exist_ok=True)
-    id_map = np.load(args.id_map)
+    id_map = np.load(inputs["id_map"])
     idx = np.load(out / INDEX_FILE)
     values = np.load(out / VALUES_FILE, mmap_mode="r")
     offset, dtype = values.offset, values.dtype.name
     row_bytes = int(np.prod(SHAPE)) * values.dtype.itemsize
     del values
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(args.ckpt, device)
+    model = load_model(inputs["ckpt"], device)
     fd = os.open(out / VALUES_FILE, os.O_WRONLY)
     chunks = list(range((len(id_map) + CHUNK - 1) // CHUNK))
     random.Random(f"{socket.gethostname()} {os.getpid()} {time.time()}").shuffle(chunks)
@@ -284,10 +307,10 @@ def cmd_run(args: argparse.Namespace) -> None:
             if id_map[s] >= 0
         ]
         loader = DataLoader(
-            _Samples(ids, args),
+            _Samples(ids, inputs),
             batch_size=1,
             num_workers=args.num_workers,
-            collate_fn=lambda x: x[0],
+            collate_fn=_first,
             prefetch_factor=4 if args.num_workers else None,
         )
         stats: dict[str, Any] = {"written": 0, "no_input": 0, "errors": []}
@@ -332,12 +355,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     parser.add_argument("cmd", choices=["init", "run"])
     parser.add_argument("--out_dir", required=True)
-    parser.add_argument("--id_map", required=True)
-    parser.add_argument("--dtype", default="int8", choices=["int8", "float16"])
+    # init only; run reads these from build.json.
+    parser.add_argument("--id_map")
     parser.add_argument("--s2_dir")
     parser.add_argument("--s1_dir")
     parser.add_argument("--s1_captures")
     parser.add_argument("--ckpt")
+    parser.add_argument("--dtype", default="int8", choices=["int8", "float16"])
     parser.add_argument("--batch_pixels", type=int, default=4096)
     parser.add_argument("--num_workers", type=int, default=16)
     parser.add_argument("--limit_chunks", type=int, default=0)
