@@ -43,10 +43,11 @@ as it would without the student. The student IS the shipped embedding.
 **Training stack.** Single forward pass per batch with the plain LatentMIM train
 module (no instance-contrastive loss), fused AdamW, projection-only target encoder
 (valid because the v1.2 base uses all-zero token exits and ``ema_decay=(1.0, 1.0)``),
-replicated DP + bf16 autocast with Linear weights cast once per step, torch.compile of
-the whole training forward, and the decorrelated shape sampler: timesteps drawn
-independently of the grid, biased toward the full year, a token floor, uniform
-patch sizes 1..8, and the decode-only maps excluded from the encoder token budget.
+replicated DP + bf16 autocast with Linear weights cast once per step, per-block
+torch.compile (whole-forward compile is opt-in), and the decorrelated shape sampler:
+timesteps drawn independently of the grid, biased toward the full year, a token floor,
+uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
+budget.
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -417,14 +418,14 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     # Speed only: same loss and gradients as plain bf16 autocast (see
     # olmoearth_pretrain/train/cast_once.py); ~3% faster step in a same-run A/B.
     config.cast_linear_weights_once = True
-    # Speed only: compile the whole training forward (model, targets and losses) with
-    # dynamic shapes. Before step 1 the train module compiles every batch shape: about
-    # 35 min with COMPILE_CACHE_DIR warm, about 85 min cold. Compile used to be off
-    # because it degraded training quality; those A/Bs predate PR #600, which fixed
-    # Dynamo skipping RoPE, and a compiled 30k-step A/B since matched eager within seed
-    # noise.
+    # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
+    # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
+    # 32 min of compiling per job start. Production-length runs should pass
+    # --train_module.compile_model_forward=true (about 2.5 h faster over a full run).
+    # Compile used to be off because it degraded training quality; those A/Bs predate
+    # PR #600, which fixed Dynamo skipping RoPE, and a compiled 30k-step A/B since
+    # matched eager within seed noise.
     config.compile_model = True
-    config.compile_model_forward = True
     return config
 
 
