@@ -88,7 +88,10 @@ def _worker_own_process_group(worker_id: int, rank_pid: int | None = None) -> No
     dies, however the rank dies; otherwise a worker whose rank was killed would
     outlive it. ``rank_pid`` is None under forkserver (the parent is the
     forkserver process, which a preemption's SIGTERM stops), and macOS has no
-    such signal, so there an orphan is still possible.
+    such signal, so there an orphan is still possible. The signal follows the
+    thread that started the worker, not the whole rank: the trainer iterates the
+    loader from the rank's main thread, but workers first started from a
+    short-lived thread would be killed when that thread ends.
     """
     if hasattr(os, "setpgid"):  # not on Windows
         os.setpgid(0, 0)
