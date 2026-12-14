@@ -294,6 +294,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         band_dropout_modalities: list[str] | None = None,
         patch_embed_hidden_sizes: list[int] | None = None,
         post_proj_hidden_sizes: list[int] | None = None,
+        per_patch_resize: bool = False,
     ):
         """Initialize the patch embeddings.
 
@@ -327,6 +328,9 @@ class MultiModalPatchEmbeddings(nn.Module):
                 applied AFTER the patch projection. Each entry adds a
                 ReLU -> Linear(prev, h) layer, applied before the norm. Only applies
                 to the spatial branch (FlexiPatchEmbed).
+            per_patch_resize: If True, below the base patch size each patch is resized
+                to the base patch size on its own instead of resizing the whole image
+                (see ``FlexiPatchEmbed``).
         """
         super().__init__()
         self.max_patch_size = max_patch_size
@@ -339,6 +343,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         self.band_dropout_modalities = band_dropout_modalities
         self.patch_embed_hidden_sizes = patch_embed_hidden_sizes
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
+        self.per_patch_resize = per_patch_resize
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
 
@@ -404,6 +409,7 @@ class MultiModalPatchEmbeddings(nn.Module):
                         use_linear_patch_embed=self.use_linear_patch_embed,
                         patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
                         post_proj_hidden_sizes=self.post_proj_hidden_sizes,
+                        per_patch_resize=self.per_patch_resize,
                     )
                     for idx, channel_set_idxs in enumerate(bandset_indices)
                 }
@@ -2039,6 +2045,7 @@ class Encoder(FlexiVitBase):
         band_dropout_modalities: list[str] | None = None,
         patch_embed_hidden_sizes: list[int] | None = None,
         post_proj_hidden_sizes: list[int] | None = None,
+        per_patch_resize: bool = False,
         position_encoding: str = "absolute",
         rope_base: float = 10000.0,
         rope_coordinate_scale: float = 1.0,
@@ -2092,6 +2099,10 @@ class Encoder(FlexiVitBase):
             post_proj_hidden_sizes: Optional list of hidden layer widths for an MLP
                 applied AFTER the patch projection. Each entry adds a
                 ReLU -> Linear(prev, h) layer, applied before the norm.
+            per_patch_resize: If True, below the max patch size each patch is resized
+                on its own in the patch embedding instead of resizing the whole image,
+                so masked neighbours' pixels cannot reach a visible token. False keeps
+                the behaviour the released v1.x weights were trained with.
             position_encoding: Position encoding mode; one of the
                 ``PositionEncoding`` values.
             rope_base: Frequency base for axial RoPE.
@@ -2152,6 +2163,7 @@ class Encoder(FlexiVitBase):
         self.band_dropout_modalities = band_dropout_modalities
         self.patch_embed_hidden_sizes = patch_embed_hidden_sizes
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
+        self.per_patch_resize = per_patch_resize
         self.patch_embeddings = MultiModalPatchEmbeddings(
             self.supported_modality_names,
             self.max_patch_size,
@@ -2163,6 +2175,7 @@ class Encoder(FlexiVitBase):
             band_dropout_modalities=self.band_dropout_modalities,
             patch_embed_hidden_sizes=self.patch_embed_hidden_sizes,
             post_proj_hidden_sizes=self.post_proj_hidden_sizes,
+            per_patch_resize=self.per_patch_resize,
         )
         self.output_embedding_size = output_embedding_size
         # If output_embedding_size is set, project tokens to that size after attention
@@ -3387,6 +3400,9 @@ class EncoderConfig(Config):
     band_dropout_modalities: list[str] | None = None
     patch_embed_hidden_sizes: list[int] | None = None
     post_proj_hidden_sizes: list[int] | None = None
+    # Resize each patch to the base patch size on its own (no cross-patch leak below the
+    # base patch size). False keeps the whole-image resize the released v1.x weights use.
+    per_patch_resize: bool = False
     position_encoding: str = "absolute"
     rope_base: float = 10000.0
     rope_coordinate_scale: float = 1.0
