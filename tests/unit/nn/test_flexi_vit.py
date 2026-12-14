@@ -415,14 +415,8 @@ class TestFlexiVitBase:
             "sentinel2_l2a": torch.zeros(1, 1, 1, 3, 1, 32),
             "landsat": torch.zeros(1, 1, 1, 3, 1, 32),
         }
-        masks_dict = {
-            "sentinel2_l2a_mask": torch.zeros(1, 1, 1, 3, 1),
-            "landsat_mask": torch.zeros(1, 1, 1, 3, 1),
-        }
-
         positions = model.build_rope_positions(
             tokens_only_dict=tokens_only_dict,
-            original_masks_dict=masks_dict,
             patch_size=4,
             input_res=10,
             timestamps=timestamps,
@@ -450,12 +444,10 @@ class TestFlexiVitBase:
             position_encoding="rope_3d",
         )
         tokens_only_dict = {"sentinel2_l2a": torch.zeros(1, 1, 1, 3, 1, 32)}
-        masks_dict = {"sentinel2_l2a_mask": torch.zeros(1, 1, 1, 3, 1)}
 
         with pytest.raises(ValueError, match="3D RoPE requires timestamps"):
             model.build_rope_positions(
                 tokens_only_dict=tokens_only_dict,
-                original_masks_dict=masks_dict,
                 patch_size=4,
                 input_res=10,
                 timestamps=None,
