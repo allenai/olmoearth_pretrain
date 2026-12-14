@@ -53,10 +53,10 @@ def test_default_normalization_is_computed_json_mean_2std() -> None:
 def test_percentile_modalities_map_p1_p99_to_0_1() -> None:
     """Percentile modalities use p1/p99; the others keep mean +/- 2 std."""
     config = NormalizationConfig(
-        computed_config="computed_20261211.json", percentile_modalities=["sentinel1"]
+        computed_config="computed_20261214.json", percentile_modalities=["sentinel1"]
     )
     normalizer = Normalizer(Strategy.COMPUTED, normalization=config)
-    stats = load_computed_config("computed_20261211.json")
+    stats = load_computed_config("computed_20261214.json")
     s1 = stats["sentinel1"]
     data = np.array([[s1["vv"]["p1"], s1["vh"]["p99"]]])
     np.testing.assert_allclose(
