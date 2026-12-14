@@ -14,8 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import rc_full_depth_s1clean_meanstd as meanstd  # noqa: E402
-import rc_full_depth_target as fdt  # noqa: E402
 from olmo_core.train.config import TrainerConfig  # noqa: E402
+from rc_full_depth_target import (  # noqa: E402
+    build_common_components,
+    build_dataloader_config,
+    build_model_config,
+    build_train_module_config,
+    build_visualize_config,
+)
 
 from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
 from olmoearth_pretrain.data.normalize import NormalizationConfig  # noqa: E402
@@ -42,13 +48,13 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
 def run() -> None:
     """Run the experiment."""
     main(
-        common_components_builder=fdt.build_common_components,
-        model_config_builder=fdt.build_model_config,
-        train_module_config_builder=fdt.build_train_module_config,
+        common_components_builder=build_common_components,
+        model_config_builder=build_model_config,
+        train_module_config_builder=build_train_module_config,
         dataset_config_builder=build_dataset_config,
-        dataloader_config_builder=fdt.build_dataloader_config,
+        dataloader_config_builder=build_dataloader_config,
         trainer_config_builder=build_trainer_config,
-        visualize_config_builder=fdt.build_visualize_config,
+        visualize_config_builder=build_visualize_config,
     )
 
 
