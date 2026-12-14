@@ -58,17 +58,6 @@ class _Store(NamedTuple):
         return int(np.prod(self.row_shape)) * self.dtype.itemsize
 
 
-def _read_npy_header(path: str) -> tuple[tuple[int, ...], np.dtype, bool, int]:
-    """Shape, dtype, Fortran order and data offset of a .npy file."""
-    with open(path, "rb") as f:
-        version = np.lib.format.read_magic(f)
-        if version == (1, 0):
-            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(f)
-        else:
-            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(f)
-        return shape, dtype, fortran_order, f.tell()
-
-
 class PrecomputedModality:
     """Reads a PrecomputedModalityConfig's samples, one pread per sample.
 
@@ -99,8 +88,12 @@ class PrecomputedModality:
             raise ValueError(f"{name}: precomputed stores must be local, got {root}")
         idx = np.load(root / INDEX_FILE)
         values_path = os.fspath(root / VALUES_FILE)
-        shape, dtype, fortran_order, offset = _read_npy_header(values_path)
-        if fortran_order:
+        # Only for the header: mapping the file reads none of its data.
+        values = np.load(values_path, mmap_mode="r")
+        shape, dtype, offset = values.shape, values.dtype, values.offset
+        c_order = values.flags.c_contiguous
+        del values
+        if not c_order:
             raise ValueError(f"{name}: {VALUES_FILE} must be in C order")
         if idx.ndim != 1 or len(idx) != shape[0]:
             raise ValueError(
@@ -116,11 +109,7 @@ class PrecomputedModality:
                 f"[M, H, W] or [M, H, W, {self.spec.num_bands}]"
             )
         fd = os.open(values_path, os.O_RDONLY)
-        store = _Store(idx, fd, offset, tuple(shape[1:]), dtype)
-        if os.fstat(fd).st_size < offset + shape[0] * store.row_bytes:
-            os.close(fd)
-            raise ValueError(f"{name}: {VALUES_FILE} is shorter than its header says")
-        return store
+        return _Store(idx, fd, offset, tuple(shape[1:]), dtype)
 
     def _read_row(self, store: _Store, pos: int) -> np.ndarray:
         row_bytes = store.row_bytes

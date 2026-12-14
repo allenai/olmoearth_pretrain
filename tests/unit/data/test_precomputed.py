@@ -158,7 +158,7 @@ def test_truncated_values_rejected(tmp_path: Path) -> None:
     values_file = Path(path) / "values.npy"
     values_file.write_bytes(values_file.read_bytes()[:-10])
     modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
-    with pytest.raises(ValueError, match="shorter"):
+    with pytest.raises(ValueError):
         modality.get(3, 4, 4)
 
 
