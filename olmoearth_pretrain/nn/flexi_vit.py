@@ -24,7 +24,7 @@ from olmoearth_pretrain.datatypes import (
     MaskValue,
     TokensAndMasks,
 )
-from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.attention import Block, Mlp
 from olmoearth_pretrain.nn.conv_skip import ConvSkip, ConvSkipConfig
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
@@ -1579,6 +1579,9 @@ class AttentionPooler(nn.Module):
     a baked hyperparameter (it follows the input).
     """
 
+    # Cells per attention call in the local read (see _local_read_and_self_attend).
+    LOCAL_CHUNK_CELLS = 2048
+
     def __init__(
         self,
         encoder_embedding_size: int,
@@ -1594,6 +1597,7 @@ class AttentionPooler(nn.Module):
         student_dims: list[int] | None = None,
         student_output_norm: bool = False,
         local_read: bool = False,
+        kv_mlp_hidden: int | None = None,
     ) -> None:
         """Initialize the AttentionPooler.
 
@@ -1646,6 +1650,8 @@ class AttentionPooler(nn.Module):
         # stage-B grid), each cell's location queries read only the 3x3 neighbourhood of
         # cell tokens and self-attend only within their cell, packed per cell.
         self.local_read = local_read
+        if kv_mlp_hidden is not None and per_depth_read_proj and pooler_depth > 1:
+            raise ValueError("kv_mlp_hidden needs the shared read projection")
         if not use_2d_rope:
             # With a single cloned query the cells are identical at init and stay
             # symmetric without a per-cell positional signal; RoPE is what breaks it.
@@ -1679,6 +1685,17 @@ class AttentionPooler(nn.Module):
                 if attn_dim is not None
                 else nn.Linear(encoder_embedding_size, pooler_dim)
             )
+            if kv_mlp_hidden is not None:
+                # Arm HC12-SPP384 (2026-12-14): the read's K/V source is brought to
+                # pooler_dim by an MLP (encoder -> kv_mlp_hidden -> pooler_dim, GELU)
+                # after input_norm, instead of the single Linear.
+                if attn_dim is not None:
+                    raise ValueError("kv_mlp_hidden cannot be combined with attn_dim")
+                self.kv_proj = Mlp(
+                    encoder_embedding_size,
+                    hidden_features=kv_mlp_hidden,
+                    out_features=pooler_dim,
+                )
         # The location-token grid is a purely spatial map, so the reads and the
         # self-attention both rotate over (row, col) only.
         read_position_encoding = (
@@ -1859,17 +1876,33 @@ class AttentionPooler(nn.Module):
             if self.per_depth_read_proj
             else gather(self.kv_proj(self.input_norm(patch_tokens)))
         )
+        # The packed batch is B * cells; CUDA scaled_dot_product_attention fails with
+        # "invalid configuration argument" once batch * heads passes 2^16, so the blocks
+        # run on chunks of the packed batch (cells are independent, so this is exact).
+        chunk = self.LOCAL_CHUNK_CELLS
         for i, read_blk in enumerate(self.read_blocks):
             kv = (
                 shared_kv
                 if shared_kv is not None
                 else gather(self.kv_projs[i](self.input_norms[i](patch_tokens)))
             )
-            q = read_blk(
-                x=q, y=kv, attn_mask=read_mask, rope_positions=q_pos, rope_positions_y=k_pos
-            )
+            outs = []
+            for lo in range(0, q.shape[0], chunk):
+                sl = slice(lo, lo + chunk)
+                q_c = read_blk(
+                    x=q[sl],
+                    y=kv[sl],
+                    attn_mask=read_mask[sl],
+                    rope_positions=q_pos[sl] if q_pos is not None else None,
+                    rope_positions_y=k_pos[sl] if k_pos is not None else None,
+                )
+                outs.append(
+                    self.self_attn_blocks[i](
+                        x=q_c, rope_positions=q_pos[sl] if q_pos is not None else None
+                    )
+                )
             del kv
-            q = self.self_attn_blocks[i](x=q, rope_positions=q_pos)
+            q = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
         return rearrange(
             q, "(b h w) (r1 r2) d -> b (h r1 w r2) d", b=batch_size, h=n_h, w=n_w, r1=r, r2=r
         )
@@ -2240,6 +2273,9 @@ class AttentionPoolerConfig(Config):
     # Arm HC12-SPP-L (2026-12-14): local per-cell reads (3x3 cell neighbourhood) and
     # within-cell self-attention; needs one encoder token per cell (the HC encoder).
     local_read: bool = False
+    # Arm HC12-SPP384 (2026-12-14): read K/V projection is an MLP with this hidden width
+    # (encoder -> kv_mlp_hidden -> pooler_dim) instead of one Linear.
+    kv_mlp_hidden: int | None = None
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2314,6 +2350,7 @@ class AttentionPoolerConfig(Config):
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
             local_read=self.local_read,
+            kv_mlp_hidden=self.kv_mlp_hidden,
         )
 
 
