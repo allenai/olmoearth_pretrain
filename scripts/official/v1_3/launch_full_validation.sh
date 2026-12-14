@@ -4,7 +4,7 @@
 # Trains scripts/official/v1_3/rc_ld1_pixtgt_offset_pix512.py for the full production
 # schedule (300 epochs, 667,200 steps) with the seeds of the reference run rpjc5up2
 # (W&B 20260921_perceiver_shapes, 119.9 h wall clock). The recipe itself turns on the
-# grouped patch-disc loss, cast-once bf16 weights, reserved CPU cores, and per-block plus
+# grouped patch-disc loss, cast-once bf16 weights, and per-block plus
 # whole-forward torch.compile; this launcher adds the NVMe dataset cache and shared batch
 # shapes.
 #
