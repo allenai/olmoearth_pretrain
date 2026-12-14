@@ -257,14 +257,11 @@ class _Samples:
     def __len__(self) -> int:
         return len(self.ids)
 
-    def __getitem__(self, i: int) -> tuple[int, Any]:
+    def __getitem__(self, i: int) -> tuple[int, dict[str, np.ndarray] | None]:
         sid = self.ids[i]
-        try:
-            return sid, read_inputs(
-                sid, self.inputs["s2_dir"], self.inputs["s1_dir"], self.captures
-            )
-        except Exception as e:  # noqa: BLE001  (recorded per chunk; row left empty)
-            return sid, repr(e)[:300]
+        return sid, read_inputs(
+            sid, self.inputs["s2_dir"], self.inputs["s1_dir"], self.captures
+        )
 
 
 def _first(batch: list[Any]) -> Any:
@@ -313,14 +310,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             collate_fn=_first,
             prefetch_factor=4 if args.num_workers else None,
         )
-        stats: dict[str, Any] = {"written": 0, "no_input": 0, "errors": []}
+        stats: dict[str, Any] = {"written": 0, "no_input": 0}
         for sid, inputs in loader:
             row = int(np.searchsorted(idx, id_map[sid]))
-            if not isinstance(inputs, dict):
-                if inputs is None:
-                    stats["no_input"] += 1
-                else:
-                    stats["errors"].append([sid, inputs])
+            if inputs is None:
+                stats["no_input"] += 1
                 os.pwrite(fd, empty_row(dtype), offset + row * row_bytes)
                 continue
             with torch.no_grad():
@@ -338,11 +332,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         tmp.write_text(json.dumps(stats))
         os.replace(tmp, done / f"{c}.json")
         logger.info(
-            "chunk %d: %d written, %d no input, %d errors, %.0fs",
+            "chunk %d: %d written, %d no input, %.0fs",
             c,
             stats["written"],
             stats["no_input"],
-            len(stats["errors"]),
             stats["seconds"],
         )
         n_done += 1
