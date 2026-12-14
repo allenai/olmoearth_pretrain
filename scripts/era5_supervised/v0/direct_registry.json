@@ -410,7 +410,7 @@
       "label_extractor_name": "per_pixel_regression_to_scalar",
       "modality_layer_name": "era5_daily",
       "model_yaml_path": "configs/dfmc1000h_era5d.yaml",
-      "notes": "1000-hour DFMC supervised training, all methods. Complete 448-day histories only; 19019 train and the same 907 gravimetric validation labels as dfmc1000h_grav_eval. Use common.eval_tasks=[dfmc1000h_grav_eval] for comparable frozen-encoder probes. No test split.",
+      "notes": "1000-hour DFMC supervised training, all methods. Complete 448-day histories only; 19019 train and the same 907 gravimetric validation labels as dfmc1000h_grav_eval. Use common.eval_tasks=[dfmc1000h_grav_eval] for comparable frozen-encoder probes. No test split. Old split: its training windows include the val/test sites of dfmc1000h_grav, so never score it there.",
       "num_classes": 1,
       "probe_lr": 0.01,
       "tags": {
@@ -430,6 +430,38 @@
       },
       "weka_path": "/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000"
     },
+    "dfmc1000h_grav": {
+      "groups": [
+        "spatial_split"
+      ],
+      "has_test": true,
+      "height_width": 1,
+      "label_extractor_name": "per_pixel_regression_to_scalar",
+      "modality_layer_name": "era5_daily",
+      "model_yaml_path": "configs/dfmc1000h_era5d.yaml",
+      "notes": "1000-hour DFMC gravimetric linear-probe benchmark on its own dataset: the 2,752 gravimetric windows with complete 448-day ERA5 histories of dfmc/h1000, copied by dataset_creation/dfmc/copy_eval_windows.py with the 2026-12-12 splits (21 whole spatial cells moved from train): 1549 train / 599 val / 604 test. Supersedes dfmc1000h_grav_eval for new runs.",
+      "num_classes": 1,
+      "probe_lr": 0.03,
+      "tags": {
+        "split": "train"
+      },
+      "target_mean": 15.162436610716592,
+      "target_std": 11.213878649057996,
+      "task_type": "regression",
+      "test_groups": [
+        "spatial_split"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "spatial_split"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000_grav_eval"
+    },
     "dfmc1000h_grav_eval": {
       "groups": [
         "spatial_split"
@@ -439,7 +471,7 @@
       "label_extractor_name": "per_pixel_regression_to_scalar",
       "modality_layer_name": "era5_daily",
       "model_yaml_path": "configs/dfmc1000h_era5d.yaml",
-      "notes": "1000-hour DFMC gravimetric linear-probe benchmark. Complete 448-day histories only; 1845 train and 907 merged original val/test labels. No test split.",
+      "notes": "1000-hour DFMC gravimetric linear-probe benchmark. Complete 448-day histories only; 1845 train and 907 merged original val/test labels. No test split. Old split (2026-12-12): superseded by dfmc1000h_grav.",
       "num_classes": 1,
       "probe_lr": 0.03,
       "tags": {
