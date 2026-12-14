@@ -23,6 +23,7 @@ from olmoearth_pretrain.evals.metrics import (
     EvalMetric,
     EvalResult,
     EvalTaskResult,
+    ExtraTestMetrics,
     classification_metrics,
     metric_higher_is_better,
     regression_metrics,
@@ -358,6 +359,7 @@ def train_and_eval_probe(
     use_dice_loss: bool = False,
     primary_metric: EvalMetric | None = None,
     primary_metric_class: int | None = None,
+    extra_test_metrics: ExtraTestMetrics | None = None,
 ) -> EvalTaskResult:
     """Run a linear probe on the OlmoEarth Pretrain model.
 
@@ -632,6 +634,10 @@ def train_and_eval_probe(
             primary_metric_class=primary_metric_class,
             scores=all_scores,
         )
+        if extra_test_metrics is not None:
+            test_result.metrics.update(
+                extra_test_metrics(all_preds, all_labels, config.num_classes)
+            )
         if n_bootstrap == 0:
             logger.info(f"Test result: {test_result}")
 
