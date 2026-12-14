@@ -379,7 +379,7 @@ def test_check_eval_normalization() -> None:
     from olmoearth_pretrain.data.normalize import NormalizationConfig
     from olmoearth_pretrain.internal.experiment import check_eval_normalization
 
-    new = NormalizationConfig(computed_config="computed_20261211.json")
+    new = NormalizationConfig(computed_config="computed_20261214.json")
     check_eval_normalization(_norm_check_config(None, None))
     check_eval_normalization(_norm_check_config(None, NormalizationConfig()))
     check_eval_normalization(_norm_check_config(new, new))
@@ -390,7 +390,7 @@ def test_check_eval_normalization() -> None:
             _norm_check_config(
                 new,
                 NormalizationConfig(
-                    computed_config="computed_20261211.json",
+                    computed_config="computed_20261214.json",
                     percentile_modalities=["sentinel1"],
                 ),
             )

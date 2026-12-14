@@ -38,7 +38,7 @@ def test_eval_task_subset_that_cannot_be_applied_raises(
 def test_eval_job_normalizes_as_the_training_run() -> None:
     """The eval job's evaluator gets the normalization the training dataset used."""
     norm = NormalizationConfig(
-        computed_config="computed_20261211.json", percentile_modalities=["sentinel1"]
+        computed_config="computed_20261214.json", percentile_modalities=["sentinel1"]
     )
     user_mod = SimpleNamespace(
         build_dataset_config=lambda common: SimpleNamespace(normalization=norm)
