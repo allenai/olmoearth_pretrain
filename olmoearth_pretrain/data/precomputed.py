@@ -27,8 +27,7 @@ class PrecomputedModalityConfig(Config):
     Args:
         path: Directory with idx.npy and values.npy.
         scale: Stored values are multiplied by this (e.g. 0.1 for decimetres to metres).
-        nodata: Stored value marking an unlabelled pixel, if any. NaN is allowed (a
-            pixel is unlabelled if any of its channels is NaN).
+        nodata: Stored value marking an unlabelled pixel, if any.
         fill_value: Value written to unlabelled pixels. MISSING_VALUE suits pixel-level
             losses that skip missing pixels (the supervision head). As a latent-MIM
             target, use a value outside the data range instead: token masks only look
