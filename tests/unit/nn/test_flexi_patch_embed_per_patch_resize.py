@@ -6,6 +6,8 @@ leak into visible tokens. These tests pin the opt-in per-patch resize, and that 
 default (what the released weights were trained with) is unchanged.
 """
 
+from collections.abc import Iterator
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -14,7 +16,7 @@ from einops import rearrange
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchEmbed
-from olmoearth_pretrain.nn.flexi_vit import EncoderConfig
+from olmoearth_pretrain.nn.flexi_vit import Encoder, EncoderConfig
 
 S2 = Modality.SENTINEL2_L2A.name
 LATLON = Modality.LATLON.name
@@ -23,7 +25,7 @@ DECODER = MaskValue.DECODER.value
 
 
 @pytest.fixture(autouse=True)
-def _fp32_matmul_highest():
+def _fp32_matmul_highest() -> Iterator[None]:
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     yield
@@ -49,7 +51,9 @@ def _embed(
 
 @pytest.mark.parametrize("ps", [1, 2, 4, 8])
 @pytest.mark.parametrize("hidden,linear", [(None, True), ([8], True), (None, False)])
-def test_perturbing_one_patch_changes_only_that_token(ps, hidden, linear) -> None:
+def test_perturbing_one_patch_changes_only_that_token(
+    ps: int, hidden: list[int] | None, linear: bool
+) -> None:
     """+100 on one patch of one timestep changes that token's embedding and no other."""
     embed = _embed(hidden, linear)
     torch.manual_seed(1)
@@ -118,7 +122,7 @@ def test_default_is_the_whole_image_resize() -> None:
     assert changed.sum() > 1
 
 
-def _encoder(per_patch_resize: bool = True):
+def _encoder(per_patch_resize: bool = True) -> Encoder:
     torch.manual_seed(0)
     return EncoderConfig(
         supported_modality_names=[S2, LATLON],
@@ -159,13 +163,15 @@ def _batch(ps: int, b: int = 2, t: int = 2, n: int = 4) -> MaskedOlmoEarthSample
 
 
 @pytest.mark.parametrize("ps", [1, 2, 4, 8])
-def test_hidden_inputs_do_not_leak_into_the_encoder(ps) -> None:
+def test_hidden_inputs_do_not_leak_into_the_encoder(ps: int) -> None:
     """+100 on every hidden S2 value leaves every visible encoder output bit-identical."""
     encoder = _encoder().eval()
     batch = _batch(ps)
+    mask = batch.sentinel2_l2a_mask
+    assert mask is not None
     noise = torch.zeros_like(batch.sentinel2_l2a)
     for s, bands in enumerate(Modality.SENTINEL2_L2A.bandsets_as_indices()):
-        noise[..., bands] = 100.0 * (batch.sentinel2_l2a_mask[..., s : s + 1] != ONLINE)
+        noise[..., bands] = 100.0 * (mask[..., s : s + 1] != ONLINE)
     assert noise.any()
     noisy = batch._replace(sentinel2_l2a=batch.sentinel2_l2a + noise)
     with torch.no_grad():
@@ -182,9 +188,11 @@ def test_default_encoder_leaks_below_the_base_patch_size() -> None:
     encoder = _encoder(per_patch_resize=False).eval()
     ps = 4
     batch = _batch(ps)
+    mask = batch.sentinel2_l2a_mask
+    assert mask is not None
     noise = torch.zeros_like(batch.sentinel2_l2a)
     for s, bands in enumerate(Modality.SENTINEL2_L2A.bandsets_as_indices()):
-        noise[..., bands] = 100.0 * (batch.sentinel2_l2a_mask[..., s : s + 1] != ONLINE)
+        noise[..., bands] = 100.0 * (mask[..., s : s + 1] != ONLINE)
     noisy = batch._replace(sentinel2_l2a=batch.sentinel2_l2a + noise)
     with torch.no_grad():
         a = encoder(batch, patch_size=ps, input_res=10)["tokens_and_masks"]
