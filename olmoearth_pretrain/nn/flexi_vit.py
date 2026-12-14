@@ -2465,7 +2465,9 @@ class Encoder(FlexiVitBase):
         # already a no-op but we could remove entirely
         exit_ids_seq = self.create_exit_seqs(tokens_only_dict, token_exit_cfg, layout)
         # exited tokens are just the linear projection
-        exited_tokens = layout.collapse(tokens_only_dict)
+        exited_tokens = (
+            layout.collapse(tokens_only_dict) if exit_ids_seq is not None else None
+        )
 
         tokens_dict = self.composite_encodings.forward(
             tokens_only_dict,
@@ -2547,6 +2549,7 @@ class Encoder(FlexiVitBase):
                 exit_ids_seq, bool_mask
             )
             # still linear projections
+            assert exited_tokens is not None
             exited_tokens, _, _, _, _ = self.remove_masked_tokens(
                 exited_tokens, bool_mask
             )
