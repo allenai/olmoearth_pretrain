@@ -120,24 +120,52 @@ def test_unsorted_index(tmp_path: Path) -> None:
         modality.get(3, 4, 4)
 
 
-def test_pickle_drops_arrays(bluetopo: PrecomputedModality) -> None:
-    """Pickling for dataloader workers leaves the arrays to be reopened."""
+def test_pickle_drops_store(bluetopo: PrecomputedModality) -> None:
+    """Pickling for dataloader workers leaves the store to be reopened."""
     bluetopo.get(3, 4, 4)
-    assert bluetopo._arrays is not None
+    assert bluetopo._store is not None
     restored = pickle.loads(pickle.dumps(bluetopo))
-    assert restored._arrays is None and restored._rows is None
+    assert restored._store is None
     assert restored.get(3, 4, 4) is not None
 
 
-def test_pread_matches_memory_map(tmp_path: Path) -> None:
-    """Rows read with pread equal the memory-mapped rows, for every row and dtype."""
-    rng = np.random.default_rng(0)
-    for dtype in (np.int8, np.int16, np.float32):
-        values = rng.integers(-100, 100, size=(5, 4, 4)).astype(dtype)
-        path = write_arrays(tmp_path / np.dtype(dtype).name, np.arange(5) * 2, values)
-        modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
-        _, mapped = modality._load()
-        assert modality._rows is not None
-        for pos in range(5):
-            row = modality._row(mapped, pos)
-            assert row.dtype == dtype and np.array_equal(row, values[pos])
+@pytest.mark.parametrize("dtype", [np.int8, np.int16, np.float32, ">f4"])
+def test_rows_match_np_load(tmp_path: Path, dtype: str) -> None:
+    """Every row read back equals the array np.save wrote, for several dtypes."""
+    values = np.random.default_rng(0).integers(-100, 100, size=(5, 4, 4)).astype(dtype)
+    path = write_arrays(tmp_path / "store", np.arange(5) * 2, values)
+    modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+    for pos in range(5):
+        got = modality.get(2 * pos, 4, 4)
+        assert got is not None
+        assert np.array_equal(got[:, :, 0, 0], values[pos].astype(np.float32))
+
+
+def test_fortran_order_rejected(tmp_path: Path) -> None:
+    """values.npy must be in C order."""
+    values = np.asfortranarray(np.zeros((2, 4, 4), dtype=np.int16))
+    path = write_arrays(tmp_path / "fortran", np.array([3, 7]), values)
+    modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+    with pytest.raises(ValueError, match="C order"):
+        modality.get(3, 4, 4)
+
+
+def test_truncated_values_rejected(tmp_path: Path) -> None:
+    """A values.npy shorter than its header is caught when the store is opened."""
+    path = write_arrays(
+        tmp_path / "short", np.array([3, 7]), np.zeros((2, 4, 4), dtype=np.int16)
+    )
+    values_file = Path(path) / "values.npy"
+    values_file.write_bytes(values_file.read_bytes()[:-10])
+    modality = PrecomputedModality("bluetopo", PrecomputedModalityConfig(path=path))
+    with pytest.raises(ValueError, match="shorter"):
+        modality.get(3, 4, 4)
+
+
+def test_remote_path_rejected() -> None:
+    """Only local stores are supported."""
+    modality = PrecomputedModality(
+        "bluetopo", PrecomputedModalityConfig(path="gs://bucket/store")
+    )
+    with pytest.raises(ValueError, match="local"):
+        modality.get(3, 4, 4)

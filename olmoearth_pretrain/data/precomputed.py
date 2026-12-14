@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from upath import UPath
@@ -25,7 +25,7 @@ class PrecomputedModalityConfig(Config):
     are treated as missing the modality.
 
     Args:
-        path: Directory with idx.npy and values.npy.
+        path: Local directory with idx.npy and values.npy (C order, as np.save writes).
         scale: Stored values are multiplied by this (e.g. 0.1 for decimetres to metres).
         nodata: Stored value marking an unlabelled pixel, if any.
         fill_value: Value written to unlabelled pixels. MISSING_VALUE suits pixel-level
@@ -43,81 +43,104 @@ class PrecomputedModalityConfig(Config):
     min_valid_fraction: float = 0.0
 
 
+class _Store(NamedTuple):
+    """An opened store: its sample index and where values.npy's rows are."""
+
+    idx: np.ndarray
+    fd: int
+    offset: int
+    row_shape: tuple[int, ...]
+    dtype: np.dtype
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes per row of values.npy."""
+        return int(np.prod(self.row_shape)) * self.dtype.itemsize
+
+
+def _read_npy_header(path: str) -> tuple[tuple[int, ...], np.dtype, bool, int]:
+    """Shape, dtype, Fortran order and data offset of a .npy file."""
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        if version == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(f)
+        else:
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(f)
+        return shape, dtype, fortran_order, f.tell()
+
+
 class PrecomputedModality:
-    """Lazily memory-maps a PrecomputedModalityConfig's arrays and looks up samples."""
+    """Reads a PrecomputedModalityConfig's samples, one pread per sample.
+
+    Rows are read with pread rather than through a memory map: on a network
+    filesystem a page fault reads ahead far more than one row (on WEKA, random 2 MB
+    rows were ~10x slower through a map), which starves the dataloader.
+    """
 
     def __init__(self, name: str, config: PrecomputedModalityConfig) -> None:
-        """Check the modality can be precomputed; the arrays are opened on first use."""
+        """Check the modality can be precomputed; the store is opened on first use."""
         spec = Modality.get(name)
         if not spec.is_spatial or spec.is_multitemporal:
             raise ValueError(f"Precomputed modality {name} must be spatial and static")
         self.spec = spec
         self.config = config
-        self._arrays: tuple[np.ndarray, np.ndarray] | None = None
-        # (fd, byte offset of row 0, bytes per row) when rows can be read with pread.
-        self._rows: tuple[int, int, int] | None = None
+        self._store: _Store | None = None
 
     def __getstate__(self) -> dict[str, Any]:
-        """Drop the opened arrays so dataloader workers don't receive copies of them."""
+        """Drop the opened store so dataloader workers open their own."""
         state = self.__dict__.copy()
-        state["_arrays"] = None
-        state["_rows"] = None
+        state["_store"] = None
         return state
 
-    def _load(self) -> tuple[np.ndarray, np.ndarray]:
+    def _open(self) -> _Store:
         root = UPath(self.config.path)
-        idx = np.load(root / INDEX_FILE)
-        values = np.load(root / VALUES_FILE, mmap_mode="r")
         name = self.spec.name
-        if idx.ndim != 1 or len(idx) != len(values):
+        if root.protocol not in ("", "file"):
+            raise ValueError(f"{name}: precomputed stores must be local, got {root}")
+        idx = np.load(root / INDEX_FILE)
+        values_path = os.fspath(root / VALUES_FILE)
+        shape, dtype, fortran_order, offset = _read_npy_header(values_path)
+        if fortran_order:
+            raise ValueError(f"{name}: {VALUES_FILE} must be in C order")
+        if idx.ndim != 1 or len(idx) != shape[0]:
             raise ValueError(
                 f"{name}: {INDEX_FILE} has shape {idx.shape} but {VALUES_FILE} has "
-                f"{len(values)} samples"
+                f"{shape[0]} samples"
             )
         if len(idx) > 1 and not np.all(np.diff(idx) > 0):
             raise ValueError(f"{name}: {INDEX_FILE} must be sorted and unique")
-        num_bands = 1 if values.ndim == 3 else values.shape[-1]
-        if values.ndim not in (3, 4) or num_bands != self.spec.num_bands:
+        num_bands = 1 if len(shape) == 3 else shape[-1]
+        if len(shape) not in (3, 4) or num_bands != self.spec.num_bands:
             raise ValueError(
-                f"{name}: {VALUES_FILE} has shape {values.shape}, expected "
+                f"{name}: {VALUES_FILE} has shape {shape}, expected "
                 f"[M, H, W] or [M, H, W, {self.spec.num_bands}]"
             )
-        if (
-            root.protocol in ("", "file")
-            and isinstance(values, np.memmap)
-            and values.flags.c_contiguous
-        ):
-            fd = os.open(os.fspath(root / VALUES_FILE), os.O_RDONLY)
-            self._rows = (fd, values.offset, values[0].nbytes)
-        return idx, values
+        fd = os.open(values_path, os.O_RDONLY)
+        store = _Store(idx, fd, offset, tuple(shape[1:]), dtype)
+        if os.fstat(fd).st_size < offset + shape[0] * store.row_bytes:
+            os.close(fd)
+            raise ValueError(f"{name}: {VALUES_FILE} is shorter than its header says")
+        return store
 
-    def _row(self, values: np.ndarray, pos: int) -> np.ndarray:
-        """values[pos], read with one pread when possible.
-
-        Page faults on a memory map of a network filesystem read ahead far more than one
-        row: on WEKA, random rows of a 2 MB-per-row store read ~10x slower through the
-        map than with pread, which starves the dataloader.
-        """
-        if self._rows is None:
-            return np.asarray(values[pos])
-        fd, offset, row_bytes = self._rows
-        buf = os.pread(fd, row_bytes, offset + pos * row_bytes)
+    def _read_row(self, store: _Store, pos: int) -> np.ndarray:
+        row_bytes = store.row_bytes
+        buf = os.pread(store.fd, row_bytes, store.offset + pos * row_bytes)
         if len(buf) != row_bytes:
             raise OSError(f"{self.spec.name}: short read of row {pos}")
-        return np.frombuffer(buf, dtype=values.dtype).reshape(values.shape[1:])
+        return np.frombuffer(buf, dtype=store.dtype).reshape(store.row_shape)
 
     def get(self, index: int, height: int, width: int) -> np.ndarray | None:
         """Values [H, W, 1, C] for H5 sample index, or None if it has no labels.
 
         height and width are the sample's grid at this modality's resolution.
         """
-        if self._arrays is None:
-            self._arrays = self._load()
-        idx, values = self._arrays
-        pos = int(np.searchsorted(idx, index))
-        if pos == len(idx) or idx[pos] != index:
+        if self._store is None:
+            self._store = self._open()
+        store = self._store
+        pos = int(np.searchsorted(store.idx, index))
+        if pos == len(store.idx) or store.idx[pos] != index:
             return None
-        v = self._row(values, pos)
+        v = self._read_row(store, pos)
         if v.ndim == 2:
             v = v[:, :, None]
         if v.shape[:2] != (height, width):
