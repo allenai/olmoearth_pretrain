@@ -1324,7 +1324,9 @@ def _persistent_loader_script(h5py_dir: Path, work_dir: Path, body: str) -> str:
             workers = dl._persistent_loader._iterator._workers
             deadline = time.monotonic() + 60
             while not all(os.getpgid(w.pid) == w.pid for w in workers):
-                assert time.monotonic() < deadline, "workers never left the group"
+                assert time.monotonic() < deadline, "workers never left the group: " + repr(
+                    [(w.pid, os.getpgid(w.pid), w.is_alive(), w.exitcode) for w in workers]
+                )
                 time.sleep(0.05)
         """
     )
