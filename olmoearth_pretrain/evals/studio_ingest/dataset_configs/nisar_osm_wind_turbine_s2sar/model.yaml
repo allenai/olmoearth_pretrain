@@ -1,0 +1,99 @@
+# S2 / S1 / NISAR comparison eval wind_turbine (favyen 2026-12-13; s2_s1asc/bin/build_eval_roots.py in
+# /weka/dfive-default/agent/favyen/2026-12-11-favyen-naip-nisar-branch).
+# 64x64 crops at 10 m of held-out osm_sampling tiles; layers mo09-mo12 (2026-06-17..10-15); label: OSM wind turbine (3x3).
+# Inputs: S2 L2A (least-cloudy scene per period), S1 RTC vv/vh (mixed orbit directions, as in pretraining),
+# NISAR asc HH/HV (all 4 months) and desc (optional, fed when all 4 months exist). Tasks choose a subset through their input modalities.
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: /weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s2sar_wind_turbine
+    inputs:
+      sentinel2_l2a:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - sentinel2_l2a_mo09
+        - sentinel2_l2a_mo10
+        - sentinel2_l2a_mo11
+        - sentinel2_l2a_mo12
+        load_all_layers: true
+        bands:
+        - B02
+        - B03
+        - B04
+        - B08
+        - B05
+        - B06
+        - B07
+        - B8A
+        - B11
+        - B12
+        - B01
+        - B09
+        passthrough: true
+        required: true
+      sentinel1:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - sentinel1_mo09
+        - sentinel1_mo10
+        - sentinel1_mo11
+        - sentinel1_mo12
+        load_all_layers: true
+        bands:
+        - vv
+        - vh
+        passthrough: true
+        required: true
+      nisar_asc:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - nisar_asc_mo09
+        - nisar_asc_mo10
+        - nisar_asc_mo11
+        - nisar_asc_mo12
+        load_all_layers: true
+        bands:
+        - HHHH
+        - HVHV
+        passthrough: true
+        required: true
+      nisar_desc:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - nisar_desc_mo09
+        - nisar_desc_mo10
+        - nisar_desc_mo11
+        - nisar_desc_mo12
+        load_all_layers: true
+        bands:
+        - HHHH
+        - HVHV
+        passthrough: true
+        required: false
+      targets:
+        data_type: raster
+        layers:
+        - label_raster
+        bands:
+        - label
+        is_target: true
+    task:
+      class_path: rslearn.train.tasks.multi_task.MultiTask
+      init_args:
+        tasks:
+          eval_task:
+            class_path: rslearn.train.tasks.segmentation.SegmentationTask
+            init_args:
+              num_classes: 2
+              nodata_value: 255
+              metric_kwargs:
+                average: macro
+        input_mapping:
+          eval_task:
+            targets: targets
+    batch_size: 8
+    num_workers: 16

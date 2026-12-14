@@ -1,0 +1,97 @@
+# S2 / S1 / NISAR comparison eval lfmc (favyen 2026-12-13; s2_s1asc/bin/build_eval_roots.py in
+# /weka/dfive-default/agent/favyen/2026-12-11-favyen-naip-nisar-branch).
+# 63x63 windows at 10 m around FEMS LFMC sites; layers m1-m4 = 4 x 30 d before the sample date; label: LFMC % (FEMS field samples 2026-06..10) at the center pixel (31,31) only.
+# Inputs: S2 L2A (least-cloudy scene per period), S1 RTC vv/vh (mixed orbit directions, as in pretraining),
+# NISAR asc / desc HH/HV (missing months = zero placeholders, masked MISSING by the loader). Tasks choose a subset through their input modalities.
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: /weka/dfive-default/helios/dataset_creation/nisar_osm_evals/s2sar_lfmc
+    inputs:
+      sentinel2_l2a:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - sentinel2_l2a_m1
+        - sentinel2_l2a_m2
+        - sentinel2_l2a_m3
+        - sentinel2_l2a_m4
+        load_all_layers: true
+        bands:
+        - B02
+        - B03
+        - B04
+        - B08
+        - B05
+        - B06
+        - B07
+        - B8A
+        - B11
+        - B12
+        - B01
+        - B09
+        passthrough: true
+        required: true
+      sentinel1:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - sentinel1_m1
+        - sentinel1_m2
+        - sentinel1_m3
+        - sentinel1_m4
+        load_all_layers: true
+        bands:
+        - vv
+        - vh
+        passthrough: true
+        required: true
+      nisar_asc:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - nisar_asc_m1
+        - nisar_asc_m2
+        - nisar_asc_m3
+        - nisar_asc_m4
+        load_all_layers: true
+        bands:
+        - HHHH
+        - HVHV
+        passthrough: true
+        required: true
+      nisar_desc:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - nisar_desc_m1
+        - nisar_desc_m2
+        - nisar_desc_m3
+        - nisar_desc_m4
+        load_all_layers: true
+        bands:
+        - HHHH
+        - HVHV
+        passthrough: true
+        required: true
+      targets:
+        data_type: raster
+        dtype: FLOAT32
+        layers:
+        - labels
+        bands:
+        - value
+        is_target: true
+    task:
+      class_path: rslearn.train.tasks.multi_task.MultiTask
+      init_args:
+        tasks:
+          eval_task:
+            class_path: rslearn.train.tasks.per_pixel_regression.PerPixelRegressionTask
+            init_args:
+              nodata_value: -1
+        input_mapping:
+          eval_task:
+            targets: targets
+    batch_size: 8
+    num_workers: 16
