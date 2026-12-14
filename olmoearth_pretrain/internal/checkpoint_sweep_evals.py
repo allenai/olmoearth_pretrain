@@ -52,6 +52,7 @@ from olmoearth_pretrain.internal.all_evals import (
     EMBED_DIAG_TASKS,
     EMBEDDING_EVAL_TASKS,
     EVAL_TASKS,
+    TILING_DIAG_TASKS,
     load_user_module,
 )
 from olmoearth_pretrain.internal.constants import EVAL_WANDB_PROJECT, WANDB_ENTITY
@@ -177,7 +178,7 @@ def evaluate_checkpoints(
 
             val_result = result.val_result
             test_result = result.test_result
-            metrics: dict[str, float | int] = {CHECKPOINT_STEP_METRIC: step_num}
+            metrics: dict[str, Any] = {CHECKPOINT_STEP_METRIC: step_num}
 
             if val_result is not None:
                 metrics.update(
@@ -205,6 +206,13 @@ def evaluate_checkpoints(
                     metrics[
                         f"eval_embed_diagnostics/{evaluator.evaluation_name}/{k}"
                     ] = v
+            if result.pca_rgb is not None and wandb_callback.enabled:
+                metrics[
+                    f"eval_embed_diagnostics/{evaluator.evaluation_name}/pca_rgb"
+                ] = wandb_callback.wandb.Image(
+                    result.pca_rgb,
+                    caption=f"{evaluator.evaluation_name} step {step_num}",
+                )
 
             metrics[f"eval_time/{evaluator.evaluation_name}"] = eval_time
 
@@ -231,9 +239,11 @@ def evaluate_checkpoints(
 
 
 def _get_eval_tasks() -> dict:
-    """Select task set based on the EMBEDDING_* env vars."""
+    """Select task set based on the *_DIAGNOSTICS_ONLY / EMBEDDING_EVALS env vars."""
     if os.environ.get("EMBEDDING_DIAGNOSTICS_ONLY"):
         return EMBED_DIAG_TASKS
+    if os.environ.get("TILING_DIAGNOSTICS_ONLY"):
+        return TILING_DIAG_TASKS
     if os.environ.get("EMBEDDING_EVALS"):
         return EMBEDDING_EVAL_TASKS
     return EVAL_TASKS

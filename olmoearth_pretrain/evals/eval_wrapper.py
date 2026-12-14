@@ -105,10 +105,12 @@ class EvalWrapper:
         # heads. CLASSIFICATION and WINDOW_REGRESSION are per-sample, so they pool
         # over space to a single (B, D) embedding. POINT_PAIR_CLASSIFICATION keeps
         # the grid so the wrapper can select the tokens under the query points.
+        # DIAGNOSTIC keeps the grid for label-free spatial diagnostics.
         self.spatial_pool = task_type in (
             TaskType.SEGMENTATION,
             TaskType.PER_PIXEL_REGRESSION,
             TaskType.POINT_PAIR_CLASSIFICATION,
+            TaskType.DIAGNOSTIC,
         )
         self.use_pooled_tokens = use_pooled_tokens
         self.eval_on_encoder_tokens = eval_on_encoder_tokens

@@ -1,7 +1,10 @@
-"""Embedding quality diagnostics for detecting representation collapse.
+"""Embedding quality diagnostics for detecting representation collapse and tiling artifacts.
 
 Computes geometry metrics on embedding matrices to diagnose failure modes
 in self-supervised pretraining (dimensional collapse, crowding, etc.).
+
+``compute_tiling_artifact_metrics`` and ``pca_rgb_image`` look for spatial
+striping / periodic grid artifacts in [N, H, W, D] embedding grids.
 
 Supports two embedding shapes:
 - [N, D]: image-level (classification). One embedding per sample.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -388,3 +392,142 @@ def compute_spatial_embedding_diagnostics(embeddings: Tensor) -> dict[str, float
             metrics[f"intra_{k}"] = v
 
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Tiling / striping artifact detection
+# ---------------------------------------------------------------------------
+
+MAX_TILING_SAMPLES = 64
+# Rows used to fit the PCA basis; every grid cell is then projected onto it.
+MAX_PCA_FIT_ROWS = 16384
+
+
+def _pca_basis(rows: Tensor, n_components: int) -> tuple[Tensor, Tensor]:
+    """Return (mean [D], components [D, k]) fitted on a fixed subsample of rows."""
+    fit_rows = _subsample(rows, MAX_PCA_FIT_ROWS).float()
+    mean = fit_rows.mean(dim=0)
+    _, _, vh = torch.linalg.svd(fit_rows - mean, full_matrices=False)
+    return mean, vh[:n_components].T
+
+
+def _row_col_variance_ratio(embeddings: Tensor) -> float:
+    """Detect striping via the variance of row means vs column means.
+
+    Horizontal stripes give a high row-mean variance relative to the column-mean
+    variance (ratio >> 1); vertical stripes give a ratio << 1.
+
+    Args:
+        embeddings: [N, H, W, D] spatial embeddings.
+
+    Returns:
+        Ratio of row-mean variance to column-mean variance (1.0 = isotropic).
+    """
+    emb = embeddings.float()
+    row_var = emb.mean(dim=2).var(dim=1).mean().item()  # rows: [N, H, D]
+    col_var = emb.mean(dim=1).var(dim=1).mean().item()  # cols: [N, W, D]
+    return row_var / (col_var + 1e-12)
+
+
+def _fourier_grid_energy(embeddings: Tensor, cell_size_px: int) -> dict[str, float]:
+    """Detect periodic grid artifacts via a 2D FFT of the first PCA component.
+
+    Measures the fraction of spectral energy (excluding DC) on the horizontal and
+    vertical frequency axes, where axis-aligned periodic artifacts concentrate,
+    and the period of the strongest axis frequency.
+
+    Args:
+        embeddings: [N, H, W, D] spatial embeddings.
+        cell_size_px: pixels per grid cell, to report the period in pixels.
+
+    Returns:
+        fft_axis_energy_frac: fraction of non-DC energy on the frequency axes.
+        fft_dominant_period_px: period of the strongest axis frequency, in pixels.
+    """
+    n, h, w, d = embeddings.shape
+    rows = embeddings.reshape(-1, d).float()
+    mean, basis = _pca_basis(rows, n_components=1)
+    pc1_map = ((rows - mean) @ basis).reshape(n, h, w)
+
+    mag = torch.fft.fft2(pc1_map, norm="ortho").abs().mean(dim=0)  # [H, W]
+    mag[0, 0] = 0.0
+
+    total_energy = mag.sum().item() + 1e-12
+    axis_energy = mag[:, 0].sum().item() + mag[0, :].sum().item()
+
+    # Skip k=1 (a single cycle across the crop is just a scene-level gradient).
+    axis_mags = [(mag[k, 0].item(), h / k) for k in range(2, h)]
+    axis_mags += [(mag[0, k].item(), w / k) for k in range(2, w)]
+    dominant_period_cells = max(axis_mags)[1] if axis_mags else 0.0
+
+    return {
+        "fft_axis_energy_frac": axis_energy / total_energy,
+        "fft_dominant_period_px": dominant_period_cells * cell_size_px,
+    }
+
+
+def compute_tiling_artifact_metrics(
+    embeddings: Tensor, cell_size_px: int = 4
+) -> dict[str, float]:
+    """Compute metrics that detect spatial tiling / striping artifacts.
+
+    - ``row_col_var_ratio``: 1.0 = isotropic; far from 1.0 = directional stripes.
+    - ``fft_axis_energy_frac``: higher = more energy in axis-aligned periodic
+      patterns. Not calibrated against known-bad models; read it as a trend
+      across checkpoints, not against a fixed threshold.
+    - ``fft_dominant_period_px``: period of the strongest axis-aligned pattern.
+
+    Args:
+        embeddings: [N, H, W, D] spatial embeddings.
+        cell_size_px: pixels per grid cell (the patch size, or the location-query
+            patch size when the grid comes from location tokens).
+
+    Returns:
+        The metrics, or an empty dict if the input has no usable spatial grid.
+        FFT metrics need H, W >= 4.
+    """
+    if embeddings.ndim != 4:
+        logger.warning(
+            "Tiling artifact metrics require [N, H, W, D] embeddings, "
+            f"got shape {tuple(embeddings.shape)}"
+        )
+        return {}
+    _, h, w, _ = embeddings.shape
+    if h < 2 or w < 2:
+        logger.warning(f"Spatial dims too small for tiling metrics: H={h}, W={w}")
+        return {}
+
+    embeddings = _subsample(embeddings, MAX_TILING_SAMPLES)
+    metrics = {"row_col_var_ratio": _row_col_variance_ratio(embeddings)}
+    if h >= 4 and w >= 4:
+        metrics.update(_fourier_grid_energy(embeddings, cell_size_px))
+    return metrics
+
+
+def pca_rgb_image(embeddings: Tensor) -> np.ndarray:
+    """Render the first 3 PCA components of one embedding grid as an RGB image.
+
+    Args:
+        embeddings: [H, W, D], or [N, H, W, D] (the first sample is used).
+
+    Returns:
+        [H, W, 3] uint8 array, each component min-max scaled to [0, 255].
+    """
+    if embeddings.ndim == 4:
+        embeddings = embeddings[0]
+    if embeddings.ndim != 3:
+        raise ValueError(
+            f"Expected [H, W, D] or [N, H, W, D], got {tuple(embeddings.shape)}"
+        )
+    h, w, d = embeddings.shape
+    rows = embeddings.reshape(-1, d).float()
+    k = min(3, d, rows.shape[0])
+    mean, basis = _pca_basis(rows, n_components=k)
+    comps = (rows - mean) @ basis  # [H*W, k]
+
+    lo = comps.min(dim=0).values
+    span = comps.max(dim=0).values - lo
+    scaled = torch.where(span > 1e-8, (comps - lo) / span.clamp_min(1e-8), 0.5)
+    if k < 3:
+        scaled = torch.cat([scaled, scaled.new_zeros(scaled.shape[0], 3 - k)], dim=1)
+    return (scaled.reshape(h, w, 3) * 255).round().to(torch.uint8).cpu().numpy()

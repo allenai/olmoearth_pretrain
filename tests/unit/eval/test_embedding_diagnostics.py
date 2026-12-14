@@ -1,5 +1,6 @@
 """Unit tests for embedding diagnostics."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -9,9 +10,11 @@ from olmoearth_pretrain.evals.embedding_diagnostics import (
     compute_embedding_diagnostics,
     compute_pipeline_diagnostics,
     compute_spatial_embedding_diagnostics,
+    compute_tiling_artifact_metrics,
     effective_rank,
     embedding_norm_stats,
     pairwise_cosine_stats,
+    pca_rgb_image,
     per_dim_stats,
     quantization_clip_stats,
     round_trip_stats,
@@ -325,3 +328,119 @@ class TestPipelineDiagnostics:
         metrics = compute_pipeline_diagnostics(raw, raw, raw)
         # Misaligned rows would break the elementwise comparison, not match it.
         assert metrics["roundtrip_cosine_mean"] > 0.999
+
+
+class TestTilingArtifactMetrics:
+    """Tests for tiling artifact detection metrics."""
+
+    def test_returns_all_keys(self) -> None:
+        """All three metrics are present for a 4D grid of at least 4x4."""
+        metrics = compute_tiling_artifact_metrics(torch.randn(8, 8, 8, 32))
+        assert set(metrics) == {
+            "row_col_var_ratio",
+            "fft_axis_energy_frac",
+            "fft_dominant_period_px",
+        }
+
+    def test_isotropic_random_embeddings(self) -> None:
+        """Random embeddings have a row/col variance ratio near 1."""
+        torch.manual_seed(0)
+        metrics = compute_tiling_artifact_metrics(torch.randn(16, 16, 16, 64))
+        assert 0.5 < metrics["row_col_var_ratio"] < 2.0
+
+    def test_horizontal_stripes_detected(self) -> None:
+        """Constant-per-row embeddings give a high row/col variance ratio."""
+        torch.manual_seed(0)
+        rows = torch.randn(1, 16, 1, 32).expand(8, 16, 16, 32)
+        embeddings = rows + torch.randn(8, 1, 1, 32) * 0.1
+        assert compute_tiling_artifact_metrics(embeddings)["row_col_var_ratio"] > 5.0
+
+    def test_vertical_stripes_detected(self) -> None:
+        """Constant-per-column embeddings give a low row/col variance ratio."""
+        torch.manual_seed(0)
+        cols = torch.randn(1, 1, 16, 32).expand(8, 16, 16, 32)
+        embeddings = cols + torch.randn(8, 1, 1, 32) * 0.1
+        assert compute_tiling_artifact_metrics(embeddings)["row_col_var_ratio"] < 0.2
+
+    def test_rejects_non_4d(self) -> None:
+        """Non-4D input returns an empty dict."""
+        assert compute_tiling_artifact_metrics(torch.randn(10, 16, 32)) == {}
+
+    def test_small_spatial_skips_fft(self) -> None:
+        """Grids smaller than 4x4 skip the FFT metrics."""
+        metrics = compute_tiling_artifact_metrics(torch.randn(8, 3, 3, 32))
+        assert "row_col_var_ratio" in metrics
+        assert "fft_axis_energy_frac" not in metrics
+
+    def test_periodic_stripes_fft(self) -> None:
+        """A period-4-cell pattern is found and reported in pixels."""
+        torch.manual_seed(0)
+        h = w = 16
+        base = torch.randn(8, h, w, 4) * 0.01
+        cols = torch.arange(w, dtype=torch.float32)
+        base[..., 0] += 10.0 * torch.sin(2.0 * torch.pi * cols / 4.0)
+        metrics = compute_tiling_artifact_metrics(base, cell_size_px=4)
+        assert metrics["fft_axis_energy_frac"] > 0.5
+        assert metrics["fft_dominant_period_px"] == pytest.approx(16.0)
+
+    def test_periodic_artifact_raises_axis_energy(self) -> None:
+        """Adding a grid artifact to random embeddings raises axis energy."""
+        torch.manual_seed(0)
+        clean = torch.randn(8, 16, 16, 16)
+        artifact = clean.clone()
+        rows = torch.arange(16, dtype=torch.float32)
+        artifact[..., 0] += 5.0 * torch.sin(2.0 * torch.pi * rows / 4.0)[:, None]
+        clean_frac = compute_tiling_artifact_metrics(clean)["fft_axis_energy_frac"]
+        artifact_frac = compute_tiling_artifact_metrics(artifact)[
+            "fft_axis_energy_frac"
+        ]
+        assert artifact_frac > clean_frac + 0.2
+
+    def test_deterministic_across_calls(self) -> None:
+        """Subsampling is fixed, so repeated calls agree (trend-safe)."""
+        embeddings = torch.randn(100, 8, 8, 16)
+        assert compute_tiling_artifact_metrics(
+            embeddings
+        ) == compute_tiling_artifact_metrics(embeddings)
+
+
+class TestPcaRgbImage:
+    """Tests for the PCA RGB rendering."""
+
+    @pytest.mark.parametrize("shape", [(8, 8, 32), (4, 8, 8, 32)])
+    def test_output_shape_and_dtype(self, shape: tuple[int, ...]) -> None:
+        """Returns an [H, W, 3] uint8 image for 3D and 4D input."""
+        rgb = pca_rgb_image(torch.randn(*shape))
+        assert rgb.shape == (8, 8, 3)
+        assert rgb.dtype == np.uint8
+
+    def test_uses_full_range(self) -> None:
+        """Each channel is min-max scaled to span 0..255."""
+        rgb = pca_rgb_image(torch.randn(12, 12, 64))
+        assert rgb.min() == 0
+        assert rgb.max() == 255
+
+    def test_low_dim_pads_channels(self) -> None:
+        """D < 3 pads the missing channels with zeros."""
+        rgb = pca_rgb_image(torch.randn(6, 6, 2))
+        assert rgb.shape == (6, 6, 3)
+        assert (rgb[..., 2] == 0).all()
+
+    def test_rejects_2d(self) -> None:
+        """2D input raises ValueError."""
+        with pytest.raises(ValueError, match="Expected"):
+            pca_rgb_image(torch.randn(100, 32))
+
+
+def test_diagnostic_dataset_config() -> None:
+    """pretrain_subset_128 is a DIAGNOSTIC task that defaults to tiling diagnostics."""
+    from olmoearth_pretrain.evals.datasets.configs import (
+        TaskType,
+        dataset_to_config,
+        get_eval_mode,
+    )
+
+    config = dataset_to_config("pretrain_subset_128")
+    assert config.task_type == TaskType.DIAGNOSTIC
+    assert config.height_width == 128
+    assert get_eval_mode(config.task_type) == "tiling_diagnostics"

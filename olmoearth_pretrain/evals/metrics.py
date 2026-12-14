@@ -80,6 +80,8 @@ class EvalTaskResult:
     bootstrap_stats: dict[str, Any] = field(default_factory=dict)
     eval_time: float | None = None
     embedding_diagnostics: dict[str, float] = field(default_factory=dict)
+    # [H, W, 3] uint8 PCA rendering of one sample's embedding grid (tiling diagnostics).
+    pca_rgb: np.ndarray | None = None
     # Results produced by a DIFFERENT protocol than val_result/test_result --
     # currently the AEF balanced trials (olmoearth_pretrain/evals/balanced_trial.py).
     # Keyed by a synthetic task name (e.g. "<task>_aeftrial_ridge") and logged
