@@ -448,7 +448,8 @@ def test_on_attach_checks_only_decode_modalities(
     """The data loader's masking must list the modalities the encoder skips.
 
     The encoder skips embedding the train module's only_decode_modalities, but the
-    masks come from the data loader's masking strategy. Listing more is allowed.
+    masks come from the data loader's masking strategy. Listing more is allowed, and
+    modalities the dataset doesn't train on are not checked.
     """
     import copy
 
@@ -473,11 +474,18 @@ def test_on_attach_checks_only_decode_modalities(
         )
         train_module._attach_trainer(trainer)
 
-    def data_loader(only_decode_modalities: list[str]) -> MagicMock:
+    def data_loader(
+        only_decode_modalities: list[str],
+        training_modalities: tuple[str, ...] = (
+            Modality.WORLDCOVER.name,
+            Modality.SRTM.name,
+        ),
+    ) -> MagicMock:
         return MagicMock(
             min_patch_size=encoder.min_patch_size,
             max_patch_size=encoder.max_patch_size,
             masking_strategy=masking(only_decode_modalities).build(),
+            dataset=MagicMock(training_modalities=list(training_modalities)),
         )
 
     mismatched: list[list[str]] = [[], [Modality.SRTM.name]]
@@ -486,6 +494,8 @@ def test_on_attach_checks_only_decode_modalities(
             attach(data_loader(only_decode_modalities))
     attach(data_loader([Modality.WORLDCOVER.name]))
     attach(data_loader([Modality.WORLDCOVER.name, Modality.SRTM.name]))
+    # A modality the dataset doesn't train on never reaches the encoder.
+    attach(data_loader([], training_modalities=(Modality.SRTM.name,)))
     # An evaluate job's data loader has no masking strategy.
     mock_data_loader = MockOlmoEarthDataLoader()
     mock_data_loader.min_patch_size = encoder.min_patch_size
