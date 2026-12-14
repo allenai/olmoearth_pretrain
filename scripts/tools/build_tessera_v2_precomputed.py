@@ -311,17 +311,17 @@ def cmd_run(args: argparse.Namespace) -> None:
             prefetch_factor=4 if args.num_workers else None,
         )
         stats: dict[str, Any] = {"written": 0, "no_input": 0}
-        for sid, inputs in loader:
+        for sid, sample in loader:
             row = int(np.searchsorted(idx, id_map[sid]))
-            if inputs is None:
+            if sample is None:
                 stats["no_input"] += 1
                 os.pwrite(fd, empty_row(dtype), offset + row * row_bytes)
                 continue
             with torch.no_grad():
                 embedding = encode_tile(
-                    model, batch_pixels=args.batch_pixels, device=device, **inputs
+                    model, batch_pixels=args.batch_pixels, device=device, **sample
                 )
-            unobserved = unobserved_pixels(inputs)
+            unobserved = unobserved_pixels(sample)
             os.pwrite(
                 fd, encode_row(embedding, unobserved, dtype), offset + row * row_bytes
             )
