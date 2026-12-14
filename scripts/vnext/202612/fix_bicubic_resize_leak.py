@@ -22,9 +22,16 @@ the whole-image resize; a model trained with it on must be run with it on.
 * every permanent checkpoint kept (the 80k in-loop eval jobs read 5k-step saves).
 
 Run ``ft_eff_RLF_rc_release_leakfix`` (W&B project ``2026_12_05_ft_efficient``, 667,200
-steps) trained this model. Against the released checkpoint, fine-tuning on 8 tasks at
-patch size 4 / 8 scored .638 / .590 vs .630 / .578, and kNN / linear probes on 32 tasks
-were level (.655 vs .655).
+steps) trained this model. Against the released checkpoint:
+
+* fine-tuning, mean of 8 tasks: .638 +- .005 at patch size 4 and .590 +- .001 at patch
+  size 8 (mean and standard deviation over 3 fine-tuning seeds), vs .630 and .578 for
+  the release (1 fine-tuning seed). With seed 42 on both sides it is .642 / .591 vs
+  .630 / .578. The release's seed spread was not measured, so the gain (+.008 / +.012)
+  is likely but not proven;
+* kNN / linear probes, mean of 32 tasks: level (.655 vs .655), one evaluation each.
+
+Both sides are a single pretraining run.
 """
 
 import importlib
