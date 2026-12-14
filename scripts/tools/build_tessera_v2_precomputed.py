@@ -1,7 +1,9 @@
 r"""Build the ``tessera_v2`` precomputed store for pretraining from the all-captures dataset.
 
 Runs the TESSERA v2 Large pixel student (``evals/models/tessera``) on every sample of the
-all-captures S2 + S1 dataset and writes the layout
+all-captures S2 + S1 dataset
+(``/weka/dfive-default/helios/dataset/osm_allcaptures_full/h5py_data_w_missing_timesteps_zstd_3_128_x_4_tchunk``)
+and writes the layout
 :class:`olmoearth_pretrain.data.precomputed.PrecomputedModalityConfig` reads, keyed by
 the pretraining H5's sample index:
 
@@ -31,12 +33,17 @@ failed is written as no observation rather than embedded from S2 alone.
 1000 sample ids, writing each row in place, and records them under ``<out_dir>/.progress``,
 so it resumes after interruption and several jobs (one GPU each) can fill one store::
 
-    python scripts/tools/build_tessera_v2_precomputed.py init --out_dir <store> \
-        --id_map .../s2full_to_osm_sampling.npy
-    python scripts/tools/build_tessera_v2_precomputed.py run --out_dir <store> \
-        --s2_dir .../sentinel2_l2a_sentinel2_scl/1136812 --s1_dir .../sentinel1/1136812 \
-        --s1_captures .../sentinel1/1136812/sentinel1_captures.npz \
-        --id_map .../s2full_to_osm_sampling.npy --ckpt .../student_large.pt
+    ALLCAP=/weka/dfive-default/helios/dataset/osm_allcaptures_full/h5py_data_w_missing_timesteps_zstd_3_128_x_4_tchunk
+    STORE=/weka/dfive-default/helios/dataset/osm_sampling/precomputed/tessera_v2_large_int8/1138828
+    ID_MAP=/weka/dfive-default/favyen/olmoearth_compress/s2full_ids/s2full_to_osm_sampling.npy
+    python scripts/tools/build_tessera_v2_precomputed.py init --out_dir $STORE \
+        --id_map $ID_MAP
+    python scripts/tools/build_tessera_v2_precomputed.py run --out_dir $STORE \
+        --s2_dir $ALLCAP/sentinel2_l2a_sentinel2_scl/1136812 \
+        --s1_dir $ALLCAP/sentinel1/1136812 \
+        --s1_captures $ALLCAP/sentinel1/1136812/sentinel1_captures.npz \
+        --id_map $ID_MAP \
+        --ckpt /weka/dfive-default/helios/models/tessera_v2/ckpt/student_large.pt
 """
 
 import argparse
