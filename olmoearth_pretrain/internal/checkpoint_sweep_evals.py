@@ -48,6 +48,7 @@ from olmo_core.train.common import Duration
 from olmo_core.train.config import TrainerConfig
 from olmo_core.utils import get_default_device, prepare_cli_environment, seed_all
 
+from olmoearth_pretrain.data.normalize import NormalizationConfig
 from olmoearth_pretrain.internal.all_evals import (
     EMBED_DIAG_TASKS,
     EMBEDDING_EVAL_TASKS,
@@ -247,7 +248,9 @@ def _get_eval_tasks() -> dict:
 
 
 def build_trainer_config(
-    common: CommonComponents, eval_tasks: dict | None = None
+    common: CommonComponents,
+    eval_tasks: dict | None = None,
+    input_normalization: NormalizationConfig | None = None,
 ) -> TrainerConfig:
     """Build trainer config for checkpoint sweep (no training, no auto-eval).
 
@@ -256,6 +259,8 @@ def build_trainer_config(
     names and hyperparameters match the run that launched the job -- including
     experiment-specific tasks that are not in the shared ``all_evals`` catalog.
     When ``None`` (e.g. standalone checkpoint sweeps) we fall back to the catalog.
+    ``input_normalization`` is the stats the checkpoint was trained with (see
+    ``get_train_run_input_normalization``); evals that use pretrain norm stats need it.
     """
     tasks = eval_tasks if eval_tasks is not None else _get_eval_tasks()
     checkpointer_config = CheckpointerConfig(work_dir=common.save_folder)
@@ -286,6 +291,7 @@ def build_trainer_config(
                 eval_on_startup=False,
                 cancel_after_first_eval=False,
                 run_on_test=True,
+                input_normalization=input_normalization,
             ),
         )
         .with_callback("garbage_collector", GarbageCollectorCallback(gc_interval=1))
@@ -327,6 +333,21 @@ def get_train_run_eval_tasks(
     evaluator_config = train_trainer_config.callbacks.get("downstream_evaluator")
     tasks = getattr(evaluator_config, "tasks", None)
     return tasks or None
+
+
+def get_train_run_input_normalization(
+    user_mod: ModuleType, common: CommonComponents
+) -> NormalizationConfig | None:
+    """Read the normalization the training run's dataset used.
+
+    The checkpoint was trained on inputs scaled this way, so its evals must scale
+    theirs the same. Unlike the eval tasks there is no fallback: a build failure
+    raises rather than evaluating with the default stats.
+    """
+    build = getattr(user_mod, "build_dataset_config", None)
+    if build is None:
+        return None
+    return getattr(build(common), "normalization", None)
 
 
 def select_eval_task_subset(tasks: dict[str, Any], subset: str) -> dict[str, Any]:
@@ -461,7 +482,11 @@ if __name__ == "__main__":
     # that launched the job (and experiment-specific tasks not in the catalog run
     # too). Gated on an env var set by the in-loop launcher so standalone checkpoint
     # sweeps keep using the full catalog.
-    trainer_config_builder = build_trainer_config
+    input_normalization = get_train_run_input_normalization(user_mod, common)
+    logger.info("Normalizing eval inputs with %s", input_normalization)
+    trainer_config_builder = partial(
+        build_trainer_config, input_normalization=input_normalization
+    )
     subset = os.environ.get("OE_EVAL_TASK_SUBSET")
     if os.environ.get("OE_LOOP_EVAL_FROM_TRAIN_CONFIG"):
         train_eval_tasks = get_train_run_eval_tasks(user_mod, common) or {}
@@ -474,7 +499,9 @@ if __name__ == "__main__":
                 sorted(train_eval_tasks),
             )
             trainer_config_builder = partial(
-                build_trainer_config, eval_tasks=train_eval_tasks
+                build_trainer_config,
+                eval_tasks=train_eval_tasks,
+                input_normalization=input_normalization,
             )
     elif subset is not None:
         raise ValueError(
