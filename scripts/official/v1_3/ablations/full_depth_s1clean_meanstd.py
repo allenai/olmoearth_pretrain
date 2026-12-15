@@ -35,7 +35,10 @@ from olmo_core.train.config import TrainerConfig  # noqa: E402
 
 from olmoearth_pretrain.data.constants import SENTINEL1_MIN_VALID_DB  # noqa: E402
 from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
-from olmoearth_pretrain.data.normalize import NormalizationConfig  # noqa: E402
+from olmoearth_pretrain.data.normalize import (  # noqa: E402
+    NormalizationConfig,
+    load_computed_config,
+)
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,15 @@ MODULE_PATH = "scripts/official/v1_3/ablations/full_depth_s1clean_meanstd.py"
 # set, S1 below -37 dB filtered). computed_20261214.json would change every modality.
 STATS_FILE = "computed_s1only_20261214.json"
 NORMALIZATION = NormalizationConfig(computed_config=STATS_FILE)
+
+# base.py derives the WorldCover and CDL supervision class values from computed.json
+# (normalize_class_codes). They match the targets only if this file normalizes those
+# modalities the same way.
+for _name in ("worldcover", "cdl"):
+    assert load_computed_config(STATS_FILE)[_name] == load_computed_config()[_name], (
+        f"{STATS_FILE} changes {_name}'s stats, so base.py's {_name} class values "
+        "would no longer match the normalized targets"
+    )
 
 
 def dataset_config(
