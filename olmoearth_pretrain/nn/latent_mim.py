@@ -22,6 +22,10 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
 )
+from olmoearth_pretrain.nn.pixel_reconstruction_head import (
+    PixelReconstructionHead,
+    PixelReconstructionHeadConfig,
+)
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHead,
     SupervisionHeadConfig,
@@ -89,6 +93,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         supervision_head: SupervisionHead | None = None,
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
+        pixel_reconstruction_head: PixelReconstructionHead | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -107,6 +112,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 instead of a full copy of the encoder. Only valid when all token
                 exit depths are 0 and the target is never EMA-updated
                 (ema_decay=(1.0, 1.0)).
+            pixel_reconstruction_head: Optional linear heads regressing raw pixels
+                from the decoder's masked-token outputs (auxiliary L1). Training-only;
+                called by the train module, which holds the targets.
         """
         super().__init__()
         self.encoder = encoder
@@ -114,6 +122,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
         self.location_token_distillation_head = location_token_distillation_head
+        self.pixel_reconstruction_head = pixel_reconstruction_head
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -247,6 +256,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
             fully_shard(self.location_token_distillation_head, **fsdp_config)
+        if self.pixel_reconstruction_head is not None:
+            fully_shard(self.pixel_reconstruction_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -280,6 +291,8 @@ class LatentMIMConfig(Config):
         LocationTokenDistillationHeadConfig | None
     ) = None
     projection_only_target: bool = False
+    # Auxiliary L1 pixel reconstruction from the decoder's masked-token outputs.
+    pixel_reconstruction_head_config: PixelReconstructionHeadConfig | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -371,6 +384,12 @@ class LatentMIMConfig(Config):
                     student_dims=attention_pooler_config.sorted_student_dims,
                 )
             )
+        pixel_reconstruction_head = None
+        if self.pixel_reconstruction_head_config is not None:
+            pixel_reconstruction_head = self.pixel_reconstruction_head_config.build(
+                embedding_dim=decoder.output_embedding_size,
+                tokenization_config=encoder.patch_embeddings.tokenization_config,
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -378,4 +397,5 @@ class LatentMIMConfig(Config):
             supervision_head=supervision_head,
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
+            pixel_reconstruction_head=pixel_reconstruction_head,
         )

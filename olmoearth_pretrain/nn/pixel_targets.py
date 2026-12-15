@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 
 
@@ -221,3 +221,76 @@ def gather_pixels(
             else:
                 updates[field_name] = value[batch_index, rows, cols]
     return sample._replace(**updates)
+
+
+def gather_token_pixel_targets(
+    field: Tensor,
+    modality_name: str,
+    index: Tensor,
+    offsets: Tensor | None,
+    patch_size: int,
+    cell_pixels: int,
+) -> Tensor:
+    """Raw pixels of the drawn 10 m cell of selected tokens: ``[N, C, k, k]``.
+
+    For pixel reconstruction (``olmoearth_pretrain.nn.pixel_reconstruction_head``): the
+    same cell :func:`gather_pixels` hands to the frozen target projection, but as raw
+    values and only for the ``N`` tokens of ``index`` (``[N, 4]`` rows ``(b, i, j, t)``:
+    sample, token row, token column, timestep).
+
+    * an ordinary modality: the drawn pixel ``(i * p + r, j * p + c)``, ``k = 1``;
+    * a finer-grid modality (``image_tile_size_factor = f``): the ``f x f`` block under
+      that pixel, ``k = f``;
+    * a fixed-input modality (``token_pixels``): the drawn pixel's sub-square
+      ``[r / p, (r + 1) / p)`` of the token, bilinearly sampled at ``k x k`` evenly
+      spaced points (``k = cell_pixels``). For ``highres`` at ``k = 16`` that is the
+      stored pixels themselves at patch size 2 (native 0.625 m), the 2 x 2 mean of the
+      stored (bilinear-up) pixels at patch size 1, and an upsampling of the stored
+      area-averaged pixels at larger patch sizes. A band with a missing value anywhere
+      in the token is returned as all ``MISSING_VALUE``.
+
+    ``offsets`` is the ``[B, h_p, w_p, 2]`` draw, or None for offset 0 (patch size 1).
+    Missing values are kept as ``MISSING_VALUE``.
+    """
+    spec = Modality.get(modality_name)
+    b, i, j, t = index.unbind(dim=1)
+    if offsets is None:
+        off = torch.zeros((index.shape[0], 2), dtype=torch.long, device=index.device)
+    else:
+        off = offsets[b, i, j]  # [N, 2] (row, col)
+    if spec.token_pixels is not None:
+        tp, k = spec.token_pixels, cell_pixels
+        batch_size, height, width = field.shape[:3]
+        h_p, w_p = height // tp, width // tp
+        # [B, h_p, tp, w_p, tp, T, C] -> [B, h_p, w_p, T, C, tp, tp] (a view)
+        tokens = field.reshape(batch_size, h_p, tp, w_p, tp, *field.shape[3:])
+        tokens = tokens.permute(0, 1, 3, 5, 6, 2, 4)[b, i, j, t].float()  # [N,C,tp,tp]
+        steps = (torch.arange(k, device=field.device, dtype=torch.float32) + 0.5) / k
+        off_f = off.to(torch.float32)
+        # Normalized coords in [-1, 1] (align_corners=False): 2 * u - 1, u = (r + s) / p.
+        ys = 2 * (off_f[:, 0:1] + steps.view(1, k)) / patch_size - 1  # [N, k]
+        xs = 2 * (off_f[:, 1:2] + steps.view(1, k)) / patch_size - 1
+        grid = torch.stack(
+            [xs.view(-1, 1, k).expand(-1, k, k), ys.view(-1, k, 1).expand(-1, k, k)],
+            dim=-1,
+        )  # [N, k, k, 2] as (x, y)
+        out = F.grid_sample(
+            tokens, grid, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        missing = (tokens == MISSING_VALUE).any(dim=(2, 3))  # [N, C]
+        return out.masked_fill(missing[..., None, None], float(MISSING_VALUE))
+    factor = spec.image_tile_size_factor
+    if factor != cell_pixels:
+        raise ValueError(
+            f"{modality_name} has {factor} pixels per 10 m cell, not {cell_pixels}"
+        )
+    rows = (i * patch_size + off[:, 0]) * factor  # [N]
+    cols = (j * patch_size + off[:, 1]) * factor
+    within = torch.arange(factor, device=field.device)
+    out = field[
+        b.view(-1, 1, 1),
+        rows.view(-1, 1, 1) + within.view(1, -1, 1),
+        cols.view(-1, 1, 1) + within.view(1, 1, -1),
+        t.view(-1, 1, 1),
+    ]  # [N, f, f, C]
+    return out.permute(0, 3, 1, 2)

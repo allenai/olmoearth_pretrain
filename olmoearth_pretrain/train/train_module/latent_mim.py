@@ -229,6 +229,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.model.target_encoder, FrozenTargetProjection
         ):
             raise ValueError("pixel_targets requires projection_only_target=True")
+        if self.model.pixel_reconstruction_head is not None:
+            if not pixel_targets:
+                # Without the draw a token's query sits at the patch center, not on
+                # the pixel the head would be scored on.
+                raise ValueError("the pixel reconstruction head requires pixel_targets")
+            self.total_loss_name = f"{self.total_loss_name}+pixel_l1"
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
@@ -421,6 +427,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # FSDP-param-cast and autocast (ddp) precision modes.
             with torch.autocast(torch.device(self.device).type, enabled=False):
                 loss = self.loss_fn(decoded, target_output)
+                pixel_head = self.model.pixel_reconstruction_head
+                if pixel_head is not None:
+                    # Auxiliary L1 on the raw pixels of the cell each predicted token
+                    # is scored on; both terms are also logged unweighted.
+                    pixel_l1, per_modality_l1 = pixel_head(
+                        decoded, batch, pixel_offsets, patch_size
+                    )
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["loss_terms/base"] = loss.detach()
+                    extra_metrics["loss_terms/pixel_l1"] = pixel_l1.detach()
+                    for mod_name, mod_l1 in per_modality_l1.items():
+                        extra_metrics[f"pixel_l1/{mod_name}"] = mod_l1
+                    loss = loss + pixel_head.weight * pixel_l1
                 if self.mae_loss is not None:
                     loss += self.mae_loss.compute(reconstructed, batch)
 
