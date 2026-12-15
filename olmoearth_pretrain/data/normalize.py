@@ -163,3 +163,27 @@ class Normalizer:
             return data
         else:
             raise ValueError(f"Invalid strategy: {self.strategy}")
+
+
+def normalize_class_codes(modality: ModalitySpec, codes: list[int]) -> list[float]:
+    """Normalize raw class codes the way the pretraining dataset normalizes them.
+
+    Supervision heads match normalized targets against class values, so the class
+    values must come from the same normalization. Like
+    ``OlmoEarthDataset.normalize_image``, this uses the computed stats and falls
+    back to the predefined min/max if the modality has no computed entry.
+
+    Args:
+        modality: A single-band categorical modality, e.g. Modality.WORLDCOVER.
+        codes: The raw class codes.
+
+    Returns:
+        The normalized code for each entry of ``codes``, rounded to float32 like
+        the dataset's output.
+    """
+    data = np.array(codes, dtype=np.float32)[:, np.newaxis]  # [N, 1], band last
+    try:
+        normalized = Normalizer(Strategy.COMPUTED).normalize(modality, data)
+    except Exception:
+        normalized = Normalizer(Strategy.PREDEFINED).normalize(modality, data)
+    return normalized[:, 0].astype(np.float32).tolist()

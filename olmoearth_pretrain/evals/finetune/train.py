@@ -43,11 +43,12 @@ from olmoearth_pretrain.evals.finetune.model import (
     snapshot_state_dict,
     to_device,
 )
-from olmoearth_pretrain.evals.linear_probe import weighted_dice_loss
+from olmoearth_pretrain.evals.linear_probe import MaskedMSELoss, weighted_dice_loss
 from olmoearth_pretrain.evals.metrics import (
     EvalMetric,
     EvalResult,
     EvalTaskResult,
+    ExtraTestMetrics,
     metric_higher_is_better,
 )
 from olmoearth_pretrain.evals.task_types import CLASSIFICATION_TASK_TYPES
@@ -105,6 +106,7 @@ def compute_eval_metrics(
     patch_size: int,
     primary_metric: EvalMetric | None = None,
     primary_metric_class: int | None = None,
+    extra_test_metrics: ExtraTestMetrics | None = None,
 ) -> EvalTaskResult:
     """Evaluate a finetuned model on val and test sets."""
     ft.eval()
@@ -163,6 +165,7 @@ def compute_eval_metrics(
                 patch_size,
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
+                extra_test_metrics=extra_test_metrics,
             )
 
     return EvalTaskResult(val_result=val_result, test_result=test_result)
@@ -192,6 +195,7 @@ def run_finetune_eval(
     head_type: HeadType = "linear",
     use_dice_loss: bool = False,
     location_query_patch_size: int | None = None,
+    extra_test_metrics: ExtraTestMetrics | None = None,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate."""
     if task_config.task_type == TaskType.WINDOW_REGRESSION:
@@ -239,6 +243,7 @@ def run_finetune_eval(
             patch_size,
             primary_metric=primary_metric,
             primary_metric_class=primary_metric_class,
+            extra_test_metrics=extra_test_metrics,
         )
 
     # Freeze the backbone for the first portion of epochs
@@ -270,7 +275,8 @@ def run_finetune_eval(
             else nn.CrossEntropyLoss()
         )
     elif task_config.task_type == TaskType.PER_PIXEL_REGRESSION:
-        loss_fn = nn.MSELoss()
+        # Sparse labels (e.g. LFMC: NaN except at the labeled pixel), as in the probe.
+        loss_fn = MaskedMSELoss()
     elif use_dice_loss:
         num_classes = task_config.num_classes
         loss_fn = functools.partial(weighted_dice_loss, num_classes=num_classes)
@@ -317,6 +323,7 @@ def run_finetune_eval(
                 patch_size,
                 primary_metric=primary_metric,
                 primary_metric_class=primary_metric_class,
+                extra_test_metrics=extra_test_metrics,
             )
 
     ft.train()
@@ -465,4 +472,5 @@ def run_finetune_eval(
         patch_size,
         primary_metric=primary_metric,
         primary_metric_class=primary_metric_class,
+        extra_test_metrics=extra_test_metrics,
     )

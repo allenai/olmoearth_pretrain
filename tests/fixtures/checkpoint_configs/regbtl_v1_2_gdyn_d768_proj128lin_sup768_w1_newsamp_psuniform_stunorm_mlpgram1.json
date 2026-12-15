@@ -113,6 +113,7 @@
       "patch_embed_hidden_sizes": [
         64
       ],
+      "per_patch_resize": false,
       "position_encoding": "rope_3d_mixed",
       "qk_norm": false,
       "random_band_dropout": true,
