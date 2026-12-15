@@ -57,6 +57,12 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         subpatch_offset_loss_weight: Weight on the sub-patch offset loss (see
             ``olmoearth_pretrain.train.subpatch_offset_loss``), applied when location
             queries are finer than the patch size.
+        target_decode_only_from_projection: With a full target encoder, keep the
+            masking strategy's ``only_decode_modalities`` out of the target pass's
+            attention and take their targets from the exit-0 projection instead.
+            The student never embeds them, so their patch embeddings (and the EMA
+            target's) stay at init; without this, a target exit depth above 0 mixes
+            those random embeddings into every other modality's targets.
         cast_linear_weights_once: Under bf16 autocast, cast every ``nn.Linear``
             weight to bf16 once per train step instead of once per use, and its
             gradient back to fp32 in one kernel on the first microbatch (see
@@ -92,6 +98,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     max_grad_norm: float = 1.0
     pixel_targets: bool = False
     subpatch_offset_loss_weight: float = 0.0
+    target_decode_only_from_projection: bool = False
     cast_linear_weights_once: bool = False
     compile_model_forward: bool = False
 
@@ -165,6 +172,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         find_unused_parameters: bool = True,
         pixel_targets: bool = False,
         subpatch_offset_loss_weight: float = 0.0,
+        target_decode_only_from_projection: bool = False,
         cast_linear_weights_once: bool = False,
         compile_model_forward: bool = False,
     ):
@@ -196,6 +204,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 projection of that pixel). Requires the projection-only target: a
                 full target encoder would need a per-pixel forward.
             subpatch_offset_loss_weight: Weight on the sub-patch offset loss.
+            target_decode_only_from_projection: Run the full target encoder without
+                the masking strategy's ``only_decode_modalities`` and take their
+                targets from the exit-0 projection. Requires a full target encoder.
             cast_linear_weights_once: Cast Linear weights to the autocast dtype once
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
             compile_model_forward: Compile ``model_forward`` as one function with
@@ -249,6 +260,19 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.subpatch_offset_loss_weight = subpatch_offset_loss_weight
         if subpatch_offset_loss_weight > 0:
             self.total_loss_name = f"{self.total_loss_name}+subpatch_offset"
+        # Modalities whose targets come from the exit-0 projection, kept out of the
+        # full target pass. pixel_targets is already excluded: it needs the
+        # projection-only target.
+        self._projection_target_modalities: list[str] = []
+        if target_decode_only_from_projection:
+            if isinstance(self.model.target_encoder, FrozenTargetProjection):
+                raise ValueError(
+                    "target_decode_only_from_projection requires a full target "
+                    "encoder (projection_only_target=False)"
+                )
+            self._projection_target_modalities = list(
+                getattr(self.masking_strategy, "only_decode_modalities", None) or []
+            )
 
         self.weight_caster: LinearWeightCaster | None = None
         if cast_linear_weights_once:
@@ -589,12 +613,21 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         target_input, pixel_offsets, patch_size
                     )
                     target_patch_size = 1
+                projection_targets: dict[str, torch.Tensor] = {}
+                if self._projection_target_modalities:
+                    target_input, projection_targets = self._split_projection_targets(
+                        target_input, target_patch_size, token_exit_cfg
+                    )
                 output_dict = self.model.target_encoder.forward(
                     target_input,
                     patch_size=target_patch_size,
                     token_exit_cfg=token_exit_cfg,
                 )
                 target_output, _, _ = unpack_encoder_output(output_dict)
+                if projection_targets:
+                    target_output = TokensAndMasks(
+                        **{**target_output._asdict(), **projection_targets}
+                    )
             # Compute losses outside autocast: the loss internals cast to fp32
             # explicitly, but under autocast ops like bmm get re-cast to bf16,
             # silently changing the loss values (e.g. the same_target_threshold
@@ -654,3 +687,45 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
 
             return loss, latent, decoded, target_output, extra_metrics
+
+    def _split_projection_targets(
+        self,
+        target_input: MaskedOlmoEarthSample,
+        patch_size: int,
+        token_exit_cfg: dict[str, int],
+    ) -> tuple[MaskedOlmoEarthSample, dict[str, torch.Tensor]]:
+        """Take the projection-target modalities out of the target input.
+
+        Returns ``target_input`` without them, and their exit-0 target tokens and
+        masks (the same as an all-zero ``token_exit_cfg`` gives), keyed by
+        ``TokensAndMasks`` field name.
+        """
+        modalities = [
+            m
+            for m in self._projection_target_modalities
+            if getattr(target_input, m) is not None
+        ]
+        if not modalities:
+            return target_input, {}
+        fields = [
+            name
+            for m in modalities
+            for name in (m, MaskedOlmoEarthSample.get_masked_modality_name(m))
+        ]
+        # Patch embedding and projection are per modality, so the other modalities
+        # need not be embedded again.
+        projection_input = MaskedOlmoEarthSample(
+            timestamps=target_input.timestamps,
+            **{name: getattr(target_input, name) for name in fields},
+        )
+        output_dict = self.model.target_encoder.forward(
+            projection_input,
+            patch_size=patch_size,
+            token_exit_cfg={m: 0 for m in token_exit_cfg},
+        )
+        projected, _, _ = unpack_encoder_output(output_dict)
+        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+        rest = type(target_input)(
+            **{**target_input._asdict(), **{name: None for name in fields}}
+        )
+        return rest, {name: getattr(projected, name) for name in fields}
