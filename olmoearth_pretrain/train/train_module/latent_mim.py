@@ -40,6 +40,10 @@ from olmoearth_pretrain.train.fine_patch_distill import (
     sample_side,
     teacher_tokens_per_sample,
 )
+from olmoearth_pretrain.train.tessera_distill import (
+    TesseraTeacher,
+    tessera_distill_loss,
+)
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
@@ -97,6 +101,13 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         distill_max_teacher_timesteps: If set, the teacher sees only the first this
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
+        distill_tessera_checkpoint: If set (with ``distill_teacher_checkpoint`` and a
+            model ``tessera`` pixel distill head), also distill a frozen TESSERA v2's
+            per-pixel embeddings on the same window (see
+            ``olmoearth_pretrain.train.tessera_distill``).
+        distill_tessera_loss_weight: Weight on the TESSERA smooth-L1 loss.
+        distill_tessera_min_s2_captures: Pixels with fewer present Sentinel-2
+            captures get no TESSERA loss.
         max_forward_location_queries: If set, a microbatch with more location queries
             than this (samples x queries per sample) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
@@ -130,6 +141,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_loss_weight: float = 1.0
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
+    distill_tessera_checkpoint: str | None = None
+    distill_tessera_loss_weight: float = 1.0
+    distill_tessera_min_s2_captures: int = 1
     max_forward_location_queries: int | None = None
     # Weight on the HC capture reconstructor's L1 loss (arms HCR / HCRL).
     hc_recon_loss_weight: float = 1.0
@@ -214,6 +228,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_loss_weight: float = 1.0,
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
+        distill_tessera_checkpoint: str | None = None,
+        distill_tessera_loss_weight: float = 1.0,
+        distill_tessera_min_s2_captures: int = 1,
         max_forward_location_queries: int | None = None,
         hc_recon_loss_weight: float = 1.0,
     ):
@@ -261,6 +278,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_loss_weight: Weight on the distillation loss.
             distill_max_teacher_timesteps: Cap on the teacher's timesteps.
             distill_modalities: Modalities the teacher sees.
+            distill_tessera_checkpoint: Frozen TESSERA v2 checkpoint to distill.
+            distill_tessera_loss_weight: Weight on the TESSERA distillation loss.
+            distill_tessera_min_s2_captures: Minimum Sentinel-2 captures per pixel.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
             hc_recon_loss_weight: Weight on the model's HC capture reconstructor L1
@@ -349,7 +369,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 raise ValueError(
                     "distill_window_px must be a multiple of distill_teacher_patch_size"
                 )
-            if getattr(self.model.encoder, "attention_pooler", None) is None:
+            heads = self.model.pixel_distill_heads
+            if heads is not None:
+                if "location" not in heads:
+                    raise ValueError(
+                        "distillation with pixel distill heads needs a 'location' head"
+                    )
+            elif getattr(self.model.encoder, "attention_pooler", None) is None:
                 raise ValueError("distillation needs a student AttentionPooler")
             self.distill_teacher = load_frozen_teacher_encoder(
                 distill_teacher_checkpoint, self.device
@@ -358,6 +384,32 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 f"Loaded distillation teacher from {distill_teacher_checkpoint}"
             )
             self.total_loss_name = f"{self.total_loss_name}+fine_patch_distill"
+        elif self.model.pixel_distill_heads is not None:
+            raise ValueError("pixel distill heads need distill_teacher_checkpoint")
+
+        # Like the fine-patch teacher: a plain attribute, reloaded on resume.
+        self.tessera_teacher: TesseraTeacher | None = None
+        self.distill_tessera_loss_weight = distill_tessera_loss_weight
+        self.distill_tessera_min_s2_captures = distill_tessera_min_s2_captures
+        has_tessera_head = (
+            self.model.pixel_distill_heads is not None
+            and "tessera" in self.model.pixel_distill_heads
+        )
+        if (distill_tessera_checkpoint is not None) != has_tessera_head:
+            raise ValueError(
+                "distill_tessera_checkpoint and a 'tessera' pixel distill head go together"
+            )
+        if distill_tessera_checkpoint is not None:
+            if self.distill_teacher is None:
+                raise ValueError(
+                    "TESSERA distillation shares the fine-patch teacher's window: "
+                    "set distill_teacher_checkpoint"
+                )
+            self.tessera_teacher = TesseraTeacher(
+                distill_tessera_checkpoint, self.device
+            )
+            logger.info(f"Loaded TESSERA teacher from {distill_tessera_checkpoint}")
+            self.total_loss_name = f"{self.total_loss_name}+tessera_distill"
 
         if (
             max_forward_location_queries is not None
@@ -725,10 +777,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # The teacher runs first, so its activations are freed before the
             # student's graph is built (peak memory = max, not sum).
             teacher_window_tokens = None
+            tessera_targets = None
             if pixel_window is not None:
                 teacher_window_tokens = self.distill_teacher_forward(
                     batch, pixel_window
                 )
+                if self.tessera_teacher is not None:
+                    tessera_targets = self.tessera_teacher(
+                        crop_pixel_window(
+                            batch.unmask(),
+                            [Modality.SENTINEL2_L2A.name, Modality.SENTINEL1.name],
+                            *pixel_window,
+                        ),
+                        min_s2_captures=self.distill_tessera_min_s2_captures,
+                    )
             (
                 latent,
                 decoded,
@@ -888,5 +950,29 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["fine_patch_distill_samples"] = torch.tensor(
                         float(teacher_window_tokens.shape[0]), device=self.device
                     )
+                if tessera_targets is not None:
+                    assert student_outputs is not None
+                    ts_loss, ts_cosine = tessera_distill_loss(
+                        student_outputs["window_tessera_tokens"], *tessera_targets
+                    )
+                    loss = loss + self.distill_tessera_loss_weight * ts_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["tessera_distill_loss"] = ts_loss.detach()
+                    extra_metrics["tessera_distill_cosine"] = ts_cosine
+                    extra_metrics["tessera_distill_valid"] = (
+                        tessera_targets[1].float().mean()
+                    )
+                elif (
+                    student_outputs is not None
+                    and "window_tessera_tokens" in student_outputs
+                ):
+                    # A window without Sentinel-2: keep the head in the graph.
+                    loss = loss + student_outputs["window_tessera_tokens"].sum() * 0.0
+                if (
+                    student_outputs is not None
+                    and "pixel_distill_zero" in student_outputs
+                ):
+                    loss = loss + student_outputs["pixel_distill_zero"]
 
             return loss, latent, decoded, target_output, extra_metrics

@@ -20,6 +20,7 @@ from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.conv_skip import PixelReconHead, gather_conv_features
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.hc_recon import HC_RECON_KEY, HcReconConfig
+from olmoearth_pretrain.nn.pixel_distill_head import PixelDistillHeadConfig
 from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
@@ -98,6 +99,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
         hc_recon: nn.Module | None = None,
+        pixel_distill_heads: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -136,6 +138,9 @@ class LatentMIM(nn.Module, DistributedMixins):
         # targets); its output is returned as ``reconstructed``.
         self.pixel_recon_head = pixel_recon_head
         self.hc_recon = hc_recon
+        # Training-only per-pixel distillation heads on the per-cell location tokens
+        # (arms HC-D2 / HC-D2T, see nn/pixel_distill_head.py).
+        self.pixel_distill_heads = pixel_distill_heads
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -208,7 +213,9 @@ class LatentMIM(nn.Module, DistributedMixins):
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
-            pixel_window=pixel_window,
+            # With pixel distill heads the window is predicted from the per-cell
+            # location tokens below, not by the encoder's pooler.
+            pixel_window=None if self.pixel_distill_heads is not None else pixel_window,
             **encoder_kwargs,
         )
         hc_cls_tokens = output_dict.pop("hc_cls_tokens", None)
@@ -291,6 +298,24 @@ class LatentMIM(nn.Module, DistributedMixins):
         if window_location_tokens is not None:
             assert student_outputs is not None
             student_outputs["window_location_tokens"] = window_location_tokens
+        if self.pixel_distill_heads is not None:
+            if location_tokens is None:
+                raise ValueError("pixel distill heads need per-cell location tokens")
+            assert student_outputs is not None
+            if pixel_window is not None:
+                rows0, cols0, window = pixel_window
+                for name, head in self.pixel_distill_heads.items():
+                    student_outputs[f"window_{name}_tokens"] = head(
+                        location_tokens, rows0, cols0, window, patch_size
+                    )
+            else:
+                # No window this step (e.g. a 1-pixel sample): keep every head
+                # parameter in the graph with a zero term the train module adds.
+                zero = location_tokens.new_zeros((1,), dtype=torch.long)
+                student_outputs["pixel_distill_zero"] = sum(
+                    head(location_tokens, zero, zero, 1, patch_size).sum() * 0.0
+                    for head in self.pixel_distill_heads.values()
+                )
 
         return (
             latent,
@@ -331,6 +356,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.pixel_recon_head, **fsdp_config)
         if self.hc_recon is not None:
             self.hc_recon.apply_fsdp(**fsdp_config)
+        if self.pixel_distill_heads is not None:
+            fully_shard(self.pixel_distill_heads, **fsdp_config)
         if self.supervision_head is not None:
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
@@ -379,14 +406,25 @@ class LatentMIMConfig(Config):
     # Per-patch capture reconstructor from the HC encoder's stage-A CLS tokens (arms
     # HCR / HCRL; see nn/hc_recon.py). Training only.
     hc_recon_config: HcReconConfig | None = None
+    # Optional training-only per-pixel distillation heads on the per-cell location
+    # tokens (arms HC-D2 / HC-D2T; see nn/pixel_distill_head.py).
+    pixel_distill_head_config: PixelDistillHeadConfig | None = None
 
     def __post_init__(self) -> None:
-        """Coerce a raw dict hc_recon_config (checkpoint configs)."""
+        """Coerce raw dict hc_recon / pixel distill head configs (checkpoint configs)."""
         if isinstance(self.hc_recon_config, dict):
             self.hc_recon_config = HcReconConfig(
                 **{
                     k: v
                     for k, v in self.hc_recon_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
+        if isinstance(self.pixel_distill_head_config, dict):
+            self.pixel_distill_head_config = PixelDistillHeadConfig(
+                **{
+                    k: v
+                    for k, v in self.pixel_distill_head_config.items()
                     if k != Config.CLASS_NAME_FIELD
                 }
             )
@@ -511,6 +549,11 @@ class LatentMIMConfig(Config):
             hc_recon=(
                 self.hc_recon_config.build()
                 if self.hc_recon_config is not None
+                else None
+            ),
+            pixel_distill_heads=(
+                self.pixel_distill_head_config.build()
+                if self.pixel_distill_head_config is not None
                 else None
             ),
         )
