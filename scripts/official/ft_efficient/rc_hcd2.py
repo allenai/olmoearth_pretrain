@@ -67,7 +67,7 @@ TESSERA_CHECKPOINT = (
 TESSERA_DIM = 128
 # Calibrated in the 400-step smoke so the weighted TESSERA term is ~1x the
 # fine-patch term at ~300 steps (session pretrain/README.md).
-TESSERA_LOSS_WEIGHT = 1.0
+TESSERA_LOSS_WEIGHT = 2.4  # smoke (400 steps): fine-patch 0.39-0.41 vs TESSERA 0.17 at steps 280-320 -> 1x
 
 
 def add_distill_heads(config: LatentMIMConfig, tessera: bool) -> LatentMIMConfig:
