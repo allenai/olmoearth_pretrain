@@ -14,7 +14,7 @@ import torch
 from olmo_core.optim.adamw import AdamWConfig
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.datatypes import OlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskValue, OlmoEarthSample
 from olmoearth_pretrain.internal.experiment import SubCmd
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
 from olmoearth_pretrain.nn.pixel_reconstruction_head import (
@@ -65,12 +65,22 @@ def _small_model(weight: float = 1.0) -> LatentMIM:
 @pytest.mark.parametrize("patch_size", [1, 2, 3, 4, 5, 6, 7, 8])
 def test_run_c_l1_step(patch_size: int) -> None:
     """Total = hr_c's loss + weight * L1; the heads, decoder and encoder get gradients."""
-    torch.manual_seed(patch_size)
-    masked = (
-        _run_c_masking()
-        .build()
-        .apply_mask(_batch(patch_size), patch_size, num_visible=2)
-    )
+    # The mask is random; at large patch sizes (few tokens) a draw can leave highres with
+    # no decode tokens, so take the first seed whose mask decodes both S2 and highres.
+    for seed in range(20):
+        torch.manual_seed(1000 * patch_size + seed)
+        masked = (
+            _run_c_masking()
+            .build()
+            .apply_mask(_batch(patch_size), patch_size, num_visible=2)
+        )
+        if all(
+            (getattr(masked, f"{name}_mask") == MaskValue.DECODER.value).any()
+            for name in (S2, HR)
+        ):
+            break
+    else:
+        raise AssertionError("no mask decoded both sentinel2_l2a and highres")
     weight = 0.25
     model = _small_model(weight)
     head = model.pixel_reconstruction_head

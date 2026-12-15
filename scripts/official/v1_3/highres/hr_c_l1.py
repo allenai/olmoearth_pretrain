@@ -31,7 +31,7 @@ HIGHRES, HIGHRES_NIR = hc.HIGHRES, hc.HIGHRES_NIR
 # (2026-12-15): chosen so the weighted L1 starts about as large as the
 # patch-discrimination loss; override with
 # --model.pixel_reconstruction_head_config.weight=...
-PIXEL_L1_WEIGHT = 1.0
+PIXEL_L1_WEIGHT = 8.0
 # highres' native 0.625 m pixels across one 10 m cell.
 HIGHRES_BLOCK_PIXELS = 16
 build_common_components = hc.build_common_components_fn([HIGHRES, HIGHRES_NIR])
