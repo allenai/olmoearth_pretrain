@@ -76,6 +76,22 @@ def parse_model_config(model_config_path: str) -> dict[str, Any]:
 _STRIPPED_TRANSFORMS = ("Normalize", "Sentinel1ToDecibels")
 
 
+def _is_stripped_transform(transform: dict[str, Any]) -> bool:
+    """Whether the eval pipeline already applies this rslearn transform itself.
+
+    Sentinel1ToDecibels with from_decibels=True goes the other way (dB to linear),
+    for datasets that store Sentinel-1 in dB. The loader's convert_to_db runs after
+    rslearn's transforms, so that transform is kept: dropping it would take the log
+    of values already in dB.
+    """
+    class_path = transform.get("class_path", "")
+    if not any(name in class_path for name in _STRIPPED_TRANSFORMS):
+        return False
+    if "Sentinel1ToDecibels" in class_path:
+        return not (transform.get("init_args") or {}).get("from_decibels", False)
+    return True
+
+
 def _strip_normalize_transforms(data_config: dict[str, Any]) -> None:
     """Remove Normalize and Sentinel1ToDecibels transforms from all split configs in-place.
 
@@ -98,9 +114,7 @@ def _strip_normalize_transforms(data_config: dict[str, Any]) -> None:
             continue
         original_count = len(cfg["transforms"])
         cfg["transforms"] = [
-            t
-            for t in cfg["transforms"]
-            if not any(name in t.get("class_path", "") for name in _STRIPPED_TRANSFORMS)
+            t for t in cfg["transforms"] if not _is_stripped_transform(t)
         ]
         removed = original_count - len(cfg["transforms"])
         if removed:
