@@ -372,8 +372,6 @@ def _classification_loss(
     if class_match_tolerance is not None:
         min_distances = distances.min(dim=-1).values
         valid_mask = valid_mask & (min_distances <= class_match_tolerance)
-        if not valid_mask.any():
-            return (0 * pred.sum()).to(pred.dtype)
 
     loss = F.cross_entropy(
         pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"
