@@ -20,10 +20,12 @@ THE CHANGE, AND ONLY IT (relative to ``rc_patch_targets.py``):
 
 Things that follow from the change, not separate choices:
 
-* The decode-only map modalities (worldcover, srtm, ...) are in the target encoder's
-  input, as they are for the projection-only target. At full depth they also take
-  part in its attention, so every target token, the S1/S2/Landsat ones included, can
-  carry information from the maps.
+* ``target_decode_only_from_projection = True``: the decode-only map modalities
+  (worldcover, srtm, ...) are kept out of the target encoder's attention, and their
+  targets are its exit-0 projection, as with the projection-only target. The student
+  never embeds them, so their patch embeddings (the EMA teacher's too) stay at random
+  init; at full depth they would otherwise mix that noise into every S1/S2/Landsat
+  target.
 * The target pass now runs the target encoder's AttentionPooler too (its output is
   discarded), and the target encoder is checkpointed: a second copy of the encoder.
 * With ``compile_model_forward``, the first batches with a missing token compile new
@@ -91,6 +93,7 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
         modality: TARGET_EXIT_DEPTH for modality in config.token_exit_cfg
     }
     config.ema_decay = EMA_DECAY
+    config.target_decode_only_from_projection = True
     return config
 
 
