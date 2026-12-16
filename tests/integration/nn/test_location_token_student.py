@@ -2,7 +2,7 @@
 
 import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -241,6 +241,26 @@ def test_attention_pooler_config_rejects_empty_student_dims() -> None:
         config.validate()
 
 
+@pytest.fixture
+def no_default_device_mode() -> Iterator[None]:
+    """Lift a process-wide ``torch.set_default_device`` for the test, as in training.
+
+    Test modules that call it at import leave its TorchFunctionMode on for every
+    test after them. Under it Dynamo records tensor methods written in Python, such
+    as ``Tensor.split``, as function calls, which fail AOTAutograd's cache check.
+    """
+    mode = getattr(torch._GLOBAL_DEVICE_CONTEXT, "device_context", None)
+    if mode is None:
+        yield
+        return
+    mode.__exit__(None, None, None)
+    try:
+        yield
+    finally:
+        mode.__enter__()
+
+
+@pytest.mark.usefixtures("no_default_device_mode")
 def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     tmp_path: Path, setup_h5py_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
