@@ -436,7 +436,7 @@ def train_and_eval_probe(
         num_output_pixels_per_side_of_patch=output_pixels_per_side_of_patch,
     ).to(device)
     # One optimizer for the whole run, so its state carries across eval intervals.
-    optimizer = torch.optim.AdamW(probe.parameters(), lr=lr)
+    opt = torch.optim.AdamW(probe.parameters(), lr=lr)
 
     num_times_to_run_eval = math.ceil(epochs / eval_interval)
     val_results: list[EvalResult] = []
@@ -466,7 +466,7 @@ def train_and_eval_probe(
 
         probe = train_probe(
             probe=probe,
-            opt=optimizer,
+            opt=opt,
             data_loader=data_loader,
             lr=lr,
             epochs=end_epoch,
@@ -775,7 +775,7 @@ def train_probe(
 
             loss.backward()
             adjust_learning_rate(
-                optimizer=opt,
+                opt=opt,
                 epoch=epoch + (i / len(data_loader)),
                 total_epochs=total_epochs,
                 warmup_epochs=int(total_epochs * 0.1),

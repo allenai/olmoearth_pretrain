@@ -6,7 +6,7 @@ import torch
 
 
 def adjust_learning_rate(
-    optimizer: torch.optim.Optimizer,
+    opt: torch.optim.Optimizer,
     epoch: float,
     warmup_epochs: int,
     total_epochs: int,
@@ -23,6 +23,6 @@ def adjust_learning_rate(
                 math.pi * (epoch - warmup_epochs) / (total_epochs - warmup_epochs)
             )
         )
-    for group in optimizer.param_groups:
+    for group in opt.param_groups:
         group["lr"] = lr
     return lr
