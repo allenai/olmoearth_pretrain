@@ -424,12 +424,11 @@ def test_pre_train_skips_compile_warm_up_when_training_complete(
 
     from olmoearth_pretrain.internal.utils import MockOlmoEarthDataLoader
 
-    # compile_model_forward raises Dynamo's recompile limit process-wide.
-    monkeypatch.setattr(
-        torch._dynamo.config,
-        "recompile_limit",
-        torch._dynamo.config.recompile_limit,
-    )
+    # compile_model_forward sets Dynamo config process-wide.
+    for name in ("recompile_limit", "specialize_float"):
+        monkeypatch.setattr(
+            torch._dynamo.config, name, getattr(torch._dynamo.config, name)
+        )
     config = copy.deepcopy(train_module_config)
     config.compile_model_forward = True
     train_module = config.build(latent_mim_model, device=torch.device("cpu"))

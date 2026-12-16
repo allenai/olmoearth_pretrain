@@ -2,6 +2,7 @@
 
 import functools
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -12,6 +13,7 @@ import torch
 from olmo_core.optim.adamw import AdamWConfig
 from torch._dynamo.testing import CompileCounter
 from torch._dynamo.utils import counters
+from torch._functorch._aot_autograd.autograd_cache import check_cacheable
 
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
@@ -251,12 +253,11 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     """
     torch._dynamo.reset()
     counters.clear()
-    # compile_model_forward raises Dynamo's recompile limit process-wide.
-    monkeypatch.setattr(
-        torch._dynamo.config,
-        "recompile_limit",
-        torch._dynamo.config.recompile_limit,
-    )
+    # compile_model_forward sets Dynamo config process-wide.
+    for name in ("recompile_limit", "specialize_float"):
+        monkeypatch.setattr(
+            torch._dynamo.config, name, getattr(torch._dynamo.config, name)
+        )
     model = _latent_mim_config(True, with_supervision=False).build()
     head = model.location_token_distillation_head
     assert head is not None
@@ -297,13 +298,23 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     ).build(model, device=torch.device("cpu"))
 
     # The same compiles with counting backends: one count per graph Dynamo builds.
+    # Each graph must also pass AOTAutograd's cache check, or every job start
+    # re-runs AOTAutograd for it (einops.reduce, say, fails the check).
     main_counter, head_counter = CompileCounter(), CompileCounter()
-    train_module.model_forward = torch.compile(  # type: ignore[method-assign]
-        type(train_module).model_forward.__get__(train_module),
+
+    def cacheable(counter: CompileCounter) -> Callable:
+        def backend(gm: torch.fx.GraphModule, example_inputs: list) -> Callable:
+            check_cacheable(gm)
+            return counter(gm, example_inputs)
+
+        return backend
+
+    train_module._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+        type(train_module)._forward_and_losses.__get__(train_module),
         dynamic=True,
-        backend=main_counter,
+        backend=cacheable(main_counter),
     )
-    head.compile(dynamic=True, backend=head_counter)
+    head.compile(dynamic=True, backend=cacheable(head_counter))
 
     # Main-graph count when each warm-up batch is requested.
     calls: list[tuple[tuple, int]] = []
@@ -333,7 +344,9 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
         main_frames,
         head_frames,
     )
-    # model_forward calls the head through the disabled wrapper __init__ built: one
-    # graph break there (building torch._dynamo.disable(head) in the call made two).
+    # model_forward calls the head after the compiled _forward_and_losses, not
+    # through a torch._dynamo.disable wrapper inside it: no graph break there, which
+    # Dynamo would trace up to twice. (This test's patch_discrimination loss breaks
+    # on its own, at boolean indexing.)
     disable_breaks = [r for r in counters["graph_break"] if "disable" in r]
-    assert len(disable_breaks) == 1, disable_breaks
+    assert not disable_breaks, disable_breaks
