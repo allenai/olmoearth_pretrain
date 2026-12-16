@@ -67,7 +67,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             training forward (model, targets and losses) as compiled graphs, with
             Dynamo's ``specialize_float`` set process-wide. Any per-block compile
             from ``compile_model`` is inlined into them. The distillation head is a
-            separate graph, called after them. Before step 1, ``pre_train``
+            separate graph, called after them, and so is the sub-patch offset loss. Before step 1, ``pre_train``
             compiles every graph with one dry-run batch per shape variant, plus one
             with the head's location tokens under ``gram_max_tokens``: 30 to 85
             minutes on the v1.3 RC recipe, depending on the compile cache.
@@ -264,6 +264,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model, dtype=self.autocast_precision
             )
 
+        self._subpatch_offset_loss = subpatch_offset_loss
         self.compile_model_forward = compile_model_forward
         if compile_model_forward:
             # Headroom over Dynamo's default of 8 graphs per code object: token
@@ -294,6 +295,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model.location_token_distillation_head.compile(
                     dynamic=True, options=options
                 )
+            # Also its own graph, for the same reason: in _forward_and_losses, its
+            # `location_query_patch_size < patch_size` test would split the main
+            # graph's shape variants in two.
+            self._subpatch_offset_loss = torch.compile(
+                subpatch_offset_loss, dynamic=True, options=options
+            )
 
     def on_attach(self) -> None:
         """Check that the data loader masks this module's only_decode_modalities.
@@ -542,7 +549,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         most ``MaskValue.ONLINE_ENCODER`` and ``MaskValue.DECODER`` tokens in a sample,
         known on the CPU (see :meth:`LatentMIM.forward`). None = read from the masks.
         """
-        loss, latent, decoded, target_output, extra_metrics, distillation_inputs = (
+        loss, latent, decoded, target_output, extra_metrics, location_tokens = (
             self._forward_and_losses(
                 batch,
                 patch_size,
@@ -552,20 +559,38 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 max_length_of_decoded_tokens=max_length_of_decoded_tokens,
             )
         )
+        if location_tokens is None:
+            return loss, latent, decoded, target_output, extra_metrics
+        # The losses on the location tokens, after _forward_and_losses rather than
+        # in it: under compile_model_forward each is its own graph (see __init__).
+        # A call that broke the main graph would have Dynamo trace it twice up to
+        # the break.
+        teacher_tokens, student_tokens = location_tokens
         head = self.model.location_token_distillation_head
-        if head is not None and distillation_inputs is not None:
-            # Detached-student loss: the head detaches the teacher location tokens and
-            # the student's inputs were detached inside the encoder, so none of this
-            # reaches the encoder or the AttentionPooler. Called after
-            # _forward_and_losses, not inside it: under compile_model_forward the head
-            # is its own graph, and calling it inside would break that graph, which
-            # Dynamo then traces twice up to the break.
-            with torch.autocast(torch.device(self.device).type, enabled=False):
-                distill_loss, distill_metrics = head(*distillation_inputs)
-            loss = loss + distill_loss
-            if extra_metrics is None:
-                extra_metrics = {}
-            extra_metrics.update(distill_metrics)
+        with torch.autocast(torch.device(self.device).type, enabled=False):
+            if head is not None and student_tokens is not None:
+                # Detached-student loss: the head detaches the teacher location
+                # tokens and the student's inputs were detached inside the encoder,
+                # so none of this reaches the encoder or the AttentionPooler.
+                distill_loss, distill_metrics = head(teacher_tokens, student_tokens)
+                loss = loss + distill_loss
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics.update(distill_metrics)
+            if (
+                self.subpatch_offset_loss_weight > 0
+                and location_query_patch_size is not None
+                and location_query_patch_size < patch_size
+            ):
+                offset_loss = self._subpatch_offset_loss(
+                    teacher_tokens,
+                    spatial_token_grid(batch, patch_size),
+                    patch_size // location_query_patch_size,
+                )
+                loss = loss + self.subpatch_offset_loss_weight * offset_loss
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
         return loss, latent, decoded, target_output, extra_metrics
 
     def _forward_and_losses(
@@ -582,12 +607,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         TokensAndMasks,
         TokensAndMasks,
         dict[str, Any] | None,
-        tuple[torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor | None] | None,
     ]:
-        """:meth:`model_forward` up to the distillation head, and its inputs.
+        """:meth:`model_forward` up to the losses on the location tokens.
 
-        The function ``compile_model_forward`` compiles. Returns the distillation
-        head's ``(location_tokens, student_location_tokens)``, or None without it.
+        The function ``compile_model_forward`` compiles. Also returns
+        ``(location_tokens, student_location_tokens)`` for those losses, or None
+        when there are none to compute.
         """
         # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
         # the pixel, so the standard path is already pixel-resolution.
@@ -669,38 +695,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                             extra_metrics = {}
                         extra_metrics[f"supervision/{mod_name}"] = mod_loss
 
-                distillation_inputs = None
-                if (
-                    self.model.location_token_distillation_head is not None
-                    and student_outputs is not None
-                    and student_outputs["student_location_tokens"] is not None
-                ):
-                    distillation_inputs = (
-                        student_outputs["location_tokens"],
-                        student_outputs["student_location_tokens"],
-                    )
-
-                if (
-                    self.subpatch_offset_loss_weight > 0
-                    and student_outputs is not None
-                    and location_query_patch_size is not None
-                    and location_query_patch_size < patch_size
-                ):
-                    offset_loss = subpatch_offset_loss(
-                        student_outputs["location_tokens"],
-                        spatial_token_grid(batch, patch_size),
-                        patch_size // location_query_patch_size,
-                    )
-                    loss = loss + self.subpatch_offset_loss_weight * offset_loss
-                    if extra_metrics is None:
-                        extra_metrics = {}
-                    extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
-
+            location_tokens = None
+            if student_outputs is not None and (
+                self.model.location_token_distillation_head is not None
+                or self.subpatch_offset_loss_weight > 0
+            ):
+                location_tokens = (
+                    student_outputs["location_tokens"],
+                    student_outputs["student_location_tokens"],
+                )
             return (
                 loss,
                 latent,
                 decoded,
                 target_output,
                 extra_metrics,
-                distillation_inputs,
+                location_tokens,
             )
