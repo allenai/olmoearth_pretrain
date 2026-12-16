@@ -429,7 +429,13 @@ class EncodeEarlyAttnPool(Encoder):
             exited_tokens, _, _, _, _ = self.remove_masked_tokens(
                 exited_tokens, bool_mask
             )
-        cu_seqlens = get_cumulative_sequence_lengths(seq_lengths)
+        # Tokens are only packed under flash attention; DropPath reads cu_seqlens
+        # as packed-sample boundaries, so leave it unset for padded tokens.
+        cu_seqlens = (
+            get_cumulative_sequence_lengths(seq_lengths)
+            if self.use_flash_attn
+            else None
+        )
         # Pack x tokens
         if self.use_flash_attn:
             og_shape = tokens.shape
@@ -565,7 +571,13 @@ class EncodeEarlyAttnPool(Encoder):
             exited_tokens, _, _, _, _ = self.remove_masked_tokens(
                 exited_tokens, bool_mask
             )
-        cu_seqlens = get_cumulative_sequence_lengths(seq_lengths)
+        # Tokens are only packed under flash attention; DropPath reads cu_seqlens
+        # as packed-sample boundaries, so leave it unset for padded tokens.
+        cu_seqlens = (
+            get_cumulative_sequence_lengths(seq_lengths)
+            if self.use_flash_attn
+            else None
+        )
 
         attn_mask = self._maybe_get_attn_mask(new_mask, fast_pass)
 
