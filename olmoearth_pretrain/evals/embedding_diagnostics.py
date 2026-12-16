@@ -455,9 +455,10 @@ def _fourier_grid_energy(embeddings: Tensor, cell_size_px: int) -> dict[str, flo
     total_energy = mag.sum().item() + 1e-12
     axis_energy = mag[:, 0].sum().item() + mag[0, :].sum().item()
 
-    # Skip k=1 (a single cycle across the crop is just a scene-level gradient).
-    axis_mags = [(mag[k, 0].item(), h / k) for k in range(2, h)]
-    axis_mags += [(mag[0, k].item(), w / k) for k in range(2, w)]
+    # Skip k=1 (a single cycle across the crop is just a scene-level gradient). Stop at
+    # Nyquist: for a real input |F[n-k]| == |F[k]|, so k > n/2 would re-admit k=1 as k=n-1.
+    axis_mags = [(mag[k, 0].item(), h / k) for k in range(2, h // 2 + 1)]
+    axis_mags += [(mag[0, k].item(), w / k) for k in range(2, w // 2 + 1)]
     dominant_period_cells = max(axis_mags)[1] if axis_mags else 0.0
 
     return {

@@ -383,6 +383,15 @@ class TestTilingArtifactMetrics:
         assert metrics["fft_axis_energy_frac"] > 0.5
         assert metrics["fft_dominant_period_px"] == pytest.approx(16.0)
 
+    def test_scene_gradient_not_reported_as_patch_period(self) -> None:
+        """A smooth left-to-right gradient has no short period to report."""
+        torch.manual_seed(0)
+        h = w = 16
+        base = torch.randn(8, h, w, 4) * 0.01
+        base[..., 0] += torch.linspace(-1.0, 1.0, w)
+        metrics = compute_tiling_artifact_metrics(base, cell_size_px=4)
+        assert metrics["fft_dominant_period_px"] == pytest.approx(w / 2 * 4)
+
     def test_periodic_artifact_raises_axis_energy(self) -> None:
         """Adding a grid artifact to random embeddings raises axis energy."""
         torch.manual_seed(0)
