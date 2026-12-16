@@ -20,8 +20,21 @@ from labels_bank_frozen_clean import BANK_H5PY_DIR  # noqa: E402
 
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
+from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 
-NOBENCH_H5PY_DIR = "/weka/dfive-default/agent/piperbots/2026-12-16-piperw-labels-bank-nobench/h5/697317"
+_DIR = "/weka/dfive-default/agent/piperbots/2026-12-16-piperw-labels-bank-nobench"
+NOBENCH_H5PY_DIR = f"{_DIR}/h5/697317"
+# The head still builds its caption table, but with no caption_cell in the data it never reads it;
+# the v1 caption embeddings this pointed at were deleted.
+NO_CAPTIONS_DIR = f"{_DIR}/no_captions"
+
+
+def build_model_config(common: CommonComponents) -> LatentMIMConfig:
+    """labels_bank_clean.py's model, with a placeholder caption table."""
+    config = clean_bank.build_model_config(common)
+    assert config.text_head_config is not None
+    config.text_head_config.embeddings_dir = NO_CAPTIONS_DIR
+    return config
 
 
 def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConfig:
@@ -35,7 +48,7 @@ def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConf
 if __name__ == "__main__":
     main(
         common_components_builder=base.build_common_components,
-        model_config_builder=clean_bank.build_model_config,
+        model_config_builder=build_model_config,
         train_module_config_builder=base.build_train_module_config,
         dataset_config_builder=build_dataset_config,
         dataloader_config_builder=base.build_dataloader_config,
