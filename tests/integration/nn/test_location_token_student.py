@@ -34,8 +34,11 @@ from olmoearth_pretrain.nn.supervision_head import (
     SupervisionModalityConfig,
     SupervisionTaskType,
 )
+from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, MaskingConfig
+from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
 from olmoearth_pretrain.train.train_module.latent_mim import (
+    LatentMIMTrainModule,
     LatentMIMTrainModuleConfig,
 )
 
@@ -241,6 +244,50 @@ def test_attention_pooler_config_rejects_empty_student_dims() -> None:
         config.validate()
 
 
+def _compiled_train_module(
+    tmp_path: Path, h5py_dir: Path, model: LatentMIM, **train_module_kwargs: Any
+) -> tuple[LatentMIMTrainModule, OlmoEarthDataLoader]:
+    """A ``compile_model_forward`` train module on the CPU, with its data loader."""
+    dataset = OlmoEarthDataset(
+        h5py_dir=h5py_dir,
+        training_modalities=[Modality.SENTINEL2_L2A.name, Modality.WORLDCOVER.name],
+        dtype=np.float32,
+    )
+    dataset.prepare()
+    masking_config = MaskingConfig(strategy_config={"type": "random"})
+    masking_strategy = masking_config.build()
+    data_loader = OlmoEarthDataLoader(
+        dataset=dataset,
+        work_dir=tmp_path,
+        global_batch_size=4,
+        min_patch_size=1,
+        max_patch_size=2,
+        sampled_hw_p_list=[6],
+        token_budget=1000000,
+        seed=42,
+        collator=functools.partial(
+            collate_single_masked_batched,
+            transform=None,
+            masking_strategy=masking_strategy,
+        ),
+        num_masked_views=1,
+        masking_strategy=masking_strategy,
+        max_location_queries=512,
+    )
+    train_module = LatentMIMTrainModuleConfig(
+        optim_config=AdamWConfig(lr=1e-4),
+        rank_microbatch_size=4,
+        masking_config=masking_config,
+        token_exit_cfg={modality: 0 for modality in Modality.names()},
+        compile_model_forward=True,
+        **train_module_kwargs,
+    ).build(model, device=torch.device("cpu"))
+    trainer = MagicMock(training_complete=False, data_loader=data_loader)
+    train_module.on_attach = MagicMock(return_value=None)  # type: ignore[method-assign]
+    train_module._attach_trainer(trainer)
+    return train_module, data_loader
+
+
 @pytest.fixture
 def no_default_device_mode() -> Iterator[None]:
     """Lift a process-wide ``torch.set_default_device`` for the test, as in training.
@@ -282,40 +329,7 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     head = model.location_token_distillation_head
     assert head is not None
     head.gram_max_tokens = 100
-
-    dataset = OlmoEarthDataset(
-        h5py_dir=setup_h5py_dir,
-        training_modalities=[Modality.SENTINEL2_L2A.name, Modality.WORLDCOVER.name],
-        dtype=np.float32,
-    )
-    dataset.prepare()
-    masking_config = MaskingConfig(strategy_config={"type": "random"})
-    masking_strategy = masking_config.build()
-    data_loader = OlmoEarthDataLoader(
-        dataset=dataset,
-        work_dir=tmp_path,
-        global_batch_size=4,
-        min_patch_size=1,
-        max_patch_size=2,
-        sampled_hw_p_list=[6],
-        token_budget=1000000,
-        seed=42,
-        collator=functools.partial(
-            collate_single_masked_batched,
-            transform=None,
-            masking_strategy=masking_strategy,
-        ),
-        num_masked_views=1,
-        masking_strategy=masking_strategy,
-        max_location_queries=512,
-    )
-    train_module = LatentMIMTrainModuleConfig(
-        optim_config=AdamWConfig(lr=1e-4),
-        rank_microbatch_size=4,
-        masking_config=masking_config,
-        token_exit_cfg={modality: 0 for modality in Modality.names()},
-        compile_model_forward=True,
-    ).build(model, device=torch.device("cpu"))
+    train_module, data_loader = _compiled_train_module(tmp_path, setup_h5py_dir, model)
 
     # The same compiles with counting backends: one count per graph Dynamo builds.
     # Each graph must also pass AOTAutograd's cache check, or every job start
@@ -345,9 +359,6 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
         return get_mock_batch(*args)
 
     monkeypatch.setattr(data_loader, "get_mock_batch", recording_get_mock_batch)
-    trainer = MagicMock(training_complete=False, data_loader=data_loader)
-    train_module.on_attach = MagicMock(return_value=None)  # type: ignore[method-assign]
-    train_module._attach_trainer(trainer)
     train_module.pre_train()
 
     # The last warm-up batch is the head's: a 5x5 grid (4 x 25 = 100 tokens), on an
@@ -370,3 +381,46 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     # on its own, at boolean indexing.)
     disable_breaks = [r for r in counters["graph_break"] if "disable" in r]
     assert not disable_breaks, disable_breaks
+
+
+@pytest.mark.usefixtures("no_default_device_mode")
+def test_finer_location_queries_share_the_main_graph(
+    tmp_path: Path, setup_h5py_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Location queries as coarse as the patches and finer ones share a main graph.
+
+    Only finer ones get the sub-patch offset loss. Tested inside the compiled
+    function, that condition would split every shape variant's graph in two.
+    """
+    torch._dynamo.reset()
+    # compile_model_forward sets Dynamo config process-wide.
+    for name in ("recompile_limit", "specialize_float"):
+        monkeypatch.setattr(
+            torch._dynamo.config, name, getattr(torch._dynamo.config, name)
+        )
+    model = _latent_mim_config(True, with_supervision=False).build()
+    # The v1.3 recipe's loss: this test's default loss breaks the graph.
+    loss_config = LossConfig(
+        loss_config={"type": "modality_patch_discrimination_masked_negatives_vec"}
+    )
+    train_module, data_loader = _compiled_train_module(
+        tmp_path,
+        setup_h5py_dir,
+        model,
+        loss_config=loss_config,
+        subpatch_offset_loss_weight=0.1,
+    )
+    counter = CompileCounter()
+    train_module._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+        type(train_module)._forward_and_losses.__get__(train_module),
+        dynamic=True,
+        backend=counter,
+    )
+    train_module._subpatch_offset_loss = torch.compile(
+        subpatch_offset_loss, dynamic=True, backend="eager"
+    )
+
+    train_module.train_batch(data_loader.get_mock_batch(2, 1, 2), dry_run=True)
+    main_frames = counter.frame_count
+    train_module.train_batch(data_loader.get_mock_batch(2, 1, 1), dry_run=True)
+    assert counter.frame_count == main_frames == 1
