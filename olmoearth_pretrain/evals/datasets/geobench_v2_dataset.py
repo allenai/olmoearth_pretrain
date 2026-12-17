@@ -188,8 +188,11 @@ def _sample_to_olmoearth(
         if slug == Slug.SPACENET7:
             # PlanetScope uint8 [0–255]; rescale to S2 DN range.
             image = image * (_S2_DN_MAX / _UINT8_MAX)
-            rgbn_to_s2 = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08"}
-            src = [rgbn_to_s2.get(s, s) for s in src]
+            # The 4th channel GeoBench-2 names "nir" is an alpha/no-data mask (0 or
+            # 255), not NIR. Leave it unmapped so B08 is zero-filled and re-zeroed
+            # like any other missing band.
+            rgb_to_s2 = {"red": "B04", "green": "B03", "blue": "B02"}
+            src = [rgb_to_s2.get(s, s) for s in src]
         return _s2_sample(image, src, device)
 
     if slug == Slug.FOTW:

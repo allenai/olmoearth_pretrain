@@ -152,6 +152,18 @@ class TestTransformSample:
         assert getattr(masked_sample, S2).shape[:2] == (32, 32)
         assert label.shape == (32, 32)
 
+    def test_all_zero_stored_band_is_zero_after_normalization(self) -> None:
+        """A band stored as all zeros (never materialized) reaches the model as 0."""
+        ds = build_dataset()
+        input_dict, target = make_sample(8, {(4, 4): 1})
+        b01 = Modality.get(S2).band_order.index("B01")
+        input_dict[S2].image[b01] = 0
+        masked_sample, _ = ds._transform_sample(input_dict, target)
+        s2 = getattr(masked_sample, S2)
+        assert torch.all(s2[..., b01] == 0)
+        others = [i for i in range(NUM_S2_BANDS) if i != b01]
+        assert not torch.any(torch.all(s2[..., others] == 0, dim=(0, 1, 2)))
+
     def test_window_size_larger_than_raster_raises(self) -> None:
         """window_size larger than the sample is a configuration error."""
         ds = build_dataset(window_size=64, label_at_center_pixel=True)

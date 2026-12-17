@@ -785,6 +785,10 @@ class RslearnToOlmoEarthDataset(Dataset):
         # the raw arrays so ragged imagery can be aligned onto a shared
         # temporal axis before normalization.
         raw: dict[str, np.ndarray] = {}
+        # Channels stored as all zeros (e.g. B01/B09 in the non-year-aligned
+        # AEF-style datasets, which were never materialized); re-zeroed after
+        # normalization like absent_bands.
+        zero_channels: dict[str, np.ndarray] = {}
         absent: list[str] = []
         for modality in self.input_modalities:
             x = input_dict.get(modality)
@@ -812,10 +816,15 @@ class RslearnToOlmoEarthDataset(Dataset):
             if crop_rows is not None and crop_cols is not None:
                 arr = arr[crop_rows, crop_cols]
 
+            zero = (arr == 0).all(axis=(0, 1, 2))
             if modality == Modality.SENTINEL1.name:
                 arr = convert_to_db(arr)
             if modality in self.band_scatter:
                 arr = self._scatter_bands(modality, arr)
+                widened = np.zeros(arr.shape[-1], dtype=bool)
+                widened[self.band_scatter[modality]] = zero
+                zero = widened
+            zero_channels[modality] = zero
             raw[modality] = arr
 
         if not raw:
@@ -882,6 +891,9 @@ class RslearnToOlmoEarthDataset(Dataset):
             # raw 0 would normalize to (0 - (mean - 2*std)) / (4*std) instead.
             for band_index in self.absent_bands.get(modality, []):
                 x[..., band_index] = 0.0
+            zero = zero_channels.get(modality)
+            if zero is not None and zero.any():
+                x[..., zero] = 0.0
 
             sample_dict[modality] = torch.as_tensor(x, dtype=torch.float32)
 
