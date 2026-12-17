@@ -31,7 +31,11 @@ from olmoearth_pretrain.data.constants import (
     Modality,
     ModalitySpec,
 )
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.normalize import (
+    NormalizationConfig,
+    Normalizer,
+    Strategy,
+)
 from olmoearth_pretrain.data.precomputed import (
     PrecomputedModality,
     PrecomputedModalityConfig,
@@ -493,6 +497,7 @@ class OlmoEarthDataset(Dataset):
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
         precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None,
+        normalization: NormalizationConfig | None = None,
     ):
         """Initialize the dataset.
 
@@ -520,6 +525,8 @@ class OlmoEarthDataset(Dataset):
             filter_idx_file: If not None, filters indices by the values in this numpy array
             precomputed_modalities: Static modalities read from arrays outside the H5
                 files, by modality name. Only used for training modalities.
+            normalization: Which computed stats to normalize with. Evals must use the
+                same (DownstreamEvaluatorCallbackConfig.input_normalization).
 
         Returns:
             None
@@ -539,7 +546,9 @@ class OlmoEarthDataset(Dataset):
         self.seed = seed
         if self.normalize:
             self.normalizer_predefined = Normalizer(Strategy.PREDEFINED)
-            self.normalizer_computed = Normalizer(Strategy.COMPUTED)
+            self.normalizer_computed = Normalizer(
+                Strategy.COMPUTED, normalization=normalization
+            )
         self.max_sequence_length = max_sequence_length
 
         if samples_per_sec is None:
@@ -1131,6 +1140,7 @@ class OlmoEarthDatasetConfig(Config):
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
     precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
+    normalization: NormalizationConfig | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
