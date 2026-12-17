@@ -7,11 +7,13 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from einops import rearrange
-from terratorch.registry import BACKBONE_REGISTRY
 from torch import nn
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.evals.models.matmul_precision import (
+    keep_float32_matmul_precision,
+)
 from olmoearth_pretrain.nn.pooling import PoolingType
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
@@ -126,16 +128,21 @@ class Terramind(nn.Module):
 
     def _init_model(self, size: str, supported_modalities: list[str]) -> None:
         modalities = [self.tm_modalities[m] for m in supported_modalities]
-        if size == "base":
-            self.model = BACKBONE_REGISTRY.build(
-                "terramind_v1_base", modalities=modalities, pretrained=True
-            )
-        elif size == "large":
-            self.model = BACKBONE_REGISTRY.build(
-                "terramind_v1_large", modalities=modalities, pretrained=True
-            )
-        else:
-            raise ValueError(f"Invalid model size: {size}")
+        # terratorch's Clay v1.5 backbone sets the float32 matmul precision to
+        # "medium" on import; keep it out of the build too, which can import more.
+        with keep_float32_matmul_precision():
+            from terratorch.registry import BACKBONE_REGISTRY
+
+            if size == "base":
+                self.model = BACKBONE_REGISTRY.build(
+                    "terramind_v1_base", modalities=modalities, pretrained=True
+                )
+            elif size == "large":
+                self.model = BACKBONE_REGISTRY.build(
+                    "terramind_v1_large", modalities=modalities, pretrained=True
+                )
+            else:
+                raise ValueError(f"Invalid model size: {size}")
         self.current_modalities = supported_modalities
 
     def __init__(

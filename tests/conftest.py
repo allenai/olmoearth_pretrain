@@ -45,6 +45,9 @@ def set_random_seeds() -> None:
     torch.use_deterministic_algorithms(True)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    # Some baselines' dependencies set this globally on import; under "medium",
+    # CPUs with bf16 support run float32 matmuls in bf16.
+    torch.set_float32_matmul_precision("highest")
     random.seed(42)
 
 

@@ -7,12 +7,14 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 import yaml
-from claymodel.module import ClayMAEModule
 from einops import rearrange
 from torch import nn
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.evals.models.matmul_precision import (
+    keep_float32_matmul_precision,
+)
 from olmoearth_pretrain.nn.pooling import PoolingType
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
@@ -65,6 +67,10 @@ class Clay(nn.Module):
     supports_multiple_modalities_at_once = True
 
     def _load_model(self, size: str, path: str, metadata: str) -> nn.Module:
+        # claymodel sets the float32 matmul precision to "medium" on import.
+        with keep_float32_matmul_precision():
+            from claymodel.module import ClayMAEModule
+
         if size == "large":
             return ClayMAEModule.load_from_checkpoint(
                 checkpoint_path=path,
