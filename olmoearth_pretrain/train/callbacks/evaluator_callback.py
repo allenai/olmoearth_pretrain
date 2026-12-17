@@ -2,6 +2,7 @@
 
 import dataclasses
 import gc
+import hashlib
 import logging
 import os
 import random
@@ -245,6 +246,24 @@ class DownstreamTaskConfig:
     pretrain_geographic_bin_size_deg: float = 5.0
 
 
+def finetune_checkpoint_fingerprint(
+    task: DownstreamTaskConfig, model_state: dict[str, torch.Tensor]
+) -> str:
+    """Identify what a finetune checkpoint was trained from.
+
+    Covers the pretrained weights, the task config and the code commit (``GIT_REF``,
+    set on Beaker launches), so a retried job resumes or reuses its own finetune
+    while a different checkpoint, config or commit starts fresh.
+    """
+    h = hashlib.sha256()
+    h.update(repr(task).encode())
+    h.update(os.environ.get("GIT_REF", "").encode())
+    for name in sorted(model_state):
+        h.update(name.encode())
+        h.update(model_state[name].reshape(-1).view(torch.uint8).numpy())
+    return h.hexdigest()[:16]
+
+
 class DownstreamEvaluator:
     """Evaluator for downstream tasks."""
 
@@ -271,6 +290,7 @@ class DownstreamEvaluator:
             bootstrap_seed: Random seed for bootstrap sampling
         """
         self.evaluation_name = evaluation_name
+        self.task = task
         self.config = dataset_to_config(task.dataset)
         # Registry-backed datasets are the ones dataset_to_config resolves via
         # the dynamic registry rather than the hardcoded config table.
@@ -898,25 +918,14 @@ class DownstreamEvaluator:
             )
             return {}
 
-    def _get_best_checkpoint_path(self) -> str:
-        """Get the best checkpoint path."""
-        best_checkpoint_path = os.path.join(
+    def _get_finetune_checkpoint_dir(self, fingerprint: str) -> str:
+        """Directory for this finetune's best and resume checkpoints."""
+        return os.path.join(
             self.trainer.save_folder,
             self.evaluation_name,
             f"lr{self.ft_lr}",
-            "best.ckpt",
+            fingerprint,
         )
-        return best_checkpoint_path
-
-    def _get_resume_checkpoint_path(self) -> str:
-        """Get the resume checkpoint path for resumable training."""
-        resume_checkpoint_path = os.path.join(
-            self.trainer.save_folder,
-            self.evaluation_name,
-            f"lr{self.ft_lr}",
-            "last.ckpt",
-        )
-        return resume_checkpoint_path
 
     def _val_finetune(self) -> EvalTaskResult:
         """Validate the model using finetuning."""
@@ -957,8 +966,14 @@ class DownstreamEvaluator:
             )
 
         # Skip task if best checkpoint already exists
-        best_checkpoint_path = self._get_best_checkpoint_path()
-        resume_checkpoint_path = self._get_resume_checkpoint_path()
+        checkpoint_dir = self._get_finetune_checkpoint_dir(
+            finetune_checkpoint_fingerprint(self.task, original_state)
+        )
+        best_checkpoint_path = os.path.join(checkpoint_dir, "best.ckpt")
+        resume_checkpoint_path = os.path.join(checkpoint_dir, "last.ckpt")
+        logger.info(
+            f"Finetune checkpoints for {self.evaluation_name}: {checkpoint_dir}"
+        )
         if os.path.exists(best_checkpoint_path):
             logger.info(
                 f"Best checkpoint for {self.evaluation_name} already exists, "
