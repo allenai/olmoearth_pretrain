@@ -157,3 +157,22 @@ def test_dataset_withholds_captions_in_held_locations(tmp_path: Path) -> None:
     _, held = dataset[args._replace(idx=1)]
     assert kept.caption_cell is not None and (kept.caption_cell != MISSING_VALUE).all()
     assert held.caption_cell is None or (held.caption_cell == MISSING_VALUE).all()
+
+
+def test_bench_cells_are_masked(tmp_path: Path) -> None:
+    """Points in a listed benchmark cell are withheld; neighbouring cells are not."""
+    lat, lon = TRAIN
+    i, j = int(np.floor(lat / 0.01)), int(np.floor(lon / 0.01))
+    np.save(tmp_path / "cells.npy", np.array([(i << 32) + j + (1 << 31)], np.int64))
+    spec = json.loads(Path(_spec(tmp_path / "spec.json", [])).read_text())
+    spec |= {"bench_cells": str(tmp_path / "cells.npy"), "bench_cell_deg": 0.01}
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    holdout = TextHoldout.load(str(tmp_path / "spec.json"))
+    lats = np.array([lat, lat + 0.01, lat])
+    lons = np.array([lon, lon, lon - 0.01])
+    assert holdout.masked_locations(lats, lons).tolist() == [True, False, False]
+    assert (
+        not TextHoldout.load(_spec(tmp_path / "plain.json", []))
+        .masked_locations(lats, lons)
+        .any()
+    )
