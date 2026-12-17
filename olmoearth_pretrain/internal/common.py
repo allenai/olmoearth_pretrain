@@ -183,6 +183,13 @@ def build_launch_config(
                 value=loop_eval_from_train_config,
             )
         )
+    # EXPERIMENT: eval timestamp convention (see evals/datasets/rslearn_dataset.py)
+    ts_convention = os.environ.get("OE_EVAL_TIMESTAMP_CONVENTION")
+    if ts_convention is not None:
+        logger.info(f"Propagating OE_EVAL_TIMESTAMP_CONVENTION={ts_convention}")
+        env_vars.append(
+            BeakerEnvVar(name="OE_EVAL_TIMESTAMP_CONVENTION", value=ts_convention)
+        )
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
     if finetune is not None:

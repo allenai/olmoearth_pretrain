@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,20 @@ from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, OlmoEarthSam
 from .normalize import normalize_bands
 
 logger = logging.getLogger(__name__)
+
+# EXPERIMENT (josiah/eval-ts-period-start-experiment): which date each timestep is
+# labelled with. "acquisition" (default, main's behavior) uses the stored scene
+# acquisition start; "period_start" snaps it down to the start of its 30-day period
+# measured from the window start, matching how pretraining timestamps are built.
+TIMESTAMP_CONVENTION_ENV = "OE_EVAL_TIMESTAMP_CONVENTION"
+_PERIOD_DAYS = 30
+
+
+def snap_to_period_start(t: datetime, window_start: datetime) -> datetime:
+    """Snap ``t`` down to the start of its 30-day period from ``window_start``."""
+    k = max(0, (t - window_start).days // _PERIOD_DAYS)
+    return window_start + timedelta(days=_PERIOD_DAYS * k)
+
 
 # Fallback imagery time range for timestamp synthesis, used when the imagery
 # carries no acquisition times of its own and the registry entry does not
@@ -249,6 +264,12 @@ def timestamps_from_time_ranges(
     )
 
 
+def _window_start(metadata: Any) -> datetime | None:
+    """Rslearn SampleMetadata -> the window's time-range start, if any."""
+    time_range = getattr(metadata, "time_range", None)
+    return time_range[0] if time_range else None
+
+
 def _window_key(metadata: Any) -> str | None:
     """Rslearn SampleMetadata -> the "group/name" key used by sidecars."""
     group = getattr(metadata, "window_group", None)
@@ -382,6 +403,18 @@ class RslearnToOlmoEarthDataset(Dataset):
         self.max_timesteps = num_timesteps  # Max expected timesteps (for validation)
         self._warned_synthesized_timestamps = False
         self._warned_ragged = False
+        # Start of the current sample's window, set per sample before
+        # _transform_sample (see __getitem__/__iter__).
+        self._window_start: datetime | None = None
+        self._timestamp_convention = os.environ.get(
+            TIMESTAMP_CONVENTION_ENV, "acquisition"
+        )
+        if self._timestamp_convention not in ("acquisition", "period_start"):
+            raise ValueError(
+                f"{TIMESTAMP_CONVENTION_ENV}={self._timestamp_convention!r}; "
+                "expected 'acquisition' or 'period_start'"
+            )
+        logger.info(f"eval timestamp convention: {self._timestamp_convention}")
 
         # Target parsing config - derived from Task structure
         self.target_task_name = target_task_name  # For MultiTask, e.g., "segment"
@@ -1016,6 +1049,15 @@ class RslearnToOlmoEarthDataset(Dataset):
                     "ignoring them for timestamp construction."
                 )
                 continue
+            if self._timestamp_convention == "period_start":
+                if self._window_start is None:
+                    raise ValueError(
+                        "period_start timestamps need the window's time range"
+                    )
+                time_ranges = [
+                    (snap_to_period_start(start, self._window_start), end)
+                    for start, end in time_ranges
+                ]
             return timestamps_from_time_ranges(time_ranges)
 
         if not self._warned_synthesized_timestamps:
@@ -1158,9 +1200,14 @@ class RslearnToOlmoEarthDataset(Dataset):
                 input_dict, target, metadata = self.dataset[base_idx]
                 self._cached_base = (
                     base_idx,
-                    (input_dict, target, _window_key(metadata)),
+                    (
+                        input_dict,
+                        target,
+                        _window_key(metadata),
+                        _window_start(metadata),
+                    ),
                 )
-            input_dict, target, window_key = self._cached_base[1]
+            input_dict, target, window_key, self._window_start = self._cached_base[1]
             return self._transform_sample(
                 input_dict,
                 target,
@@ -1168,6 +1215,7 @@ class RslearnToOlmoEarthDataset(Dataset):
                 window_key=window_key,
             )
         input_dict, target, metadata = self.dataset[idx]
+        self._window_start = _window_start(metadata)
         return self._transform_sample(
             input_dict, target, window_key=_window_key(metadata)
         )
@@ -1180,6 +1228,7 @@ class IterableRslearnToOlmoEarthDataset(IterableDataset, RslearnToOlmoEarthDatas
         """Iterate over the dataset."""
         for input_dict, target, metadata in self.dataset:
             window_key = _window_key(metadata)
+            self._window_start = _window_start(metadata)
             if self._tiles_per_side > 1:
                 for tile in range(self._tiles_per_side**2):
                     yield self._transform_sample(
