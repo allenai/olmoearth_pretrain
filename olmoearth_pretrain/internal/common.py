@@ -185,9 +185,18 @@ def build_launch_config(
     # long task list can be split over jobs that each fit in the 8h minimum runtime.
     loop_eval_task_shard = os.environ.get("OE_LOOP_EVAL_TASK_SHARD")
     if loop_eval_task_shard is not None:
-        logger.info(f"Propagating OE_LOOP_EVAL_TASK_SHARD to experiment: {loop_eval_task_shard}")
+        logger.info(
+            f"Propagating OE_LOOP_EVAL_TASK_SHARD to experiment: {loop_eval_task_shard}"
+        )
         env_vars.append(
             BeakerEnvVar(name="OE_LOOP_EVAL_TASK_SHARD", value=loop_eval_task_shard)
+        )
+    # EXPERIMENT: eval timestamp convention (see evals/datasets/rslearn_dataset.py)
+    ts_convention = os.environ.get("OE_EVAL_TIMESTAMP_CONVENTION")
+    if ts_convention is not None:
+        logger.info(f"Propagating OE_EVAL_TIMESTAMP_CONVENTION={ts_convention}")
+        env_vars.append(
+            BeakerEnvVar(name="OE_EVAL_TIMESTAMP_CONVENTION", value=ts_convention)
         )
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
