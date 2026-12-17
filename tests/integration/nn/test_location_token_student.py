@@ -30,6 +30,7 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHeadConfig,
 )
 from olmoearth_pretrain.nn.supervision_head import (
+    SupervisionHead,
     SupervisionHeadConfig,
     SupervisionModalityConfig,
     SupervisionTaskType,
@@ -200,6 +201,18 @@ def test_latent_mim_owns_the_distillation_head() -> None:
         n.startswith("register_back_projections")
         for n, _ in model.encoder.named_parameters()
     )
+
+
+def test_apply_compile_keeps_state_dict_keys() -> None:
+    """Compiling changes no state-dict key, so a compiled model matches a fresh one.
+
+    The trainer's load_path check compares them key by key.
+    """
+    keys = set(_latent_mim_config(True).build().state_dict())
+    model = _latent_mim_config(True).build()
+    model.apply_compile()
+    assert isinstance(model.supervision_head, SupervisionHead)
+    assert set(model.state_dict()) == keys
 
 
 def test_distillation_head_requires_a_student() -> None:
