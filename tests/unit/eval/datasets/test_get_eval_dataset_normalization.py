@@ -35,7 +35,7 @@ def test_normalization_reaches_dataset(
 
     monkeypatch.setattr(eval_datasets, builder, record)
     monkeypatch.setattr(eval_datasets, "get_dataset_entry", lambda name: object())
-    normalization = NormalizationConfig(computed_config="computed_20261211.json")
+    normalization = NormalizationConfig(computed_config="computed_s1only_20261214.json")
     eval_datasets.get_eval_dataset(
         dataset,
         split="train",
