@@ -1765,6 +1765,39 @@ EMBED_DIAG_TASKS = {
     ),
 }
 
+# Label-free tiling / striping artifact checks on whole 128 px pretrain tiles.
+# ``tiling_128px`` inspects the patch/token grid and works for any model.
+# ``tiling_128px_per_pixel`` asks an AttentionPooler model for one location query
+# per pixel, the only grid fine enough to show sub-patch (phase) artifacts.
+TILING_DIAG_TASKS = {
+    "tiling_128px": DownstreamTaskConfig(
+        dataset="pretrain_subset_128",
+        embedding_batch_size=32,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        eval_mode=EvalMode.TILING_DIAGNOSTICS,
+        eval_interval=Duration.epochs(1),
+        h5py_dir=PRETRAIN_SUBSET_H5PY_DIR,
+        pretrain_max_samples=128,
+        patch_size=4,
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+    ),
+    "tiling_128px_per_pixel": DownstreamTaskConfig(
+        dataset="pretrain_subset_128",
+        embedding_batch_size=8,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        eval_mode=EvalMode.TILING_DIAGNOSTICS,
+        eval_interval=Duration.epochs(1),
+        h5py_dir=PRETRAIN_SUBSET_H5PY_DIR,
+        # 128 x 128 x D per sample: keep the subset small.
+        pretrain_max_samples=16,
+        patch_size=4,
+        location_query_patch_size=1,
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+    ),
+}
+
 FT_EVAL_TASKS = {
     "m_eurosat": DownstreamTaskConfig(
         dataset="m-eurosat",
@@ -2110,6 +2143,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 tasks=(
                     EMBED_DIAG_TASKS
                     if os.environ.get("EMBEDDING_DIAGNOSTICS_ONLY")
+                    else TILING_DIAG_TASKS
+                    if os.environ.get("TILING_DIAGNOSTICS_ONLY")
                     else FT_EVAL_TASKS
                     if os.environ.get("FINETUNE")
                     else EMBEDDING_EVAL_TASKS
