@@ -1022,7 +1022,9 @@ EVAL_TASKS = {
         probe_batch_size=8,
         num_workers=4,
         pooling_type=PoolingType.MEAN,
-        norm_stats_from_pretrained=True,
+        # The SAR amplitude is 0-255, not the dB scale of the pretraining S1
+        # stats, so normalize with the dataset's own stats.
+        norm_stats_from_pretrained=False,
         norm_method=NormMethod.NORM_NO_CLIP_2_STD,
         probe_lr=0.1,
         eval_interval=Duration.epochs(10),
@@ -1941,7 +1943,9 @@ FT_EVAL_TASKS = {
         ft_batch_size=2,
         num_workers=4,
         pooling_type=PoolingType.MEAN,
-        norm_stats_from_pretrained=True,
+        # The SAR amplitude is 0-255, not the dB scale of the pretraining S1
+        # stats, so normalize with the dataset's own stats.
+        norm_stats_from_pretrained=False,
         norm_method=NormMethod.NORM_NO_CLIP_2_STD,
         input_modalities=[Modality.SENTINEL1.name],
         epochs=50,
