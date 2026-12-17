@@ -63,13 +63,18 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             ``olmoearth_pretrain.train.cast_once``). Same results as autocast (to
             rounding for a Linear also called outside autocast), fewer kernel
             launches. Requires replicated (ddp) or no data parallelism.
-        compile_model_forward: ``torch.compile(model_forward, dynamic=True)``: the
-            whole training forward (model, targets and losses) as compiled graphs.
-            Any per-block compile from ``compile_model`` is inlined into them.
-            The distillation head is a separate graph. Before step 1, ``pre_train``
-            compiles every graph with one dry-run batch per shape variant, plus one
-            with the head's location tokens under ``gram_max_tokens``: 30 to 85
-            minutes on the v1.3 RC recipe, depending on the compile cache.
+        compile_model_forward: ``torch.compile(dynamic=True)`` of the whole
+            training forward (model, targets and losses) as compiled graphs, with
+            Dynamo's ``specialize_float`` set process-wide. Any per-block compile
+            from ``compile_model`` is inlined into them. The distillation head and
+            the sub-patch offset loss are separate graphs, called after them.
+            Before step 1, ``pre_train`` compiles every graph with one dry-run
+            batch per shape variant, plus one with the head's location tokens
+            under ``gram_max_tokens``. On the v1.3 RC recipe that takes about 8 to
+            10 minutes with a warm compile cache and 54 to 63 minutes with an
+            empty one (8 and 1 H100s). Compile caches are per GPU: a cache filled
+            by a 1-GPU job serves only rank 0 of an 8-GPU job, and the other
+            ranks' cold compiles then outlast the 15-minute collective timeout.
             With a full target encoder (``projection_only_target=False``, a
             ``token_exit_cfg`` depth above 0, no flash attention), the first batches
             with a missing token still compile graphs mid-run: the eval-mode target
@@ -263,8 +268,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model, dtype=self.autocast_precision
             )
 
-        # The distillation head as model_forward calls it.
-        self._distillation_head = self.model.location_token_distillation_head
+        self._subpatch_offset_loss = subpatch_offset_loss
         self.compile_model_forward = compile_model_forward
         if compile_model_forward:
             # Headroom over Dynamo's default of 8 graphs per code object: token
@@ -273,25 +277,34 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             torch._dynamo.config.recompile_limit = max(
                 torch._dynamo.config.recompile_limit, 64
             )
+            # Python floats as constants: the graphs read ~150 module floats (norm
+            # eps, dropout p, rope_base, loss weights), all fixed at build. Left
+            # symbolic, as dynamic=True makes them, some cannot become tensors, and
+            # Dynamo traces each graph a second time with those specialized, after
+            # AOTAutograd has run on the first: over a third of a warm-cache warm-up.
+            torch._dynamo.config.specialize_float = True
             # Inductor's tiling analysis asks sympy whether index expressions are
             # constant; sympy substitutes random values for the symbols, and on some
             # dynamic shapes torch 2.9 then fails `assert p >= 0` in a random compile.
             # Inductor's config notes the analysis does not yet apply to dynamic
             # shapes.
             options = {"triton.coalesce_tiling_analysis": False}
-            self.model_forward = torch.compile(  # type: ignore[method-assign]
-                self.model_forward, dynamic=True, options=options
+            self._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+                self._forward_and_losses, dynamic=True, options=options
             )
-            # Its own graph, called eagerly from model_forward: inlined, the token
-            # count's side of gram_max_tokens would double the variants of the graph
-            # it sits in.
+            # Its own graph, called by model_forward after _forward_and_losses:
+            # inlined, the token count's side of gram_max_tokens would double the
+            # variants of the graph it sits in.
             if self.model.location_token_distillation_head is not None:
                 self.model.location_token_distillation_head.compile(
                     dynamic=True, options=options
                 )
-                self._distillation_head = torch._dynamo.disable(
-                    self.model.location_token_distillation_head
-                )
+            # Also its own graph, for the same reason: in _forward_and_losses, its
+            # `location_query_patch_size < patch_size` test would split the main
+            # graph's shape variants in two.
+            self._subpatch_offset_loss = torch.compile(
+                subpatch_offset_loss, dynamic=True, options=options
+            )
 
     def on_attach(self) -> None:
         """Check that the data loader masks this module's only_decode_modalities.
@@ -540,6 +553,72 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         most ``MaskValue.ONLINE_ENCODER`` and ``MaskValue.DECODER`` tokens in a sample,
         known on the CPU (see :meth:`LatentMIM.forward`). None = read from the masks.
         """
+        loss, latent, decoded, target_output, extra_metrics, location_tokens = (
+            self._forward_and_losses(
+                batch,
+                patch_size,
+                token_exit_cfg,
+                location_query_patch_size=location_query_patch_size,
+                max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
+                max_length_of_decoded_tokens=max_length_of_decoded_tokens,
+            )
+        )
+        if location_tokens is None:
+            return loss, latent, decoded, target_output, extra_metrics
+        # The losses on the location tokens, after _forward_and_losses rather than
+        # in it: under compile_model_forward each is its own graph (see __init__).
+        # A call that broke the main graph would have Dynamo trace it twice up to
+        # the break.
+        teacher_tokens, student_tokens = location_tokens
+        head = self.model.location_token_distillation_head
+        with torch.autocast(torch.device(self.device).type, enabled=False):
+            if head is not None and student_tokens is not None:
+                # Detached-student loss: the head detaches the teacher location
+                # tokens and the student's inputs were detached inside the encoder,
+                # so none of this reaches the encoder or the AttentionPooler.
+                distill_loss, distill_metrics = head(teacher_tokens, student_tokens)
+                loss = loss + distill_loss
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics.update(distill_metrics)
+            if (
+                self.subpatch_offset_loss_weight > 0
+                and location_query_patch_size is not None
+                and location_query_patch_size < patch_size
+            ):
+                offset_loss = self._subpatch_offset_loss(
+                    teacher_tokens,
+                    spatial_token_grid(batch, patch_size),
+                    patch_size // location_query_patch_size,
+                )
+                loss = loss + self.subpatch_offset_loss_weight * offset_loss
+                if extra_metrics is None:
+                    extra_metrics = {}
+                extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
+        return loss, latent, decoded, target_output, extra_metrics
+
+    def _forward_and_losses(
+        self,
+        batch: MaskedOlmoEarthSample,
+        patch_size: int,
+        token_exit_cfg: dict[str, int],
+        location_query_patch_size: int | None = None,
+        max_length_of_unmasked_tokens: int | None = None,
+        max_length_of_decoded_tokens: int | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        TokensAndMasks,
+        TokensAndMasks,
+        TokensAndMasks,
+        dict[str, Any] | None,
+        tuple[torch.Tensor, torch.Tensor | None] | None,
+    ]:
+        """:meth:`model_forward` up to the losses on the location tokens.
+
+        The function ``compile_model_forward`` compiles. Also returns
+        ``(location_tokens, student_location_tokens)`` for those losses, or None
+        when there are none to compute.
+        """
         # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
         # the pixel, so the standard path is already pixel-resolution.
         pixel_offsets = None
@@ -620,37 +699,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                             extra_metrics = {}
                         extra_metrics[f"supervision/{mod_name}"] = mod_loss
 
-                if (
-                    self._distillation_head is not None
-                    and student_outputs is not None
-                    and student_outputs["student_location_tokens"] is not None
-                ):
-                    # Detached-student loss: the head detaches the teacher location tokens and
-                    # the student's inputs were detached inside the encoder, so none of
-                    # this reaches the encoder or the AttentionPooler.
-                    distill_loss, distill_metrics = self._distillation_head(
-                        student_outputs["location_tokens"],
-                        student_outputs["student_location_tokens"],
-                    )
-                    loss = loss + distill_loss
-                    if extra_metrics is None:
-                        extra_metrics = {}
-                    extra_metrics.update(distill_metrics)
-
-                if (
-                    self.subpatch_offset_loss_weight > 0
-                    and student_outputs is not None
-                    and location_query_patch_size is not None
-                    and location_query_patch_size < patch_size
-                ):
-                    offset_loss = subpatch_offset_loss(
-                        student_outputs["location_tokens"],
-                        spatial_token_grid(batch, patch_size),
-                        patch_size // location_query_patch_size,
-                    )
-                    loss = loss + self.subpatch_offset_loss_weight * offset_loss
-                    if extra_metrics is None:
-                        extra_metrics = {}
-                    extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
-
-            return loss, latent, decoded, target_output, extra_metrics
+            location_tokens = None
+            if student_outputs is not None and (
+                self.model.location_token_distillation_head is not None
+                or self.subpatch_offset_loss_weight > 0
+            ):
+                location_tokens = (
+                    student_outputs["location_tokens"],
+                    student_outputs["student_location_tokens"],
+                )
+            return (
+                loss,
+                latent,
+                decoded,
+                target_output,
+                extra_metrics,
+                location_tokens,
+            )

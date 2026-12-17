@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
-from einops import rearrange, reduce, repeat
+from einops import rearrange, repeat
 from torch import Tensor, nn
 from torch.distributed.fsdp import fully_shard
 
@@ -162,6 +162,17 @@ def validate_position_encoding(
         )
 
 
+def _mean_over_middle_dims(x: Tensor) -> Tensor:
+    """``[B, ..., D] -> [B, D]``: the mean over every dim between the first and last.
+
+    A tensor method, not ``einops.reduce``: a compiled graph calling ``einops.reduce``
+    skips the AOTAutograd cache (``rearrange`` and ``repeat`` are allowed).
+    """
+    dims = tuple(range(1, x.ndim - 1))
+    # x.mean(dim=()) would reduce every dim.
+    return x.mean(dim=dims) if dims else x
+
+
 class ProjectAndAggregate(nn.Module):
     """Module that applies a linear projection to tokens and masks."""
 
@@ -213,7 +224,7 @@ class ProjectAndAggregate(nn.Module):
                 x, PoolingType.MEAN, spatial_pooling=False
             )
         elif isinstance(x, torch.Tensor):
-            pooled_for_contrastive = reduce(x, "b ... d -> b  d", "mean")
+            pooled_for_contrastive = _mean_over_middle_dims(x)
         else:
             raise ValueError(f"Invalid input type: {type(x)}")
         return self.projection(pooled_for_contrastive)
@@ -239,7 +250,7 @@ class ProjectAndAggregate(nn.Module):
             )
         elif isinstance(x, torch.Tensor):
             x_projected = self.projection(x)
-            projected_pooled = reduce(x_projected, "b ... d -> b  d", "mean")
+            projected_pooled = _mean_over_middle_dims(x_projected)
         else:
             raise ValueError(f"Invalid input type: {type(x)}")
         return projected_pooled
