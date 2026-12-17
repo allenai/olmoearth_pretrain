@@ -32,8 +32,10 @@ data:
     task:
       class_path: rslearn.train.tasks.segmentation.SegmentationTask
       init_args:
-        # 0 background, 1 crop field; 255 marks pixels already scored by a
-        # neighbouring window (see pangaea_rslearn_export.py).
+        # 0 background and field interiors, 1 field boundary; 255 marks pixels
+        # already scored by a neighbouring window (see pangaea_rslearn_export.py).
+        # PANGAEA calls class 1 "Crop Field", but it is the boundary network
+        # between fields (see the note in pangaea_rslearn_export.py).
         num_classes: 2
         nodata_value: 255
         enable_miou_metric: true

@@ -23,7 +23,7 @@ from olmoearth_pretrain.evals.datasets.configs import dataset_to_config
 from olmoearth_pretrain.evals.datasets.geobench_v2_loaders import SLUG_TO_DATASET
 from olmoearth_pretrain.evals.datasets.normalize import normalize_bands
 from olmoearth_pretrain.evals.task_types import TaskType
-from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
+from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, MaskValue
 
 logger = logging.getLogger(__name__)
 
@@ -237,12 +237,13 @@ def _sample_to_olmoearth(
                 sample["image_s2"].float(), _s2_names(band_order)
             )
         )
-        t = max(s1.shape[2], s2.shape[2])
-        return OlmoEarthSample(
-            sentinel1=_pad_to_t(s1, t),
-            sentinel2_l2a=_pad_to_t(s2, t),
-            timestamps=_timestamps(t, device),
+        # The year is not published; Sep-Dec precede Jan-Aug within one season.
+        months = sample["months"].to(device=device, dtype=torch.long)
+        years = torch.where(months >= 9, 2020, 2021)
+        timestamps = torch.stack(
+            [torch.full_like(months, 15), months - 1, years], dim=-1
         )
+        return OlmoEarthSample(sentinel1=s1, sentinel2_l2a=s2, timestamps=timestamps)
 
     if slug == Slug.KURO_SIWO:
         # Stack pre_1, pre_2, post as 3 SAR timesteps; convert linear power → dB.
@@ -452,6 +453,32 @@ def _rezero_padded_channels(
     return normalized._replace(**updates) if updates else normalized
 
 
+# Loader keys flagging which timesteps carry an image, per OlmoEarth modality.
+_PRESENT_KEYS = {"s1_present": "sentinel1", "s2_present": "sentinel2_l2a"}
+
+
+def _mask_absent_timesteps(
+    masked: MaskedOlmoEarthSample, raw: dict[str, torch.Tensor]
+) -> MaskedOlmoEarthSample:
+    """Mark zero-filled timesteps MISSING and set them to 0 after normalization.
+
+    The encoder ignores MISSING timesteps; baselines do not read the mask, so
+    the value they see is made the same (0) whether one month or every month
+    is absent.
+    """
+    for key, field_name in _PRESENT_KEYS.items():
+        present = raw.get(key)
+        if present is None or bool(present.all()):
+            continue
+        mask = getattr(
+            masked, MaskedOlmoEarthSample.get_masked_modality_name(field_name)
+        )
+        absent = ~present.to(mask.device)
+        mask[:, :, absent, :] = MaskValue.MISSING.value
+        getattr(masked, field_name)[:, :, absent, :] = 0.0
+    return masked
+
+
 class GeobenchV2Dataset(Dataset):
     """Wraps a GeoBench v2 tortilla dataset as an OlmoEarth eval dataset."""
 
@@ -529,6 +556,7 @@ class GeobenchV2Dataset(Dataset):
             olmo = _apply_olmoearth_normalization(olmo, self._normalizer)
         olmo = _rezero_padded_channels(olmo, pre_norm)
         masked = MaskedOlmoEarthSample.from_olmoearthsample(olmo)
+        masked = _mask_absent_timesteps(masked, raw)
         label = _extract_label(
             raw, self._slug, self.config.task_type, self.config.num_classes
         )

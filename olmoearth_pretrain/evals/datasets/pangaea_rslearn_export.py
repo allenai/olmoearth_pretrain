@@ -98,8 +98,13 @@ def init_dataset(ds_path: UPath, config_name: str) -> RslearnDataset:
 
 # --- AI4SmallFarms --------------------------------------------------------------
 # Sentinel-2 (B2, B3, B4, B8) monthly tiles over Vietnam and Cambodia, ~9.3-9.9 m
-# per tile, with a binary crop-field mask stored as 0/255. PANGAEA uses the
+# per tile, with a binary field-boundary mask stored as 0/255. PANGAEA uses the
 # sentinel-2-asia release and renames validate -> val.
+#
+# Class 1 is the field-boundary network, not crop fields: PANGAEA's config names
+# it "Crop Field", but on our export class 1 is a connected network ~2 px wide
+# enclosing ~380 separate class-0 field interiors per window (medians over 58
+# sampled windows). The misleading name made label audits flag correct masks.
 
 AI4SF_GROUP = "ai4smallfarms"
 AI4SF_BANDS = ["B02", "B03", "B04", "B08"]
