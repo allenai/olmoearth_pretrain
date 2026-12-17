@@ -7,6 +7,7 @@ _sample_to_olmoearth / _extract_label in geobench_v2_dataset.py.
 
 from __future__ import annotations
 
+import calendar
 import os
 from typing import Any
 
@@ -328,8 +329,22 @@ class KuroSiwoDataset(_BaseGeobenchDataset):
         }
 
 
+# BioMassters stores one image per month of a Sep-Aug year; S2 months are often
+# missing (cloud cover, winter darkness).
+BIOMASSTERS_MONTHS = [9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8]
+_MONTH_NAMES = {calendar.month_name[m]: m for m in range(1, 13)}
+
+
 class BioMasstersDataset(_BaseGeobenchDataset):
-    """BioMassters: S1 (4-band) + S2 (10-band), 1 time step → AGB regression."""
+    """BioMassters: monthly S1 (4-band) + S2 (10-band) time series → AGB regression.
+
+    Returns the first ``NUM_TIME_STEPS`` months of the Sep-Aug year, aligned by
+    month across S1 and S2, as (C, T, H, W). GEO-Bench-2 uses 7 timestamps for
+    BioMassters (Sep-Mar, the first seven stored). Months with no image are
+    zero-filled and flagged False in ``s1_present`` / ``s2_present``.
+    """
+
+    NUM_TIME_STEPS = 7
 
     TORTILLA = [
         "geobench_biomassters.0000.part.tortilla",
@@ -348,14 +363,40 @@ class BioMasstersDataset(_BaseGeobenchDataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         """Load sample at idx."""
         row = self._df.read(idx)
-        s1_idx = row[row["modality"] == "S1"].index
-        s2_idx = row[row["modality"] == "S2"].index
-        agbm_idx = row[row["modality"] == "AGBM"].index[0]
-        image_s1 = _raster_f32(row, s1_idx[0]).nan_to_num(0.0)
+        months = BIOMASSTERS_MONTHS[: self.NUM_TIME_STEPS]
+        image_s1, s1_present = self._monthly(row, "S1", months, num_bands=4)
+        image_s1 = image_s1.nan_to_num(0.0)
         image_s1[image_s1 == -9999] = 0.0
-        image_s2 = _raster_f32(row, s2_idx[0])[:10]  # file may have 11 bands; keep 10
+        # S2 files may have 11 bands; keep 10
+        image_s2, s2_present = self._monthly(row, "S2", months, num_bands=10)
+        agbm_idx = row[row["modality"] == "AGBM"].index[0]
         mask = _raster_f32(row, agbm_idx).squeeze(0)
-        return {"image_s1": image_s1, "image_s2": image_s2, "mask": mask}
+        return {
+            "image_s1": image_s1,
+            "image_s2": image_s2,
+            "s1_present": s1_present,
+            "s2_present": s2_present,
+            "months": torch.tensor(months),
+            "mask": mask,
+        }
+
+    @staticmethod
+    def _monthly(
+        row: Any, modality: str, months: list[int], num_bands: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stack one modality's monthly images on the given month axis → (C, T, H, W)."""
+        sub = row[row["modality"] == modality]
+        by_month = {_MONTH_NAMES[m]: i for i, m in zip(sub.index, sub["month"])}
+        steps: list[torch.Tensor | None] = [
+            _raster_f32(row, by_month[m])[:num_bands] if m in by_month else None
+            for m in months
+        ]
+        shape = next((s.shape for s in steps if s is not None), (num_bands, 256, 256))
+        present = torch.tensor([s is not None for s in steps])
+        stacked = torch.stack(
+            [s if s is not None else torch.zeros(shape) for s in steps], dim=1
+        )
+        return stacked, present
 
 
 class FotwDataset(_BaseGeobenchDataset):
