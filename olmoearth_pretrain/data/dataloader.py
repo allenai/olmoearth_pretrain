@@ -1,10 +1,15 @@
 """OlmoEarth Pretrain DataLoader."""
 
+import faulthandler
 import functools
 import logging
 import math
 import multiprocessing as mp
+import os
 import signal
+import sys
+import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +52,32 @@ from olmoearth_pretrain.train.masking import MaskingConfig, MaskingStrategy
 logger = logging.getLogger(__name__)
 
 
+STALL_DUMP_REQUEST = "/tmp/stall_dump_request_{pid}"
+
+
+def _dump_stacks_on_request(worker_id: int) -> None:
+    """Print this worker's stacks whenever its parent touches the request file."""
+    path = STALL_DUMP_REQUEST.format(pid=os.getppid())
+    seen = 0.0
+    while True:
+        time.sleep(2.0)
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            continue
+        if mtime > seen:
+            if seen or time.time() - mtime < 10:
+                print(
+                    f"[stall_watchdog worker={worker_id} pid={os.getpid()} "
+                    f"parent={os.getppid()}]",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+                sys.stderr.flush()
+            seen = mtime
+
+
 def _worker_ignore_sigterm(worker_id: int) -> None:
     """Make dataloader workers ignore SIGTERM.
 
@@ -58,6 +89,11 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     state). Workers must instead stay alive until the parent shuts them down.
     """
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # Diagnostic: the stall watchdog asks this rank's workers for their stacks by
+    # touching a file (a signal could kill a child that has no handler yet).
+    threading.Thread(
+        target=_dump_stacks_on_request, args=(worker_id,), daemon=True
+    ).start()
 
 
 class OlmoEarthDataLoader(DataLoaderBase):

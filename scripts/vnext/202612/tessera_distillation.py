@@ -20,30 +20,33 @@ from pathlib import Path
 # Allow importing from scripts/official/.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "official"))
 
-from v1_3.base import (  # noqa: E402
+from v1_3.base import (
     build_common_components as _v1_3_build_common_components,
 )
-from v1_3.base import (  # noqa: E402
+from v1_3.base import (
     build_dataloader_config as _v1_3_build_dataloader_config,
 )
-from v1_3.base import build_dataset_config as _v1_3_build_dataset_config  # noqa: E402
-from v1_3.base import (  # noqa: E402
-    build_model_config,  # noqa: E402
+from v1_3.base import build_dataset_config as _v1_3_build_dataset_config
+from v1_3.base import (
+    build_model_config,
     build_visualize_config,
     set_student_loop_evals,
 )
-from v1_3.base import (  # noqa: E402
+from v1_3.base import (
     build_train_module_config as _v1_3_build_train_module_config,
 )
-from v1_3.base import build_trainer_config as _v1_3_build_trainer_config  # noqa: E402
+from v1_3.base import build_trainer_config as _v1_3_build_trainer_config
 
-from olmoearth_pretrain.data.constants import Modality  # noqa: E402
-from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
-from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
-from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig  # noqa: E402
-from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
-from olmoearth_pretrain.train.masking import MaskingConfig  # noqa: E402
-from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
+from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
+from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig
+from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
+from olmoearth_pretrain.internal.experiment import CommonComponents, main
+from olmoearth_pretrain.train.callbacks.stall_watchdog import (
+    StallWatchdogCallback,
+)
+from olmoearth_pretrain.train.masking import MaskingConfig
+from olmoearth_pretrain.train.train_module.latent_mim import (
     LatentMIMTrainModuleConfig,
 )
 
@@ -107,6 +110,7 @@ def build_trainer_config(common: CommonComponents):
     """v1.3 trainer and in-loop evals, re-importing THIS module, in this run's project."""
     config = set_student_loop_evals(_v1_3_build_trainer_config(common), MODULE_PATH)
     config.callbacks["wandb"].project = WANDB_PROJECT
+    config.callbacks["stall_watchdog"] = StallWatchdogCallback()
     return config
 
 
