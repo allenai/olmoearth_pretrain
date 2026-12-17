@@ -1056,8 +1056,8 @@ class DownstreamEvaluator:
             )
 
         # Pixels per grid cell, from the grid itself: location-token grids can be
-        # finer than the patch grid, and models without a pooler ignore
-        # location_query_patch_size.
+        # finer than the patch grid, and baseline models may return a grid of their
+        # own size.
         if self.config.height_width is None:
             raise ValueError(
                 f"{self.dataset} needs height_width for tiling diagnostics"
@@ -1245,7 +1245,19 @@ class DownstreamEvaluatorCallback(Callback):
         if hasattr(model, "requires_timeseries") and model.requires_timeseries:
             has_timeseries = evaluator.config.timeseries
 
-        return required_modalities_present and has_timeseries
+        # Location queries (location_query_patch_size) need an AttentionPooler:
+        # OlmoEarth encoders without one raise, and other models ignore the setting,
+        # so the task would only repeat the patch-grid task.
+        supports_location_queries = True
+        if evaluator.location_query_patch_size is not None:
+            encoder = getattr(model, "encoder", model)
+            supports_location_queries = (
+                getattr(encoder, "attention_pooler", None) is not None
+            )
+
+        return (
+            required_modalities_present and has_timeseries and supports_location_queries
+        )
 
     def _log_eval_results_to_logger_pretrain(
         self, evaluator: DownstreamEvaluator, result: EvalTaskResult
@@ -1437,6 +1449,11 @@ class DownstreamEvaluatorCallback(Callback):
             if not self._check_supported_modalities(evaluator):
                 logger.info(
                     f"Skipping {evaluator.evaluation_name} because it requires a modality that is not supported by the model"
+                )
+                continue
+            if not self._check_input_requirements(evaluator):
+                logger.info(
+                    f"Skipping {evaluator.evaluation_name} because it doesn't match input requirements of the model"
                 )
                 continue
             self._perform_eval(evaluator)
@@ -1667,9 +1684,11 @@ class DownstreamEvaluatorCallback(Callback):
                         ),
                         CHECKPOINT_STEP_METRIC: self.step,
                     },
-                    # Pin to the trainer step so this image cannot advance wandb's
-                    # step past the trainer's own metric logging for this step.
-                    step=self.step,
+                    # No step=: the image is plotted against CHECKPOINT_STEP_METRIC.
+                    # Pinning it to self.step would move wandb's step ahead of logs
+                    # still to come for earlier steps (the trainer flushes buffered
+                    # metrics after post_step, and other eval logs carry no step),
+                    # and wandb drops any log for a step behind its current one.
                 )
 
         eval_time = time.monotonic() - start_time
