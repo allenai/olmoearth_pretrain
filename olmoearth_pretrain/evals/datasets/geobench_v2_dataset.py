@@ -460,7 +460,12 @@ _PRESENT_KEYS = {"s1_present": "sentinel1", "s2_present": "sentinel2_l2a"}
 def _mask_absent_timesteps(
     masked: MaskedOlmoEarthSample, raw: dict[str, torch.Tensor]
 ) -> MaskedOlmoEarthSample:
-    """Mark zero-filled timesteps MISSING so the encoder ignores them."""
+    """Mark zero-filled timesteps MISSING and set them to 0 after normalization.
+
+    The encoder ignores MISSING timesteps; baselines do not read the mask, so
+    the value they see is made the same (0) whether one month or every month
+    is absent.
+    """
     for key, field_name in _PRESENT_KEYS.items():
         present = raw.get(key)
         if present is None or bool(present.all()):
@@ -468,7 +473,9 @@ def _mask_absent_timesteps(
         mask = getattr(
             masked, MaskedOlmoEarthSample.get_masked_modality_name(field_name)
         )
-        mask[:, :, ~present.to(mask.device), :] = MaskValue.MISSING.value
+        absent = ~present.to(mask.device)
+        mask[:, :, absent, :] = MaskValue.MISSING.value
+        getattr(masked, field_name)[:, :, absent, :] = 0.0
     return masked
 
 

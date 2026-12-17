@@ -338,10 +338,14 @@ _MONTH_NAMES = {calendar.month_name[m]: m for m in range(1, 13)}
 class BioMasstersDataset(_BaseGeobenchDataset):
     """BioMassters: monthly S1 (4-band) + S2 (10-band) time series → AGB regression.
 
-    Returns the first ``NUM_TIME_STEPS`` months of the Sep-Aug year, aligned by
-    month across S1 and S2, as (C, T, H, W). GEO-Bench-2 uses 7 timestamps for
-    BioMassters (Sep-Mar, the first seven stored). Months with no image are
-    zero-filled and flagged False in ``s1_present`` / ``s2_present``.
+    GEO-Bench-2 uses 7 timestamps: the first seven stored images of each
+    modality. S1 covers all 12 months, but S2 is often missing, so its first
+    seven images can run past March. We take the first ``NUM_TIME_STEPS``
+    months (Sep-Aug order) that have an S2 image, which selects the same S2
+    images, and read S1 at those months so both share one month axis, as
+    (C, T, H, W). With fewer than seven S2 images, the earliest remaining
+    months are added; their S2 is zero-filled and flagged False in
+    ``s2_present`` (likewise ``s1_present``).
     """
 
     NUM_TIME_STEPS = 7
@@ -363,7 +367,7 @@ class BioMasstersDataset(_BaseGeobenchDataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         """Load sample at idx."""
         row = self._df.read(idx)
-        months = BIOMASSTERS_MONTHS[: self.NUM_TIME_STEPS]
+        months = self._months_with_s2(row)
         image_s1, s1_present = self._monthly(row, "S1", months, num_bands=4)
         image_s1 = image_s1.nan_to_num(0.0)
         image_s1[image_s1 == -9999] = 0.0
@@ -379,6 +383,15 @@ class BioMasstersDataset(_BaseGeobenchDataset):
             "months": torch.tensor(months),
             "mask": mask,
         }
+
+    @classmethod
+    def _months_with_s2(cls, row: Any) -> list[int]:
+        """First NUM_TIME_STEPS months with an S2 image, padded with the earliest others."""
+        s2 = {_MONTH_NAMES[m] for m in row[row["modality"] == "S2"]["month"]}
+        chosen = [m for m in BIOMASSTERS_MONTHS if m in s2][: cls.NUM_TIME_STEPS]
+        rest = [m for m in BIOMASSTERS_MONTHS if m not in chosen]
+        chosen += rest[: cls.NUM_TIME_STEPS - len(chosen)]
+        return sorted(chosen, key=BIOMASSTERS_MONTHS.index)
 
     @staticmethod
     def _monthly(
