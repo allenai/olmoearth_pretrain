@@ -3,11 +3,13 @@
 import argparse
 import csv
 import json
+import math
 import re
 import time
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime
+from numbers import Real
 from queue import Queue
 from threading import Thread
 
@@ -619,6 +621,9 @@ def _get_tasks_config(run: wandb.Run) -> dict:
     )
 
 
+_BOOTSTRAP_SUFFIX = re.compile(r"_bootstrap_(mean|std|ci_lower|ci_upper)$")
+
+
 def _higher_is_better(normalized_key: str, tasks_config: dict) -> bool:
     """Whether a larger value of the metric logged at ``normalized_key`` is better.
 
@@ -629,7 +634,10 @@ def _higher_is_better(normalized_key: str, tasks_config: dict) -> bool:
     if len(parts) > 2 and parts[1] == "test":
         del parts[1]
     if len(parts) == 2:
-        metric_name = tasks_config.get(parts[1], {}).get("primary_metric")
+        # eval/test/{task}_bootstrap_{mean,std,ci_lower,ci_upper} are statistics
+        # of the task's primary metric.
+        task = _BOOTSTRAP_SUFFIX.sub("", parts[1])
+        metric_name = tasks_config.get(task, {}).get("primary_metric")
         if metric_name is None:
             return True
     else:
@@ -642,6 +650,10 @@ def _higher_is_better(normalized_key: str, tasks_config: dict) -> bool:
 
 
 def _is_better(value: float, best: float | None, higher_is_better: bool) -> bool:
+    # A NaN (e.g. a probe that diverged at a high LR) would never be replaced
+    # once stored, since every comparison with it is False.
+    if not isinstance(value, Real) or not math.isfinite(value):
+        return False
     if best is None:
         return True
     return value > best if higher_is_better else value < best

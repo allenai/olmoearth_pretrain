@@ -71,6 +71,28 @@ def test_grouped_selects_lowest_error_and_highest_score() -> None:
     assert test["m"]["eval/test/mados"] == 0.55
 
 
+def test_grouped_skips_nan_val_metric() -> None:
+    """A diverged first run (NaN val) must not stay best and report its test value."""
+    runs = _runs()
+    runs[0].summary["eval/vessel_length"] = float("nan")
+    runs[0].summary["eval/mados"] = float("nan")
+    val, test, best_runs = script.get_max_metrics_grouped(
+        {"m": runs}, get_test_metrics=True
+    )
+    assert val["m"]["eval/vessel_length"] == 3.0
+    assert test["m"]["eval/test/vessel_length"] == 3.5
+    assert best_runs["m"]["eval/vessel_length"].name == "m_lr0.01"
+    assert val["m"]["eval/mados"] == 0.4
+
+
+def test_is_better_ignores_non_finite() -> None:
+    """NaN/inf never become best, in either direction."""
+    for higher in (True, False):
+        assert not script._is_better(float("nan"), None, higher)
+        assert not script._is_better(float("inf"), None, higher)
+        assert not script._is_better(float("nan"), 1.0, higher)
+
+
 @pytest.mark.parametrize(
     ("key", "expected"),
     [
@@ -83,6 +105,9 @@ def test_grouped_selects_lowest_error_and_highest_score() -> None:
         ("eval/mados", True),
         ("eval/unregistered_task", True),
         ("eval/mados/class_f1/water", True),
+        ("eval/test/vessel_length_bootstrap_mean", False),
+        ("eval/test/vessel_length_bootstrap_ci_lower", False),
+        ("eval/test/mados_bootstrap_ci_upper", True),
     ],
 )
 def test_higher_is_better(key: str, expected: bool) -> None:
