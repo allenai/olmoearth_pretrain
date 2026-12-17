@@ -87,12 +87,42 @@ def sentence_encoder(info: dict) -> Callable[[list[str]], np.ndarray]:
     return encode
 
 
+def pair_similarity(
+    info: dict,
+) -> Callable[[np.ndarray, np.ndarray], np.ndarray] | None:
+    """[N, D] tokens x [K, dim] texts -> [N, K] scores for a pair-scorer head, else None."""
+    if "pair" not in info:
+        return None
+    import torch
+
+    from olmoearth_pretrain.nn.text_alignment import PairScorer
+
+    p = info["pair"]
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    scorer = PairScorer(p["embedding_dim"], p["text_dim"], p["latent"], p["hidden"])
+    scorer.load_state_dict(torch.load(p["path"], map_location="cpu"))
+    scorer = scorer.to(device).eval()
+
+    def similarity(x: np.ndarray, text: np.ndarray) -> np.ndarray:
+        t = torch.from_numpy(np.ascontiguousarray(text)).to(device)
+        with torch.no_grad():
+            return np.concatenate(
+                [
+                    scorer(torch.from_numpy(c).to(device), t).cpu().numpy()
+                    for c in np.array_split(x, max(1, len(x) // 8192))
+                ]
+            )
+
+    return similarity
+
+
 def score_tiles(
     tiles: pd.DataFrame,
     emb_dir: str,
     masks_dir: str,
     text: dict[str, np.ndarray],
     scale: float,
+    similarity: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Per-tile metrics for the class labels and, separately, for the synonyms.
 
@@ -102,6 +132,7 @@ def score_tiles(
         masks_dir: <file_id>.tif masks.
         text: Unit text vector of every label, synonym and background prompt.
         scale: The head's logit scale, for the relative score.
+        similarity: Scores of tokens against texts; the dot product by default.
     """
     import rasterio
 
@@ -109,7 +140,9 @@ def score_tiles(
 
     def one(x3: np.ndarray, q: np.ndarray, mask: np.ndarray, valid: np.ndarray) -> dict:
         keep = (bg @ q) < BACKGROUND_EXCLUDE
-        cos = x3.reshape(-1, x3.shape[-1]) @ np.concatenate([q[None], bg[keep]]).T
+        queries = np.concatenate([q[None], bg[keep]])
+        flat = x3.reshape(-1, x3.shape[-1])
+        cos = flat @ queries.T if similarity is None else similarity(flat, queries)
         rel = relative(cos[:, 0], cos[:, 1:], scale).reshape(mask.shape)
         return tile_metrics(cos[:, 0].reshape(mask.shape), rel, mask, valid)
 
@@ -174,7 +207,9 @@ def main() -> None:
         | set(BACKGROUNDS)
     )
     text = dict(zip(texts, sentence_encoder(info)(texts)))
-    rows, synonym_rows = score_tiles(tiles, a.emb, a.masks, text, info["scale"])
+    rows, synonym_rows = score_tiles(
+        tiles, a.emb, a.masks, text, info["scale"], pair_similarity(info)
+    )
     out = {"embeddings": a.emb, "head": info, "tiles_with_embeddings": len(tiles)}
     out.update(report(rows, synonym_rows))
     json.dump(out, open(a.out, "w"), indent=1)
