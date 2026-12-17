@@ -477,5 +477,5 @@ def freeze_all_but_text_head(model: LatentMIM, weights: str) -> None:
     """Load released weights into everything but the text head, and freeze it all."""
     load_released_weights(model, weights)
     for name, param in model.named_parameters():
-        param.requires_grad_(name.startswith("text_head."))
+        param.requires_grad_(param.requires_grad and name.startswith("text_head."))
     logger.info("froze all but the text head, from %s", weights)

@@ -12,6 +12,7 @@ from olmoearth_pretrain.data.captions import caption_cell_raster
 from olmoearth_pretrain.data.constants import MISSING_VALUE
 from olmoearth_pretrain.nn.text_alignment import (
     LabelEmbeddings,
+    PairScorer,
     TextAlignmentHead,
     label_alignment_loss,
     pool_caption_cells,
@@ -166,3 +167,43 @@ def test_label_loss_without_labels_is_zero_with_gradients(
     assert loss == 0
     assert metrics["text/labels"] == 0
     assert head.proj.weight.grad is not None
+
+
+def test_pair_scorer_matches_concatenating_each_pair() -> None:
+    """The broadcast scores equal running every concatenated pair through the layers."""
+    torch.manual_seed(0)
+    scorer = PairScorer(embedding_dim=5, text_dim=DIM, latent=4, hidden=6)
+    image, text = torch.randn(3, 5), torch.randn(7, DIM)
+    pairs = torch.cat(
+        [
+            scorer.image(image)[:, None].expand(3, 7, 4),
+            scorer.text(text)[None].expand(3, 7, 4),
+        ],
+        dim=-1,
+    )
+    expected = scorer.out(torch.nn.functional.gelu(scorer.hidden(pairs))).squeeze(-1)
+    with torch.no_grad():
+        assert torch.allclose(scorer(image, text), expected, atol=1e-5)
+    assert torch.allclose(scorer(image, text), expected, atol=1e-5)
+
+
+def test_pair_head_trains_captions_and_labels(
+    embeddings: CaptionEmbeddings, labels: LabelEmbeddings
+) -> None:
+    """Both losses flow into the scorer only; the unused temperature stays frozen."""
+    head = TextAlignmentHead(
+        embeddings=embeddings, embedding_dim=3, labels=labels, pair_latent=4
+    )
+    assert not head.log_scale.requires_grad
+    caption_cell = torch.stack([raster(0), raster(1)])
+    tokens = torch.randn(2, 16, 3, requires_grad=True)
+    loss, metrics = text_alignment_loss(head, tokens, caption_cell, pixels=2)
+    text_label = torch.full((2, 8, 8, 1, 4), float(MISSING_VALUE))
+    text_label[0, :4, ..., 0] = 2
+    text_label[1, 4:, ..., 0] = 3
+    head.num_label_distractors = 3
+    label_loss, label_metrics = label_alignment_loss(head, tokens, text_label, pixels=2)
+    (loss + label_loss).backward()
+    assert metrics["text/cells"] == 32 and label_metrics["text/labels"] == 2
+    assert all(p.grad is not None for p in head.pair.parameters())
+    assert tokens.grad is not None and head.log_scale.grad is None

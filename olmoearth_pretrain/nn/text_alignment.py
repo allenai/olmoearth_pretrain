@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.caption_embeddings import CaptionEmbeddings
@@ -54,6 +55,10 @@ class TextAlignmentHeadConfig(Config):
         project_text: Map the text into the location-token space with an MLP instead of
             projecting the tokens into the text space; the tokens are used as they are.
         text_hidden: Hidden width of that MLP.
+        pair_latent: If set, score (token, text) pairs instead of taking a cosine: each
+            side is mapped linearly to this width, the two are concatenated and two
+            layers (``pair_hidden`` wide) give the pair's logit.
+        pair_hidden: Hidden width of the pair scorer.
     """
 
     embeddings_dir: str
@@ -67,6 +72,8 @@ class TextAlignmentHeadConfig(Config):
     text_holdout_spec: str | None = None
     project_text: bool = False
     text_hidden: int = 1024
+    pair_latent: int | None = None
+    pair_hidden: int = 256
 
     def build(self, embedding_dim: int) -> TextAlignmentHead:
         """Build the head for a location-token grid of width ``embedding_dim``."""
@@ -86,6 +93,8 @@ class TextAlignmentHeadConfig(Config):
             label_weight=self.label_weight,
             num_label_distractors=self.num_label_distractors,
             text_hidden=self.text_hidden if self.project_text else None,
+            pair_latent=self.pair_latent,
+            pair_hidden=self.pair_hidden,
         )
 
 
@@ -130,11 +139,38 @@ def text_mlp(text_dim: int, hidden: int, embedding_dim: int) -> nn.Sequential:
     )
 
 
+class PairScorer(nn.Module):
+    """Logits for every (token, text) pair: Linear on each side, concat, two layers."""
+
+    def __init__(self, embedding_dim: int, text_dim: int, latent: int, hidden: int):
+        """Initialize the scorer."""
+        super().__init__()
+        self.image = nn.Linear(embedding_dim, latent)
+        self.text = nn.Linear(text_dim, latent)
+        self.hidden = nn.Linear(2 * latent, hidden)
+        self.out = nn.Linear(hidden, 1)
+
+    def _scores(self, image: Tensor, text: Tensor) -> Tensor:
+        # hidden([a; b]) = W_a a + W_b b + c, so the [N, K, hidden] layer is a broadcast sum.
+        latent = self.image.out_features
+        w = self.hidden.weight
+        a = self.image(image) @ w[:, :latent].T + self.hidden.bias
+        b = self.text(text) @ w[:, latent:].T
+        return self.out(F.gelu(a[:, None, :] + b[None, :, :])).squeeze(-1)
+
+    def forward(self, image: Tensor, text: Tensor) -> Tensor:
+        """[N, D] tokens and [K, dim] texts -> [N, K] logits."""
+        image, text = image.float(), text.float()
+        if torch.is_grad_enabled():
+            return checkpoint(self._scores, image, text, use_reentrant=False)
+        return self._scores(image, text)
+
+
 class TextAlignmentHead(nn.Module):
     """Linear projection of pooled location tokens and a learned temperature.
 
     With ``text_hidden``, the tokens are left as they are and an MLP maps the text into
-    their space instead.
+    their space instead. With ``pair_latent``, a PairScorer gives the logits.
     """
 
     def __init__(
@@ -148,6 +184,8 @@ class TextAlignmentHead(nn.Module):
         label_weight: float = 0.1,
         num_label_distractors: int = 1024,
         text_hidden: int | None = None,
+        pair_latent: int | None = None,
+        pair_hidden: int = 256,
     ):
         """Initialize the head."""
         super().__init__()
@@ -161,7 +199,15 @@ class TextAlignmentHead(nn.Module):
         else:
             self.proj = nn.Identity()
             self.text_proj = text_mlp(embeddings.dim, text_hidden, embedding_dim)
+        self.pair: PairScorer | None = None
+        if pair_latent is not None:
+            self.proj = nn.Identity()
+            self.pair = PairScorer(
+                embedding_dim, embeddings.dim, pair_latent, pair_hidden
+            )
         self.log_scale = nn.Parameter(torch.tensor(math.log(1 / init_temperature)))
+        # The pair scorer sets its own scale; an unused trainable scale would trip DDP.
+        self.log_scale.requires_grad_(self.pair is None)
         self.weight = weight
         self.same_text_threshold = same_text_threshold
         self.label_weight = label_weight
@@ -176,16 +222,21 @@ class TextAlignmentHead(nn.Module):
         InfoNCE. With ``targets`` [N], ``text`` [K, dim] holds candidate labels and
         each row is classified among them.
         """
-        image = F.normalize(self.proj(pooled).float(), dim=-1)
         text = text.float()
-        mapped = text
-        if self.text_proj is not None:
-            mapped = F.normalize(self.text_proj(text.to(pooled.dtype)).float(), dim=-1)
         scale = self.log_scale.float().exp().clamp(max=100.0)
+        if self.pair is not None:
+            logits = self.pair(pooled, text)
+        else:
+            image = F.normalize(self.proj(pooled).float(), dim=-1)
+            mapped = text
+            if self.text_proj is not None:
+                mapped = F.normalize(
+                    self.text_proj(text.to(pooled.dtype)).float(), dim=-1
+                )
+            logits = scale * image @ mapped.T
         if targets is not None:
-            return self._label_loss(scale * image @ mapped.T, text, targets)
+            return self._label_loss(logits, text, targets)
         n = len(text)
-        logits = scale * image @ mapped.T
         same = (text @ text.T >= self.same_text_threshold) & ~torch.eye(
             n, dtype=torch.bool, device=text.device
         )
