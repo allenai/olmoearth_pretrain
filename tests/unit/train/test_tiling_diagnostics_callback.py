@@ -1,6 +1,7 @@
 """Tests for how DownstreamEvaluatorCallback gates and logs tiling-diagnostics tasks."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -24,7 +25,8 @@ def _callback(model: object) -> DownstreamEvaluatorCallback:
     return cb
 
 
-def _evaluator(task_name: str) -> SimpleNamespace:
+def _evaluator(task_name: str) -> Any:
+    """A stand-in for the DownstreamEvaluator fields the requirement check reads."""
     task = TILING_DIAG_TASKS[task_name]
     return SimpleNamespace(
         evaluation_name=task_name,
