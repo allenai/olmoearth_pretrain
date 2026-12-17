@@ -709,9 +709,9 @@ EVAL_TASKS = {
     # Primary metric: the probe trains on a roughly class-capped split and is
     # tested at natural class frequencies, so overall accuracy rewards leaning
     # on the majority class (on descals, africa_crop_mask and ethiopia_crops an
-    # always-majority predictor beats every v1.3 checkpoint). Use prior-invariant
-    # metrics instead: macro one-vs-rest AUROC where one class dominates test,
-    # balanced accuracy (macro_acc) on the many-class sets.
+    # always-majority predictor beats every v1.3 checkpoint). Use macro
+    # one-vs-rest AUROC: it is threshold-free and prior-invariant, and on the v1.3
+    # sweep it separated checkpoints more cleanly than balanced accuracy.
     "africa_crop_mask": DownstreamTaskConfig(
         dataset="africa_crop_mask",
         embedding_batch_size=32,
@@ -740,7 +740,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.MACRO_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "canada_crops_fine": DownstreamTaskConfig(
         dataset="canada_crops_fine",
@@ -755,7 +755,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.MACRO_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "descals": DownstreamTaskConfig(
         dataset="descals",
@@ -800,7 +800,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.MACRO_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "lcmap_lu": DownstreamTaskConfig(
         dataset="lcmap_lu",
@@ -815,7 +815,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.MACRO_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "us_trees": DownstreamTaskConfig(
         dataset="us_trees",
@@ -830,7 +830,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.MACRO_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "surface_fuels": DownstreamTaskConfig(
         dataset="surface_fuels",
