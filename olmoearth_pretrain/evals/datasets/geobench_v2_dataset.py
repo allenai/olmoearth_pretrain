@@ -36,6 +36,19 @@ _S2_ORDER = list(Modality.SENTINEL2_L2A.band_order)
 _S2_DN_MAX = 10000.0
 # Max value of a uint8 image, used when rescaling [0–255] inputs to DN scale.
 _UINT8_MAX = 255.0
+# Max value of 11-bit WorldView-2 DN (spacenet2).
+_WV2_DN_MAX = 2047.0
+
+# Non-S2 sensors are mapped to S2 bands by name; bands without a close S2
+# counterpart are left out rather than packed into an unrelated slot.
+_RGBN_TO_S2 = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08"}
+_WORLDVIEW_TO_S2 = {
+    "coastal": "B01",
+    "blue": "B02",
+    "green": "B03",
+    "red": "B04",
+    "nir1": "B08",
+}
 
 
 class Slug(StrEnum):
@@ -188,37 +201,21 @@ def _sample_to_olmoearth(
         if slug == Slug.SPACENET7:
             # PlanetScope uint8 [0–255]; rescale to S2 DN range.
             image = image * (_S2_DN_MAX / _UINT8_MAX)
-            rgbn_to_s2 = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08"}
-            src = [rgbn_to_s2.get(s, s) for s in src]
+            src = [_RGBN_TO_S2.get(s, s) for s in src]
         return _s2_sample(image, src, device)
 
     if slug == Slug.FOTW:
         # 4-band RGBN Sentinel-2 (uint16, already in S2 DN scale); map to S2 band
         # names and pad remaining channels to 0.
-        rgbn_to_s2 = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08"}
-        src = [rgbn_to_s2[b] for b in ("red", "green", "blue", "nir")]
+        src = [_RGBN_TO_S2[b] for b in ("red", "green", "blue", "nir")]
         return _s2_sample(sample["image"].float(), src, device)
 
     if slug == Slug.FLAIR2:
-        # 5-band aerial uint8 [0–255] (RGBN + elevation); rescale to S2 DN range
-        # and pad to 12 channels, treating the result as sentinel2_l2a.
+        # 5-band aerial uint8 [0–255] (RGBN + elevation); rescale to S2 DN range.
+        # Elevation has no S2 counterpart and is dropped.
         x = sample["image"].float() * (_S2_DN_MAX / _UINT8_MAX)
-        n = len(_S2_ORDER)
-        if x.shape[0] < n:
-            x = torch.cat(
-                [
-                    x,
-                    torch.zeros(
-                        n - x.shape[0], *x.shape[1:], device=x.device, dtype=x.dtype
-                    ),
-                ]
-            )
-        else:
-            x = x[:n]
-        hwtc = _bchw_to_hwtc(x)
-        return OlmoEarthSample(
-            sentinel2_l2a=hwtc, timestamps=_timestamps(hwtc.shape[2], device)
-        )
+        src = [_RGBN_TO_S2.get(b, b) for b in band_order]
+        return _s2_sample(x, src, device)
 
     if slug == Slug.TREESATAI:
         return _s2_sample(sample["image_s2"].float(), _s2_names(band_order), device)
@@ -265,25 +262,11 @@ def _sample_to_olmoearth(
         )
 
     if slug == Slug.SPACENET2:
-        # spacenet2: worldview (8-band) + pan (1-band) stacked into the S2 slot.
-        parts = [v.float() for k, v in sorted(sample.items()) if k.startswith("image_")]
-        x = torch.cat(parts, dim=0)
-        n = len(_S2_ORDER)
-        if x.shape[0] < n:
-            x = torch.cat(
-                [
-                    x,
-                    torch.zeros(
-                        n - x.shape[0], *x.shape[1:], device=x.device, dtype=x.dtype
-                    ),
-                ]
-            )
-        else:
-            x = x[:n]
-        hwtc = _bchw_to_hwtc(x)
-        return OlmoEarthSample(
-            sentinel2_l2a=hwtc, timestamps=_timestamps(hwtc.shape[2], device)
-        )
+        # WorldView-2 11-bit DN; rescale to S2 DN range. Yellow, red edge, nir2
+        # and pan have no close S2 counterpart and are dropped.
+        x = sample["image_worldview"].float() * (_S2_DN_MAX / _WV2_DN_MAX)
+        src = [_WORLDVIEW_TO_S2.get(b, b) for b in band_order["worldview"]]
+        return _s2_sample(x, src, device)
 
     if slug == Slug.BENV2:
         s2 = _bchw_to_hwtc(
