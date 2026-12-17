@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Callable
 
+import einops
 import pytest
 import torch
 from einops import repeat
@@ -1665,6 +1666,23 @@ class TestTokensAndMasks:
 
 class TestProjectionAndAggregation:
     """Test ProjectAndAggregate."""
+
+    @pytest.mark.parametrize("shape", [(3, 8), (3, 5, 8), (3, 4, 5, 8)])
+    def test_tensor_pooling_matches_einops_reduce(self, shape: tuple[int, ...]) -> None:
+        """A tensor input pools as ``einops.reduce(x, "b ... d -> b d", "mean")``."""
+        torch.manual_seed(0)
+        x = torch.randn(shape)
+        expected = einops.reduce(x, "b ... d -> b d", "mean")
+        for aggregate_then_project in (True, False):
+            layer = ProjectAndAggregate(
+                embedding_size=8,
+                num_layers=1,
+                aggregate_then_project=aggregate_then_project,
+            )
+            # Identity projection: the output is the pooling.
+            torch.nn.init.eye_(layer.projection[0].weight)
+            torch.nn.init.zeros_(layer.projection[0].bias)
+            torch.testing.assert_close(layer(x), expected, rtol=0, atol=1e-6)
 
     def test_layer_in_all_configs(self) -> None:
         """Test ProjectAndAggregate."""

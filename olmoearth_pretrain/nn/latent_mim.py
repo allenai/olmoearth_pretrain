@@ -292,7 +292,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.target_encoder.apply_compile()
             logger.info("Applied torch.compile to the target encoder")
         if self.supervision_head is not None:
-            self.supervision_head = torch.compile(self.supervision_head)
+            # In place, like the blocks: torch.compile(module) would wrap it, and the
+            # wrapper's "_orig_mod." in its state-dict keys fails the load_path
+            # compatibility check against a freshly built model.
+            self.supervision_head.compile()
             logger.info("Applied torch.compile to the supervision head")
 
 
