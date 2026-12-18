@@ -1,9 +1,18 @@
 """Unit tests for the supervision head module."""
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
-from olmoearth_pretrain.data.constants import MISSING_VALUE
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality, ModalitySpec
+from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+from olmoearth_pretrain.data.normalize import (
+    Normalizer,
+    Strategy,
+    normalize_class_codes,
+)
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHead,
@@ -11,6 +20,7 @@ from olmoearth_pretrain.nn.supervision_head import (
     SupervisionModalityConfig,
     SupervisionTaskType,
     _build_valid_mask,
+    _classification_loss,
     compute_supervision_loss,
 )
 
@@ -442,3 +452,100 @@ class TestSupervisionHeadConfig:
                 task_type=SupervisionTaskType.CLASSIFICATION,
                 num_output_channels=11,
             )
+
+
+def _dataset_normalize(modality: ModalitySpec, codes: list[int]) -> torch.Tensor:
+    """Normalize raw codes through OlmoEarthDataset.normalize_image, as float32."""
+    dataset = SimpleNamespace(
+        normalizer_computed=Normalizer(Strategy.COMPUTED),
+        normalizer_predefined=Normalizer(Strategy.PREDEFINED),
+    )
+    raw = np.array(codes, dtype=np.float32).reshape(-1, 1, 1, 1)
+    normalized = OlmoEarthDataset.normalize_image(dataset, modality, raw)  # type: ignore[arg-type]
+    return torch.from_numpy(normalized.astype(np.float32).ravel())
+
+
+class TestClassCodes:
+    """Raw class codes reach the classification loss as their own class."""
+
+    WORLDCOVER_CODES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
+
+    def _loss_with_one_hot_pred(
+        self,
+        modality: ModalitySpec,
+        codes: list[int],
+        class_values: list[float],
+        intended: list[int],
+        class_match_tolerance: float | None = None,
+    ) -> torch.Tensor:
+        """Loss when pixel i (raw code codes[i]) is predicted as class intended[i]."""
+        target = _dataset_normalize(modality, codes).reshape(1, -1, 1, 1, 1)
+        pred = torch.full((1, len(codes), 1, 1, len(class_values)), -50.0)
+        pred[0, torch.arange(len(codes)), 0, 0, torch.tensor(intended)] = 50.0
+        return _classification_loss(
+            pred,
+            target,
+            _build_valid_mask(target),
+            torch.tensor(class_values),
+            class_match_tolerance=class_match_tolerance,
+        )
+
+    @pytest.mark.parametrize(
+        "modality,codes",
+        [
+            (Modality.WORLDCOVER, WORLDCOVER_CODES),
+            # Every uint8 code, so any subset (such as a recipe's CDL list) also works.
+            (Modality.CDL, list(range(256))),
+        ],
+    )
+    def test_each_code_is_its_own_class(
+        self, modality: ModalitySpec, codes: list[int]
+    ) -> None:
+        """Dataset normalization plus nearest-value lookup recovers each code's index."""
+        class_values = normalize_class_codes(modality, codes)
+        loss = self._loss_with_one_hot_pred(
+            modality, codes, class_values, list(range(len(codes)))
+        )
+        assert loss.item() == pytest.approx(0.0, abs=1e-6)
+
+    def test_tolerance_ignores_worldcover_nodata(self) -> None:
+        """Raw 0 is dropped from the loss instead of being matched to tree cover."""
+        class_values = normalize_class_codes(Modality.WORLDCOVER, self.WORLDCOVER_CODES)
+        tolerance = min(b - a for a, b in zip(class_values, class_values[1:])) / 2
+        # Pixel 0 is nodata, predicted as the wrong class (bare, index 5). Without the
+        # tolerance it counts as tree cover (index 0) and the loss is large.
+        codes = [0, *self.WORLDCOVER_CODES]
+        intended = [5, *range(len(self.WORLDCOVER_CODES))]
+        loss = self._loss_with_one_hot_pred(
+            Modality.WORLDCOVER, codes, class_values, intended, tolerance
+        )
+        assert loss.item() == pytest.approx(0.0, abs=1e-6)
+        loss_no_tolerance = self._loss_with_one_hot_pred(
+            Modality.WORLDCOVER, codes, class_values, intended
+        )
+        assert loss_no_tolerance.item() > 1.0
+
+    def test_tolerance_all_nodata_gives_zero_loss(self) -> None:
+        """A WorldCover target that is all nodata gives a zero, finite loss."""
+        class_values = normalize_class_codes(Modality.WORLDCOVER, self.WORLDCOVER_CODES)
+        cfg = {
+            "worldcover": SupervisionModalityConfig(
+                task_type=SupervisionTaskType.CLASSIFICATION,
+                num_output_channels=len(class_values),
+                class_values=class_values,
+                class_match_tolerance=0.01,
+            ),
+        }
+        head = SupervisionHead(cfg, embedding_dim=D, max_patch_size=MAX_PATCH_SIZE)
+        batch = _make_batch_with_worldcover()
+        nodata = _dataset_normalize(Modality.WORLDCOVER, [0])
+        batch = batch._replace(
+            worldcover=torch.full_like(batch.worldcover, nodata.item())
+        )
+        pred = torch.randn(B, H_PIX, W_PIX, 1, len(class_values), requires_grad=True)
+        total_loss, per_mod = compute_supervision_loss(
+            {"worldcover": pred}, batch, head
+        )
+        assert per_mod["worldcover"].item() == 0.0
+        total_loss.backward()
+        assert pred.grad is not None and torch.isfinite(pred.grad).all()
