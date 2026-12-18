@@ -1300,5 +1300,7 @@ class LossConfig(Config):
 
     def build(self) -> Loss:
         """Build a Loss from the config."""
-        loss_key = self.loss_config.pop("type")
-        return LOSS_REGISTRY.get_class(loss_key)(**self.loss_config)
+        # Work on a copy: this config is saved with the run after the loss is built.
+        loss_kwargs = dict(self.loss_config)
+        loss_key = loss_kwargs.pop("type")
+        return LOSS_REGISTRY.get_class(loss_key)(**loss_kwargs)

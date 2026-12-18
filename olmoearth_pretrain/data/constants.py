@@ -121,7 +121,7 @@ class ModalitySpec:
         is_multitemporal: whether the modality is multitemporal.
         ignore_when_parsing: whether to ignore the modality when parsing the data form the csv file.
         image_tile_size_factor: the factor of how much bigger the dimensions of the image tile are compared with the base tile size.
-        skip_normalization: whether to skip normalization for this modality. Used for
+        skip_normalization: whether to skip normalization for this modality. Used e.g. for
                         categorical modalities that are already one-hot encoded (e.g. worldcover_onehot).
     """
 
@@ -515,7 +515,8 @@ class Modality:
     # Tessera v2 student embeddings (128-dim Matryoshka), produced by running
     # the released v2 inference ourselves (evals/datasets/tessera_v2_export.py) —
     # no precomputed v2 product is published yet. The student size used is
-    # recorded in the provenance manifest, not the modality name.
+    # recorded in the provenance manifest, not the modality name. Used as stored
+    # (unit-variance channels), so it skips normalization like the eval loaders do.
     TESSERA_V2 = ModalitySpec(
         name="tessera_v2",
         tile_resolution_factor=16,
@@ -527,6 +528,7 @@ class Modality:
         ],
         is_multitemporal=False,
         ignore_when_parsing=False,
+        skip_normalization=True,
     )
 
     CDL = ModalitySpec(
