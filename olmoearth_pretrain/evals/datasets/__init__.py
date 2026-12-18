@@ -13,6 +13,7 @@ from olmoearth_pretrain.evals.studio_ingest.registry import get_dataset_entry
 
 from .breizhcrops import BreizhCropsDataset
 from .changed_year import SCORING_FILE, changed_year_metrics
+from .configs import TaskType, dataset_to_config
 from .fifty_cities_dataset import FiftyCitiesDataset
 from .floods_dataset import Sen1Floods11Dataset
 from .geobench_dataset import GeobenchDataset
@@ -80,6 +81,9 @@ def get_eval_dataset(
             max_samples=kwargs.get("max_samples", 512),
             patch_size=kwargs.get("pretrain_patch_size", 4),
             hw_p=kwargs.get("pretrain_hw_p", 8),
+            spatial_dummy_label=(
+                dataset_to_config(eval_dataset).task_type == TaskType.DIAGNOSTIC
+            ),
             seed=kwargs.get("pretrain_seed", 42),
             split=kwargs.get("pretrain_split", split),
             target_modality=kwargs.get("target_modality"),
