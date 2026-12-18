@@ -245,6 +245,38 @@ class TestComputeSupervisionLoss:
         assert total_loss > 0
         assert "srtm" in per_mod
 
+    def test_normalized_regression_with_missing_pixels(self) -> None:
+        """Normalize valid bands together within each patch and timestep."""
+        cfg = SupervisionModalityConfig(
+            task_type=SupervisionTaskType.REGRESSION,
+            num_output_channels=2,
+            norm_pix_loss=True,
+        )
+        head = SupervisionHead({"sentinel1": cfg}, embedding_dim=D, max_patch_size=2)
+        target = torch.full((1, 2, 4, 2, 2), float(MISSING_VALUE))
+        # First patch: mean 2 at t=0 and 12 at t=1, both with variance 1.
+        target[0, 0, 0, 0] = torch.tensor([1.0, 3.0])
+        target[0, 1, 0, 0] = torch.tensor([3.0, 1.0])
+        target[0, 0, 1, 1] = torch.tensor([11.0, 13.0])
+        target[0, 0, 1, 0, 0] = 99.0  # Missing second band excludes this pixel.
+        # Second patch: constant at t=0, completely missing at t=1.
+        target[0, 0, 2, 0] = 7.0
+        batch = MaskedOlmoEarthSample(
+            timestamps=torch.tensor([[[1, 1, 2023], [2, 1, 2023]]]), sentinel1=target
+        )
+        pred = torch.zeros_like(target, requires_grad=True)
+        loss, _ = compute_supervision_loss({"sentinel1": pred}, batch, head)
+
+        expected = torch.zeros_like(target)
+        expected[0, 0, 0, 0] = torch.tensor([-1.0, 1.0])
+        expected[0, 1, 0, 0] = torch.tensor([1.0, -1.0])
+        expected[0, 0, 1, 1] = torch.tensor([-1.0, 1.0])
+        expected /= (1 + 1e-6) ** 0.5
+        # Four valid pixels, each contributing two bands to the mean.
+        torch.testing.assert_close(loss, expected.square().sum() / 8)
+        loss.backward()
+        torch.testing.assert_close(pred.grad, -2 * expected / 8)
+
     def test_multitemporal_regression_loss(self) -> None:
         """Regression loss works across multiple timesteps."""
         T = 3

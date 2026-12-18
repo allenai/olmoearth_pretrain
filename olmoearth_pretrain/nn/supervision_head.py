@@ -342,7 +342,10 @@ def compute_supervision_loss(
 
 
 def _build_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tensor:
-    """Bool mask that is True where all bands are non-missing [B, H, W]."""
+    """Mark samples with all bands valid, keeping every axis except channels.
+
+    For spatial targets the mask has shape [B, H, W, T].
+    """
     if mask_negatives:
         return (raw_target >= 0).all(dim=-1)
     return (raw_target != MISSING_VALUE).all(dim=-1)
@@ -435,17 +438,17 @@ def _regression_loss(
     If norm_pix_loss is True, apply MAE-style per-patch normalization to the
     target before computing the loss. The image is grouped into
     max_patch_size x max_patch_size patches at target resolution; for each
-    patch, mean and variance are pooled over the (max_patch_size^2 * C) values
-    (across valid pixels only) and used to normalize that patch's target.
+    patch and timestep, compute the mean and variance across all channels
+    of valid pixels and use them to normalize the target.
     """
+    valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
     if not norm_pix_loss:
-        valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
         pred_flat = pred[valid_expanded]
         target_flat = raw_target[valid_expanded]
         loss_fn = F.l1_loss if regression_loss_type == "l1" else F.mse_loss
         return loss_fn(pred_flat.float(), target_flat.float()).to(pred.dtype)
 
-    b, h, w, t, c = pred.shape
+    h, w = pred.shape[1:3]
     mps = max_patch_size
     if h % mps != 0 or w % mps != 0:
         raise ValueError(
@@ -453,14 +456,12 @@ def _regression_loss(
             f"max_patch_size ({mps})"
         )
 
-    pred_p = rearrange(pred, "b (ph i) (pw j) t c -> b ph pw t (i j c)", i=mps, j=mps)
-    target_p = rearrange(
-        raw_target, "b (ph i) (pw j) t c -> b ph pw t (i j c)", i=mps, j=mps
-    )
-    # Lift the spatial valid mask to per-(pixel, channel) and broadcast over T.
-    valid_p = rearrange(valid_mask, "b (ph i) (pw j) -> b ph pw (i j)", i=mps, j=mps)
-    valid_p_c = valid_p.unsqueeze(-1).expand(-1, -1, -1, -1, c)
-    valid_p_c = rearrange(valid_p_c, "b ph pw n c -> b ph pw (n c)").unsqueeze(3)
+    def patchify(x: Tensor) -> Tensor:
+        return rearrange(x, "b (ph i) (pw j) t c -> b ph pw t (i j c)", i=mps, j=mps)
+
+    pred_p = patchify(pred)
+    target_p = patchify(raw_target)
+    valid_p_c = patchify(valid_expanded)
 
     target_p_f = target_p.float()
     n_valid = valid_p_c.sum(dim=-1, keepdim=True).clamp(min=1).to(target_p_f.dtype)
@@ -470,7 +471,6 @@ def _regression_loss(
     var = (diff * diff).sum(dim=-1, keepdim=True) / n_valid
     target_normalized = (target_p_f - mean) / (var + 1e-6).sqrt()
 
-    valid_full = valid_p_c.expand_as(pred_p)
     diff = pred_p.float() - target_normalized
     elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
-    return elementwise[valid_full].mean().to(pred.dtype)
+    return elementwise[valid_p_c].mean().to(pred.dtype)
