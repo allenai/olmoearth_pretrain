@@ -20,7 +20,6 @@ from olmo_core.distributed.parallel import (
     get_dp_process_group,
 )
 from olmo_core.distributed.utils import (
-    get_local_rank,
     get_local_tensor,
     get_world_size,
 )
@@ -306,6 +305,12 @@ class OlmoEarthTrainModule(TrainModule):
         self.optimizer: Optimizer = optim_config.build(
             self.model,
         )
+        self._params = list(self.model.parameters())
+        if self._replicate_grad_sync and not all(
+            p.is_contiguous() for p in self._params
+        ):
+            # _all_reduce_grads makes each p.grad a contiguous view of one buffer.
+            raise ValueError("replicated gradient sync needs contiguous parameters")
         self.rank_microbatch_size = rank_microbatch_size
         self.autocast_precision = autocast_precision
         self.max_grad_norm = max_grad_norm
@@ -452,22 +457,26 @@ class OlmoEarthTrainModule(TrainModule):
         # write NaN into the weights. The norm is taken after the gradient sync,
         # so a bad loss on any rank makes every rank skip together.
         grad_norm = self._total_grad_norm()
-        skip_step = not torch.isfinite(grad_norm)
+        non_finite = ~torch.isfinite(grad_norm)
+        # A fused torch optimizer skips its update inside the kernel when found_inf
+        # is set (GradScaler's mechanism), so it needs no host sync to skip.
+        fused = self.optimizer.defaults.get("fused", False)
+        skip_step = non_finite.float() if fused else float(non_finite)
         self.trainer.record_metric(
             "non-finite step skipped",
-            float(skip_step),
+            skip_step,
             reduce_type=None,
             namespace="optim",
         )
-        if skip_step:
+        if fused:
+            self.optimizer.found_inf = skip_step
+        elif skip_step:
             logger.warning("Non-finite gradient norm, skipping the optimizer step.")
             return
 
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
-            nn.utils.clip_grads_with_norm_(
-                self.model.parameters(), self.max_grad_norm, grad_norm
-            )
+            nn.utils.clip_grads_with_norm_(self._params, self.max_grad_norm, grad_norm)
             # NOTE: grad norm is already reduced over ranks, so we set `reduce_type` to `None`.
             self.trainer.record_metric(
                 "total grad norm", grad_norm, reduce_type=None, namespace="optim"
@@ -495,14 +504,11 @@ class OlmoEarthTrainModule(TrainModule):
 
         A non-finite loss becomes NaN gradients on this rank. After the gradient
         sync optim_step() sees a non-finite norm and skips the step on every rank,
-        so no rank breaks out of the batch on its own.
+        so no rank breaks out of the batch on its own. The factor is chosen on the
+        device, so the check needs no host sync; optim_step's "non-finite step
+        skipped" metric reports the skip.
         """
-        if not torch.isfinite(loss).all():
-            logger.warning(
-                f"Non-finite loss at microbatch {microbatch_idx} on rank "
-                f"{get_local_rank()}, this step will be skipped."
-            )
-            loss = loss * float("nan")
+        loss = loss * torch.where(torch.isfinite(loss.detach()), 1.0, float("nan"))
         loss.backward()
 
     def _broadcast_params(self) -> None:
@@ -525,17 +531,17 @@ class OlmoEarthTrainModule(TrainModule):
         world_size = get_world_size(group)
         if world_size == 1:
             return
-        grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
-        for p in self.model.parameters():
+        grads_by_dtype: dict[torch.dtype, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        for p in self._params:
             if p.grad is not None:
-                grads_by_dtype.setdefault(p.grad.dtype, []).append(p.grad)
+                grads_by_dtype.setdefault(p.grad.dtype, []).append((p, p.grad))
         for grads in grads_by_dtype.values():
-            flat = torch.cat([g.reshape(-1) for g in grads])
+            flat = torch.cat([g.reshape(-1) for _, g in grads])
             dist.all_reduce(flat, group=group)
             flat.div_(world_size)
             offset = 0
-            for g in grads:
-                g.copy_(flat[offset : offset + g.numel()].view_as(g))
+            for p, g in grads:
+                p.grad = flat[offset : offset + g.numel()].view_as(g)
                 offset += g.numel()
 
     @contextlib.contextmanager
@@ -605,7 +611,7 @@ class OlmoEarthTrainModule(TrainModule):
 
     def _total_grad_norm(self) -> torch.Tensor:
         """Get the norm of all gradients, reduced over ranks."""
-        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        grads = [p.grad for p in self._params if p.grad is not None]
         total_norm = nn.utils.get_total_norm(grads, error_if_nonfinite=False)
 
         # If total_norm is a DTensor, the placements must be `torch.distributed._tensor.ops.math_ops._NormPartial`.
