@@ -1,5 +1,6 @@
 """Tests for the rslearn dataset wrapper's window_size / center-pixel logic."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -13,8 +14,10 @@ from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.evals.datasets.rslearn_dataset import (
     RslearnToOlmoEarthDataset,
+    _parse_duration,
     add_embedding_product_inputs,
     drop_windows_missing_layers,
+    mosaic_periods_from_dataset_config,
 )
 from olmoearth_pretrain.evals.metrics import SEGMENTATION_IGNORE_LABEL
 from olmoearth_pretrain.evals.task_types import TaskType
@@ -614,3 +617,194 @@ class TestEmbeddingProducts:
         """A dataset that does not expose its windows fails loudly."""
         with pytest.raises(TypeError, match="does not expose"):
             drop_windows_missing_layers(object(), ["gse"])
+
+
+S1 = Modality.SENTINEL1.name
+NUM_S1_BANDS = len(Modality.get(S1).band_order)
+ERA5D = Modality.ERA5L_DAY_10.name
+NUM_ERA5D_BANDS = len(Modality.get(ERA5D).band_order)
+PERIOD = timedelta(days=30)
+WINDOW_END = datetime(2023, 9, 12, tzinfo=UTC)
+
+
+def period_mosaics(
+    periods: list[int], day_in_period: int
+) -> list[tuple[datetime, datetime]]:
+    """First-scene ranges of mosaics for the given periods, latest period first.
+
+    Period k spans [WINDOW_END - (k + 1) * 30d, WINDOW_END - k * 30d), as rslearn's
+    PER_PERIOD_MOSAIC lays them out; each mosaic is dated day_in_period days in.
+    """
+    out = []
+    for k in sorted(periods):
+        start = WINDOW_END - (k + 1) * PERIOD + timedelta(days=day_in_period)
+        out.append((start, start + timedelta(seconds=25)))
+    return out
+
+
+class TestPeriodAlignment:
+    """S1 and S2 mosaics are placed by the period they were built for."""
+
+    S1_MASK = MaskedOlmoEarthSample.get_masked_modality_name(S1)
+    S2_MASK = MaskedOlmoEarthSample.get_masked_modality_name(S2)
+
+    @staticmethod
+    def sample(s2_periods: list[int], s1_periods: list[int]) -> tuple[dict, dict]:
+        """S2 dated early in each period, S1 late (a first scene on day 28)."""
+        input_dict, target = make_sample(8, {(4, 4): 1}, num_timesteps=len(s2_periods))
+        input_dict[S2] = RasterImage(
+            image=input_dict[S2].image, timestamps=period_mosaics(s2_periods, 1)
+        )
+        input_dict[S1] = RasterImage(
+            image=torch.rand(NUM_S1_BANDS, len(s1_periods), 8, 8) + 0.01,
+            timestamps=period_mosaics(s1_periods, 28),
+        )
+        return input_dict, target
+
+    @staticmethod
+    def dataset(periods: bool) -> RslearnToOlmoEarthDataset:
+        """An S1 + S2 wrapper, with or without the layers' mosaic periods."""
+        ds = build_dataset(input_modalities=[S1, S2])
+        if periods:
+            ds.mosaic_periods = {S1: PERIOD, S2: PERIOD}
+        return ds
+
+    def missing_slots(self, masked_sample: Any, mask_name: str) -> list[int]:
+        """Slots whose mask reads MISSING."""
+        mask = getattr(masked_sample, mask_name)
+        return [
+            t
+            for t in range(mask.shape[2])
+            if (mask[:, :, t] == MaskValue.MISSING.value).all()
+        ]
+
+    def test_late_first_scene_stays_in_its_period(self) -> None:
+        """S1 missing periods 2 and 5 is MISSING exactly there.
+
+        Dated by nearest date, a day-28 S1 mosaic sits 3 days from the next
+        (later) period's S2 mosaic and lands in that slot.
+        """
+        s1_periods = [k for k in range(12) if k not in (2, 5)]
+        input_dict, target = self.sample(list(range(12)), s1_periods)
+
+        by_period, _ = self.dataset(periods=True)._transform_sample(
+            input_dict, target, window_end=WINDOW_END
+        )
+        assert getattr(by_period, S1).shape == (8, 8, 12, NUM_S1_BANDS)
+        assert self.missing_slots(by_period, self.S1_MASK) == [2, 5]
+        assert self.missing_slots(by_period, self.S2_MASK) == []
+
+        by_date, _ = self.dataset(periods=False)._transform_sample(
+            input_dict, target, window_end=WINDOW_END
+        )
+        assert self.missing_slots(by_date, self.S1_MASK) != [2, 5]
+
+    def test_equal_lengths_missing_different_periods(self) -> None:
+        """S2 lacks period 3 and S1 period 7: 11 each, but 12 periods in all."""
+        input_dict, target = self.sample(
+            [k for k in range(12) if k != 3], [k for k in range(12) if k != 7]
+        )
+        masked_sample, _ = self.dataset(periods=True)._transform_sample(
+            input_dict, target, window_end=WINDOW_END
+        )
+        assert masked_sample.timestamps.shape == (12, 3)
+        assert self.missing_slots(masked_sample, self.S2_MASK) == [3]
+        assert self.missing_slots(masked_sample, self.S1_MASK) == [7]
+        # Slot 3 has only S1, so it carries S1's date; the others carry S1's
+        # too, as S1 comes first in input_modalities.
+        assert int(masked_sample.timestamps[3, 0]) == period_mosaics([3], 28)[0][0].day
+
+    def test_without_window_end_falls_back(self) -> None:
+        """No window time range: the date matching is kept."""
+        input_dict, target = self.sample(list(range(12)), list(range(12)))
+        masked_sample, _ = self.dataset(periods=True)._transform_sample(
+            input_dict, target
+        )
+        assert masked_sample.timestamps.shape == (12, 3)
+
+
+class TestDailySeries:
+    """A daily ERA5 series keeps its own axis next to the imagery."""
+
+    def test_series_shape_mask_and_shared_timestamps(self) -> None:
+        """448 days x 14 bands, a matching mask, imagery timestamps untouched."""
+        ds = build_dataset(input_modalities=[S2, ERA5D])
+        input_dict, target = make_sample(8, {(4, 4): 1}, num_timesteps=12)
+        input_dict[S2] = RasterImage(
+            image=input_dict[S2].image, timestamps=period_mosaics(list(range(12)), 1)
+        )
+        input_dict[ERA5D] = RasterImage(
+            image=torch.rand(NUM_ERA5D_BANDS, 448, 1, 1),
+            timestamps=[
+                (WINDOW_END - timedelta(days=d + 1), WINDOW_END - timedelta(days=d))
+                for d in range(448)
+            ],
+        )
+        masked_sample, _ = ds._transform_sample(
+            input_dict, target, window_end=WINDOW_END
+        )
+        series = getattr(masked_sample, ERA5D)
+        assert series.shape == (448, NUM_ERA5D_BANDS)
+        mask = getattr(
+            masked_sample, MaskedOlmoEarthSample.get_masked_modality_name(ERA5D)
+        )
+        assert mask.shape == (448, Modality.get(ERA5D).num_band_sets)
+        assert (mask == MaskValue.ONLINE_ENCODER.value).all()
+        assert masked_sample.timestamps.shape == (12, 3)
+
+    def test_absent_series_raises(self) -> None:
+        """A window without its ERA5 series fails loudly."""
+        ds = build_dataset(input_modalities=[S2, ERA5D])
+        input_dict, target = make_sample(8, {(4, 4): 1}, num_timesteps=12)
+        with pytest.raises(ValueError, match="not found"):
+            ds._transform_sample(input_dict, target)
+
+
+class TestMosaicPeriods:
+    """Mosaic periods come from the rslearn dataset config."""
+
+    def test_parse_duration(self) -> None:
+        """rslearn duration strings, and anything else as None."""
+        assert _parse_duration("30d") == timedelta(days=30)
+        assert _parse_duration("1d12h") == timedelta(days=1, hours=12)
+        assert _parse_duration("monthly") is None
+        assert _parse_duration(None) is None
+
+    def test_periods_from_config(self, tmp_path: Any) -> None:
+        """Per-period layers give their period; other layers and targets none."""
+        layer = {
+            "data_source": {
+                "query_config": {
+                    "space_mode": "PER_PERIOD_MOSAIC",
+                    "period_duration": "30d",
+                }
+            }
+        }
+        config = {
+            "layers": {
+                "sentinel2": layer,
+                "sentinel1": layer,
+                "era5_daily": {"data_source": {"query_config": {}}},
+            }
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        model_config = {
+            "data": {
+                "init_args": {
+                    "inputs": {
+                        S2: {"layers": ["sentinel2"]},
+                        S1: {"layers": ["sentinel1.3"]},
+                        ERA5D: {"layers": ["era5_daily"]},
+                        "targets": {"layers": ["label"], "is_target": True},
+                    }
+                }
+            }
+        }
+        assert mosaic_periods_from_dataset_config(model_config, str(tmp_path)) == {
+            S2: PERIOD,
+            S1: PERIOD,
+        }
+
+    def test_missing_config_gives_none(self, tmp_path: Any) -> None:
+        """No config.json: no periods, so the date matching is kept."""
+        assert mosaic_periods_from_dataset_config({}, str(tmp_path)) == {}

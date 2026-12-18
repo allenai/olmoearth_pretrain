@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.resources import files
 from typing import TYPE_CHECKING, Any
 
@@ -59,6 +60,10 @@ logger = logging.getLogger(__name__)
 # record the dataset's actual time range.
 DEFAULT_START_TIME = "2022-09-01"
 DEFAULT_END_TIME = "2023-09-01"
+
+# Daily, non-spatial series (ERA5-Land daily). They keep their own time axis:
+# they are not placed on the imagery's shared axis and give it no timestamps.
+DAILY_SERIES_MODALITIES = frozenset({Modality.ERA5L_DAY_10.name})
 
 
 def embedding_product_input(modality: str) -> dict[str, Any]:
@@ -258,6 +263,58 @@ def _window_key(metadata: Any) -> str | None:
     return f"{group}/{name}" if group else str(name)
 
 
+def _window_end(metadata: Any) -> datetime | None:
+    """Rslearn SampleMetadata -> the end of the window's time range, if any."""
+    time_range = getattr(metadata, "time_range", None)
+    return time_range[1] if time_range else None
+
+
+_DURATION_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+
+
+def _parse_duration(text: Any) -> timedelta | None:
+    """Parse an rslearn duration string such as "30d" or "1d12h"."""
+    if not isinstance(text, str) or not re.fullmatch(r"(?:\d+[dhms])+", text):
+        return None
+    return sum(
+        (
+            timedelta(**{_DURATION_UNITS[unit]: int(n)})
+            for n, unit in re.findall(r"(\d+)([dhms])", text)
+        ),
+        timedelta(),
+    )
+
+
+def mosaic_periods_from_dataset_config(
+    model_config: dict[str, Any], source_path: str
+) -> dict[str, timedelta]:
+    """Input name -> mosaic period of its layer, for PER_PERIOD_MOSAIC layers.
+
+    Read from the rslearn dataset's config.json, so a dataset whose layers do
+    not build one mosaic per period (or that has no readable config) gets {}.
+    """
+    try:
+        layers = json.loads((UPath(source_path) / "config.json").read_text())[
+            "layers"
+        ]
+    except (OSError, ValueError, KeyError):
+        return {}
+    inputs = model_config.get("data", {}).get("init_args", {}).get("inputs", {})
+    periods: dict[str, timedelta] = {}
+    for name, cfg in inputs.items():
+        if cfg.get("is_target") or not cfg.get("layers"):
+            continue
+        layer = str(cfg["layers"][0]).split(".")[0]  # "sentinel2.3" -> "sentinel2"
+        source = layers.get(layer, {}).get("data_source") or {}
+        query = source.get("query_config") or {}
+        if query.get("space_mode") != "PER_PERIOD_MOSAIC":
+            continue
+        period = _parse_duration(query.get("period_duration"))
+        if period is not None:
+            periods[name] = period
+    return periods
+
+
 class RslearnToOlmoEarthDataset(Dataset):
     """Convert rslearn ModelDataset to OlmoEarth Pretrain MaskedOlmoEarthSample dataset.
 
@@ -278,6 +335,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         # dataset export/inference script (tessera_v2).
         Modality.GSE.name,
         Modality.TESSERA_V2.name,
+        Modality.ERA5L_DAY_10.name,
     }
 
     def __init__(
@@ -299,6 +357,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         sample_size: int | None = None,
         declared_bands: dict[str, list[str]] | None = None,
         label_at_point_pair: bool = False,
+        mosaic_periods: dict[str, timedelta] | None = None,
     ):
         """Initialize RslearnToOlmoEarthDataset.
 
@@ -353,6 +412,11 @@ class RslearnToOlmoEarthDataset(Dataset):
                 tokens under both points (TaskType.POINT_PAIR_CLASSIFICATION). Mutually
                 exclusive with window_size, label_at_center_pixel and
                 tile_samples.
+            mosaic_periods: modality -> length of the periods its rslearn
+                layer builds one mosaic for (PER_PERIOD_MOSAIC). When every
+                imagery input of a sample has the same period, the inputs are
+                placed on a shared axis by period (see _period_slots) instead
+                of by position or nearest date. None keeps the date matching.
         """
         if (
             not norm_stats_from_pretrained
@@ -380,6 +444,7 @@ class RslearnToOlmoEarthDataset(Dataset):
         self.start_time = start_time
         self.end_time = end_time
         self.max_timesteps = num_timesteps  # Max expected timesteps (for validation)
+        self.mosaic_periods = mosaic_periods or {}
         self._warned_synthesized_timestamps = False
         self._warned_ragged = False
 
@@ -598,6 +663,9 @@ class RslearnToOlmoEarthDataset(Dataset):
             tile_samples=tile_samples,
             sample_size=sample_size,
             label_at_point_pair=label_at_point_pair,
+            mosaic_periods=mosaic_periods_from_dataset_config(
+                model_config, source_path
+            ),
         )
         dataset.excluded_windows = excluded_windows
         return dataset
@@ -747,11 +815,14 @@ class RslearnToOlmoEarthDataset(Dataset):
         target: dict,
         tile: tuple[int, int] | None = None,
         window_key: str | None = None,
+        window_end: datetime | None = None,
     ) -> tuple[MaskedOlmoEarthSample, torch.Tensor]:
         """Transform a raw rslearn sample into (MaskedOlmoEarthSample, label).
 
         With tile set (tile_samples mode), (tile_row, tile_col) selects which
         window_size x window_size tile of the stored sample to emit.
+        window_end, the end of the window's time range, lets mosaics be placed
+        by period (see _period_slots).
         """
         sample_dict: dict[str, Any] = {}
         sample_timesteps: int | None = None
@@ -793,7 +864,10 @@ class RslearnToOlmoEarthDataset(Dataset):
                 # no coverage; it is represented as all-MISSING below. A
                 # precomputed embedding product keeps the loud failure -- a
                 # coverage gap there must not silently become a zero vector.
-                if modality in EMBEDDING_PRODUCT_MODALITIES:
+                if (
+                    modality in EMBEDDING_PRODUCT_MODALITIES
+                    or modality in DAILY_SERIES_MODALITIES
+                ):
                     raise ValueError(f"Modality {modality} not found in dataset inputs")
                 absent.append(modality)
                 continue
@@ -801,6 +875,17 @@ class RslearnToOlmoEarthDataset(Dataset):
                 raise TypeError(
                     f"Input modality '{modality}' must be RasterImage, got {type(x).__name__}"
                 )
+
+            if modality in DAILY_SERIES_MODALITIES:
+                # One series per window, (C, T, H, W) at 1 x 1 px -> (T, C). It is
+                # not cropped (its pixel is not on the imagery grid) and its daily
+                # dates stay off the imagery axis.
+                series = x.image
+                if isinstance(series, torch.Tensor):
+                    series = series.numpy()
+                _, _, h, w = series.shape
+                raw[modality] = rearrange(series[:, :, h // 2, w // 2], "c t -> t c")
+                continue
 
             if x.timestamps is not None:
                 stored_time_ranges[modality] = list(x.timestamps)
@@ -821,23 +906,53 @@ class RslearnToOlmoEarthDataset(Dataset):
         if not raw:
             raise ValueError("No input modalities present in sample")
 
-        # Canonical temporal axis: the longest present imagery modality,
-        # preferring one with stored acquisition times (the S2/S1 monthlies
-        # in practice -- required inputs, so complete on surviving windows).
-        # Embedding products are exempt from alignment: they are consumed
-        # exactly as stored (typically T=1 annual) and bypass time encodings.
-        imagery = [m for m in raw if m not in EMBEDDING_PRODUCT_MODALITIES]
-        canonical = max(
-            imagery or raw,
-            key=lambda m: (raw[m].shape[2], m in stored_time_ranges),
-        )
-        canonical_t = raw[canonical].shape[2]
-        sample_timesteps = canonical_t
-        height, width = raw[canonical].shape[:2]
+        # Shared temporal axis. Embedding products are exempt from alignment:
+        # they are consumed exactly as stored (typically T=1 annual) and bypass
+        # time encodings; daily series keep their own axis.
+        imagery = [
+            m
+            for m in raw
+            if m not in EMBEDDING_PRODUCT_MODALITIES
+            and m not in DAILY_SERIES_MODALITIES
+        ]
+        axis_inputs = imagery or [m for m in raw if m not in DAILY_SERIES_MODALITIES]
+        if not axis_inputs:
+            raise ValueError(
+                "A daily series alone has no imagery time axis; series-only "
+                "samples are not supported"
+            )
 
-        # Slots each ragged modality is missing on the canonical axis; they
-        # get MaskValue.MISSING after the masked sample is built.
+        # Slots each ragged modality is missing on the shared axis; they get
+        # MaskValue.MISSING after the masked sample is built.
         ragged_missing: dict[str, list[int]] = {}
+        shared_ranges: list[tuple[datetime, datetime]] | None = None
+        period_slots = self._period_slots(imagery, raw, stored_time_ranges, window_end)
+        if period_slots is not None:
+            canonical_t, shared_ranges = self._place_by_period(
+                raw, period_slots, stored_time_ranges, ragged_missing
+            )
+        else:
+            # The longest present imagery modality, preferring one with stored
+            # acquisition times (the S2/S1 monthlies in practice).
+            canonical = max(
+                axis_inputs,
+                key=lambda m: (raw[m].shape[2], m in stored_time_ranges),
+            )
+            canonical_t = raw[canonical].shape[2]
+            for modality in imagery:
+                if raw[modality].shape[2] == canonical_t:
+                    continue
+                raw[modality], missing = self._align_to_canonical(
+                    modality,
+                    raw[modality],
+                    stored_time_ranges.get(modality),
+                    stored_time_ranges.get(canonical),
+                    canonical_t,
+                )
+                ragged_missing[modality] = missing
+        sample_timesteps = canonical_t
+        height, width = raw[axis_inputs[0]].shape[:2]
+
         for modality in absent:
             n_bands = len(Modality.get(modality).band_order)
             raw[modality] = np.zeros(
@@ -845,17 +960,6 @@ class RslearnToOlmoEarthDataset(Dataset):
             )
             ragged_missing[modality] = list(range(canonical_t))
             self._warn_ragged_once(f"'{modality}' absent from sample")
-        for modality in imagery:
-            if raw[modality].shape[2] == canonical_t:
-                continue
-            raw[modality], missing = self._align_to_canonical(
-                modality,
-                raw[modality],
-                stored_time_ranges.get(modality),
-                stored_time_ranges.get(canonical),
-                canonical_t,
-            )
-            ragged_missing[modality] = missing
 
         for modality in self.input_modalities:
             x = raw[modality]
@@ -885,13 +989,33 @@ class RslearnToOlmoEarthDataset(Dataset):
 
             sample_dict[modality] = torch.as_tensor(x, dtype=torch.float32)
 
-        sample_timesteps = sample_timesteps or self.max_timesteps
-        sample_dict["timestamps"] = self._build_timestamps(
-            sample_timesteps, stored_time_ranges
-        )
+        if shared_ranges is not None:
+            sample_dict["timestamps"] = timestamps_from_time_ranges(shared_ranges)
+        else:
+            sample_timesteps = sample_timesteps or self.max_timesteps
+            sample_dict["timestamps"] = self._build_timestamps(
+                sample_timesteps, stored_time_ranges
+            )
 
         olmoearth_sample = OlmoEarthSample(**sample_dict)
         masked_sample = MaskedOlmoEarthSample.from_olmoearthsample(olmoearth_sample)
+        # The sample sizes every time-only mask from the shared imagery axis; a
+        # daily series has its own length.
+        for modality in self.input_modalities:
+            if modality in DAILY_SERIES_MODALITIES:
+                masked_sample = masked_sample._replace(
+                    **{
+                        MaskedOlmoEarthSample.get_masked_modality_name(
+                            modality
+                        ): torch.full(
+                            (
+                                sample_dict[modality].shape[0],
+                                Modality.get(modality).num_band_sets,
+                            ),
+                            float(MaskValue.ONLINE_ENCODER.value),
+                        )
+                    }
+                )
 
         # Slots a ragged/absent modality has no observation for are MISSING,
         # so the encoder ignores them instead of reading zeros as data.
@@ -915,6 +1039,85 @@ class RslearnToOlmoEarthDataset(Dataset):
                 "gaps, e.g. landsat)"
             )
             self._warned_ragged = True
+
+    def _period_slots(
+        self,
+        imagery: list[str],
+        raw: dict[str, np.ndarray],
+        stored_time_ranges: dict[str, list[tuple[datetime, datetime]]],
+        window_end: datetime | None,
+    ) -> dict[str, list[int]] | None:
+        """Each imagery input's mosaics as period indices counted back from the window end.
+
+        rslearn's PER_PERIOD_MOSAIC builds at most one mosaic per period, the
+        periods tiling the window's time range back from its end, and dates each
+        mosaic by its first scene, which lies inside that period. So mosaic i of
+        an input belongs to period (window_end - start_i) // period, and inputs
+        that miss different periods still pair up exactly. Pairing by position
+        fails then, and nearest-date matching can put a mosaic whose first scene
+        is late in its period next to the following period's mosaic.
+
+        Returns None (keeping the date matching) unless the sample has two or
+        more imagery inputs, all with the same known period, dates for every
+        mosaic, and at most one mosaic per period.
+        """
+        if len(imagery) < 2 or window_end is None:
+            return None
+        periods = {self.mosaic_periods.get(m) for m in imagery}
+        if len(periods) != 1 or None in periods:
+            return None
+        period = periods.pop()
+        assert period is not None
+        slots: dict[str, list[int]] = {}
+        for modality in imagery:
+            ranges = stored_time_ranges.get(modality)
+            if ranges is None or len(ranges) != raw[modality].shape[2]:
+                return None
+            try:
+                indices = [(window_end - start) // period for start, _ in ranges]
+            except TypeError:  # one of the datetimes has no time zone
+                return None
+            if min(indices) < 0 or len(set(indices)) != len(indices):
+                return None
+            slots[modality] = indices
+        return slots
+
+    def _place_by_period(
+        self,
+        raw: dict[str, np.ndarray],
+        period_slots: dict[str, list[int]],
+        stored_time_ranges: dict[str, list[tuple[datetime, datetime]]],
+        ragged_missing: dict[str, list[int]],
+    ) -> tuple[int, list[tuple[datetime, datetime]]]:
+        """Scatter each imagery input onto one axis of the periods any of them covers.
+
+        The axis runs latest period first, rslearn's order for these layers.
+        Each slot is dated by the first input (in input_modalities order) with a
+        mosaic in it. Slots an input has no mosaic for go into ragged_missing.
+
+        Returns:
+            (axis length, one stored time range per slot).
+        """
+        axis = sorted(set().union(*period_slots.values()))
+        position = {slot: i for i, slot in enumerate(axis)}
+        for modality, slots in period_slots.items():
+            arr = raw[modality]
+            height, width, _, channels = arr.shape
+            placed = np.zeros((height, width, len(axis), channels), dtype=arr.dtype)
+            for i, slot in enumerate(slots):
+                placed[:, :, position[slot]] = arr[:, :, i]
+            raw[modality] = placed
+            missing = sorted(set(range(len(axis))) - {position[s] for s in slots})
+            if missing:
+                ragged_missing[modality] = missing
+                self._warn_ragged_once(
+                    f"'{modality}' has {len(slots)}/{len(axis)} periods; placed by period"
+                )
+        slot_range: dict[int, tuple[datetime, datetime]] = {}
+        for modality in self.input_modalities:
+            for i, slot in enumerate(period_slots.get(modality, [])):
+                slot_range.setdefault(slot, stored_time_ranges[modality][i])
+        return len(axis), [slot_range[slot] for slot in axis]
 
     def _align_to_canonical(
         self,
@@ -1158,18 +1361,22 @@ class RslearnToOlmoEarthDataset(Dataset):
                 input_dict, target, metadata = self.dataset[base_idx]
                 self._cached_base = (
                     base_idx,
-                    (input_dict, target, _window_key(metadata)),
+                    (input_dict, target, _window_key(metadata), _window_end(metadata)),
                 )
-            input_dict, target, window_key = self._cached_base[1]
+            input_dict, target, window_key, window_end = self._cached_base[1]
             return self._transform_sample(
                 input_dict,
                 target,
                 tile=divmod(tile, self._tiles_per_side),
                 window_key=window_key,
+                window_end=window_end,
             )
         input_dict, target, metadata = self.dataset[idx]
         return self._transform_sample(
-            input_dict, target, window_key=_window_key(metadata)
+            input_dict,
+            target,
+            window_key=_window_key(metadata),
+            window_end=_window_end(metadata),
         )
 
 
@@ -1180,6 +1387,7 @@ class IterableRslearnToOlmoEarthDataset(IterableDataset, RslearnToOlmoEarthDatas
         """Iterate over the dataset."""
         for input_dict, target, metadata in self.dataset:
             window_key = _window_key(metadata)
+            window_end = _window_end(metadata)
             if self._tiles_per_side > 1:
                 for tile in range(self._tiles_per_side**2):
                     yield self._transform_sample(
@@ -1187,9 +1395,12 @@ class IterableRslearnToOlmoEarthDataset(IterableDataset, RslearnToOlmoEarthDatas
                         target,
                         tile=divmod(tile, self._tiles_per_side),
                         window_key=window_key,
+                        window_end=window_end,
                     )
             else:
-                yield self._transform_sample(input_dict, target, window_key=window_key)
+                yield self._transform_sample(
+                    input_dict, target, window_key=window_key, window_end=window_end
+                )
 
 
 def wrap_rslearn_dataset(**kwargs: Any) -> RslearnToOlmoEarthDataset:
