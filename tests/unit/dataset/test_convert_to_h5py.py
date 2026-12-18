@@ -286,6 +286,53 @@ def test_write_stage_requires_prepared_output_root(
         stage("write", "b")
     stage("write", "a")
 
+    # A second prepare into the finished build is refused, and the write stage then has
+    # no filtered samples to write from: the earlier prepare's pickle is gone.
+    with pytest.raises(FileExistsError):
+        stage("prepare", "a")
+    with pytest.raises(FileNotFoundError):
+        stage("write", "a")
+
+
+def test_pickles_from_other_settings_are_not_merged_or_reused(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Process pickles hold tile paths, so other settings may not merge or reuse them."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
+    )
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    work_dir = UPath(tmp_path / "work")
+
+    def converter(stage: str, **kwargs: Any) -> ConvertToH5py:
+        return ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            output_root=UPath(tmp_path / "out"),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            stage=stage,
+            work_dir=work_dir,
+            **kwargs,
+        )
+
+    converter("process").run()
+    other = {"modality_tile_paths": {Modality.WORLDCOVER: UPath(tmp_path / "other")}}
+    with pytest.raises(ValueError, match="other settings"):
+        converter("prepare", **other).run()
+    reuse = {"reuse_processed_dir": work_dir}
+    assert (
+        converter("process", **reuse, **other)._load_reusable_processed_samples() == {}
+    )
+    assert len(converter("process", **reuse)._load_reusable_processed_samples()) == len(
+        samples
+    )
+
 
 def test_parse_dataset_modality_paths(tmp_path: Path) -> None:
     """A modality with its own tile root is parsed from that root's CSV and tiles."""

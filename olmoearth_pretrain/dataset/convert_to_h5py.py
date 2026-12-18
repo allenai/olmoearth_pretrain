@@ -6,6 +6,7 @@ import logging
 import multiprocessing as mp
 import os
 import pickle  # nosec B403 - only reads pickles this module wrote to work_dir
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -131,6 +132,8 @@ class ConvertToH5py:
     sample_metadata_fname: str = "sample_metadata.csv"
     sample_file_pattern: str = "sample_{index}.h5"
     compression_settings_fname: str = "compression_settings.json"
+    # Written by a staged build's prepare stage; its write stage checks it (see run).
+    build_token_fname: str = ".build_token"
     missing_timesteps_mask_group_name: str = "missing_timesteps_masks"
 
     def __init__(
@@ -884,6 +887,34 @@ class ConvertToH5py:
             digest.update(cls._sample_key(sample).encode())
         return digest.hexdigest()
 
+    def _build_signature(self) -> dict[str, Any]:
+        """The settings a staged build's pickles depend on, besides the tiles themselves.
+
+        Processed samples hold the paths of the tiles they were loaded from, so pickles
+        are only merged (prepare), written (write) or reused (reuse_processed_dir) by a
+        build with the same signature.
+        """
+        return {
+            "tile_path": str(self.tile_path),
+            "modality_tile_paths": {
+                modality.name: str(path)
+                for modality, path in sorted(
+                    self.modality_tile_paths.items(), key=lambda item: item[0].name
+                )
+            },
+            "supported_modalities": sorted(m.name for m in self.supported_modalities),
+            "num_subtiles": self.num_subtiles,
+        }
+
+    def _check_signature(self, pickled: dict[str, Any], path: UPath) -> None:
+        """Raise if a pickle this build reads was made by a build with other settings."""
+        if pickled.get("signature") != self._build_signature():
+            raise ValueError(
+                f"{path} was made by a build with other settings "
+                f"({pickled.get('signature')}) than this one "
+                f"({self._build_signature()}); rerun the earlier stages"
+            )
+
     def _load_reusable_processed_samples(self) -> dict[str, SampleInformation]:
         """Processed samples from reuse_processed_dir's "process" pickles, by sample key."""
         reusable: dict[str, SampleInformation] = {}
@@ -892,6 +923,12 @@ class ConvertToH5py:
         for path in sorted(self.reuse_processed_dir.glob("processed_*_of_*.pkl")):
             with path.open("rb") as f:
                 shard = pickle.load(f)  # nosec B301
+            if shard.get("signature") != self._build_signature():
+                logger.warning(
+                    f"Not reusing {path}: made by a build with other settings "
+                    f"({shard.get('signature')})"
+                )
+                continue
             for sample in shard["samples"]:
                 reusable[self._sample_key(sample)] = sample
         logger.info(f"Reusing {len(reusable)} processed samples")
@@ -927,15 +964,23 @@ class ConvertToH5py:
                 {
                     "num_samples": len(samples),
                     "fingerprint": self._sample_list_fingerprint(samples),
+                    "signature": self._build_signature(),
                     "samples": processed,
                 },
                 self._processed_shard_path(self.shard_index),
             )
         elif self.stage == "prepare":
+            # A filtered_samples.pkl left by an earlier prepare must not drive write jobs
+            # if this one fails, e.g. because the overwrite guard refuses.
+            if self._filtered_samples_path.exists():
+                self._filtered_samples_path.unlink()
             shards = []
             for shard_index in range(self.num_shards):
-                with self._processed_shard_path(shard_index).open("rb") as f:
-                    shards.append(pickle.load(f))  # nosec B301
+                path = self._processed_shard_path(shard_index)
+                with path.open("rb") as f:
+                    shard = pickle.load(f)  # nosec B301
+                self._check_signature(shard, path)
+                shards.append(shard)
             if len({(s["num_samples"], s["fingerprint"]) for s in shards}) != 1:
                 raise ValueError("process shards saw different sample lists")
             merged: list[SampleInformation | None] = [None] * shards[0]["num_samples"]
@@ -944,16 +989,36 @@ class ConvertToH5py:
             assert all(sample is not None for sample in merged)
             filtered = self._filter_processed_samples(merged)  # type: ignore[arg-type]
             self.prepare_h5_dataset(filtered, create_files=False)
-            self._dump_pickle(filtered, self._filtered_samples_path)
+            # The write stage only writes into the folder this prepare made: it checks
+            # that the folder holds the token stored with these samples.
+            assert self.h5py_dir is not None
+            build_token = uuid.uuid4().hex
+            (self.h5py_dir / self.build_token_fname).write_text(build_token)
+            self._dump_pickle(
+                {
+                    "signature": self._build_signature(),
+                    "build_token": build_token,
+                    "samples": filtered,
+                },
+                self._filtered_samples_path,
+            )
         else:  # write
             with self._filtered_samples_path.open("rb") as f:
-                filtered = pickle.load(f)  # nosec B301
+                prepared = pickle.load(f)  # nosec B301
+            self._check_signature(prepared, self._filtered_samples_path)
+            filtered = prepared["samples"]
             self.set_h5py_dir(len(filtered) * self.num_subtiles)
             assert self.h5py_dir is not None
-            if not (self.h5py_dir / self.sample_metadata_fname).exists():
+            token_path = self.h5py_dir / self.build_token_fname
+            if not token_path.exists():
                 raise FileNotFoundError(
-                    f"{self.h5py_dir} has no {self.sample_metadata_fname}: run the "
-                    "prepare stage with the same output_root before the write stage"
+                    f"{self.h5py_dir} was not made by a prepare stage: run prepare with "
+                    "the same work_dir and output_root before the write stage"
+                )
+            if token_path.read_text() != prepared["build_token"]:
+                raise ValueError(
+                    f"{self.h5py_dir} was prepared by another build than "
+                    f"{self._filtered_samples_path}; not writing into it"
                 )
             self._create_h5_files(
                 [
