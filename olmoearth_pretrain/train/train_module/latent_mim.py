@@ -306,6 +306,36 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 subpatch_offset_loss, dynamic=True, options=options
             )
 
+    def on_attach(self) -> None:
+        """Check that the data loader masks this module's only_decode_modalities.
+
+        The encoder skips embedding them, but the masks come from the data loader's
+        masking strategy: a modality it lets into the encoder would be zeros. The data
+        loader may list more (the encoder then embeds their tokens only to drop them). A
+        data loader without a masking strategy (an evaluate job's mock) is not checked,
+        nor are modalities its dataset doesn't train on, which never reach the encoder.
+        """
+        super().on_attach()
+        masking_strategy = getattr(self.trainer.data_loader, "masking_strategy", None)
+        if masking_strategy is None:
+            return
+        data_loader_modalities = (
+            getattr(masking_strategy, "only_decode_modalities", None) or []
+        )
+        modalities = (
+            getattr(self.masking_strategy, "only_decode_modalities", None) or []
+        )
+        dataset = getattr(self.trainer.data_loader, "dataset", None)
+        training_modalities = getattr(dataset, "training_modalities", None)
+        if training_modalities is not None:
+            modalities = [m for m in modalities if m in training_modalities]
+        if not set(modalities) <= set(data_loader_modalities):
+            raise ValueError(
+                f"only_decode_modalities of train module ({sorted(modalities)}) must "
+                "all be only_decode_modalities of dataloader "
+                f"({sorted(data_loader_modalities)})"
+            )
+
     def pre_train(self) -> None:
         """Under ``compile_model_forward``, compile the graphs before the first step.
 
