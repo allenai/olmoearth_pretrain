@@ -254,7 +254,9 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         entity=WANDB_USERNAME,
         enabled=True,
     )
-    garbage_collector_callback = GarbageCollectorCallback(gc_interval=1)
+    # Automatic GC stays disabled during training; run a gen-1 collection every
+    # 100 steps rather than every step, which costs CPU in a launch-bound step.
+    garbage_collector_callback = GarbageCollectorCallback(gc_interval=100)
     EVAL_TASKS = {
         "m-eurosat": DownstreamTaskConfig(
             dataset="m-eurosat",
