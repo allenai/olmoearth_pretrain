@@ -77,11 +77,27 @@ class ConvertToH5pyConfig(Config):
     # Optional work_dir of an earlier staged build of the same tile_path: its "process"
     # pickles are reused for the samples they cover instead of reloading those samples.
     reuse_processed_dir: str | None = None
+    # Root under which the h5 folder is written, as
+    # <output_root>/h5py_data.../<modalities>/<num samples>. Defaults to tile_path. Set it
+    # to build a new copy of a dataset without touching the folder runs are reading.
+    output_root: str | None = None
+    # Per-modality tile roots, by modality name, for modalities whose CSV and tiles live
+    # outside tile_path (e.g. regenerated tiles kept next to the originals).
+    modality_tile_paths: dict[str, str] = field(default_factory=dict)
+    # Allow writing into an h5 folder that already holds a build. Off by default, since
+    # rewriting the files of a dataset that runs are reading corrupts it for them.
+    overwrite: bool = False
 
     def build(self) -> "ConvertToH5py":
         """Build the ConvertToH5py object."""
         return ConvertToH5py(
             tile_path=UPath(self.tile_path),
+            output_root=UPath(self.output_root) if self.output_root else None,
+            modality_tile_paths={
+                Modality.get(name): UPath(path)
+                for name, path in self.modality_tile_paths.items()
+            },
+            overwrite=self.overwrite,
             supported_modalities=get_modality_specs_from_names(
                 self.supported_modality_names
             ),
@@ -135,6 +151,9 @@ class ConvertToH5py:
         shard_index: int = 0,
         work_dir: UPath | None = None,
         reuse_processed_dir: UPath | None = None,
+        output_root: UPath | None = None,
+        modality_tile_paths: dict[ModalitySpec, UPath] | None = None,
+        overwrite: bool = False,
     ) -> None:
         """Initialize the ConvertToH5py object.
 
@@ -162,8 +181,21 @@ class ConvertToH5py:
             work_dir: Directory for the pickles the split stages exchange.
             reuse_processed_dir: work_dir of an earlier staged build whose "process"
                 pickles are reused for the samples they cover.
+            output_root: Root of the h5 folder (see set_h5py_dir). Defaults to tile_path.
+            modality_tile_paths: Tile roots for modalities whose CSV and tiles are not
+                under tile_path.
+            overwrite: Allow writing into an h5 folder that already holds a build.
         """
         self.tile_path = tile_path
+        self.output_root = output_root if output_root is not None else tile_path
+        self.modality_tile_paths = dict(modality_tile_paths or {})
+        unsupported = set(self.modality_tile_paths) - set(supported_modalities)
+        if unsupported:
+            raise ValueError(
+                "modality_tile_paths has modalities that are not supported: "
+                f"{sorted(m.name for m in unsupported)}"
+            )
+        self.overwrite = overwrite
         self.supported_modalities = supported_modalities
         logger.info(f"Supported modalities: {self.supported_modalities}")
         self.multiprocessed_sample_processing = multiprocessed_sample_processing
@@ -217,7 +249,11 @@ class ConvertToH5py:
 
     def _get_samples(self) -> list[SampleInformation]:
         """Get the samples from the raw dataset (image tile directory)."""
-        tiles = parse_dataset(self.tile_path, self.supported_modalities)
+        tiles = parse_dataset(
+            self.tile_path,
+            self.supported_modalities,
+            modality_paths=self.modality_tile_paths,
+        )
         # image_tiles_to_samples iterates a set, so its order differs between processes
         # (string hashing is randomized); sort so that every build, and every shard of a
         # staged build, sees the same order.
@@ -639,7 +675,7 @@ class ConvertToH5py:
                 sorted([modality.name for modality in self.required_modalities])
             )
         h5py_dir = (
-            self.tile_path
+            self.output_root
             / f"{self.h5py_folder}{self.compression_settings_suffix}{self.image_tile_size_suffix}"
             / (
                 "_".join(
@@ -783,6 +819,7 @@ class ConvertToH5py:
             for j in range(self.num_subtiles):
                 tuples.append((j, sample))
         self.set_h5py_dir(len(tuples))
+        self._check_h5py_dir_is_new()
         self.save_compression_settings()  # Save settings before creating data
         self.save_sample_metadata(tuples)
         self.save_latlon_distribution(tuples)
@@ -790,6 +827,32 @@ class ConvertToH5py:
             return
         logger.info("Attempting to create H5 files may take some time...")
         self.create_h5_dataset(tuples)
+
+    def _check_h5py_dir_is_new(self) -> None:
+        """Refuse to write into an h5 folder that already holds a build.
+
+        The files this checks are the ones a build writes first, so they also catch a
+        build that stopped partway. Listing the folder would be slow for a large one.
+        """
+        assert self.h5py_dir is not None
+        if self.overwrite:
+            return
+        existing = [
+            name
+            for name in (
+                self.compression_settings_fname,
+                self.sample_metadata_fname,
+                self.latlon_distribution_fname,
+                self.sample_file_pattern.format(index=0),
+            )
+            if (self.h5py_dir / name).exists()
+        ]
+        if existing:
+            raise FileExistsError(
+                f"{self.h5py_dir} already holds a build ({', '.join(existing)}). Runs may "
+                "be reading it, so it is not rewritten. Choose another output_root, or "
+                "set overwrite=True if nothing uses it."
+            )
 
     def _processed_shard_path(self, shard_index: int) -> UPath:
         assert self.work_dir is not None
@@ -886,6 +949,12 @@ class ConvertToH5py:
             with self._filtered_samples_path.open("rb") as f:
                 filtered = pickle.load(f)  # nosec B301
             self.set_h5py_dir(len(filtered) * self.num_subtiles)
+            assert self.h5py_dir is not None
+            if not (self.h5py_dir / self.sample_metadata_fname).exists():
+                raise FileNotFoundError(
+                    f"{self.h5py_dir} has no {self.sample_metadata_fname}: run the "
+                    "prepare stage with the same output_root before the write stage"
+                )
             self._create_h5_files(
                 [
                     (position * self.num_subtiles, sample)
