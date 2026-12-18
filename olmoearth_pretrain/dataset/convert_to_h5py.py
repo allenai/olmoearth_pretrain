@@ -21,6 +21,7 @@ from upath import UPath
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import (
     IMAGE_TILE_SIZE,
+    SENTINEL1_EDGE_NOISE_MAX_LINEAR,
     SENTINEL1_NODATA,
     YEAR_NUM_TIMESTEPS,
     Modality,
@@ -40,6 +41,17 @@ from olmoearth_pretrain.dataset.sample import (
 logger = logging.getLogger(__name__)
 
 mp.set_start_method("spawn", force=True)
+
+# Why a Sentinel-1 timestep is left out of a subtile (uint8 codes in
+# SampleInformation.dropped_timesteps).
+S1_TIMESTEP_KEPT = 0
+S1_TIMESTEP_NODATA = 1
+S1_TIMESTEP_EDGE_NOISE = 2
+
+# Version of what the processing pass records on a sample. It is part of the build
+# signature, so staged builds only merge, write or reuse pickles of the same version.
+# 2: Sentinel-1 nodata and edge noise drop timesteps per subtile instead of the modality.
+PROCESSING_VERSION = 2
 
 
 @dataclass
@@ -348,14 +360,17 @@ class ConvertToH5py:
             metadata_dict[modality.name] = []
 
         # Populate the DataFrame with metadata from each sample
-        for i, (_, sample) in enumerate(samples):
+        for i, (sublock_index, sample) in enumerate(samples):
             metadata_dict["sample_index"].append(i)
 
-            # Set modality presence (1 if present, 0 if not)
+            # Set modality presence (1 if present, 0 if not). A modality whose subtile
+            # leaves out every timestep is not written to that subtile's h5 file.
             for modality in self.supported_modalities:
-                metadata_dict[modality.name].append(
-                    1 if modality in sample.modalities else 0
-                )
+                present = modality in sample.modalities
+                keep = self._kept_timesteps(sample, modality, sublock_index)
+                if keep is not None and not keep.any():
+                    present = False
+                metadata_dict[modality.name].append(1 if present else 0)
 
         # Write the DataFrame to a CSV file
         df = pd.DataFrame(metadata_dict)
@@ -445,15 +460,113 @@ class ConvertToH5py:
                     f"Image for modality {modality.name} contains nodata values, removing this modality"
                 )
                 modalities_to_remove.add(modality)
-            # Remove S1 if it contains any nodata values
-            if modality == Modality.SENTINEL1 and np.any(image == SENTINEL1_NODATA):
-                logger.warning(
-                    f"Image for modality {modality.name} contains nodata values, removing this modality"
-                )
-                modalities_to_remove.add(modality)
+            # S1 timesteps with nodata or GRD border noise are left out per subtile (in
+            # _create_h5_file); S1 is removed only if no subtile keeps any timestep.
+            if modality == Modality.SENTINEL1 and modality not in modalities_to_remove:
+                flags = self._sentinel1_timestep_flags(image)
+                if (flags != S1_TIMESTEP_KEPT).all():
+                    logger.warning(
+                        f"Every {modality.name} timestep has nodata or edge noise in "
+                        "every subtile, removing this modality"
+                    )
+                    modalities_to_remove.add(modality)
+                elif (flags != S1_TIMESTEP_KEPT).any():
+                    # A new dict: samples copied with dataclasses.replace share theirs.
+                    sample.dropped_timesteps = {
+                        **sample.dropped_timesteps,
+                        modality.name: flags,
+                    }
         for modality in modalities_to_remove:
             del sample.modalities[modality]
         return sample
+
+    def _sentinel1_timestep_flags(self, image: np.ndarray) -> np.ndarray:
+        """Which Sentinel-1 timesteps each subtile leaves out, and why.
+
+        Args:
+            image: the tile's linear backscatter [H, W, T, C], before dB conversion.
+
+        Returns:
+            uint8 [num_subtiles, T] (subtile index as in _create_h5_file):
+            S1_TIMESTEP_NODATA where the subtile has a nodata value at that timestep,
+            else S1_TIMESTEP_EDGE_NOISE where it has a value at or below
+            SENTINEL1_EDGE_NOISE_MAX_LINEAR, else S1_TIMESTEP_KEPT.
+        """
+        h, w, t, c = image.shape
+        n = self.num_subtiles_per_dim
+        if h != w or h % n != 0:
+            raise ValueError(f"Unexpected Sentinel-1 image shape {image.shape}")
+        blocks = image.reshape(n, h // n, n, w // n, t, c)
+        nodata = (blocks == SENTINEL1_NODATA).any(axis=(1, 3, 5))  # [n, n, T]
+        noise = (blocks <= SENTINEL1_EDGE_NOISE_MAX_LINEAR).any(axis=(1, 3, 5))
+        flags = np.where(
+            nodata,
+            S1_TIMESTEP_NODATA,
+            np.where(noise, S1_TIMESTEP_EDGE_NOISE, S1_TIMESTEP_KEPT),
+        )
+        return flags.reshape(n * n, t).astype(np.uint8)
+
+    @staticmethod
+    def _kept_timesteps(
+        sample: SampleInformation, modality: ModalitySpec, sublock_index: int
+    ) -> np.ndarray | None:
+        """Bool [T] of the modality's timesteps this subtile keeps; None keeps all."""
+        flags = getattr(sample, "dropped_timesteps", {}).get(modality.name)
+        if flags is None:
+            return None
+        return flags[sublock_index] == S1_TIMESTEP_KEPT
+
+    @staticmethod
+    def _drop_timesteps(
+        image: np.ndarray, mask: np.ndarray | None, keep: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Remove timesteps from an [H, W, T, C] image and mark them missing in its mask.
+
+        The reader places a modality's timesteps, in order, at the True entries of its
+        missing-timesteps mask, so timestep k corresponds to the k-th True entry.
+        """
+        if len(keep) != image.shape[2]:
+            raise ValueError(
+                f"keep has {len(keep)} timesteps but the image has {image.shape[2]}"
+            )
+        if mask is not None:
+            mask = mask.copy()
+            present = np.flatnonzero(mask)
+            n = min(len(present), len(keep))
+            mask[present[:n][~keep[:n]]] = False
+        return image[:, :, keep, :], mask
+
+    def _log_dropped_timesteps(self, samples: list[SampleInformation]) -> None:
+        """Log how many timesteps the build leaves out per modality, by reason."""
+        reasons = {
+            S1_TIMESTEP_NODATA: "nodata",
+            S1_TIMESTEP_EDGE_NOISE: "edge noise",
+        }
+        for modality in self.supported_modalities:
+            all_flags = [
+                sample.dropped_timesteps[modality.name]
+                for sample in samples
+                if modality.name in getattr(sample, "dropped_timesteps", {})
+            ]
+            if not all_flags:
+                continue
+            subtiles_affected = sum(
+                int((flags != S1_TIMESTEP_KEPT).any(axis=1).sum())
+                for flags in all_flags
+            )
+            subtiles_emptied = sum(
+                int((flags != S1_TIMESTEP_KEPT).all(axis=1).sum())
+                for flags in all_flags
+            )
+            counts = {
+                name: sum(int((flags == code).sum()) for flags in all_flags)
+                for code, name in reasons.items()
+            }
+            logger.info(
+                f"{modality.name}: {subtiles_affected} subtiles leave out timesteps "
+                f"({', '.join(f'{v} for {k}' for k, v in counts.items())}); "
+                f"{subtiles_emptied} of them keep none"
+            )
 
     def _process_samples(
         self, samples: list[SampleInformation]
@@ -546,6 +659,18 @@ class ConvertToH5py:
                 logger.info(f"Image shape: {image.shape}")
                 image = image[row : row + tile_size, col : col + tile_size, ...]
                 logger.info(f"Image shape after slicing: {image.shape}")
+
+            keep = self._kept_timesteps(sample, modality, sublock_index)
+            if keep is not None:
+                if not keep.any():
+                    # Nothing usable in this subtile: leave the modality out.
+                    missing_timesteps_masks_data.pop(modality.name, None)
+                    continue
+                image, mask = self._drop_timesteps(
+                    image, missing_timesteps_masks_data.get(modality.name), keep
+                )
+                if mask is not None:
+                    missing_timesteps_masks_data[modality.name] = mask
 
             sample_dict[modality.name] = image
 
@@ -781,6 +906,7 @@ class ConvertToH5py:
 
         logger.info("Distribution of samples after filtering:")
         self._log_modality_distribution(filtered_samples)
+        self._log_dropped_timesteps(filtered_samples)
         return filtered_samples
 
     def get_and_filter_samples(self) -> list[SampleInformation]:
@@ -904,6 +1030,9 @@ class ConvertToH5py:
             },
             "supported_modalities": sorted(m.name for m in self.supported_modalities),
             "num_subtiles": self.num_subtiles,
+            # What processing records on a sample (e.g. dropped_timesteps) depends on
+            # the code version, not only on the settings above.
+            "processing_version": PROCESSING_VERSION,
         }
 
     def _check_signature(self, pickled: dict[str, Any], path: UPath) -> None:
