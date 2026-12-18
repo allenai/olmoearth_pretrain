@@ -86,6 +86,7 @@ from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa
 
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
+from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
 from olmoearth_pretrain.internal.all_evals import (  # noqa: E402
     AEF_SUPPLEMENTAL_YEAR_ALIGNED,
     EMBEDDING_EVAL_TASKS,
@@ -139,11 +140,18 @@ TASK_TYPE_WEIGHTS = {
     SupervisionTaskType.BINARY_CLASSIFICATION: 0.1,
     SupervisionTaskType.REGRESSION: 1.0,
 }
-WORLDCOVER_CLASS_VALUES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0]
+# ESA WorldCover class codes. Class values are the codes as the dataset normalizes them
+# (computed stats), so each code maps to its own class. Raw 0 is nodata: it matches no
+# class within half the smallest code gap (95 -> 100), so the head ignores it.
+_WORLDCOVER_CODES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
+WORLDCOVER_CLASS_VALUES = normalize_class_codes(Modality.WORLDCOVER, _WORLDCOVER_CODES)
+WORLDCOVER_CLASS_MATCH_TOLERANCE = (
+    min(b - a for a, b in zip(WORLDCOVER_CLASS_VALUES, WORLDCOVER_CLASS_VALUES[1:])) / 2
+)
 # USDA NASS CDL crop codes (public legend). Raw values are uint8 codes in [0, 255],
 # normalized as raw/200 by the CDL norm config (mean=100, std=50, std_multiplier=2 ->
-# min=0, max=200); if that config changes, this divisor must change with it. Codes
-# 81/88 are pipeline sentinels kept for head-dim compatibility with earlier checkpoints.
+# min=0, max=200). Codes 81/88 are pipeline sentinels kept for head-dim compatibility
+# with earlier checkpoints.
 _CDL_CODES = [
     *range(1, 7),
     *range(10, 15),
@@ -177,7 +185,7 @@ _CDL_CODES = [
     *range(204, 251),
     254,
 ]
-CDL_CLASS_VALUES = [code / 200 for code in _CDL_CODES]
+CDL_CLASS_VALUES = normalize_class_codes(Modality.CDL, _CDL_CODES)
 
 # --- shape sampler ------------------------------------------------------------------------
 # Encoder token budget per instance. With the maps excluded this fits the full 12 months
@@ -269,6 +277,7 @@ def build_supervision_head_config(
             num_output_channels=len(WORLDCOVER_CLASS_VALUES),
             weight=_weight(SupervisionTaskType.CLASSIFICATION),
             class_values=WORLDCOVER_CLASS_VALUES,
+            class_match_tolerance=WORLDCOVER_CLASS_MATCH_TOLERANCE,
         ),
         "srtm": SupervisionModalityConfig(
             task_type=SupervisionTaskType.REGRESSION,
