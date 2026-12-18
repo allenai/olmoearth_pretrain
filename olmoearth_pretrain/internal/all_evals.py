@@ -705,7 +705,13 @@ EVAL_TASKS = {
     ),
     # AEF-style single-labeled-center-pixel S2 timeseries datasets, cropped to
     # 32x32 and ingested via the registry. Modeled as segmentation over
-    # label_raster (nodata=255 elsewhere) -> linear probe, overall accuracy.
+    # label_raster (nodata=255 elsewhere) -> linear probe.
+    # Primary metric: the probe trains on a roughly class-capped split and is
+    # tested at natural class frequencies, so overall accuracy rewards leaning
+    # on the majority class (on descals, africa_crop_mask and ethiopia_crops an
+    # always-majority predictor beats every v1.3 checkpoint). Use macro
+    # one-vs-rest AUROC: it is threshold-free and prior-invariant, and on the v1.3
+    # sweep it separated checkpoints more cleanly than balanced accuracy.
     "africa_crop_mask": DownstreamTaskConfig(
         dataset="africa_crop_mask",
         embedding_batch_size=32,
@@ -719,7 +725,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "canada_crops_coarse": DownstreamTaskConfig(
         dataset="canada_crops_coarse",
@@ -734,7 +740,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "canada_crops_fine": DownstreamTaskConfig(
         dataset="canada_crops_fine",
@@ -749,7 +755,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "descals": DownstreamTaskConfig(
         dataset="descals",
@@ -764,7 +770,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "ethiopia_crops": DownstreamTaskConfig(
         dataset="ethiopia_crops",
@@ -779,7 +785,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "glance": DownstreamTaskConfig(
         dataset="glance",
@@ -794,7 +800,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "lcmap_lu": DownstreamTaskConfig(
         dataset="lcmap_lu",
@@ -809,7 +815,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "us_trees": DownstreamTaskConfig(
         dataset="us_trees",
@@ -824,7 +830,7 @@ EVAL_TASKS = {
         input_modalities=[Modality.SENTINEL2_L2A.name],
         epochs=50,
         eval_mode=EvalMode.LINEAR_PROBE,
-        primary_metric=EvalMetric.OVERALL_ACC,
+        primary_metric=EvalMetric.AUROC,
     ),
     "surface_fuels": DownstreamTaskConfig(
         dataset="surface_fuels",
@@ -898,7 +904,10 @@ EVAL_TASKS = {
         probe_batch_size=8,
         num_workers=8,
         pooling_type=PoolingType.MEAN,
-        norm_stats_from_pretrained=True,
+        # The stored S1 is GRD amplitude DN, not calibrated sigma0: after the
+        # loader's dB conversion it sits ~30 dB above the pretraining S1
+        # distribution, so normalize with the dataset's own stats.
+        norm_stats_from_pretrained=False,
         norm_method=NormMethod.NORM_NO_CLIP_2_STD,
         probe_lr=0.01,
         eval_interval=Duration.epochs(10),
@@ -913,7 +922,10 @@ EVAL_TASKS = {
         probe_batch_size=8,
         num_workers=8,
         pooling_type=PoolingType.MEAN,
-        norm_stats_from_pretrained=True,
+        # The stored S1 is GRD amplitude DN, not calibrated sigma0: after the
+        # loader's dB conversion it sits ~30 dB above the pretraining S1
+        # distribution, so normalize with the dataset's own stats.
+        norm_stats_from_pretrained=False,
         norm_method=NormMethod.NORM_NO_CLIP_2_STD,
         probe_lr=0.01,
         eval_interval=Duration.epochs(10),
@@ -1753,6 +1765,39 @@ EMBED_DIAG_TASKS = {
     ),
 }
 
+# Label-free tiling / striping artifact checks on whole 128 px pretrain tiles.
+# ``tiling_128px`` inspects the patch/token grid and works for any model.
+# ``tiling_128px_per_pixel`` asks an AttentionPooler model for one location query
+# per pixel, the only grid fine enough to show sub-patch (phase) artifacts.
+TILING_DIAG_TASKS = {
+    "tiling_128px": DownstreamTaskConfig(
+        dataset="pretrain_subset_128",
+        embedding_batch_size=32,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        eval_mode=EvalMode.TILING_DIAGNOSTICS,
+        eval_interval=Duration.epochs(1),
+        h5py_dir=PRETRAIN_SUBSET_H5PY_DIR,
+        pretrain_max_samples=128,
+        patch_size=4,
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+    ),
+    "tiling_128px_per_pixel": DownstreamTaskConfig(
+        dataset="pretrain_subset_128",
+        embedding_batch_size=8,
+        num_workers=2,
+        pooling_type=PoolingType.MEAN,
+        eval_mode=EvalMode.TILING_DIAGNOSTICS,
+        eval_interval=Duration.epochs(1),
+        h5py_dir=PRETRAIN_SUBSET_H5PY_DIR,
+        # 128 x 128 x D per sample: keep the subset small.
+        pretrain_max_samples=16,
+        patch_size=4,
+        location_query_patch_size=1,
+        input_modalities=[Modality.SENTINEL2_L2A.name],
+    ),
+}
+
 FT_EVAL_TASKS = {
     "m_eurosat": DownstreamTaskConfig(
         dataset="m-eurosat",
@@ -2098,6 +2143,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 tasks=(
                     EMBED_DIAG_TASKS
                     if os.environ.get("EMBEDDING_DIAGNOSTICS_ONLY")
+                    else TILING_DIAG_TASKS
+                    if os.environ.get("TILING_DIAGNOSTICS_ONLY")
                     else FT_EVAL_TASKS
                     if os.environ.get("FINETUNE")
                     else EMBEDDING_EVAL_TASKS

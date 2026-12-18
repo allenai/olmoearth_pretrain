@@ -209,6 +209,11 @@ def build_launch_config(
                 name="EMBEDDING_DIAGNOSTICS_ONLY", value=embedding_diagnostics_only
             )
         )
+    tiling_diagnostics_only = os.environ.get("TILING_DIAGNOSTICS_ONLY")
+    if tiling_diagnostics_only is not None:
+        env_vars.append(
+            BeakerEnvVar(name="TILING_DIAGNOSTICS_ONLY", value=tiling_diagnostics_only)
+        )
     # Propagate the load-arch-from-checkpoint flag to the experiment if set
     load_arch_from_checkpoint = os.environ.get("LOAD_ARCH_FROM_CHECKPOINT")
     if load_arch_from_checkpoint is not None:

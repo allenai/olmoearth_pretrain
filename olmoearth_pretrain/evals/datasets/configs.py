@@ -19,6 +19,8 @@ def get_eval_mode(task_type: TaskType) -> str:
         TaskType.WINDOW_REGRESSION,
     ):
         return "linear_probe"
+    if task_type == TaskType.DIAGNOSTIC:
+        return "tiling_diagnostics"
     raise ValueError(f"Unsupported task type: {task_type}")
 
 
@@ -120,6 +122,20 @@ class EvalDatasetConfig:
 
 
 DATASET_TO_CONFIG = {
+    # Whole 128 px pretrain-subset tiles for label-free spatial diagnostics
+    # (tiling artifacts). DIAGNOSTIC keeps the [N, H, W, D] grid in the eval wrapper.
+    "pretrain_subset_128": EvalDatasetConfig(
+        task_type=TaskType.DIAGNOSTIC,
+        imputes=[],
+        num_classes=1,
+        is_multilabel=False,
+        height_width=128,
+        supported_modalities=[
+            Modality.SENTINEL2_L2A.name,
+            Modality.SENTINEL1.name,
+            Modality.LANDSAT.name,
+        ],
+    ),
     # Dummy config — only used for embedding diagnostics, not actual classification.
     "pretrain_subset": EvalDatasetConfig(
         task_type=TaskType.CLASSIFICATION,

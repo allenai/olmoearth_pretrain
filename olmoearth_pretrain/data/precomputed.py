@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from upath import UPath
@@ -24,7 +25,7 @@ class PrecomputedModalityConfig(Config):
     are treated as missing the modality.
 
     Args:
-        path: Directory with idx.npy and values.npy.
+        path: Local directory with idx.npy and values.npy (C order, as np.save writes).
         scale: Stored values are multiplied by this (e.g. 0.1 for decimetres to metres).
         nodata: Stored value marking an unlabelled pixel, if any.
         fill_value: Value written to unlabelled pixels. MISSING_VALUE suits pixel-level
@@ -42,56 +43,93 @@ class PrecomputedModalityConfig(Config):
     min_valid_fraction: float = 0.0
 
 
+class _Store(NamedTuple):
+    """An opened store: its sample index and where values.npy's rows are."""
+
+    idx: np.ndarray
+    fd: int
+    offset: int
+    row_shape: tuple[int, ...]
+    dtype: np.dtype
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes per row of values.npy."""
+        return int(np.prod(self.row_shape)) * self.dtype.itemsize
+
+
 class PrecomputedModality:
-    """Lazily memory-maps a PrecomputedModalityConfig's arrays and looks up samples."""
+    """Reads a PrecomputedModalityConfig's samples, one pread per sample.
+
+    Rows are read with pread rather than through a memory map: on a network
+    filesystem a page fault reads ahead far more than one row (on WEKA, random 2 MB
+    rows were ~10x slower through a map), which starves the dataloader.
+    """
 
     def __init__(self, name: str, config: PrecomputedModalityConfig) -> None:
-        """Check the modality can be precomputed; the arrays are opened on first use."""
+        """Check the modality can be precomputed; the store is opened on first use."""
         spec = Modality.get(name)
         if not spec.is_spatial or spec.is_multitemporal:
             raise ValueError(f"Precomputed modality {name} must be spatial and static")
         self.spec = spec
         self.config = config
-        self._arrays: tuple[np.ndarray, np.ndarray] | None = None
+        self._store: _Store | None = None
 
     def __getstate__(self) -> dict[str, Any]:
-        """Drop the opened arrays so dataloader workers don't receive copies of them."""
+        """Drop the opened store so dataloader workers open their own."""
         state = self.__dict__.copy()
-        state["_arrays"] = None
+        state["_store"] = None
         return state
 
-    def _load(self) -> tuple[np.ndarray, np.ndarray]:
+    def _open(self) -> _Store:
         root = UPath(self.config.path)
-        idx = np.load(root / INDEX_FILE)
-        values = np.load(root / VALUES_FILE, mmap_mode="r")
         name = self.spec.name
-        if idx.ndim != 1 or len(idx) != len(values):
+        if root.protocol not in ("", "file"):
+            raise ValueError(f"{name}: precomputed stores must be local, got {root}")
+        idx = np.load(root / INDEX_FILE)
+        values_path = os.fspath(root / VALUES_FILE)
+        # Only for the header: mapping the file reads none of its data.
+        values = np.load(values_path, mmap_mode="r")
+        shape, dtype, offset = values.shape, values.dtype, values.offset
+        c_order = values.flags.c_contiguous
+        del values
+        if not c_order:
+            raise ValueError(f"{name}: {VALUES_FILE} must be in C order")
+        if idx.ndim != 1 or len(idx) != shape[0]:
             raise ValueError(
                 f"{name}: {INDEX_FILE} has shape {idx.shape} but {VALUES_FILE} has "
-                f"{len(values)} samples"
+                f"{shape[0]} samples"
             )
         if len(idx) > 1 and not np.all(np.diff(idx) > 0):
             raise ValueError(f"{name}: {INDEX_FILE} must be sorted and unique")
-        num_bands = 1 if values.ndim == 3 else values.shape[-1]
-        if values.ndim not in (3, 4) or num_bands != self.spec.num_bands:
+        num_bands = 1 if len(shape) == 3 else shape[-1]
+        if len(shape) not in (3, 4) or num_bands != self.spec.num_bands:
             raise ValueError(
-                f"{name}: {VALUES_FILE} has shape {values.shape}, expected "
+                f"{name}: {VALUES_FILE} has shape {shape}, expected "
                 f"[M, H, W] or [M, H, W, {self.spec.num_bands}]"
             )
-        return idx, values
+        fd = os.open(values_path, os.O_RDONLY)
+        return _Store(idx, fd, offset, tuple(shape[1:]), dtype)
+
+    def _read_row(self, store: _Store, pos: int) -> np.ndarray:
+        row_bytes = store.row_bytes
+        buf = os.pread(store.fd, row_bytes, store.offset + pos * row_bytes)
+        if len(buf) != row_bytes:
+            raise OSError(f"{self.spec.name}: short read of row {pos}")
+        return np.frombuffer(buf, dtype=store.dtype).reshape(store.row_shape)
 
     def get(self, index: int, height: int, width: int) -> np.ndarray | None:
         """Values [H, W, 1, C] for H5 sample index, or None if it has no labels.
 
         height and width are the sample's grid at this modality's resolution.
         """
-        if self._arrays is None:
-            self._arrays = self._load()
-        idx, values = self._arrays
-        pos = int(np.searchsorted(idx, index))
-        if pos == len(idx) or idx[pos] != index:
+        if self._store is None:
+            self._store = self._open()
+        store = self._store
+        pos = int(np.searchsorted(store.idx, index))
+        if pos == len(store.idx) or store.idx[pos] != index:
             return None
-        v = np.asarray(values[pos])
+        v = self._read_row(store, pos)
         if v.ndim == 2:
             v = v[:, :, None]
         if v.shape[:2] != (height, width):
@@ -101,7 +139,9 @@ class PrecomputedModality:
             )
         cfg = self.config
         valid = np.ones(v.shape[:2], dtype=bool)
-        if cfg.nodata is not None:
+        if cfg.nodata is not None and np.isnan(cfg.nodata):
+            valid = ~np.isnan(v).any(axis=-1)
+        elif cfg.nodata is not None:
             valid = (v != cfg.nodata).all(axis=-1)
         if valid.mean() < cfg.min_valid_fraction or not valid.any():
             return None
