@@ -185,7 +185,11 @@ class Normalizer:
             raise ValueError(f"Invalid strategy: {self.strategy}")
 
 
-def normalize_class_codes(modality: ModalitySpec, codes: list[int]) -> list[float]:
+def normalize_class_codes(
+    modality: ModalitySpec,
+    codes: list[int],
+    normalization: NormalizationConfig | None = None,
+) -> list[float]:
     """Normalize raw class codes the way the pretraining dataset normalizes them.
 
     Supervision heads match normalized targets against class values, so the class
@@ -196,6 +200,8 @@ def normalize_class_codes(modality: ModalitySpec, codes: list[int]) -> list[floa
     Args:
         modality: A single-band categorical modality, e.g. Modality.WORLDCOVER.
         codes: The raw class codes.
+        normalization: The run's computed stats, as given to the dataset. None means
+            computed.json.
 
     Returns:
         The normalized code for each entry of ``codes``, rounded to float32 like
@@ -203,7 +209,9 @@ def normalize_class_codes(modality: ModalitySpec, codes: list[int]) -> list[floa
     """
     data = np.array(codes, dtype=np.float32)[:, np.newaxis]  # [N, 1], band last
     try:
-        normalized = Normalizer(Strategy.COMPUTED).normalize(modality, data)
+        normalized = Normalizer(
+            Strategy.COMPUTED, normalization=normalization
+        ).normalize(modality, data)
     except Exception:
         normalized = Normalizer(Strategy.PREDEFINED).normalize(modality, data)
     return normalized[:, 0].astype(np.float32).tolist()

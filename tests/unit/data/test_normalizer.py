@@ -94,3 +94,21 @@ def test_normalize_class_codes_matches_dataset() -> None:
         expected = OlmoEarthDataset.normalize_image(dataset, modality, raw)  # type: ignore[arg-type]
         expected = expected.astype(np.float32).ravel()
         assert normalize_class_codes(modality, codes) == expected.tolist()
+
+
+def test_normalize_class_codes_follows_the_normalization_config() -> None:
+    """With a NormalizationConfig, class codes follow that stats file, as the dataset does."""
+    config = NormalizationConfig(computed_config="computed_20261214.json")
+    dataset = SimpleNamespace(
+        normalizer_computed=Normalizer(Strategy.COMPUTED, normalization=config),
+        normalizer_predefined=Normalizer(Strategy.PREDEFINED),
+    )
+    for modality in [Modality.WORLDCOVER, Modality.CDL]:
+        codes = list(range(256))
+        raw = np.array(codes, dtype=np.float32).reshape(-1, 1, 1, 1)  # [H, W, T, C]
+        expected = OlmoEarthDataset.normalize_image(dataset, modality, raw)  # type: ignore[arg-type]
+        expected = expected.astype(np.float32).ravel()
+        assert normalize_class_codes(modality, codes, config) == expected.tolist()
+        assert normalize_class_codes(modality, codes, config) != normalize_class_codes(
+            modality, codes
+        )
