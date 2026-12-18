@@ -483,8 +483,13 @@ class OlmoEarthDataset(Dataset):
 
     @property
     def fingerprint_version(self) -> str:
-        """The version of the fingerprint."""
-        return "v0.1"
+        """The version of the fingerprint.
+
+        v0.2 hashes the full h5py_dir instead of the tile path three levels up, so a copy
+        of a dataset whose h5 folder is renamed no longer shares the original's
+        fingerprint.
+        """
+        return "v0.2"
 
     @property
     def fingerprint(self) -> str:
@@ -514,15 +519,13 @@ class OlmoEarthDataset(Dataset):
         supported_modalities.append("latlon")
         num_samples = int(self.h5py_dir.name)
 
-        tile_path = self.h5py_dir.parent.parent.parent
-
         if self.filter_idx_file is not None:
             filter_file_string = f",filter_idx_file={self.filter_idx_file}"
         else:
             filter_file_string = ""
 
         sha256_hash.update(
-            f"tile_path={tile_path},"
+            f"h5py_dir={self.h5py_dir},"
             f"supported_modalities={sorted(supported_modalities)},"
             f"sample_size={num_samples},"
             f"dtype={self.dtype}"
