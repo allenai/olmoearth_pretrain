@@ -1,9 +1,16 @@
 """Test the normalizer."""
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.dataset import OlmoEarthDataset
+from olmoearth_pretrain.data.normalize import (
+    Normalizer,
+    Strategy,
+    normalize_class_codes,
+)
 
 
 def test_normalize_predefined() -> None:
@@ -32,3 +39,17 @@ def test_normalize_computed() -> None:
     normalized_data = normalizer.normalize(modality, data)
     assert normalized_data.shape == data.shape
     assert normalized_data.dtype == np.float64
+
+
+def test_normalize_class_codes_matches_dataset() -> None:
+    """normalize_class_codes gives what OlmoEarthDataset.normalize_image gives."""
+    dataset = SimpleNamespace(
+        normalizer_computed=Normalizer(Strategy.COMPUTED),
+        normalizer_predefined=Normalizer(Strategy.PREDEFINED),
+    )
+    for modality in [Modality.WORLDCOVER, Modality.CDL]:
+        codes = list(range(256))
+        raw = np.array(codes, dtype=np.float32).reshape(-1, 1, 1, 1)  # [H, W, T, C]
+        expected = OlmoEarthDataset.normalize_image(dataset, modality, raw)  # type: ignore[arg-type]
+        expected = expected.astype(np.float32).ravel()
+        assert normalize_class_codes(modality, codes) == expected.tolist()
