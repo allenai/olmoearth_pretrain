@@ -65,7 +65,8 @@ class SupervisionModalityConfig(Config):
             across all continuous reconstruction targets.
         mask_negatives: If True, negative targets are ignored like MISSING_VALUE. For
             non-negative targets whose unlabelled pixels carry a negative fill value
-            (e.g. BlueTopo depth when it is also a decode target).
+            (e.g. BlueTopo depth when it is also a decode target). Binary
+            classification always ignores negative values, per band.
         class_match_tolerance: For classification only. If set, a pixel whose
             normalized value is farther than this from every entry of
             ``class_values`` is treated as invalid (excluded from the loss) instead
@@ -278,7 +279,7 @@ def _compute_per_modality_losses(
         if cfg.task_type == SupervisionTaskType.BINARY_CLASSIFICATION:
             # Each band of a multi-band binary target can be missing on its own
             # (e.g. WorldCereal crop-type products with no data at a pixel).
-            valid_mask = _build_band_valid_mask(raw_target, cfg.mask_negatives)
+            valid_mask = _build_band_valid_mask(raw_target)
         else:
             valid_mask = _build_valid_mask(raw_target, cfg.mask_negatives)
 
@@ -343,16 +344,15 @@ def compute_supervision_loss(
     return total_loss, per_modality_losses
 
 
-def _build_band_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tensor:
-    """Bool mask that is True where each band is non-missing [B, H, W, T, C].
+def _build_band_valid_mask(raw_target: Tensor) -> Tensor:
+    """Bool mask that is True where each band holds a usable target [B, H, W, T, C].
 
-    Unlike _build_valid_mask, a missing band does not invalidate the pixel's other
-    bands. With mask_negatives, negative values count as missing in their band only.
+    For binary targets, MISSING_VALUE and any other negative value (e.g. WorldCereal
+    nodata, WORLDCEREAL_NODATA / 100 after normalization) are invalid in their band only.
+    A BCE target must lie in [0, 1], so a negative value is never a label, whatever
+    mask_negatives says.
     """
-    valid = raw_target != MISSING_VALUE
-    if mask_negatives:
-        valid = valid & (raw_target >= 0)
-    return valid
+    return (raw_target != MISSING_VALUE) & (raw_target >= 0)
 
 
 def _build_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tensor:

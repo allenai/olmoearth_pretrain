@@ -293,9 +293,6 @@ def build_supervision_head_config(
             num_output_channels=8,
             weight=_weight(SupervisionTaskType.BINARY_CLASSIFICATION),
             pos_weight=True,
-            # WorldCereal nodata is stored as WORLDCEREAL_NODATA (< 0) in h5 sets built
-            # after #705; ignore it per band. No-op on older sets, which have no negatives.
-            mask_negatives=True,
         ),
     }
     return SupervisionHeadConfig(

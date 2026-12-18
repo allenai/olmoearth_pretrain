@@ -575,11 +575,10 @@ class TestBinaryClassificationBandMask:
         target = torch.zeros(B, H_PIX, W_PIX, 1, self.C)
         target[0, 0, 0, 0, 1] = -0.01
         target[0, 0, 1, 0, :] = MISSING_VALUE
-        mask = _build_band_valid_mask(target, mask_negatives=True)
+        mask = _build_band_valid_mask(target)
         assert mask.shape == target.shape
         assert mask[0, 0, 0, 0].tolist() == [True, False, True]
         assert not mask[0, 0, 1, 0].any()
-        assert _build_band_valid_mask(target)[0, 0, 0, 0, 1]
 
     @pytest.mark.parametrize("pos_weight", [False, True])
     def test_nodata_band_keeps_other_bands(self, pos_weight: bool) -> None:
@@ -590,7 +589,7 @@ class TestBinaryClassificationBandMask:
         loss = _binary_classification_loss(
             pred,
             target,
-            _build_band_valid_mask(target, mask_negatives=True),
+            _build_band_valid_mask(target),
             pos_weight=pos_weight,
         )
         weights = None
@@ -619,13 +618,15 @@ class TestBinaryClassificationBandMask:
         torch.testing.assert_close(per_pixel, per_band)
 
     def test_compute_supervision_loss_masks_per_band(self) -> None:
-        """A band that is nodata everywhere no longer masks the other bands."""
+        """A band that is nodata everywhere is ignored without masking the other bands.
+
+        No mask_negatives here: binary targets never use negative values as labels.
+        """
         cfg = {
             "worldcereal": SupervisionModalityConfig(
                 task_type=SupervisionTaskType.BINARY_CLASSIFICATION,
                 num_output_channels=8,
                 pos_weight=True,
-                mask_negatives=True,
             ),
         }
         head = SupervisionHead(cfg, embedding_dim=D, max_patch_size=MAX_PATCH_SIZE)
@@ -638,10 +639,7 @@ class TestBinaryClassificationBandMask:
         batch = MaskedOlmoEarthSample(timestamps=timestamps, worldcereal=target)
         _, per_mod = compute_supervision_loss({"worldcereal": pred}, batch, head)
         expected = _binary_classification_loss(
-            pred,
-            target,
-            _build_band_valid_mask(target, mask_negatives=True),
-            pos_weight=True,
+            pred, target, _build_band_valid_mask(target), pos_weight=True
         )
         assert per_mod["worldcereal"] > 0
         torch.testing.assert_close(
