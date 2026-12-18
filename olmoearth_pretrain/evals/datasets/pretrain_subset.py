@@ -85,6 +85,7 @@ class PretrainSubsetDataset(Dataset):
         split_strategy: str = "random",
         geographic_bin_size_deg: float = 5.0,
         normalization: NormalizationConfig | None = None,
+        spatial_dummy_label: bool = False,
     ) -> None:
         """Initialize a deterministic pretrain eval subset.
 
@@ -106,11 +107,16 @@ class PretrainSubsetDataset(Dataset):
                 ``geographic`` for shuffled 80/10/10 lat/lon-bin splits.
             geographic_bin_size_deg: Geographic bin size for spatial holdouts.
             normalization: Computed stats to normalize the inputs with.
+            spatial_dummy_label: When no target modality is set, return an
+                all-zero ``[H, W]`` label (the tile's size) instead of a scalar,
+                for wrappers that reshape labels alongside a spatial grid
+                (diagnostic tasks).
         """
         self.patch_size = patch_size
         self.hw_p = hw_p
         self.max_samples = max_samples
         self.target_modality = target_modality
+        self.spatial_dummy_label = spatial_dummy_label
 
         self._dataset = OlmoEarthDataset(
             h5py_dir=UPath(h5py_dir),
@@ -452,4 +458,9 @@ class PretrainSubsetDataset(Dataset):
         )
         _, sample = self._dataset[args]
         masked = self._missing_aware_masked_sample(sample)
+        if self.target_modality is None and self.spatial_dummy_label:
+            # Sized from the loaded tile: the stored tile is returned whole
+            # (128 px for the current subset), whatever hw_p says.
+            label = torch.zeros(sample.height, sample.width, dtype=torch.long)
+            return masked, label
         return masked, self._get_label(args)

@@ -47,6 +47,8 @@ from olmoearth_pretrain.evals.datasets.utils import eval_collate_fn_variable_tim
 from olmoearth_pretrain.evals.embedding_diagnostics import (
     compute_embedding_diagnostics,
     compute_spatial_embedding_diagnostics,
+    compute_tiling_artifact_metrics,
+    pca_rgb_image,
 )
 from olmoearth_pretrain.evals.embedding_transforms import (
     EmbeddingNormalization,
@@ -94,6 +96,7 @@ class EvalMode(StrEnum):
     LINEAR_PROBE = "linear_probe"
     FINETUNE = "finetune"
     EMBEDDING_DIAGNOSTICS = "embedding_diagnostics"
+    TILING_DIAGNOSTICS = "tiling_diagnostics"
 
 
 @dataclass
@@ -1039,10 +1042,47 @@ class DownstreamEvaluator:
         result.embedding_diagnostics = diagnostics
         return result
 
+    def _val_tiling_diagnostics(self) -> EvalTaskResult:
+        """Compute tiling / striping artifact metrics and a PCA RGB rendering.
+
+        Uses raw (unnormalized, unquantized) [N, H, W, D] embeddings, so the
+        dataset must be a DIAGNOSTIC (or other spatial) task.
+        """
+        logger.info(f"Computing tiling diagnostics for {self.dataset}")
+        data_loader = self._get_data_loader("train", self.embedding_batch_size)
+        embeddings, _ = self._get_embeddings(
+            data_loader, is_train=False, quantize=False
+        )
+        logger.info(f"Embeddings shape for {self.dataset}: {embeddings.shape}")
+        if embeddings.ndim != 4:
+            raise ValueError(
+                f"Tiling diagnostics need [N, H, W, D] embeddings, got shape "
+                f"{tuple(embeddings.shape)}. Use a spatial dataset such as "
+                f"pretrain_subset_128."
+            )
+
+        # Pixels per grid cell, from the grid itself: location-token grids can be
+        # finer than the patch grid, and baseline models may return a grid of their
+        # own size.
+        if self.config.height_width is None:
+            raise ValueError(
+                f"{self.dataset} needs height_width for tiling diagnostics"
+            )
+        cell_size_px = max(1, self.config.height_width // embeddings.shape[1])
+        diagnostics = compute_tiling_artifact_metrics(embeddings, cell_size_px)
+        logger.info(f"Tiling artifact metrics for {self.dataset}: {diagnostics}")
+
+        result = EvalTaskResult(val_result=None, test_result=None)
+        result.embedding_diagnostics = diagnostics
+        result.pca_rgb = pca_rgb_image(embeddings)
+        return result
+
     def val(self) -> EvalTaskResult:
         """Validate the model on the downstream task."""
         if self.eval_mode == EvalMode.EMBEDDING_DIAGNOSTICS:
             return self._val_embedding_diagnostics()
+        elif self.eval_mode == EvalMode.TILING_DIAGNOSTICS:
+            return self._val_tiling_diagnostics()
         elif self.eval_mode in (EvalMode.KNN, EvalMode.LINEAR_PROBE):
             return self._val_embed_probe()
         elif self.eval_mode == EvalMode.FINETUNE:
@@ -1211,7 +1251,19 @@ class DownstreamEvaluatorCallback(Callback):
         if hasattr(model, "requires_timeseries") and model.requires_timeseries:
             has_timeseries = evaluator.config.timeseries
 
-        return required_modalities_present and has_timeseries
+        # Location queries (location_query_patch_size) need an AttentionPooler:
+        # OlmoEarth encoders without one raise, and other models ignore the setting,
+        # so the task would only repeat the patch-grid task.
+        supports_location_queries = True
+        if evaluator.location_query_patch_size is not None:
+            encoder = getattr(model, "encoder", model)
+            supports_location_queries = (
+                getattr(encoder, "attention_pooler", None) is not None
+            )
+
+        return (
+            required_modalities_present and has_timeseries and supports_location_queries
+        )
 
     def _log_eval_results_to_logger_pretrain(
         self, evaluator: DownstreamEvaluator, result: EvalTaskResult
@@ -1403,6 +1455,11 @@ class DownstreamEvaluatorCallback(Callback):
             if not self._check_supported_modalities(evaluator):
                 logger.info(
                     f"Skipping {evaluator.evaluation_name} because it requires a modality that is not supported by the model"
+                )
+                continue
+            if not self._check_input_requirements(evaluator):
+                logger.info(
+                    f"Skipping {evaluator.evaluation_name} because it doesn't match input requirements of the model"
                 )
                 continue
             self._perform_eval(evaluator)
@@ -1618,6 +1675,27 @@ class DownstreamEvaluatorCallback(Callback):
                     f"eval_embed_diagnostics/{evaluator.evaluation_name}/{metric_name}",
                     metric_value,
                 )
+        if result.pca_rgb is not None:
+            wandb_callback = self._get_wandb_callback()
+            if (
+                wandb_callback is not None
+                and wandb_callback.enabled
+                and get_rank() == 0
+            ):
+                wandb_callback.wandb.log(
+                    {
+                        f"eval_embed_diagnostics/{evaluator.evaluation_name}/pca_rgb": wandb_callback.wandb.Image(
+                            result.pca_rgb,
+                            caption=f"{evaluator.evaluation_name} step {self.step}",
+                        ),
+                        CHECKPOINT_STEP_METRIC: self.step,
+                    },
+                    # No step=: the image is plotted against CHECKPOINT_STEP_METRIC.
+                    # Pinning it to self.step would move wandb's step ahead of logs
+                    # still to come for earlier steps (the trainer flushes buffered
+                    # metrics after post_step, and other eval logs carry no step),
+                    # and wandb drops any log for a step behind its current one.
+                )
 
         eval_time = time.monotonic() - start_time
         self.trainer.record_metric(f"eval_time/{evaluator.evaluation_name}", eval_time)
@@ -1720,14 +1798,13 @@ class DownstreamEvaluatorCallbackConfig(CallbackConfig):
                 )
 
             config = dataset_to_config(task.dataset)
-            if (
-                config.task_type
-                in (
-                    TaskType.SEGMENTATION,
-                    TaskType.PER_PIXEL_REGRESSION,
-                    TaskType.WINDOW_REGRESSION,
-                )
-                and task.eval_mode != EvalMode.EMBEDDING_DIAGNOSTICS
+            if config.task_type in (
+                TaskType.SEGMENTATION,
+                TaskType.PER_PIXEL_REGRESSION,
+                TaskType.WINDOW_REGRESSION,
+            ) and task.eval_mode not in (
+                EvalMode.EMBEDDING_DIAGNOSTICS,
+                EvalMode.TILING_DIAGNOSTICS,
             ):
                 if task.probe_lr is None and task.ft_lr is None:
                     raise ValueError(

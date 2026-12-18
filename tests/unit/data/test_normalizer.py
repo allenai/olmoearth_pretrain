@@ -1,14 +1,18 @@
 """Test the normalizer."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.dataset import OlmoEarthDataset
 from olmoearth_pretrain.data.normalize import (
     NormalizationConfig,
     Normalizer,
     Strategy,
     load_computed_config,
+    normalize_class_codes,
 )
 
 
@@ -76,3 +80,17 @@ def test_percentile_modality_without_p1_p99_fails_at_init() -> None:
             Strategy.COMPUTED,
             normalization=NormalizationConfig(percentile_modalities=["sentinel1"]),
         )
+
+
+def test_normalize_class_codes_matches_dataset() -> None:
+    """normalize_class_codes gives what OlmoEarthDataset.normalize_image gives."""
+    dataset = SimpleNamespace(
+        normalizer_computed=Normalizer(Strategy.COMPUTED),
+        normalizer_predefined=Normalizer(Strategy.PREDEFINED),
+    )
+    for modality in [Modality.WORLDCOVER, Modality.CDL]:
+        codes = list(range(256))
+        raw = np.array(codes, dtype=np.float32).reshape(-1, 1, 1, 1)  # [H, W, T, C]
+        expected = OlmoEarthDataset.normalize_image(dataset, modality, raw)  # type: ignore[arg-type]
+        expected = expected.astype(np.float32).ravel()
+        assert normalize_class_codes(modality, codes) == expected.tolist()
