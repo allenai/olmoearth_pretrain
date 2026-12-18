@@ -4,6 +4,7 @@ import dataclasses
 import pickle
 import random
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import h5py
@@ -393,6 +394,22 @@ def _converter(tmp_path: Path, modalities: list[ModalitySpec]) -> ConvertToH5py:
     )
 
 
+def _write_sentinel1_tile(path: Path, data: np.ndarray) -> None:
+    """Write a [2 * T, 256, 256] float32 Sentinel-1 tile (VV, VH per month)."""
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=256,
+        width=256,
+        count=data.shape[0],
+        dtype=np.float32,
+        crs="EPSG:32610",
+        transform=from_origin(0, 0, 10, 10),
+    ) as dst:
+        dst.write(data)
+
+
 def test_sentinel1_timestep_flags(tmp_path: Path) -> None:
     """Nodata and edge noise are flagged per subtile and timestep; nodata wins."""
     converter = _converter(tmp_path, [Modality.SENTINEL1])
@@ -437,18 +454,7 @@ def test_h5_leaves_out_bad_sentinel1_timesteps(
     data[5 * 2 + 1, 200:, 250:] = 1e-5  # subtile 3, month 5: an edge-noise strip
     for month in range(12):  # subtile 2: nodata in every month
         data[month * 2, 130, 5] = SENTINEL1_NODATA
-    with rasterio.open(
-        tmp_path / "s1_10m.tif",
-        "w",
-        driver="GTiff",
-        height=256,
-        width=256,
-        count=24,
-        dtype=np.float32,
-        crs="EPSG:32610",
-        transform=from_origin(0, 0, 10, 10),
-    ) as dst:
-        dst.write(data)
+    _write_sentinel1_tile(tmp_path / "s1_10m.tif", data)
     monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
     monkeypatch.setattr(
         convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
@@ -499,7 +505,11 @@ def test_old_process_pickles_are_not_reused(
     )
 
     def reusable(signature: dict[str, Any] | None) -> int:
-        shard: dict[str, Any] = {"num_samples": 1, "fingerprint": "", "samples": samples}
+        shard: dict[str, Any] = {
+            "num_samples": 1,
+            "fingerprint": "",
+            "samples": samples,
+        }
         if signature is not None:
             shard["signature"] = signature
         with (reuse_dir / "processed_0_of_1.pkl").open("wb") as f:
@@ -510,6 +520,50 @@ def test_old_process_pickles_are_not_reused(
     assert reusable(None) == 0
     assert reusable({**signature, "processing_version": PROCESSING_VERSION - 1}) == 0
     assert reusable(signature) == len(samples)
+
+
+def test_required_sentinel1_drops_samples_with_an_emptied_subtile(
+    tmp_path: Path, prepare_samples_and_supported_modalities: tuple
+) -> None:
+    """With S1 required, a subtile left without S1 removes the sample, as before #725."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    data = np.full((24, 256, 256), 0.05, dtype=np.float32)
+    data[0, 10, 10] = SENTINEL1_NODATA  # subtile 0 drops month 0 only
+    for month in range(12):  # subtile 2 keeps no month
+        data[month * 2, 130, 5] = SENTINEL1_NODATA
+
+    def kept(**kwargs: Any) -> int:
+        samples = prepare_samples(tmp_path)
+        _write_sentinel1_tile(tmp_path / "s1_10m.tif", data)
+        converter = ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            tile_size=128,
+            **kwargs,
+        )
+        return len(converter._filter_samples(samples))
+
+    assert kept() == 1
+    assert kept(required_modalities=[Modality.SENTINEL1]) == 0
+    data[1 * 2, 130, 5] = 0.05  # subtile 2 now keeps month 1
+    assert kept(required_modalities=[Modality.SENTINEL1]) == 1
+
+
+def test_timestep_flags_must_match_subtile_count() -> None:
+    """Flags computed for another tile_size are refused instead of misapplied."""
+    converter = ConvertToH5py(
+        tile_path=UPath("unused"),
+        supported_modalities=[Modality.SENTINEL1],
+        tile_size=128,
+    )
+    sample = SimpleNamespace(
+        dropped_timesteps={Modality.SENTINEL1.name: np.zeros((1, 12), dtype=np.uint8)}
+    )
+    with pytest.raises(ValueError, match="subtiles"):
+        converter._kept_timesteps(sample, Modality.SENTINEL1, 0)  # type: ignore[arg-type]
 
 
 def test_reuse_skips_samples_whose_tiles_changed(

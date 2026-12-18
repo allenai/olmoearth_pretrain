@@ -464,13 +464,22 @@ class ConvertToH5py:
             # _create_h5_file); S1 is removed only if no subtile keeps any timestep.
             if modality == Modality.SENTINEL1 and modality not in modalities_to_remove:
                 flags = self._sentinel1_timestep_flags(image)
-                if (flags != S1_TIMESTEP_KEPT).all():
+                dropped = flags != S1_TIMESTEP_KEPT
+                if dropped.all():
                     logger.warning(
                         f"Every {modality.name} timestep has nodata or edge noise in "
                         "every subtile, removing this modality"
                     )
                     modalities_to_remove.add(modality)
-                elif (flags != S1_TIMESTEP_KEPT).any():
+                elif modality in self.required_modalities and dropped.all(axis=1).any():
+                    # A required modality must be in every subtile's h5 file. Removing it
+                    # here lets the required-modality filter drop the sample.
+                    logger.warning(
+                        f"A subtile has no {modality.name} timestep without nodata or "
+                        "edge noise, and the modality is required: removing it"
+                    )
+                    modalities_to_remove.add(modality)
+                elif dropped.any():
                     # A new dict: samples copied with dataclasses.replace share theirs.
                     sample.dropped_timesteps = {
                         **sample.dropped_timesteps,
@@ -506,14 +515,18 @@ class ConvertToH5py:
         )
         return flags.reshape(n * n, t).astype(np.uint8)
 
-    @staticmethod
     def _kept_timesteps(
-        sample: SampleInformation, modality: ModalitySpec, sublock_index: int
+        self, sample: SampleInformation, modality: ModalitySpec, sublock_index: int
     ) -> np.ndarray | None:
         """Bool [T] of the modality's timesteps this subtile keeps; None keeps all."""
         flags = getattr(sample, "dropped_timesteps", {}).get(modality.name)
         if flags is None:
             return None
+        if flags.shape[0] != self.num_subtiles:
+            raise ValueError(
+                f"{modality.name} timestep flags are for {flags.shape[0]} subtiles, but "
+                f"this build splits each tile into {self.num_subtiles}"
+            )
         return flags[sublock_index] == S1_TIMESTEP_KEPT
 
     @staticmethod
