@@ -364,8 +364,8 @@ class EncodeEarlyAttnPool(Encoder):
 
     @staticmethod
     def remove_masked_tokens(
-        x: Tensor, mask: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        x: Tensor, mask: Tensor, max_length: int | None = None
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | int]:
         """Remove masked tokens from the tokens and masks.
 
         Implementation from https://stackoverflow.com/a/68621610/2332296
@@ -377,6 +377,8 @@ class EncodeEarlyAttnPool(Encoder):
         Args:
             x: Tokens to remove masked tokens from
             mask: Mask to remove masked tokens from
+            max_length: The most tokens any instance keeps, if known; None reads it
+                from ``mask``
 
         Returns:
             tokens: [B, T, D]
@@ -399,7 +401,8 @@ class EncodeEarlyAttnPool(Encoder):
 
         # cut off to the length of the longest sequence
         seq_lengths = sorted_mask.sum(-1)
-        max_length = seq_lengths.max()
+        if max_length is None:
+            max_length = seq_lengths.max()
         x = x[:, :max_length]
         # New mask chopped to the longest sequence
         updated_mask = sorted_mask[:, :max_length]
@@ -507,10 +510,12 @@ class EncodeEarlyAttnPool(Encoder):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
-        ``only_decode_modalities`` is unsupported and must be empty.
+        ``only_decode_modalities`` is unsupported and must be empty; ``max_length`` is
+        ignored (the sequence lengths are read from the masks).
         """
         if only_decode_modalities:
             raise NotImplementedError(
@@ -652,6 +657,7 @@ class EncodeEarlyAttnPool(Encoder):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -665,6 +671,7 @@ class EncodeEarlyAttnPool(Encoder):
                 None.
             searchlight: Unsupported (see ``nn/searchlight.py``); must be None.
             only_decode_modalities: Unsupported; must be empty.
+            max_length: Ignored: this encoder reads its sequence lengths from the masks.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -861,6 +868,8 @@ class PooledModalityPredictor(PredictorBase):
         timestamps: Tensor,
         patch_size: int,
         input_res: int = BASE_GSD,
+        max_length_of_unmasked_tokens: int | None = None,
+        max_length_of_decoded_tokens: int | None = None,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -871,6 +880,10 @@ class PooledModalityPredictor(PredictorBase):
             timestamps: Timestamps of the tokens
             patch_size: Patch size of the tokens
             input_res: Input resolution of the tokens
+            max_length_of_unmasked_tokens: Ignored: this predictor reads its sequence
+                lengths from the masks.
+            max_length_of_decoded_tokens: Ignored, as above.
+
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
         """
