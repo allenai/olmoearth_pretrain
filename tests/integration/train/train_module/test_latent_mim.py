@@ -12,16 +12,20 @@ from olmo_core.train.config import TrainerConfig
 from olmoearth_pretrain.data.collate import collate_single_masked_batched
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
-from olmoearth_pretrain.datatypes import MaskValue
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.flexi_vit import (
     EncoderConfig,
     PredictorBase,
     PredictorConfig,
+    TokensAndMasks,
 )
 from olmoearth_pretrain.nn.latent_mim import LatentMIM, LatentMIMConfig
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
-from olmoearth_pretrain.train.train_module.latent_mim import LatentMIMTrainModuleConfig
+from olmoearth_pretrain.train.train_module.latent_mim import (
+    LatentMIMTrainModule,
+    LatentMIMTrainModuleConfig,
+)
 
 from .helper import check_loss_is_a_reasonable_value
 
@@ -500,3 +504,127 @@ def test_on_attach_checks_only_decode_modalities(
     mock_data_loader.min_patch_size = encoder.min_patch_size
     mock_data_loader.max_patch_size = encoder.max_patch_size
     attach(mock_data_loader)
+
+
+def _full_depth_decode_only_module(
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    target_decode_only_from_projection: bool,
+) -> tuple[LatentMIMTrainModule, MaskingConfig]:
+    """A full-depth EMA target module that masks worldcover as decode-only."""
+    import copy
+
+    masking_config = MaskingConfig(
+        strategy_config={
+            "type": "random_time_with_decode",
+            "encode_ratio": 0.5,
+            "decode_ratio": 0.5,
+            "random_ratio": 0.5,
+            "only_decode_modalities": [Modality.WORLDCOVER.name],
+        }
+    )
+    depth = len(latent_mim_model.encoder.blocks)
+    config = copy.deepcopy(train_module_config)
+    config.masking_config = copy.deepcopy(masking_config)
+    config.token_exit_cfg = {modality: depth for modality in config.token_exit_cfg}
+    config.loss_config = LossConfig(
+        loss_config={
+            "type": "modality_patch_discrimination_masked_negatives_vec",
+            "tau": 0.1,
+        }
+    )
+    config.target_decode_only_from_projection = target_decode_only_from_projection
+    with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
+        module = config.build(copy.deepcopy(latent_mim_model), device="cpu")
+    module.model.train()  # As train_batch does: the target encoder in eval mode.
+    return module, masking_config
+
+
+def test_target_decode_only_from_projection(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+) -> None:
+    """Decode-only maps stay out of a full-depth target's attention.
+
+    Their targets are the exit-0 projection; the other modalities' targets do not
+    depend on them. With the option off, the targets are the full pass as before.
+    """
+    s2, s1, wc = (
+        Modality.SENTINEL2_L2A.name,
+        Modality.SENTINEL1.name,
+        Modality.WORLDCOVER.name,
+    )
+    for flag in (True, False):
+        module, masking_config = _full_depth_decode_only_module(
+            latent_mim_model, train_module_config, flag
+        )
+        patch_size, batch = collate_single_masked_batched(
+            samples_without_missing_modalities,
+            transform=None,
+            masking_strategy=masking_config.build(),
+        )
+        assert batch.worldcover is not None
+        perturbed = batch._replace(worldcover=batch.worldcover + 1.0)
+
+        def targets(x: MaskedOlmoEarthSample) -> TokensAndMasks:
+            return module.model_forward(x, patch_size, module.token_exit_cfg)[3]
+
+        target, target_perturbed = targets(batch), targets(perturbed)
+        encoder = module.model.target_encoder
+        with torch.no_grad():
+            full = encoder(
+                batch.unmask(), patch_size, token_exit_cfg=module.token_exit_cfg
+            )["tokens_and_masks"]
+            exit_0 = encoder(
+                batch.unmask(),
+                patch_size,
+                token_exit_cfg={m: 0 for m in module.token_exit_cfg},
+            )["tokens_and_masks"]
+        assert target.modalities == full.modalities
+        if flag:
+            for m in (s2, s1):
+                assert torch.equal(getattr(target, m), getattr(target_perturbed, m))
+            for name in (wc, f"{wc}_mask"):
+                assert torch.equal(getattr(target, name), getattr(exit_0, name))
+            assert not torch.equal(target.worldcover, target_perturbed.worldcover)
+        else:
+            for name in target._fields:
+                if getattr(full, name) is not None:
+                    assert torch.equal(getattr(target, name), getattr(full, name))
+            assert not torch.equal(target.sentinel2_l2a, target_perturbed.sentinel2_l2a)
+
+
+def test_train_batch_with_target_decode_only_from_projection(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+) -> None:
+    """A train step with the option gives a finite loss; it needs a full target."""
+    import copy
+
+    module, masking_config = _full_depth_decode_only_module(
+        latent_mim_model, train_module_config, True
+    )
+    batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_config.build(),
+    )
+    mock_trainer = MockTrainer()
+    module.on_attach = MagicMock(return_value=None)  # type: ignore
+    module._attach_trainer(mock_trainer)
+    module.train_batch(batch)
+    loss = mock_trainer._metrics[f"train/{module.total_loss_name}"]
+    assert torch.isfinite(torch.as_tensor(loss))
+
+    config = copy.deepcopy(train_module_config)
+    config.target_decode_only_from_projection = True
+    projection_only = copy.deepcopy(latent_mim_model)
+    from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection
+
+    projection_only.target_encoder = FrozenTargetProjection(projection_only.encoder)
+    with pytest.raises(ValueError, match="full target encoder"):
+        config.build(projection_only, device="cpu")
