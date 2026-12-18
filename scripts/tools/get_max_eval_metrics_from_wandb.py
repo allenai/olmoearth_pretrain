@@ -3,11 +3,13 @@
 import argparse
 import csv
 import json
+import math
 import re
 import time
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime
+from numbers import Real
 from queue import Queue
 from threading import Thread
 
@@ -16,6 +18,7 @@ import pandas as pd
 import wandb
 
 from olmoearth_pretrain.evals.datasets.configs import TaskType, dataset_to_config
+from olmoearth_pretrain.evals.metrics import EvalMetric, metric_higher_is_better
 from olmoearth_pretrain.evals.models import (
     MODELS_WITH_MULTIPLE_SIZES,
     BaselineModelName,
@@ -609,6 +612,53 @@ def _infer_default_primary_metric(dataset_name: str) -> str | None:
     return None
 
 
+def _get_tasks_config(run: wandb.Run) -> dict:
+    return (
+        run.config.get("trainer", {})
+        .get("callbacks", {})
+        .get("downstream_evaluator", {})
+        .get("tasks", {})
+    )
+
+
+_BOOTSTRAP_SUFFIX = re.compile(r"_bootstrap_(mean|std|ci_lower|ci_upper)$")
+
+
+def _higher_is_better(normalized_key: str, tasks_config: dict) -> bool:
+    """Whether a larger value of the metric logged at ``normalized_key`` is better.
+
+    Bare ``eval/{task}`` and ``eval/test/{task}`` keys hold the task's primary metric;
+    the others name the metric in their last segment.
+    """
+    parts = normalized_key.split("/")
+    if len(parts) > 2 and parts[1] == "test":
+        del parts[1]
+    if len(parts) == 2:
+        # eval/test/{task}_bootstrap_{mean,std,ci_lower,ci_upper} are statistics
+        # of the task's primary metric.
+        task = _BOOTSTRAP_SUFFIX.sub("", parts[1])
+        metric_name = tasks_config.get(task, {}).get("primary_metric")
+        if metric_name is None:
+            return True
+    else:
+        metric_name = parts[-1]
+    try:
+        metric = EvalMetric(metric_name.lower())
+    except ValueError:
+        return True
+    return metric_higher_is_better(metric)
+
+
+def _is_better(value: float, best: float | None, higher_is_better: bool) -> bool:
+    # A NaN (e.g. a probe that diverged at a high LR) would never be replaced
+    # once stored, since every comparison with it is False.
+    if not isinstance(value, Real) or not math.isfinite(value):
+        return False
+    if best is None:
+        return True
+    return value > best if higher_is_better else value < best
+
+
 def _strip_seed_from_name(run_name: str) -> str:
     """Remove the `_seed{N}` segment from a run name.
 
@@ -735,12 +785,7 @@ def get_max_metrics_grouped(
         metrics = {}
         max_runs_per_metric = {}
         for run in runs:
-            tasks_config = (
-                run.config.get("trainer", {})
-                .get("callbacks", {})
-                .get("downstream_evaluator", {})
-                .get("tasks", {})
-            )
+            tasks_config = _get_tasks_config(run)
             for key, value in run.summary.items():
                 # TODO: Make these metrics names constants
                 # Accept both eval/ and eval_other/ keys
@@ -783,10 +828,10 @@ def get_max_metrics_grouped(
                 # and the task-config lookup below don't apply: take the max
                 # directly. Any test keys they do log are still picked up by the
                 # test pass below like any other task's.
+                higher_is_better = _higher_is_better(normalized_key, tasks_config)
                 if task_name not in tasks_config:
-                    prev_max_val = metrics.get(normalized_key, float("-inf"))
-                    metrics[normalized_key] = max(prev_max_val, value)
-                    if value > prev_max_val:
+                    if _is_better(value, metrics.get(normalized_key), higher_is_better):
+                        metrics[normalized_key] = value
                         max_runs_per_metric[normalized_key] = run
                     continue
 
@@ -829,17 +874,16 @@ def get_max_metrics_grouped(
                     )
                     continue
 
-                prev_max_val = metrics.get(normalized_key, float("-inf"))
-                metrics[normalized_key] = max(prev_max_val, value)
-                if value > prev_max_val:
+                if _is_better(value, metrics.get(normalized_key), higher_is_better):
+                    metrics[normalized_key] = value
                     max_runs_per_metric[normalized_key] = run
 
                 # Also record under the explicit sub-metric key
-                if additional_key is not None:
-                    prev_max_val = metrics.get(additional_key, float("-inf"))
-                    metrics[additional_key] = max(prev_max_val, value)
-                    if value > prev_max_val:
-                        max_runs_per_metric[additional_key] = run
+                if additional_key is not None and _is_better(
+                    value, metrics.get(additional_key), higher_is_better
+                ):
+                    metrics[additional_key] = value
+                    max_runs_per_metric[additional_key] = run
 
         group_metrics[group_name] = metrics
         group_max_runs_per_metric[group_name] = max_runs_per_metric
@@ -938,15 +982,19 @@ def get_max_metrics_per_partition(
 
         # Get the metrics for each run in this partition, and save max across runs.
         # The summaries are already populated by iter_runs, so no refetch is needed.
-        partition_max_metrics = {}
+        partition_max_metrics: dict[str, float] = {}
         for run in runs:
+            tasks_config = _get_tasks_config(run)
             for key, value in run.summary.items():
                 if not (key.startswith("eval/") or key.startswith("eval_other/")):
                     continue
                 normalized_key = _normalize_eval_key(key)
-                partition_max_metrics[normalized_key] = max(
-                    partition_max_metrics.get(normalized_key, value), value
-                )
+                if _is_better(
+                    value,
+                    partition_max_metrics.get(normalized_key),
+                    _higher_is_better(normalized_key, tasks_config),
+                ):
+                    partition_max_metrics[normalized_key] = value
 
         partition_metrics[partition] = partition_max_metrics
 
@@ -997,13 +1045,19 @@ def get_max_metrics(
 
     # Get the metrics for each run, and save max across runs. Summaries come
     # back with the listing, so there is no per-run refetch here.
-    metrics = {}
+    metrics: dict[str, float] = {}
     for run in runs:
+        tasks_config = _get_tasks_config(run)
         for key, value in run.summary.items():
             if not (key.startswith("eval/") or key.startswith("eval_other/")):
                 continue
             normalized_key = _normalize_eval_key(key)
-            metrics[normalized_key] = max(metrics.get(normalized_key, value), value)
+            if _is_better(
+                value,
+                metrics.get(normalized_key),
+                _higher_is_better(normalized_key, tasks_config),
+            ):
+                metrics[normalized_key] = value
     return metrics
 
 
