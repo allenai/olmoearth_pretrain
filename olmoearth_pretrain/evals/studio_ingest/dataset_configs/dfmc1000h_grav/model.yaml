@@ -1,9 +1,11 @@
 # Eval-only model.yaml for olmoearth_pretrain registry ingestion; only the `data`
 # block is read. DFMC: 1000-hour dead fuel moisture (gravimetric samples only), one
 # labeled pixel per window (`labels` raster, nodata -1), per-pixel regression like
-# LFMC. Windows are 63 x 63 px at 10 m with 12 mosaics of 14 days; each sample is
-# centre-cropped to 32 x 32 px, which keeps the labeled pixel. Splits: whole cells
-# per split (dataset_creation/dfmc/copy_eval_windows.py).
+# LFMC. Windows are 63 x 63 px at 10 m with 12 mosaics of 14 days, the labeled
+# pixel at the centre. As for LFMC, each sample is a 32 x 32 px crop at a random
+# offset (seeded per window outside train); since 63 = 2 x 32 - 1, every crop holds
+# the labeled pixel, at a varying place in the crop. Splits: whole cells per split
+# (dataset_creation/dfmc/copy_eval_windows.py).
 # Sentinel-1 is optional: a window without it reads it as missing.
 data:
   class_path: rslearn.train.data_module.RslearnDataModule
@@ -41,10 +43,4 @@ data:
     batch_size: 8
     num_workers: 8
     default_config:
-      transforms:
-        - class_path: rslearn.train.transforms.pad.Pad
-          init_args:
-            mode: "center"
-            size: 32
-            image_selectors: ["sentinel2_l2a", "sentinel1", "target/values", "target/valid"]
-            skip_missing: true
+      crop_size: 32
