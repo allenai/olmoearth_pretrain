@@ -33,7 +33,9 @@ Each sample is written as a ``WINDOW_PX`` x ``WINDOW_PX`` px rslearn window at
 * ``era5_daily``: the ``(14, 448, 1, 1)`` ERA5 series, stored as one pixel
   covering the window (``spatial_size`` [1, 1]), copied from the tables the
   ERA5-only dataset was built from;
-* ``label``: a point at the window centre with every target;
+* ``label``: a point at the window centre with every target, plus
+  ``change_class`` (the seven-class label as text, ``"-3"`` to ``"+3"``) for
+  rslearn's ``ClassificationTask``;
 * ``sentinel2`` / ``sentinel1``: empty here; ``fetch_imagery.sh`` fills them
   with rslearn (``prepare`` then ``materialize``), as configured in
   ``imagery_dataset.json``: up to 12 mosaics of 30 days from Planetary
@@ -547,11 +549,11 @@ def write_cell(job: tuple[dict[str, Any], list[dict[str, Any]], str, str]) -> in
         end = EPOCH + timedelta(days=int(row["anchor"]))
         targets: dict[str, Any] = {t: float(row[t]) for t in NUMERIC_TARGETS}
         targets.update({t: str(row[t]) for t in CLASS_TARGETS})
+        label = f"{int(row['change_class']):+d}"
         options: dict[str, Any] = dict(
             split=row["split"], cell_id=row["cell_id"], block=row["block"],
             region=row["region"], us_state=row["us_state"], wy=str(int(row["wy"])),
-            change_class=f"{int(row['change_class']):+d}",
-            anchor_date=end.strftime("%Y-%m-%d"), **targets,
+            change_class=label, anchor_date=end.strftime("%Y-%m-%d"), **targets,
         )  # fmt: skip
         for size in NESTED_SIZES:
             if row["class_rank"] < size // len(CLASSES):
@@ -564,7 +566,7 @@ def write_cell(job: tuple[dict[str, Any], list[dict[str, Any]], str, str]) -> in
             float(cell["lat"]),
             int(row["anchor"]),
             np.asarray(series[t0 : t0 + WINDOW_DAYS]),
-            targets,
+            {**targets, "change_class": label},
             options,
         )
     return len(rows)

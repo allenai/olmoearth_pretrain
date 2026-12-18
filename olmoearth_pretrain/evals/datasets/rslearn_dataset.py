@@ -294,9 +294,7 @@ def mosaic_periods_from_dataset_config(
     not build one mosaic per period (or that has no readable config) gets {}.
     """
     try:
-        layers = json.loads((UPath(source_path) / "config.json").read_text())[
-            "layers"
-        ]
+        layers = json.loads((UPath(source_path) / "config.json").read_text())["layers"]
     except (OSError, ValueError, KeyError):
         return {}
     inputs = model_config.get("data", {}).get("init_args", {}).get("inputs", {})

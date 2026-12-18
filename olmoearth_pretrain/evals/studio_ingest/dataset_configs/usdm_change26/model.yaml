@@ -1,0 +1,41 @@
+# Eval-only model.yaml for olmoearth_pretrain registry ingestion; only the `data`
+# block is read. USDM drought change: seven classes of the US Drought Monitor class
+# change over the 26 weeks before the anchor date (-3 to +3, clipped), read from
+# `change_class` on the label point, classified from the window's embedding.
+# Windows: 32 x 32 px at 10 m inside one ERA5-Land cell of a single drought class,
+# up to 12 mosaics of 30 days ending at the anchor date. Built by
+# olmoearth_pretrain/dataset_creation/usdm/ (imagery_windows.py, fetch_imagery.sh).
+# Sentinel-1 is optional: a window without it reads it as missing.
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: /weka/dfive-default/olmoearth/eval_datasets/usdm_change26
+    inputs:
+      sentinel2_l2a:
+        data_type: "raster"
+        layers: ["sentinel2"]
+        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        dtype: FLOAT32
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+      sentinel1:
+        data_type: "raster"
+        layers: ["sentinel1"]
+        bands: ["vv", "vh"]
+        dtype: FLOAT32
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+        required: false
+      targets:
+        data_type: "vector"
+        layers: ["label"]
+        is_target: true
+    task:
+      class_path: rslearn.train.tasks.classification.ClassificationTask
+      init_args:
+        property_name: change_class
+        classes: ["-3", "-2", "-1", "+0", "+1", "+2", "+3"]
+    batch_size: 8
+    num_workers: 8

@@ -764,7 +764,7 @@ class TestMosaicPeriods:
     """Mosaic periods come from the rslearn dataset config."""
 
     def test_parse_duration(self) -> None:
-        """rslearn duration strings, and anything else as None."""
+        """Rslearn duration strings, and anything else as None."""
         assert _parse_duration("30d") == timedelta(days=30)
         assert _parse_duration("1d12h") == timedelta(days=1, hours=12)
         assert _parse_duration("monthly") is None
