@@ -12,7 +12,7 @@ from rslearn.utils.mp import star_imap_unordered
 from rslearn.utils.raster_array import RasterArray
 from upath import UPath
 
-from olmoearth_pretrain.data.constants import Modality, TimeSpan
+from olmoearth_pretrain.data.constants import WORLDCEREAL_NODATA, Modality, TimeSpan
 from olmoearth_pretrain.dataset.utils import get_modality_fname
 
 from ..constants import GEOTIFF_RASTER_FORMAT, METADATA_COLUMNS
@@ -23,22 +23,39 @@ START_TIME = datetime(2021, 1, 1, tzinfo=UTC)
 END_TIME = datetime(2022, 1, 1, tzinfo=UTC)
 
 
-def _fill_nones_with_zeros(ndarrays: list[np.ndarray | None]) -> np.ndarray | None:
-    filler = None
-    for x in ndarrays:
-        if x is not None:
-            filler = np.zeros_like(x)
-            break
-    if filler is None:
-        return None
+# WorldCereal product codes besides the 0/100 classification: 254 is "not cropland"
+# (crop-type products only) and 255 is no data.
+WORLDCEREAL_NOT_CROPLAND = 254
+WORLDCEREAL_PRODUCT_NODATA = 255
 
-    return_list = []
-    for x in ndarrays:
-        if x is not None:
-            return_list.append(x)
-        else:
-            return_list.append(filler.copy())
-    return np.concatenate(return_list, axis=0)
+
+def _stack_bands(ndarrays: list[np.ndarray | None]) -> np.ndarray | None:
+    """Stack the per-band arrays; a band whose layer is missing is all no data."""
+    template = next((x for x in ndarrays if x is not None), None)
+    if template is None:
+        return None
+    return np.concatenate(
+        [
+            x if x is not None else np.full_like(template, WORLDCEREAL_PRODUCT_NODATA)
+            for x in ndarrays
+        ],
+        axis=0,
+    )
+
+
+def to_olmoearth_values(array: np.ndarray) -> np.ndarray:
+    """Map WorldCereal product codes to the values stored in OlmoEarth Pretrain.
+
+    Values from 0 to 100 are kept. 254 ("not cropland") means "not this crop" and
+    becomes 0. 255 (no data), and any other value outside 0-100, becomes
+    WORLDCEREAL_NODATA, so that missing data is not stored as "not crop".
+    """
+    out = np.array(array, dtype=np.float32)
+    not_cropland = array == WORLDCEREAL_NOT_CROPLAND
+    nodata = ~np.isfinite(out) | (out < 0) | (out > 100)
+    out[nodata & ~not_cropland] = WORLDCEREAL_NODATA
+    out[not_cropland] = 0
+    return out
 
 
 def convert_worldcereal(window: Window, olmoearth_path: UPath) -> None:
@@ -63,18 +80,14 @@ def convert_worldcereal(window: Window, olmoearth_path: UPath) -> None:
     assert len(ndarrays) == len(band_set.bands), (
         f"Expected {len(band_set.bands)} arrays, got {len(ndarrays)}"
     )
-    concatenated_arrays = _fill_nones_with_zeros(ndarrays)
-
-    if concatenated_arrays is None:
+    stacked = _stack_bands(ndarrays)
+    if stacked is None:
         return None
-
-    # 255 = missing data, which we will treat as 0s
-    # 254 = not cropland. This only occurs in crop type products
-    # in addition, because of our resampling we rarely get
-    # other values (e.g. 252). Lets set them all to 0
-    concatenated_arrays[concatenated_arrays > 100] = 0
-    assert concatenated_arrays.min() >= 0
-    assert concatenated_arrays.max() <= 100
+    concatenated_arrays = to_olmoearth_values(stacked)
+    if np.all(concatenated_arrays == WORLDCEREAL_NODATA):
+        # No band has data here: leave WorldCereal missing for this window instead of
+        # writing a tile that is all nodata.
+        return None
 
     dst_fname = get_modality_fname(
         olmoearth_path,

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality, ModalitySpec
 from olmoearth_pretrain.data.dataset import OlmoEarthDataset
@@ -19,6 +20,8 @@ from olmoearth_pretrain.nn.supervision_head import (
     SupervisionHeadConfig,
     SupervisionModalityConfig,
     SupervisionTaskType,
+    _binary_classification_loss,
+    _build_band_valid_mask,
     _build_valid_mask,
     _classification_loss,
     compute_supervision_loss,
@@ -549,3 +552,98 @@ class TestClassCodes:
         assert per_mod["worldcover"].item() == 0.0
         total_loss.backward()
         assert pred.grad is not None and torch.isfinite(pred.grad).all()
+
+
+class TestBinaryClassificationBandMask:
+    """Per-band masking of multi-band binary targets (WorldCereal nodata, #705)."""
+
+    C = 3
+
+    def _targets(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Random logits and 0/1 targets whose band 1 is nodata (-0.01) at ~30% of pixels."""
+        generator = torch.Generator().manual_seed(0)
+        pred = torch.randn(B, H_PIX, W_PIX, 1, self.C, generator=generator)
+        target = torch.randint(
+            0, 2, (B, H_PIX, W_PIX, 1, self.C), generator=generator
+        ).float()
+        nodata = torch.rand(B, H_PIX, W_PIX, 1, generator=generator) < 0.3
+        target[..., 1][nodata] = -0.01
+        return pred, target, nodata
+
+    def test_band_valid_mask(self) -> None:
+        """Negative values are invalid in their band only; MISSING_VALUE stays invalid."""
+        target = torch.zeros(B, H_PIX, W_PIX, 1, self.C)
+        target[0, 0, 0, 0, 1] = -0.01
+        target[0, 0, 1, 0, :] = MISSING_VALUE
+        mask = _build_band_valid_mask(target, mask_negatives=True)
+        assert mask.shape == target.shape
+        assert mask[0, 0, 0, 0].tolist() == [True, False, True]
+        assert not mask[0, 0, 1, 0].any()
+        assert _build_band_valid_mask(target)[0, 0, 0, 0, 1]
+
+    @pytest.mark.parametrize("pos_weight", [False, True])
+    def test_nodata_band_keeps_other_bands(self, pos_weight: bool) -> None:
+        """The loss covers every valid (pixel, band); pos_weight uses per-band rates."""
+        pred, target, nodata = self._targets()
+        valid = torch.ones_like(target, dtype=torch.bool)
+        valid[..., 1] = ~nodata
+        loss = _binary_classification_loss(
+            pred,
+            target,
+            _build_band_valid_mask(target, mask_negatives=True),
+            pos_weight=pos_weight,
+        )
+        weights = None
+        if pos_weight:
+            rates = torch.stack(
+                [target[..., c][valid[..., c]].mean() for c in range(self.C)]
+            ).clamp(min=1e-3, max=1.0 - 1e-3)
+            weights = (1.0 - rates) / rates
+        elementwise = F.binary_cross_entropy_with_logits(
+            pred, target.clamp(min=0), pos_weight=weights, reduction="none"
+        )
+        torch.testing.assert_close(loss, elementwise[valid].mean())
+
+    @pytest.mark.parametrize("pos_weight", [False, True])
+    def test_whole_pixel_missing_unchanged(self, pos_weight: bool) -> None:
+        """With MISSING_VALUE over whole pixels, the per-band mask gives the old loss."""
+        pred, target, nodata = self._targets()
+        target = target.clamp(min=0)
+        target[nodata] = MISSING_VALUE
+        per_pixel = _binary_classification_loss(
+            pred, target, _build_valid_mask(target), pos_weight=pos_weight
+        )
+        per_band = _binary_classification_loss(
+            pred, target, _build_band_valid_mask(target), pos_weight=pos_weight
+        )
+        torch.testing.assert_close(per_pixel, per_band)
+
+    def test_compute_supervision_loss_masks_per_band(self) -> None:
+        """A band that is nodata everywhere no longer masks the other bands."""
+        cfg = {
+            "worldcereal": SupervisionModalityConfig(
+                task_type=SupervisionTaskType.BINARY_CLASSIFICATION,
+                num_output_channels=8,
+                pos_weight=True,
+                mask_negatives=True,
+            ),
+        }
+        head = SupervisionHead(cfg, embedding_dim=D, max_patch_size=MAX_PATCH_SIZE)
+        generator = torch.Generator().manual_seed(1)
+        pred = torch.randn(B, H_PIX, W_PIX, 1, 8, generator=generator)
+        target = torch.randint(0, 2, (B, H_PIX, W_PIX, 1, 8), generator=generator)
+        target = target.float()
+        target[..., 4] = -0.01
+        timestamps = torch.tensor([[1, 1, 2023]], dtype=torch.long).expand(B, -1, -1)
+        batch = MaskedOlmoEarthSample(timestamps=timestamps, worldcereal=target)
+        _, per_mod = compute_supervision_loss({"worldcereal": pred}, batch, head)
+        expected = _binary_classification_loss(
+            pred,
+            target,
+            _build_band_valid_mask(target, mask_negatives=True),
+            pos_weight=True,
+        )
+        assert per_mod["worldcereal"] > 0
+        torch.testing.assert_close(
+            per_mod["worldcereal"].float(), expected.float(), rtol=1e-4, atol=1e-5
+        )
