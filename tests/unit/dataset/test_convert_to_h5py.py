@@ -11,8 +11,9 @@ import pytest
 from upath import UPath
 
 import olmoearth_pretrain.dataset.convert_to_h5py as convert_to_h5py_module
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.data.constants import Modality, ModalitySpec, TimeSpan
 from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
+from olmoearth_pretrain.dataset.parse import parse_dataset
 
 
 @pytest.fixture
@@ -214,3 +215,205 @@ def test_staged_build_matches_single_job_build(
     assert_matches_single(
         staged_build("reused", UPath(tmp_path / "work2"), reuse_processed_dir=previous)
     )
+
+
+def test_output_root_keeps_layout_and_refuses_overwrite(
+    tmp_path: Path, prepare_samples_and_supported_modalities: tuple
+) -> None:
+    """output_root moves the h5 folder; a second build into it is refused."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    tile_path = UPath(tmp_path / "tiles")
+    output_root = UPath(tmp_path / "out")
+
+    def build(**kwargs: Any) -> ConvertToH5py:
+        return ConvertToH5py(
+            tile_path=tile_path,
+            output_root=output_root,
+            supported_modalities=modalities,
+            multiprocessed_h5_creation=False,
+            **kwargs,
+        )
+
+    first = build()
+    first.prepare_h5_dataset(samples)
+    assert first.h5py_dir is not None
+    relative = Path(str(first.h5py_dir)).relative_to(tmp_path / "out")
+    assert relative.parts == (
+        f"{first.h5py_folder}{first.compression_settings_suffix}"
+        f"{first.image_tile_size_suffix}",
+        "_".join(sorted(m.name for m in modalities)),
+        str(len(samples) * first.num_subtiles),
+    )
+    assert (first.h5py_dir / "sample_0.h5").exists()
+    assert not (tmp_path / "tiles").exists()
+
+    with pytest.raises(FileExistsError):
+        build().prepare_h5_dataset(samples)
+    build(overwrite=True).prepare_h5_dataset(samples)
+
+
+def test_write_stage_requires_prepared_output_root(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write stage pointed at a different output_root than prepare fails."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
+    )
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    work_dir = UPath(tmp_path / "work")
+
+    def stage(name: str, output_root: str) -> None:
+        ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            output_root=UPath(tmp_path / output_root),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            stage=name,
+            work_dir=work_dir,
+        ).run()
+
+    stage("process", "a")
+    stage("prepare", "a")
+    with pytest.raises(FileNotFoundError):
+        stage("write", "b")
+    stage("write", "a")
+
+    # A second prepare into the finished build is refused, and the write stage then has
+    # no filtered samples to write from: the earlier prepare's pickle is gone.
+    with pytest.raises(FileExistsError):
+        stage("prepare", "a")
+    with pytest.raises(FileNotFoundError):
+        stage("write", "a")
+
+
+def test_pickles_from_other_settings_are_not_merged_or_reused(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Process pickles hold tile paths, so other settings may not merge or reuse them."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
+    )
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    work_dir = UPath(tmp_path / "work")
+
+    def converter(stage: str, **kwargs: Any) -> ConvertToH5py:
+        return ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            output_root=UPath(tmp_path / "out"),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            stage=stage,
+            work_dir=work_dir,
+            **kwargs,
+        )
+
+    converter("process").run()
+    other = {"modality_tile_paths": {Modality.WORLDCOVER: UPath(tmp_path / "other")}}
+    with pytest.raises(ValueError, match="other settings"):
+        converter("prepare", **other).run()
+    reuse = {"reuse_processed_dir": work_dir}
+    assert (
+        converter("process", **reuse, **other)._load_reusable_processed_samples() == {}
+    )
+    assert len(converter("process", **reuse)._load_reusable_processed_samples()) == len(
+        samples
+    )
+
+
+def test_parse_dataset_modality_paths(tmp_path: Path) -> None:
+    """A modality with its own tile root is parsed from that root's CSV and tiles."""
+    header = "crs,col,row,tile_time,image_idx,start_time,end_time\n"
+    row = (
+        "EPSG:32610,1,-2,2021-06-30T00:00:00+00:00,{idx},"
+        "{start}T00:00:00+00:00,{end}T00:00:00+00:00\n"
+    )
+    default_root, other_root = tmp_path / "default", tmp_path / "other"
+    for root, modality, time_span in (
+        (default_root, Modality.SENTINEL2_L2A, TimeSpan.YEAR),
+        (other_root, Modality.WORLDCEREAL, TimeSpan.STATIC),
+    ):
+        root.mkdir()
+        csv_name = (
+            f"{modality.get_tile_resolution()}_{modality.name}"
+            f"{time_span.get_suffix()}.csv"
+        )
+        (root / csv_name).write_text(
+            header + row.format(idx=0, start="2021-01-01", end="2021-02-01")
+        )
+
+    tiles = parse_dataset(
+        UPath(default_root),
+        [Modality.SENTINEL2_L2A, Modality.WORLDCEREAL],
+        modality_paths={Modality.WORLDCEREAL: UPath(other_root)},
+    )
+    (worldcereal_tile,) = tiles[Modality.WORLDCEREAL][TimeSpan.STATIC]
+    (sentinel2_tile,) = tiles[Modality.SENTINEL2_L2A][TimeSpan.YEAR]
+    for fname in worldcereal_tile.band_sets.values():
+        assert str(fname).startswith(str(other_root))
+    for fname in sentinel2_tile.band_sets.values():
+        assert str(fname).startswith(str(default_root))
+
+
+def test_reuse_skips_samples_whose_tiles_changed(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A processed sample is reused only for the same parsed tiles and images."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    current = {"samples": prepare_samples(tmp_path)}
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module,
+        "image_tiles_to_samples",
+        lambda *a, **k: current["samples"],
+    )
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+
+    def process(work: str, **kwargs: Any) -> None:
+        ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            stage="process",
+            work_dir=UPath(tmp_path / work),
+            **kwargs,
+        ).run()
+
+    process("first")
+    processed: list[Any] = []
+    original = ConvertToH5py._remove_bad_modalities_from_sample
+
+    def counting(self: ConvertToH5py, sample: Any) -> Any:
+        processed.append(sample)
+        return original(self, sample)
+
+    monkeypatch.setattr(ConvertToH5py, "_remove_bad_modalities_from_sample", counting)
+    previous = UPath(tmp_path / "first")
+    process("same", reuse_processed_dir=previous)
+    assert processed == []
+
+    # The tile now lists one image fewer, as if its S1 tile had been regenerated.
+    changed = prepare_samples(tmp_path)
+    tile = changed[0].modalities[Modality.SENTINEL1]
+    changed[0].modalities[Modality.SENTINEL1] = dataclasses.replace(
+        tile, images=tile.images[:-1]
+    )
+    current["samples"] = changed
+    process("changed", reuse_processed_dir=previous)
+    assert len(processed) == 1
