@@ -716,3 +716,42 @@ def test_spatial_chunks_scale_and_cap() -> None:
             spatial_chunk_px=16,
             chunk_options=(16, 16),
         )
+
+
+def test_write_stage_requires_prepared_chunk_settings(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write job whose compression or chunk settings differ from prepare's fails."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
+    )
+
+    def stage(name: str, **kwargs: Any) -> None:
+        ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            output_root=UPath(tmp_path / "out"),
+            supported_modalities=[
+                m for m in supported_modalities if m != Modality.LATLON
+            ],
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            compression="zstd",
+            compression_opts=3,
+            tile_size=128,
+            stage=name,
+            work_dir=UPath(tmp_path / "work"),
+            **kwargs,
+        ).run()
+
+    stage("process")
+    stage("prepare", spatial_chunk_px=16)
+    with pytest.raises(ValueError, match="compression and chunk settings"):
+        stage("write")
+    with pytest.raises(ValueError, match="compression and chunk settings"):
+        stage("write", spatial_chunk_px=32)
+    stage("write", spatial_chunk_px=16)

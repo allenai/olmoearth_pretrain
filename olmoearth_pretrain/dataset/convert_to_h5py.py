@@ -988,12 +988,9 @@ class ConvertToH5py:
         samples = self._get_samples()
         return self._filter_samples(samples)
 
-    def save_compression_settings(self) -> None:
-        """Save compression settings to a JSON file."""
-        if self.h5py_dir is None:
-            raise ValueError("h5py_dir is not set")
-
-        settings = {
+    def _compression_settings(self) -> dict[str, Any]:
+        """The compression and chunk settings recorded in compression_settings.json."""
+        return {
             "compression": (
                 str(self.compression) if self.compression is not None else None
             ),
@@ -1005,6 +1002,13 @@ class ConvertToH5py:
             "shuffle": bool(self.shuffle) if self.shuffle is not None else None,
             "spatial_chunk_px": self.spatial_chunk_px,
         }
+
+    def save_compression_settings(self) -> None:
+        """Save compression settings to a JSON file."""
+        if self.h5py_dir is None:
+            raise ValueError("h5py_dir is not set")
+
+        settings = self._compression_settings()
 
         settings_path = self.h5py_dir / self.compression_settings_fname
         logger.info(f"Saving compression settings to {settings_path}")
@@ -1257,6 +1261,16 @@ class ConvertToH5py:
                 raise ValueError(
                     f"{self.h5py_dir} was prepared by another build than "
                     f"{self._filtered_samples_path}; not writing into it"
+                )
+            # Each write job takes its compression and chunking from its own settings,
+            # so check them against what prepare recorded for the folder.
+            with (self.h5py_dir / self.compression_settings_fname).open() as f:
+                prepared_settings = json.load(f)
+            if prepared_settings != self._compression_settings():
+                raise ValueError(
+                    f"{self.h5py_dir} was prepared with {prepared_settings}, but this "
+                    f"write job would write {self._compression_settings()}: give every "
+                    "stage the same compression and chunk settings"
                 )
             self._create_h5_files(
                 [
