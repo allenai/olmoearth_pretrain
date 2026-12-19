@@ -641,3 +641,78 @@ def test_time_only_modalities_refused_with_sentinel1() -> None:
         tile_path=UPath("unused"),
         supported_modalities=[Modality.SENTINEL2_L2A, Modality.ERA5_10],
     )
+
+
+def test_spatial_chunks(
+    tmp_path: Path, prepare_samples_and_supported_modalities: tuple
+) -> None:
+    """Spatial modalities get 16x16 chunks holding every timestep and channel.
+
+    The rest keep one chunk, the masks stay contiguous, and the data equals an
+    unchunked build.
+    """
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+
+    def build(root: str, **kwargs: Any) -> UPath:
+        converter = ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            output_root=UPath(tmp_path / root),
+            supported_modalities=modalities,
+            multiprocessed_h5_creation=False,
+            compression="zstd",
+            compression_opts=3,
+            tile_size=128,
+            **kwargs,
+        )
+        converter.prepare_h5_dataset(samples)
+        assert converter.h5py_dir is not None
+        return converter.h5py_dir
+
+    chunked = build("chunked", spatial_chunk_px=16)
+    plain = build("plain")
+    settings = (chunked / ConvertToH5py.compression_settings_fname).read_text()
+    assert '"spatial_chunk_px": 16' in settings
+    with h5py.File(chunked / "sample_0.h5", "r") as h5file:
+        for modality in modalities:
+            data = h5file[modality.name]
+            assert data.chunks == (16, 16, *data.shape[2:]), modality.name
+        assert h5file["latlon"].chunks == h5file["latlon"].shape
+        assert h5file["timestamps"].chunks == h5file["timestamps"].shape
+        masks = h5file[ConvertToH5py.missing_timesteps_mask_group_name]
+        assert all(masks[name].chunks is None for name in masks)
+    assert _h5_contents(chunked).keys() == _h5_contents(plain).keys()
+    for name, items in _h5_contents(chunked).items():
+        for key, value in items.items():
+            np.testing.assert_array_equal(value, _h5_contents(plain)[name][key])
+
+
+def test_spatial_chunks_scale_and_cap() -> None:
+    """Chunks scale with image_tile_size_factor and never exceed the array."""
+    converter = ConvertToH5py(
+        tile_path=UPath("unused"),
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.NAIP_10],
+        spatial_chunk_px=16,
+    )
+    s2 = np.zeros((128, 128, 12, 12))
+    naip = np.zeros((512, 512, 1, 4))
+    small = np.zeros((8, 8, 12, 12))
+    factor = Modality.NAIP_10.image_tile_size_factor
+    assert converter._spatial_chunks("sentinel2_l2a", s2) == (16, 16, 12, 12)
+    assert converter._spatial_chunks("naip_10", naip) == (
+        16 * factor,
+        16 * factor,
+        1,
+        4,
+    )
+    assert converter._spatial_chunks("sentinel2_l2a", small) == (8, 8, 12, 12)
+    assert converter._spatial_chunks("latlon", np.zeros(2)) is None
+    assert converter._spatial_chunks("timestamps", np.zeros((12, 3))) is None
+    with pytest.raises(ValueError):
+        ConvertToH5py(
+            tile_path=UPath("unused"),
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            spatial_chunk_px=16,
+            chunk_options=(16, 16),
+        )
