@@ -615,3 +615,29 @@ def test_reuse_skips_samples_whose_tiles_changed(
     current["samples"] = changed
     process("changed", reuse_processed_dir=previous)
     assert len(processed) == 1
+
+
+def test_signature_includes_required_modalities() -> None:
+    """Processed samples depend on required_modalities, so the signature does too."""
+
+    def signature(required: list[ModalitySpec]) -> dict[str, Any]:
+        return ConvertToH5py(
+            tile_path=UPath("unused"),
+            supported_modalities=[Modality.SENTINEL1, Modality.SENTINEL2_L2A],
+            required_modalities=required,
+        )._build_signature()
+
+    assert signature([]) != signature([Modality.SENTINEL1])
+
+
+def test_time_only_modalities_refused_with_sentinel1() -> None:
+    """Dropped S1 months could crop timestamps that ERA5 does not follow."""
+    with pytest.raises(ValueError, match="time-only"):
+        ConvertToH5py(
+            tile_path=UPath("unused"),
+            supported_modalities=[Modality.SENTINEL1, Modality.ERA5_10],
+        )
+    ConvertToH5py(
+        tile_path=UPath("unused"),
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.ERA5_10],
+    )

@@ -213,6 +213,21 @@ class ConvertToH5py:
         self.overwrite = overwrite
         self.supported_modalities = supported_modalities
         logger.info(f"Supported modalities: {self.supported_modalities}")
+        time_only = [
+            m.name
+            for m in supported_modalities
+            if m.is_multitemporal and not m.is_spatial
+        ]
+        if Modality.SENTINEL1 in supported_modalities and time_only:
+            # Leaving out a subtile's first or last S1 month can make the reader crop
+            # the sample's timestamps (OlmoEarthDataset._crop_timestamps_and_masks).
+            # Time-only modalities have no mask and are not cropped, so they would
+            # shift against the timestamps.
+            raise ValueError(
+                f"Can't build {time_only} together with sentinel1: dropping S1 months "
+                "per subtile can crop the reader's timestamps, which time-only "
+                "modalities don't follow yet"
+            )
         self.multiprocessed_sample_processing = multiprocessed_sample_processing
         self.multiprocessed_h5_creation = multiprocessed_h5_creation
         self.compression = compression
@@ -1042,6 +1057,9 @@ class ConvertToH5py:
                 )
             },
             "supported_modalities": sorted(m.name for m in self.supported_modalities),
+            # Processing removes S1 from a sample when it is required and a subtile
+            # keeps no timestep, so processed samples depend on the required modalities.
+            "required_modalities": sorted(m.name for m in self.required_modalities),
             "num_subtiles": self.num_subtiles,
             # What processing records on a sample (e.g. dropped_timesteps) depends on
             # the code version, not only on the settings above.
