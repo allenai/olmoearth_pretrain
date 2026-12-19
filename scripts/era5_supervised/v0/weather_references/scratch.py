@@ -42,7 +42,7 @@ from olmoearth_pretrain.train.callbacks.era5_evaluator_callback import _probe_in
 
 logger = logging.getLogger(__name__)
 
-LRS = (1e-5, 3e-5, 1e-4, 3e-4, 1e-3)
+LRS = (1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3)
 EPOCHS = 40
 PATIENCE = 12
 BATCH = 32

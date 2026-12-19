@@ -83,7 +83,7 @@ regularisation strengths; the one with the best val score is kept.
 **From scratch.** The reference recipe's encoder starts from random init (the
 three seeds of the random-init reference) with a linear head on the eval's
 readout, and all weights are trained on the train windows: AdamW, batch 32,
-up to 40 epochs, 5 learning rates from 1e-5 to 1e-3. The model is scored on
+up to 40 epochs, 7 learning rates from 1e-6 to 1e-3. The model is scored on
 val after every epoch; training stops after 12 epochs without improvement and
 the best val epoch is kept. The learning rate with the best mean val score over
 the three seeds is kept; the table gives the mean and standard deviation of
