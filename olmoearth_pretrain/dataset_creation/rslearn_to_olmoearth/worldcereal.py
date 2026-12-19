@@ -13,10 +13,14 @@ from rslearn.utils.raster_array import RasterArray
 from upath import UPath
 
 from olmoearth_pretrain.data.constants import WORLDCEREAL_NODATA, Modality, TimeSpan
-from olmoearth_pretrain.dataset.utils import get_modality_fname
+from olmoearth_pretrain.dataset.utils import get_modality_dir, get_modality_fname
 
 from ..constants import GEOTIFF_RASTER_FORMAT, METADATA_COLUMNS
-from ..util import get_modality_temp_meta_fname, get_window_metadata
+from ..util import (
+    get_modality_temp_meta_dir,
+    get_modality_temp_meta_fname,
+    get_window_metadata,
+)
 from .cli import add_common_arguments
 
 START_TIME = datetime(2021, 1, 1, tzinfo=UTC)
@@ -124,6 +128,34 @@ def convert_worldcereal(window: Window, olmoearth_path: UPath) -> None:
         )
 
 
+def check_output_is_new(olmoearth_path: UPath) -> None:
+    """Refuse to write WorldCereal into a dataset path that already has it.
+
+    The tiles, their per-window metadata files and the summary CSV all go under
+    olmoearth_path; an existing set there may be what other builds read.
+    """
+    modality_dir = get_modality_dir(
+        olmoearth_path, Modality.WORLDCEREAL, TimeSpan.STATIC
+    )
+    meta_dir = get_modality_temp_meta_dir(
+        olmoearth_path, Modality.WORLDCEREAL, TimeSpan.STATIC
+    )
+    existing = [
+        str(path)
+        for path in (
+            modality_dir,
+            meta_dir,
+            olmoearth_path / f"{modality_dir.name}.csv",
+        )
+        if path.exists()
+    ]
+    if existing:
+        raise FileExistsError(
+            f"WorldCereal output already exists ({', '.join(existing)}); write to a new "
+            "--olmoearth_path, or pass --overwrite if nothing reads it"
+        )
+
+
 if __name__ == "__main__":
     multiprocessing.set_start_method("forkserver")
 
@@ -131,13 +163,30 @@ if __name__ == "__main__":
         description="Post-process OlmoEarth Pretrain data",
     )
     add_common_arguments(parser)
+    parser.add_argument(
+        "--group",
+        action="append",
+        default=None,
+        help="Window group to convert (repeatable). Default: every group. The tile "
+        "names do not include the resolution, so convert one grid's group (e.g. "
+        "res_10) per dataset path.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow writing into a dataset path that already has WorldCereal output",
+    )
     args = parser.parse_args()
 
     dataset = Dataset(UPath(args.ds_path))
     olmoearth_path = UPath(args.olmoearth_path)
+    if not args.overwrite:
+        check_output_is_new(olmoearth_path)
 
     jobs = []
-    for window in dataset.load_windows(workers=args.workers, show_progress=True):
+    for window in dataset.load_windows(
+        groups=args.group, workers=args.workers, show_progress=True
+    ):
         jobs.append(
             dict(
                 window=window,

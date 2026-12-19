@@ -1,10 +1,15 @@
 """Unit tests for the WorldCereal tile converter's value mapping."""
 
+from pathlib import Path
+
 import numpy as np
+import pytest
+from upath import UPath
 
 from olmoearth_pretrain.data.constants import WORLDCEREAL_NODATA
 from olmoearth_pretrain.dataset_creation.rslearn_to_olmoearth.worldcereal import (
     _stack_bands,
+    check_output_is_new,
     to_olmoearth_values,
 )
 
@@ -36,3 +41,17 @@ def test_missing_layers_are_nodata() -> None:
     assert (values[0] == 100).all() and (values[2] == 100).all()
     assert (values[1] == WORLDCEREAL_NODATA).all()
     assert _stack_bands([None, None]) is None
+
+
+def test_check_output_is_new(tmp_path: Path) -> None:
+    """Existing WorldCereal tiles, metadata or CSV in the target path are refused."""
+    check_output_is_new(UPath(tmp_path))
+    for name in ("10_worldcereal", "10_worldcereal_meta", "10_worldcereal.csv"):
+        target = tmp_path / name
+        if name.endswith(".csv"):
+            target.write_text("")
+        else:
+            target.mkdir()
+        with pytest.raises(FileExistsError):
+            check_output_is_new(UPath(tmp_path))
+        target.unlink() if name.endswith(".csv") else target.rmdir()
