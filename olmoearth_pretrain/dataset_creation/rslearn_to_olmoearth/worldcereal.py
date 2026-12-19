@@ -152,7 +152,7 @@ def check_output_is_new(olmoearth_path: UPath) -> None:
     if existing:
         raise FileExistsError(
             f"WorldCereal output already exists ({', '.join(existing)}); write to a new "
-            "--olmoearth_path, or pass --overwrite if nothing reads it"
+            "--olmoearth_path"
         )
 
 
@@ -171,17 +171,13 @@ if __name__ == "__main__":
         "names do not include the resolution, so convert one grid's group (e.g. "
         "res_10) per dataset path.",
     )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Allow writing into a dataset path that already has WorldCereal output",
-    )
     args = parser.parse_args()
 
     dataset = Dataset(UPath(args.ds_path))
     olmoearth_path = UPath(args.olmoearth_path)
-    if not args.overwrite:
-        check_output_is_new(olmoearth_path)
+    # Always write to a new path: windows skipped here (no WorldCereal data) would
+    # otherwise keep an older run's tile and metadata file.
+    check_output_is_new(olmoearth_path)
 
     jobs = []
     for window in dataset.load_windows(
