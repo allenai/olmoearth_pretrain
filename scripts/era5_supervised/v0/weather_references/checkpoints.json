@@ -1,0 +1,24 @@
+{
+  "recipes": {
+    "era5enc_1406_halo75_nogate": "era5enc_1407 without the LayerNorm on the pooled vector.",
+    "era5enc_1407_halo75_nogate_ln": "Conv stem [192] (the default before 1504).",
+    "era5enc_1503_ln_shd768": "Conv stem [768].",
+    "era5enc_1504_ln_shd1536": "The script defaults: conv stem [1536], day of year averaged over the token.",
+    "era5enc_1505_ln_shd768_sd2": "Conv stem [768, 768].",
+    "era5enc_1601_doyc": "Reference: the script defaults (era5enc_1504) with each token's day of year taken at its centre day.",
+    "era5enc_1606_doyc_kpe": "Reference + a position embedding on the reconstruction decoder's keys.",
+    "era5enc_1607_doyc_d512": "Reference at width 512 with 8 heads (28.1M encoder parameters against 16.9M)."
+  },
+  "reference": "era5enc_1601_doyc",
+  "run_suffixes": [
+    "",
+    "_seed1",
+    "_seed2"
+  ],
+  "step": 50000,
+  "untrained_seeds": [
+    12536,
+    1,
+    2
+  ]
+}

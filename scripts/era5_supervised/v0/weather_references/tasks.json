@@ -1,0 +1,258 @@
+{
+  "tasks": {
+    "burn_risk": {
+      "groups": [
+        "train"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "segmentation_to_scalar",
+      "model_yaml_path": "../configs/burnrisk_canada_nbac_era5d.yaml",
+      "notes": "Canada NBAC: does the window burn (1) or not (0), one label per window. 1,000 / 500 / 1,000 windows; test is the test_hard group, as in main's copy of the eval.",
+      "num_classes": 2,
+      "tags": {
+        "oep_eval": ""
+      },
+      "task_type": "classification",
+      "test_groups": [
+        "test_hard"
+      ],
+      "test_tags": {
+        "oep_eval": ""
+      },
+      "val_groups": [
+        "val"
+      ],
+      "val_tags": {
+        "oep_eval": ""
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/wildfire/canada_nbac"
+    },
+    "crop_yield_maize": {
+      "groups": [
+        "maize"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/cybench_maize_era5d.yaml",
+      "notes": "CY-Bench maize yield (t/ha) per admin unit and harvest year. 3,000 / 1,000 / 1,000 windows, split by year.",
+      "num_classes": 1,
+      "tags": {
+        "oep_eval": "",
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "maize"
+      ],
+      "test_tags": {
+        "oep_eval": "",
+        "split": "test"
+      },
+      "val_groups": [
+        "maize"
+      ],
+      "val_tags": {
+        "oep_eval": "",
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/helios/dataset/cybench/rslearn_dataset"
+    },
+    "crop_yield_wheat": {
+      "groups": [
+        "wheat"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/cybench_wheat_era5d.yaml",
+      "notes": "CY-Bench wheat yield (t/ha) per admin unit and harvest year. 3,000 / 1,000 / 1,000 windows, split by year.",
+      "num_classes": 1,
+      "tags": {
+        "oep_eval": "",
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "wheat"
+      ],
+      "test_tags": {
+        "oep_eval": "",
+        "split": "test"
+      },
+      "val_groups": [
+        "wheat"
+      ],
+      "val_tags": {
+        "oep_eval": "",
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/helios/dataset/cybench/rslearn_dataset"
+    },
+    "dfmc_1000h": {
+      "groups": [
+        "spatial_split"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "per_pixel_regression_to_scalar",
+      "model_yaml_path": "../configs/dfmc1000h_era5d.yaml",
+      "notes": "1000-hour dead fuel moisture (percent), gravimetric samples only. 1,549 / 599 / 604 windows, spatial split of 2026-12-12.",
+      "num_classes": 1,
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "spatial_split"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "spatial_split"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000_grav_eval"
+    },
+    "fluxnet_rgpp": {
+      "groups": [
+        "eval"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/fluxnet_rgpp_era5d.yaml",
+      "notes": "Relative GPP at flux towers (8-day mean GPP / the tower's 95th percentile). The windows re-drawn for the Sentinel era (label dates from 2017): 1,000 / 1,000 / 1,000, split by tower. The ERA5 series is stored in each 10 m window.",
+      "num_classes": 1,
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "eval"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "eval"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/fluxnet/rslearn_dataset_10m"
+    },
+    "lfmc_woody": {
+      "groups": [
+        "spatial_split"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "per_pixel_regression_to_scalar",
+      "model_yaml_path": "../configs/lfmc_woody_era5d.yaml",
+      "notes": "Live fuel moisture of woody vegetation (percent of dry weight) at field-sampling sites. 3,000 / 1,000 / 1,000 windows, spatial split.",
+      "num_classes": 1,
+      "tags": {
+        "oep_eval": "",
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "spatial_split"
+      ],
+      "test_tags": {
+        "oep_eval": "",
+        "split": "test"
+      },
+      "val_groups": [
+        "spatial_split"
+      ],
+      "val_tags": {
+        "oep_eval": "",
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/lfmc/20251023/woody/scratch/dataset"
+    },
+    "snow_covered_days": {
+      "groups": [
+        "evalx_post"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/snow_scd_era5d.yaml",
+      "notes": "Snow-covered days of the water year (MODIS 8-day snow cover, mean over the ERA5-Land cell). 8,000 / 3,000 / 3,000 windows.",
+      "num_classes": 1,
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "evalx_post"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "evalx_post"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/snow/rslearn_dataset"
+    },
+    "usdm_change_last35d": {
+      "groups": [
+        "eval"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/usdm_dpast26_era5d.yaml",
+      "notes": "US Drought Monitor: change of drought class over the 26 weeks before the label date, seven-class draw of one-class cells (label dates from 2018): 994 / 994 / 994. Read from the last 4 tokens (the final 35 days).",
+      "num_classes": 1,
+      "probe_pooling": "last4",
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "eval"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "eval"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset_10m"
+    },
+    "usdm_change_whole_window": {
+      "groups": [
+        "eval"
+      ],
+      "height_width": 1,
+      "label_extractor_name": "default_regression",
+      "model_yaml_path": "../configs/usdm_dpast26_era5d.yaml",
+      "notes": "Same windows and label as usdm_change_last35d, read from the encoder's pooled vector (all 448 days).",
+      "num_classes": 1,
+      "tags": {
+        "split": "train"
+      },
+      "task_type": "regression",
+      "test_groups": [
+        "eval"
+      ],
+      "test_tags": {
+        "split": "test"
+      },
+      "val_groups": [
+        "eval"
+      ],
+      "val_tags": {
+        "split": "val"
+      },
+      "weka_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset_10m"
+    }
+  },
+  "version": 1
+}
