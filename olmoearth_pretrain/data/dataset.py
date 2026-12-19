@@ -983,6 +983,51 @@ class OlmoEarthDataset(Dataset):
         except Exception:
             return self.normalizer_predefined.normalize(modality, image)
 
+    def _normalization_params(
+        self, modality: ModalitySpec
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Cached float32 per-band (min, max - min), None if the modality is not normalized.
+
+        Same strategy order as normalize_image: computed first, then predefined.
+        """
+        cache = self.__dict__.setdefault("_normalization_params_cache", {})
+        if modality.name not in cache:
+            if modality.skip_normalization:
+                cache[modality.name] = None
+            else:
+                try:
+                    min_vals, max_vals = self.normalizer_computed.min_max(modality)
+                except Exception:
+                    min_vals, max_vals = self.normalizer_predefined.min_max(modality)
+                cache[modality.name] = (
+                    min_vals.astype(np.float32),
+                    (max_vals - min_vals).astype(np.float32),
+                )
+        return cache[modality.name]
+
+    def _normalize_keep_missing(
+        self, modality: ModalitySpec, data: np.ndarray
+    ) -> np.ndarray:
+        """Normalize a float32 array, leaving MISSING_VALUE entries as they are.
+
+        Equal (up to float32 rounding) to normalize_image followed by restoring the
+        missing values, but with one float32 output and no float64 temporaries: on
+        memory-pressured nodes every large fresh allocation in a loader worker can
+        stall for seconds in the kernel (hr_c_l1, 2026-12-19).
+        """
+        params = self._normalization_params(modality)
+        if params is None or data.dtype != np.float32:
+            missing_mask = data == MISSING_VALUE
+            normalized = self.normalize_image(modality, data)
+            return np.where(missing_mask, data, normalized).astype(self.dtype)
+        min_vals, range_vals = params
+        missing_mask = data == MISSING_VALUE
+        out = np.subtract(data, min_vals, dtype=np.float32)
+        np.divide(out, range_vals, out=out)
+        if missing_mask.any():
+            out[missing_mask] = MISSING_VALUE
+        return out.astype(self.dtype, copy=False)
+
     def _compute_ndvi(
         self,
         s2_data: np.ndarray,
@@ -1092,7 +1137,7 @@ class OlmoEarthDataset(Dataset):
             ):
                 continue
             # If one modality is completely missing, we need to fill it all with missing values
-            if modality not in sample_dict.keys():
+            if modality not in sample_dict:
                 logger.debug(f"Filling {modality} with missing values")
                 sample_dict[modality] = self._fill_missing_modality(
                     modality, height, width, time
@@ -1452,15 +1497,10 @@ class OlmoEarthDataset(Dataset):
                     )
                     continue
                 logger.debug(f"Normalizing {modality_name}")
-                modality_data = sample_dict[modality_name]
-                missing_mask = modality_data == MISSING_VALUE
-                normalized_data = self.normalize_image(
-                    Modality.get(modality_name), modality_data
+                # Sentinel Values are kept so they can be recognized by missing mask
+                sample_dict[modality_name] = self._normalize_keep_missing(
+                    Modality.get(modality_name), sample_dict[modality_name]
                 )
-                # Sentinel Values must be reset after normalization so they can be recognized by missing mask
-                sample_dict[modality_name] = np.where(
-                    missing_mask, modality_data, normalized_data
-                ).astype(self.dtype)
 
         return args.patch_size, OlmoEarthSample(**sample_dict)
 

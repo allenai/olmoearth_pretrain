@@ -113,6 +113,35 @@ class Normalizer:
         max_vals = np.array(mean_vals) + self.std_multiplier * np.array(std_vals)
         return (data - min_vals) / (max_vals - min_vals)  # type: ignore
 
+    def min_max(self, modality: ModalitySpec) -> tuple[np.ndarray, np.ndarray]:
+        """Per-band (min, max) such that the normalized data is (data - min) / (max - min).
+
+        Raises the same errors as normalize() when the modality or a band has no entry.
+        """
+        modality_norm_values = self.norm_config[modality.name]
+        for band in modality.band_order:
+            if band not in modality_norm_values:
+                raise ValueError(f"Band {band} not found in config")
+        if self.strategy == Strategy.PREDEFINED:
+            min_vals = np.array(
+                [modality_norm_values[band]["min"] for band in modality.band_order]
+            )
+            max_vals = np.array(
+                [modality_norm_values[band]["max"] for band in modality.band_order]
+            )
+        elif self.strategy == Strategy.COMPUTED:
+            mean_vals = np.array(
+                [modality_norm_values[band]["mean"] for band in modality.band_order]
+            )
+            std_vals = np.array(
+                [modality_norm_values[band]["std"] for band in modality.band_order]
+            )
+            min_vals = mean_vals - self.std_multiplier * std_vals
+            max_vals = mean_vals + self.std_multiplier * std_vals
+        else:
+            raise ValueError(f"Invalid strategy: {self.strategy}")
+        return min_vals, max_vals
+
     def normalize(self, modality: ModalitySpec, data: np.ndarray) -> np.ndarray:
         """Normalize the data.
 

@@ -196,6 +196,17 @@ def build_launch_config(
     if highres_h5_root is not None:
         logger.info(f"Propagating HIGHRES_H5_ROOT to experiment: {highres_h5_root}")
         env_vars.append(BeakerEnvVar(name="HIGHRES_H5_ROOT", value=highres_h5_root))
+    # Propagate numpy's hugepage madvise switch if set. NUMPY_MADVISE_HUGEPAGE=0 stops
+    # loader workers stalling in synchronous THP compaction on every large allocation
+    # (hr_c_l1, 2026-12-19).
+    numpy_madvise_hugepage = os.environ.get("NUMPY_MADVISE_HUGEPAGE")
+    if numpy_madvise_hugepage is not None:
+        logger.info(
+            f"Propagating NUMPY_MADVISE_HUGEPAGE to experiment: {numpy_madvise_hugepage}"
+        )
+        env_vars.append(
+            BeakerEnvVar(name="NUMPY_MADVISE_HUGEPAGE", value=numpy_madvise_hugepage)
+        )
     # Propagate the finetune tag to the experiment if set
     finetune = os.environ.get("FINETUNE")
     if finetune is not None:
