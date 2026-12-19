@@ -915,9 +915,33 @@ class ConvertToH5py:
                 f"({self._build_signature()}); rerun the earlier stages"
             )
 
-    def _load_reusable_processed_samples(self) -> dict[str, SampleInformation]:
-        """Processed samples from reuse_processed_dir's "process" pickles, by sample key."""
-        reusable: dict[str, SampleInformation] = {}
+    @staticmethod
+    def _sample_sources(sample: SampleInformation) -> tuple:
+        """What a sample was parsed from: each modality's tile files and images.
+
+        A processed sample is only reused for a parsed sample with the same sources, so
+        tiles added or changed under the same tile_path since are not missed.
+        """
+        return tuple(
+            sorted(
+                (
+                    modality.name,
+                    tuple(sorted(str(path) for path in tile.band_sets.values())),
+                    tuple(
+                        (image.start_time.isoformat(), image.end_time.isoformat())
+                        for image in tile.images
+                    ),
+                    tile.center_time.isoformat(),
+                )
+                for modality, tile in sample.modalities.items()
+            )
+        )
+
+    def _load_reusable_processed_samples(
+        self,
+    ) -> dict[str, tuple[tuple | None, SampleInformation]]:
+        """(sources, processed sample) from reuse_processed_dir's pickles, by sample key."""
+        reusable: dict[str, tuple[tuple | None, SampleInformation]] = {}
         if self.reuse_processed_dir is None:
             return reusable
         for path in sorted(self.reuse_processed_dir.glob("processed_*_of_*.pkl")):
@@ -929,9 +953,10 @@ class ConvertToH5py:
                     f"({shard.get('signature')})"
                 )
                 continue
-            for sample in shard["samples"]:
-                reusable[self._sample_key(sample)] = sample
-        logger.info(f"Reusing {len(reusable)} processed samples")
+            sources = shard.get("sources") or [None] * len(shard["samples"])
+            for source, sample in zip(sources, shard["samples"]):
+                reusable[self._sample_key(sample)] = (source, sample)
+        logger.info(f"Found {len(reusable)} processed samples to reuse")
         return reusable
 
     def run(self) -> None:
@@ -944,18 +969,26 @@ class ConvertToH5py:
             shard_samples = samples[self.shard_index :: self.num_shards]
             reusable = self._load_reusable_processed_samples()
             keys = [self._sample_key(sample) for sample in shard_samples]
+            # Before processing, which removes bad modalities from the samples.
+            sources = [self._sample_sources(sample) for sample in shard_samples]
+            reuse = {
+                key
+                for key, source in zip(keys, sources)
+                if key in reusable and reusable[key][0] == source
+            }
             todo = [
-                sample
-                for sample, key in zip(shard_samples, keys)
-                if key not in reusable
+                sample for sample, key in zip(shard_samples, keys) if key not in reuse
             ]
-            logger.info(f"Processing {len(todo)} of {len(shard_samples)} shard samples")
+            logger.info(
+                f"Processing {len(todo)} of {len(shard_samples)} shard samples "
+                f"(reusing {len(reuse)})"
+            )
             newly_processed = {
                 self._sample_key(sample): sample
                 for sample in self._process_samples(todo)
             }
             processed = [
-                reusable[key] if key in reusable else newly_processed[key]
+                reusable[key][1] if key in reuse else newly_processed[key]
                 for key in keys
             ]
             assert self.work_dir is not None
@@ -965,6 +998,7 @@ class ConvertToH5py:
                     "num_samples": len(samples),
                     "fingerprint": self._sample_list_fingerprint(samples),
                     "signature": self._build_signature(),
+                    "sources": sources,
                     "samples": processed,
                 },
                 self._processed_shard_path(self.shard_index),

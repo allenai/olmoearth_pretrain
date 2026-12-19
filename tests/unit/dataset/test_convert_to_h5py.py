@@ -366,3 +366,54 @@ def test_parse_dataset_modality_paths(tmp_path: Path) -> None:
         assert str(fname).startswith(str(other_root))
     for fname in sentinel2_tile.band_sets.values():
         assert str(fname).startswith(str(default_root))
+
+
+def test_reuse_skips_samples_whose_tiles_changed(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A processed sample is reused only for the same parsed tiles and images."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    current = {"samples": prepare_samples(tmp_path)}
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module,
+        "image_tiles_to_samples",
+        lambda *a, **k: current["samples"],
+    )
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+
+    def process(work: str, **kwargs: Any) -> None:
+        ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            stage="process",
+            work_dir=UPath(tmp_path / work),
+            **kwargs,
+        ).run()
+
+    process("first")
+    processed: list[Any] = []
+    original = ConvertToH5py._remove_bad_modalities_from_sample
+
+    def counting(self: ConvertToH5py, sample: Any) -> Any:
+        processed.append(sample)
+        return original(self, sample)
+
+    monkeypatch.setattr(ConvertToH5py, "_remove_bad_modalities_from_sample", counting)
+    previous = UPath(tmp_path / "first")
+    process("same", reuse_processed_dir=previous)
+    assert processed == []
+
+    # The tile now lists one image fewer, as if its S1 tile had been regenerated.
+    changed = prepare_samples(tmp_path)
+    tile = changed[0].modalities[Modality.SENTINEL1]
+    changed[0].modalities[Modality.SENTINEL1] = dataclasses.replace(
+        tile, images=tile.images[:-1]
+    )
+    current["samples"] = changed
+    process("changed", reuse_processed_dir=previous)
+    assert len(processed) == 1
