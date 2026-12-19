@@ -1415,6 +1415,91 @@ EVAL_TASKS.update(
     }
 )
 
+# Weather evals, imagery baselines (Path A, hadriens/era5_v13): the released v1.3
+# encoder read from S2 or from S1+S2, before any weather input is added. The
+# packaged configs (studio_ingest/dataset_configs/<dataset>/model.yaml) mark S1 as
+# optional, so both input sets score the same windows; S1 is missing where a window
+# has none. Each task comes at the three embedding sizes the release offers:
+#   (no suffix)   768-d encoder output,
+#   _student128   the 128-d student location tokens (the shipped embedding),
+#   _student64    the first 64 dims of the student.
+# probe_lr is only the starting point: every task is LR-swept
+# (full_eval_sweep.py --lr_only --select_best_val). 1e-4 suits the 768-d output and
+# 1e-3 the student (see LFMC below).
+_S2 = [Modality.SENTINEL2_L2A.name]
+_S1_S2 = [Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name]
+
+
+def _weather_baseline(
+    dataset: str, input_modalities: list[str], **kwargs: Any
+) -> DownstreamTaskConfig:
+    """A linear probe on mean-pooled v1.3 tokens of one weather eval."""
+    defaults: dict[str, Any] = dict(
+        dataset=dataset,
+        embedding_batch_size=32,
+        probe_batch_size=8,
+        num_workers=8,
+        patch_size=4,
+        pooling_type=PoolingType.MEAN,
+        norm_stats_from_pretrained=True,
+        norm_method=NormMethod.NORM_NO_CLIP_2_STD,
+        probe_lr=1e-4,
+        eval_interval=Duration.epochs(10),
+        input_modalities=input_modalities,
+        epochs=50,
+        eval_mode=EvalMode.LINEAR_PROBE,
+    )
+    return DownstreamTaskConfig(**{**defaults, **kwargs})
+
+
+_WEATHER_BASELINES_768 = {}
+for _suffix, _inputs in (("", _S2), ("_s1_s2", _S1_S2)):
+    _WEATHER_BASELINES_768.update(
+        {
+            # Monthly relative GPP at FLUXNET towers, one value per window.
+            f"fluxnet_rgpp{_suffix}": _weather_baseline(
+                "fluxnet_rgpp", _inputs, primary_metric=EvalMetric.R2
+            ),
+            # US Drought Monitor class change over the next 26 weeks, 7 classes.
+            f"usdm_change26{_suffix}": _weather_baseline(
+                "usdm_change26", _inputs, primary_metric=EvalMetric.ACCURACY
+            ),
+            # 1000-h dead fuel moisture (gravimetric) at the labeled pixel, which
+            # sits at a random place in each 32 px crop (as LFMC).
+            f"dfmc1000h_grav{_suffix}": _weather_baseline(
+                "dfmc1000h_grav", _inputs, primary_metric=EvalMetric.R2
+            ),
+        }
+    )
+
+
+def _student(task: DownstreamTaskConfig, dim: int | None) -> DownstreamTaskConfig:
+    """Read the student location tokens (128-d, or their first ``dim`` dims)."""
+    probe_lr = task.probe_lr if task.primary_metric == EvalMetric.MIOU else 1e-3
+    return replace(
+        task,
+        eval_on_student_location_tokens=True,
+        eval_student_dim=dim,
+        probe_lr=probe_lr,
+    )
+
+
+_WEATHER_BASELINE_SOURCES = {
+    **_WEATHER_BASELINES_768,
+    # LFMC is main's task; on the 128-d student its LR is 1e-3, not 5e-5 (Joseph
+    # Redmon's probe fix: 5e-5 scored test R2 0.18, the same as random init).
+    "lfmc_woody_3k": EVAL_TASKS["lfmc_woody_3k"],
+    "lfmc_woody_3k_s1_s2": EVAL_TASKS["lfmc_woody_3k_s1_s2"],
+}
+EVAL_TASKS.update(_WEATHER_BASELINES_768)
+EVAL_TASKS.update(
+    {
+        f"{_name}{_tag}": _student(_task, _dim)
+        for _name, _task in _WEATHER_BASELINE_SOURCES.items()
+        for _tag, _dim in (("_student128", None), ("_student64", 64))
+    }
+)
+
 # The AEF supplemental evaluation datasets (arXiv:2507.22291): S2 timeseries
 # crops carrying a single labeled center pixel each, ingested via the registry
 # (their plain 32x32 segmentation variants are defined above).

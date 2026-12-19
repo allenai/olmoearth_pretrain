@@ -1422,6 +1422,135 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/descals_year_aligned",
       "window_size": 32
     },
+    "dfmc1000h_grav": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "1fb96d043c48b660cff45ef4e120b9885bf03e5681a231eb45800ba7fccce579",
+      "embedding_products": {},
+      "end_time": null,
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel2_l2a",
+        "sentinel1"
+      ],
+      "name": "dfmc1000h_grav",
+      "norm_stats": {
+        "sentinel1": {
+          "vh": {
+            "max": 11.34023666381836,
+            "mean": -16.05186008855066,
+            "min": -100.00000762939453,
+            "std": 3.3812403028791422
+          },
+          "vv": {
+            "max": 21.951778411865234,
+            "mean": -10.182312349790005,
+            "min": -100.00000762939453,
+            "std": 3.3531423583899187
+          }
+        },
+        "sentinel2_l2a": {
+          "B01": {
+            "absent": true,
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "std": 1.0
+          },
+          "B02": {
+            "max": 20456.0,
+            "mean": 1508.722216435893,
+            "min": 0.0,
+            "std": 2343.0846539849226
+          },
+          "B03": {
+            "max": 18024.0,
+            "mean": 1629.7432901407744,
+            "min": 0.0,
+            "std": 2197.6194697816604
+          },
+          "B04": {
+            "max": 16504.0,
+            "mean": 1654.4322403859874,
+            "min": 0.0,
+            "std": 2150.630744205795
+          },
+          "B05": {
+            "max": 16566.0,
+            "mean": 1990.7809639217594,
+            "min": 0.0,
+            "std": 2091.7247215634543
+          },
+          "B06": {
+            "max": 16032.0,
+            "mean": 2591.2091822249913,
+            "min": 0.0,
+            "std": 1879.5971092637694
+          },
+          "B07": {
+            "max": 15919.0,
+            "mean": 2739.373656775335,
+            "min": 0.0,
+            "std": 1757.5492676228894
+          },
+          "B08": {
+            "max": 15800.0,
+            "mean": 2832.670708072577,
+            "min": 0.0,
+            "std": 1787.1499699024243
+          },
+          "B09": {
+            "absent": true,
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "std": 1.0
+          },
+          "B11": {
+            "max": 15115.0,
+            "mean": 1875.3886382187363,
+            "min": 0.0,
+            "std": 1110.8523138692558
+          },
+          "B12": {
+            "max": 15052.0,
+            "mean": 1350.3555411587438,
+            "min": 0.0,
+            "std": 948.782776090018
+          },
+          "B8A": {
+            "max": 15754.0,
+            "mean": 2854.9909541094194,
+            "min": 0.0,
+            "std": 1643.3825811643142
+          }
+        }
+      },
+      "num_classes": 1,
+      "num_timesteps": 12,
+      "packaged_config": "dfmc1000h_grav",
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000_grav_eval",
+      "split_stats": {
+        "test": {
+          "count": 604
+        },
+        "train": {
+          "count": 1549
+        },
+        "val": {
+          "count": 599
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": null,
+      "task_type": "regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/dfmc1000h_grav",
+      "window_size": 32
+    },
     "ethiopia_crops": {
       "classes": [
         "0",
@@ -1677,6 +1806,133 @@
       "timeseries": true,
       "use_pretrain_norm": true,
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/ethiopia_crops_year_aligned",
+      "window_size": 32
+    },
+    "fluxnet_rgpp": {
+      "classes": [
+        "0"
+      ],
+      "config_json_sha256": "1ee0bd44ee696ddebb2fec255324143a51f626a41505eaddd71205c8eaf822f7",
+      "embedding_products": {},
+      "end_time": null,
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "sentinel2_l2a"
+      ],
+      "name": "fluxnet_rgpp",
+      "norm_stats": {
+        "sentinel1": {
+          "vh": {
+            "max": 14.341590881347656,
+            "mean": -17.078610803751225,
+            "min": -100.00000762939453,
+            "std": 4.663105771461046
+          },
+          "vv": {
+            "max": 23.527345657348633,
+            "mean": -10.827657910946472,
+            "min": -100.00000762939453,
+            "std": 4.594113736898762
+          }
+        },
+        "sentinel2_l2a": {
+          "B01": {
+            "max": 20941.0,
+            "mean": 1413.2973431877117,
+            "min": 0.0,
+            "std": 2485.651834607235
+          },
+          "B02": {
+            "max": 21416.0,
+            "mean": 1467.0320453898973,
+            "min": 0.0,
+            "std": 2445.9084292375514
+          },
+          "B03": {
+            "max": 19464.0,
+            "mean": 1622.3580828118386,
+            "min": 0.0,
+            "std": 2312.840134301498
+          },
+          "B04": {
+            "max": 18472.0,
+            "mean": 1681.283036174984,
+            "min": 0.0,
+            "std": 2329.6700720969498
+          },
+          "B05": {
+            "max": 17972.0,
+            "mean": 2054.61230013958,
+            "min": 0.0,
+            "std": 2276.906768490523
+          },
+          "B06": {
+            "max": 17371.0,
+            "mean": 2734.7885423833086,
+            "min": 0.0,
+            "std": 2032.490293013085
+          },
+          "B07": {
+            "max": 16782.0,
+            "mean": 2973.0150742882092,
+            "min": 0.0,
+            "std": 1946.437171836288
+          },
+          "B08": {
+            "max": 16968.0,
+            "mean": 3121.174644931467,
+            "min": 0.0,
+            "std": 1985.3457516986357
+          },
+          "B09": {
+            "max": 17221.0,
+            "mean": 3382.1107631906225,
+            "min": 0.0,
+            "std": 2353.0501506566034
+          },
+          "B11": {
+            "max": 13828.0,
+            "mean": 2115.961457203244,
+            "min": 0.0,
+            "std": 1227.509212362813
+          },
+          "B12": {
+            "max": 12059.0,
+            "mean": 1494.1135347758784,
+            "min": 0.0,
+            "std": 1093.2323285876494
+          },
+          "B8A": {
+            "max": 16061.0,
+            "mean": 3151.75447846105,
+            "min": 0.0,
+            "std": 1844.0776980491605
+          }
+        }
+      },
+      "num_classes": 1,
+      "num_timesteps": 12,
+      "packaged_config": "fluxnet_rgpp",
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/fluxnet/rslearn_dataset_10m",
+      "split_stats": {
+        "test": {
+          "count": 1000
+        },
+        "train": {
+          "count": 1000
+        },
+        "val": {
+          "count": 1000
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": null,
+      "task_type": "scalar_regression",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/fluxnet_rgpp",
       "window_size": 32
     },
     "forest_loss_driver": {
@@ -6175,6 +6431,139 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/us_trees_year_aligned",
       "window_size": 32
     },
+    "usdm_change26": {
+      "classes": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "config_json_sha256": "1ee0bd44ee696ddebb2fec255324143a51f626a41505eaddd71205c8eaf822f7",
+      "embedding_products": {},
+      "end_time": null,
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "sentinel2_l2a"
+      ],
+      "name": "usdm_change26",
+      "norm_stats": {
+        "sentinel1": {
+          "vh": {
+            "max": 7.0598530769348145,
+            "mean": -16.99780176313929,
+            "min": -100.00000762939453,
+            "std": 5.151190155873324
+          },
+          "vv": {
+            "max": 19.5443115234375,
+            "mean": -10.846634219817574,
+            "min": -100.00000762939453,
+            "std": 5.060979532607727
+          }
+        },
+        "sentinel2_l2a": {
+          "B01": {
+            "max": 18734.0,
+            "mean": 1096.0803632730608,
+            "min": 0.0,
+            "std": 1975.559453725406
+          },
+          "B02": {
+            "max": 19496.0,
+            "mean": 1194.9742228446016,
+            "min": 0.0,
+            "std": 1998.7130252025424
+          },
+          "B03": {
+            "max": 18136.0,
+            "mean": 1393.1780548185272,
+            "min": 0.0,
+            "std": 1919.716200305574
+          },
+          "B04": {
+            "max": 17240.0,
+            "mean": 1487.0372590736374,
+            "min": 0.0,
+            "std": 1952.2280258718927
+          },
+          "B05": {
+            "max": 16853.0,
+            "mean": 1849.389916715802,
+            "min": 0.0,
+            "std": 1890.5201821206444
+          },
+          "B06": {
+            "max": 16532.0,
+            "mean": 2532.8200569968553,
+            "min": 0.0,
+            "std": 1703.0960439959504
+          },
+          "B07": {
+            "max": 16310.0,
+            "mean": 2786.503164553852,
+            "min": 0.0,
+            "std": 1659.8222104164804
+          },
+          "B08": {
+            "max": 16216.0,
+            "mean": 2935.9171224777256,
+            "min": 0.0,
+            "std": 1698.2305094365443
+          },
+          "B09": {
+            "max": 17472.0,
+            "mean": 3115.571071966719,
+            "min": 0.0,
+            "std": 1886.1145179750308
+          },
+          "B11": {
+            "max": 15233.0,
+            "mean": 2310.4375281708594,
+            "min": 0.0,
+            "std": 1164.2318420359973
+          },
+          "B12": {
+            "max": 15126.0,
+            "mean": 1640.8748530038,
+            "min": 0.0,
+            "std": 1066.9670221594026
+          },
+          "B8A": {
+            "max": 15638.0,
+            "mean": 2986.5248401467506,
+            "min": 0.0,
+            "std": 1584.331665182151
+          }
+        }
+      },
+      "num_classes": 7,
+      "num_timesteps": 12,
+      "packaged_config": "usdm_change26",
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/usdm/rslearn_dataset_10m",
+      "split_stats": {
+        "test": {
+          "count": 994
+        },
+        "train": {
+          "count": 994
+        },
+        "val": {
+          "count": 994
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": null,
+      "task_type": "classification",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/usdm_change26",
+      "window_size": 32
+    },
     "yemen_crop": {
       "classes": [
         "0",
@@ -6296,6 +6685,6 @@
       "window_size": 16
     }
   },
-  "updated_at": "2026-11-10T23:53:42.681162",
+  "updated_at": "2026-12-19T01:36:58.737284",
   "version": "1.0"
 }
