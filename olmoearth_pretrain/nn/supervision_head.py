@@ -65,7 +65,8 @@ class SupervisionModalityConfig(Config):
             across all continuous reconstruction targets.
         mask_negatives: If True, negative targets are ignored like MISSING_VALUE. For
             non-negative targets whose unlabelled pixels carry a negative fill value
-            (e.g. BlueTopo depth when it is also a decode target).
+            (e.g. BlueTopo depth when it is also a decode target). Binary
+            classification always ignores negative values, per band.
         class_match_tolerance: For classification only. If set, a pixel whose
             normalized value is farther than this from every entry of
             ``class_values`` is treated as invalid (excluded from the loss) instead
@@ -274,7 +275,12 @@ def _compute_per_modality_losses(
             per_modality_losses[name] = (0 * pred.sum()).to(dtype)
             continue
 
-        valid_mask = _build_valid_mask(raw_target, cfg.mask_negatives)
+        if cfg.task_type == SupervisionTaskType.BINARY_CLASSIFICATION:
+            # Each band of a multi-band binary target can be missing on its own
+            # (e.g. WorldCereal crop-type products with no data at a pixel).
+            valid_mask = _build_band_valid_mask(raw_target)
+        else:
+            valid_mask = _build_valid_mask(raw_target, cfg.mask_negatives)
 
         if not valid_mask.any():
             per_modality_losses[name] = (0 * pred.sum()).to(dtype)
@@ -341,6 +347,17 @@ def compute_supervision_loss(
     return total_loss, per_modality_losses
 
 
+def _build_band_valid_mask(raw_target: Tensor) -> Tensor:
+    """Bool mask that is True where each band holds a usable target [B, H, W, T, C].
+
+    For binary targets, MISSING_VALUE and any other negative value (e.g. WorldCereal
+    nodata, WORLDCEREAL_NODATA / 100 after normalization) are invalid in their band only.
+    A BCE target must lie in [0, 1], so a negative value is never a label, whatever
+    mask_negatives says.
+    """
+    return (raw_target != MISSING_VALUE) & (raw_target >= 0)
+
+
 def _build_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tensor:
     """Bool mask that is True where all bands are non-missing [B, H, W]."""
     if mask_negatives:
@@ -386,14 +403,21 @@ def _binary_classification_loss(
 ) -> Tensor:
     """BCE loss for multi-band binary modalities (e.g., OSM raster, WorldCereal).
 
+    valid_mask is either per pixel ([B, H, W, T], shared by every band) or per band
+    ([B, H, W, T, C]); a band that is invalid at a pixel is left out of the loss and of
+    that band's positive rate.
+
     If pos_weight is True, computes per-channel positive frequency over this
     batch's valid pixels and applies pos_weight = (1 - p) / p in BCE. The
     loss-minimizing constant solution moves from sigmoid(z) = p (loss = entropy
     of prior) to sigmoid(z) = 0.5 (loss = log(2)), so the model can't get away
     with predict-prior collapse.
     """
-    # pred, raw_target: [B, H, W, T, C]; valid_mask: [B, H, W, T]
-    valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
+    # pred, raw_target: [B, H, W, T, C]; valid_mask: [B, H, W, T] or [B, H, W, T, C]
+    if valid_mask.dim() == pred.dim():
+        valid_expanded = valid_mask
+    else:
+        valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
 
     if not pos_weight:
         pred_flat = pred[valid_expanded]
@@ -402,11 +426,17 @@ def _binary_classification_loss(
             pred_flat.float(), target_flat.float()
         ).to(pred.dtype)
 
-    # Per-channel positive rate from the batch's valid pixels.
-    valid_mask_f = valid_mask.float().unsqueeze(-1)  # [B, H, W, T, 1]
-    valid_count = valid_mask_f.sum().clamp(min=1.0)
-    pos_count_per_ch = (raw_target.float() * valid_mask_f).sum(dim=(0, 1, 2, 3))  # [C]
-    p_pos = (pos_count_per_ch / valid_count).clamp(min=1e-3, max=1.0 - 1e-3)
+    # Per-channel positive rate from each channel's valid pixels in the batch.
+    valid_f = valid_expanded.float()  # [B, H, W, T, C]
+    valid_count_per_ch = valid_f.sum(dim=(0, 1, 2, 3)).clamp(min=1.0)  # [C]
+    # Invalid entries can hold MISSING_VALUE or a negative fill: zero them first.
+    target_f = torch.where(
+        valid_expanded,
+        raw_target.float(),
+        torch.zeros_like(raw_target, dtype=torch.float32),
+    )
+    pos_count_per_ch = target_f.sum(dim=(0, 1, 2, 3))  # [C]
+    p_pos = (pos_count_per_ch / valid_count_per_ch).clamp(min=1e-3, max=1.0 - 1e-3)
     pos_weight_tensor = (1.0 - p_pos) / p_pos  # [C], broadcasts on last dim
 
     elementwise_loss = F.binary_cross_entropy_with_logits(

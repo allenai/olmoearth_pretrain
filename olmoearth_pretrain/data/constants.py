@@ -28,6 +28,12 @@ BASE_GSD = 10
 # Default nodata value for Sentinel-1 data.
 SENTINEL1_NODATA = -32768
 
+# WorldCereal value for pixels with no data in a band (the product's 255). Stored values
+# are otherwise 0 (not this crop, including 254 "not cropland") or 100. It is negative
+# so that supervision with mask_negatives ignores it per band, and small so that it
+# stays a plain value (-0.01 after /100 normalization) as a target-encoder input.
+WORLDCEREAL_NODATA = -1
+
 # Number of timesteps for YEAR data.
 YEAR_NUM_TIMESTEPS = 12
 
