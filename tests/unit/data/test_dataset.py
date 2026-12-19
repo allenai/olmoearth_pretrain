@@ -1,6 +1,7 @@
 """Unit tests for the dataset module."""
 
 import importlib
+import shutil
 from logging import getLogger
 from pathlib import Path
 
@@ -246,6 +247,28 @@ class TestOlmoEarthDataset:
         assert len(cropped_timestamps) == 9
         assert len(cropped_missing_timesteps_masks[Modality.SENTINEL2_L2A.name]) == 9
         assert len(cropped_missing_timesteps_masks[Modality.LANDSAT.name]) == 9
+
+    def test_fingerprint_differs_for_renamed_h5_folder(
+        self, setup_h5py_dir_20_samples: UPath, tmp_path: Path
+    ) -> None:
+        """Copies with the same tile path, modalities and size but another h5 folder differ."""
+        # <tile path>/<h5 folder>/<modalities>/<num samples>: keep the tile path, the
+        # modalities and the size, and change only the h5 folder name.
+        source = Path(str(setup_h5py_dir_20_samples))
+        modalities_and_size = source.relative_to(source.parent.parent)
+        copies = []
+        for h5_folder in ("h5py_data_a", "h5py_data_b"):
+            target = tmp_path / h5_folder / modalities_and_size
+            shutil.copytree(source, target)
+            dataset = OlmoEarthDataset(
+                h5py_dir=UPath(target),
+                training_modalities=["sentinel2_l2a", "sentinel1"],
+                dtype=np.float32,
+                normalize=False,
+            )
+            dataset.prepare()
+            copies.append(dataset)
+        assert copies[0].fingerprint != copies[1].fingerprint
 
     def test_prepare_and_filter_sample_indices_by_dataset_percentage(
         self, setup_h5py_dir_20_samples: UPath
