@@ -125,6 +125,17 @@ def check_reads(h5py_dir: Path, args: argparse.Namespace) -> int:
     ]
     full_config, loader_config = build_configs(common)
     crop_config, _ = build_configs(common + ["--dataset.read_crop_only=true"])
+    # A set smaller than one global batch has no full batch, so the loader would draw
+    # no crop arguments; use one batch of the whole set instead.
+    probe = full_config.build()
+    probe.prepare()
+    assert probe.sample_indices is not None
+    if len(probe.sample_indices) < loader_config.global_batch_size:
+        print(
+            f"  {len(probe.sample_indices)} samples, fewer than the global batch "
+            f"({loader_config.global_batch_size}): drawing crops for one batch of all"
+        )
+        loader_config.global_batch_size = len(probe.sample_indices)
     item_args = _loader_args(full_config, loader_config, args.n_samples)
     datasets = {"full read": full_config.build(), "read_crop_only": crop_config.build()}
     for dataset in datasets.values():
