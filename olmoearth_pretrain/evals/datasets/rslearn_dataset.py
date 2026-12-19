@@ -288,10 +288,13 @@ def _parse_duration(text: Any) -> timedelta | None:
 def mosaic_periods_from_dataset_config(
     model_config: dict[str, Any], source_path: str
 ) -> dict[str, timedelta]:
-    """Input name -> mosaic period of its layer, for PER_PERIOD_MOSAIC layers.
+    """Input name -> mosaic period of its layer, for layers built one group per period.
 
-    Read from the rslearn dataset's config.json, so a dataset whose layers do
-    not build one mosaic per period (or that has no readable config) gets {}.
+    rslearn builds at most one item group per period when a layer's query sets
+    ``period_duration`` (any space mode), and for the deprecated PER_PERIOD_MOSAIC
+    mode, whose period defaults to 30 days. Read from the rslearn dataset's
+    config.json, so a dataset whose layers are not built per period (or that has
+    no readable config) gets {}.
     """
     try:
         layers = json.loads((UPath(source_path) / "config.json").read_text())["layers"]
@@ -305,9 +308,10 @@ def mosaic_periods_from_dataset_config(
         layer = str(cfg["layers"][0]).split(".")[0]  # "sentinel2.3" -> "sentinel2"
         source = layers.get(layer, {}).get("data_source") or {}
         query = source.get("query_config") or {}
-        if query.get("space_mode") != "PER_PERIOD_MOSAIC":
-            continue
-        period = _parse_duration(query.get("period_duration"))
+        duration = query.get("period_duration")
+        if duration is None and query.get("space_mode") == "PER_PERIOD_MOSAIC":
+            duration = "30d"  # rslearn's default period for this mode
+        period = _parse_duration(duration)
         if period is not None:
             periods[name] = period
     return periods

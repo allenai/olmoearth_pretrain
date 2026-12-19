@@ -805,6 +805,36 @@ class TestMosaicPeriods:
             S1: PERIOD,
         }
 
+    def test_period_modes(self, tmp_path: Any) -> None:
+        """MOSAIC with a period counts; PER_PERIOD_MOSAIC defaults to 30 days."""
+        config = {
+            "layers": {
+                "s2_new": {
+                    "data_source": {
+                        "query_config": {
+                            "space_mode": "MOSAIC",
+                            "period_duration": "14d",
+                        }
+                    }
+                },
+                "s1_old": {
+                    "data_source": {"query_config": {"space_mode": "PER_PERIOD_MOSAIC"}}
+                },
+                "plain": {"data_source": {"query_config": {"space_mode": "MOSAIC"}}},
+            }
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        inputs = {
+            S2: {"layers": ["s2_new"]},
+            S1: {"layers": ["s1_old"]},
+            "other": {"layers": ["plain"]},
+        }
+        model_config = {"data": {"init_args": {"inputs": inputs}}}
+        assert mosaic_periods_from_dataset_config(model_config, str(tmp_path)) == {
+            S2: timedelta(days=14),
+            S1: timedelta(days=30),
+        }
+
     def test_missing_config_gives_none(self, tmp_path: Any) -> None:
         """No config.json: no periods, so the date matching is kept."""
         assert mosaic_periods_from_dataset_config({}, str(tmp_path)) == {}
