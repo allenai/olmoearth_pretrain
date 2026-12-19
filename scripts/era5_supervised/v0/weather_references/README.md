@@ -120,4 +120,46 @@ resumes.
 
 ## Results
 
-Not run yet.
+Run on 2026-12-18. The data read, the ridge, the probes and the from-scratch
+runs at learning rates 1e-5 to 1e-3 ran at commit `4779d631f`; the from-scratch
+runs at 1e-6 and 3e-6 at `3c70bd99d`.
+
+A cell is the test mean ± standard deviation over the three runs, then the val
+mean in brackets. The ridge is a single fit. After the picked recipe comes its
+name (without the `era5enc_` prefix), after the from-scratch score the learning
+rate kept.
+
+| Eval | Metric | Pretrained, reference recipe | Pretrained, recipe picked on val | From scratch | Ridge on weather summaries | Random init |
+|---|---|---|---|---|---|---|
+| `lfmc_woody` | R2 | 0.311 ± 0.008 (0.314) | 0.307 ± 0.015 (0.314), `1504_ln_shd1536` | 0.384 ± 0.007 (0.305), lr 1e-5 | 0.316 (0.296) | 0.338 ± 0.022 (0.279) |
+| `dfmc_1000h` | R2 | 0.259 ± 0.049 (0.090) | 0.268 ± 0.039 (0.177), `1607_doyc_d512` | 0.228 ± 0.038 (0.236), lr 1e-5 | 0.237 (0.029) | 0.260 ± 0.004 (0.043) |
+| `burn_risk` | F1, burned class | 0.494 ± 0.030 (0.597) | 0.494 ± 0.030 (0.597), `1601_doyc` | 0.523 ± 0.018 (0.619), lr 3e-5 | 0.367 (0.573) | 0.477 ± 0.017 (0.564) |
+| `fluxnet_rgpp` | R2 | 0.506 ± 0.021 (0.438) | 0.532 ± 0.010 (0.475), `1505_ln_shd768_sd2` | 0.480 ± 0.005 (0.479), lr 1e-5 | 0.546 (0.510) | 0.465 ± 0.027 (0.452) |
+| `usdm_change_last35d` | R2 | 0.235 ± 0.024 (0.227) | 0.239 ± 0.066 (0.255), `1606_doyc_kpe` | 0.330 ± 0.028 (0.298), lr 1e-4 | 0.353 (0.308) | 0.060 ± 0.021 (0.211) |
+| `usdm_change_whole_window` | R2 | -0.013 ± 0.022 (0.133) | 0.028 ± 0.118 (0.144), `1407_halo75_nogate_ln` | 0.053 ± 0.052 (0.227), lr 1e-5 | 0.353 (0.308) | 0.018 ± 0.035 (0.163) |
+| `snow_covered_days` | R2 | 0.914 ± 0.004 (0.904) | 0.917 ± 0.002 (0.906), `1607_doyc_d512` | 0.923 ± 0.001 (0.912), lr 3e-5 | 0.908 (0.883) | 0.858 ± 0.005 (0.842) |
+| `crop_yield_maize` | R2 | 0.587 ± 0.003 (0.583) | 0.582 ± 0.015 (0.583), `1504_ln_shd1536` | 0.675 ± 0.013 (0.654), lr 1e-5 | 0.559 (0.517) | 0.535 ± 0.011 (0.479) |
+| `crop_yield_wheat` | R2 | 0.513 ± 0.014 (0.652) | 0.513 ± 0.018 (0.658), `1504_ln_shd1536` | 0.596 ± 0.012 (0.692), lr 3e-5 | 0.551 (0.622) | 0.447 ± 0.018 (0.574) |
+
+- From scratch gives the best weather-only test score on five rows: maize,
+  wheat, LFMC, burn risk and snow. The ridge is best on FLUXNET and on both
+  USDM rows. On DFMC the four references are within one standard deviation.
+- Pretraining lifts the frozen encoder above random init on snow, maize,
+  wheat, FLUXNET and USDM read from the last 35 days. It makes no measurable
+  difference on DFMC or burn risk. On LFMC random init is higher on test and
+  lower on val.
+- The frozen pretrained encoder is 0.07 to 0.10 below the same encoder trained
+  from scratch on maize, wheat, LFMC and USDM read from the last 35 days.
+  Fine-tuning the pretrained encoder was not run.
+- USDM read from the whole series does not carry over to test for any encoder
+  reference (test between -0.01 and 0.05, val between 0.13 and 0.23).
+- The recipe picked on val is within 0.05 of the reference recipe on test on
+  every row.
+- DFMC val and test do not move together (test 0.23 to 0.27, val 0.03 to
+  0.24), so choices made on val are weak for this eval.
+
+Windows with no ERA5 data at all are kept: 19 of 2,500 for burn risk and 30 of
+5,000 for LFMC. The encoder sees them as missing and the ridge fills in the
+train mean.
+
+`table.json` in the results folder holds val and test for every recipe.
