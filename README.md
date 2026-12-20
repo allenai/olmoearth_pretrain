@@ -55,7 +55,7 @@ We iteratively release improvements to our OlmoEarth models. These are recorded 
 <details>
 <summary>v1 </summary>
 
-The v1 models were trained using the scripts in [`scripts/official/v1`](scripts/official/v1/). We describe this model in the [original OlmoEarth report](arxiv.org/abs/2511.13655).
+The v1 models were trained using the scripts in [`scripts/official/v1`](scripts/official/v1/). We describe this model in the [original OlmoEarth report](https://arxiv.org/abs/2511.13655).
 
 | Model Size | Weights | Encoder Params | Decoder Params |
 | --- | --- | --- | --- |
