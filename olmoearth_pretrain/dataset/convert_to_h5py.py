@@ -1001,6 +1001,12 @@ class ConvertToH5py:
             ),
             "shuffle": bool(self.shuffle) if self.shuffle is not None else None,
             "spatial_chunk_px": self.spatial_chunk_px,
+            # As a list, so the value read back from JSON compares equal.
+            "chunk_options": (
+                [int(size) for size in self.chunk_options]
+                if isinstance(self.chunk_options, tuple | list)
+                else self.chunk_options
+            ),
         }
 
     def save_compression_settings(self) -> None:
