@@ -96,6 +96,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         projection_only_target: bool = False,
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
+        feature_distill_projector: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -120,6 +121,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 full copy of the encoder that the train module EMA-updates and runs
                 to full depth for a second latent target, predicted by the
                 decoder's aux output head (in addition to ``target_encoder``).
+            feature_distill_projector: Optional training-only projection of the
+                encoder's output tokens to a frozen teacher's width, used by the
+                train module's token-feature distillation (never by the forward).
         """
         super().__init__()
         self.encoder = encoder
@@ -141,6 +145,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.ema_target_encoder = deepcopy(self.encoder)
             for p in self.ema_target_encoder.parameters():
                 p.requires_grad = False
+        self.feature_distill_projector = feature_distill_projector
 
     def forward(
         self,
@@ -349,6 +354,9 @@ class LatentMIMConfig(Config):
     # Second latent target from an EMA copy of the encoder at full depth (predicted by
     # the decoder's aux output head, which this requires); see LatentMIM.
     ema_target_encoder: bool = False
+    # Width of the frozen teacher of the train module's token-feature distillation:
+    # adds a training-only linear projection of the encoder output tokens to it.
+    feature_distill_dim: int | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -458,6 +466,13 @@ class LatentMIMConfig(Config):
                 in_dim=decoder_out,
                 tokenization_config=self.encoder_config.tokenization_config,
             )
+        feature_distill_projector = None
+        if self.feature_distill_dim is not None:
+            feature_distill_projector = nn.Linear(
+                self.encoder_config.output_embedding_size
+                or self.encoder_config.embedding_size,
+                self.feature_distill_dim,
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -467,4 +482,5 @@ class LatentMIMConfig(Config):
             projection_only_target=self.projection_only_target,
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
+            feature_distill_projector=feature_distill_projector,
         )
