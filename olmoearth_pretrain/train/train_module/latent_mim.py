@@ -654,10 +654,6 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 pixel_offsets=pixel_offsets,
                 pixel_window=pixel_window,
             )
-        if pixel_window is not None:
-            raise NotImplementedError(
-                "chunked model forward with the fine-patch teacher window"
-            )
         chunk_size = -(-batch.batch_size // num_chunks)
         chunks = split_masked_batch(batch, chunk_size)
 
@@ -665,13 +661,34 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             return None if t is None else t[i * chunk_size : (i + 1) * chunk_size]
 
         def run_chunk(i: int) -> tuple[Any, ...]:
-            return self.model(
+            # The fine-patch window covers the first n samples of the microbatch:
+            # each chunk gets the window rows of its own samples (none for the chunks
+            # past sample n).
+            chunk_window = None
+            if pixel_window is not None:
+                rows0, cols0, window = pixel_window
+                chunk_rows0 = _slice(rows0, i)
+                assert chunk_rows0 is not None
+                if chunk_rows0.shape[0] > 0:
+                    chunk_cols0 = _slice(cols0, i)
+                    assert chunk_cols0 is not None
+                    chunk_window = (chunk_rows0, chunk_cols0, window)
+            outputs = self.model(
                 chunks[i],
                 patch_size,
                 query_pixel_shift=_slice(query_pixel_shift, i),
                 location_query_patch_size=location_query_patch_size,
                 pixel_offsets=_slice(pixel_offsets, i),
+                pixel_window=chunk_window,
             )
+            if pixel_window is not None and chunk_window is None:
+                # Same output structure as the chunks with window samples.
+                student_outputs = outputs[6]
+                tokens = student_outputs["location_tokens"]
+                student_outputs["window_location_tokens"] = tokens.new_zeros(
+                    (0, pixel_window[2], pixel_window[2], tokens.shape[-1])
+                )
+            return outputs
 
         logger.info(
             f"Chunked model forward: {len(chunks)} chunks of <= {chunk_size} samples"

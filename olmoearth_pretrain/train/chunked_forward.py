@@ -67,7 +67,10 @@ class _ChunkedForward(torch.autograd.Function):
             for j, leaf in enumerate(chunk_leaves[0])
             if isinstance(leaf, torch.Tensor)
         ]
-        sizes = None
+        # Per output: its chunk sizes along dim 0. Most outputs hold every sample of
+        # the chunk; an output over a subset of the samples (e.g. the fine-patch
+        # distillation window tokens) has its own sizes, possibly 0 for a chunk.
+        sizes: list[list[int]] = []
         outputs = []
         for j in tensor_positions:
             parts = [leaves[j] for leaves in chunk_leaves]
@@ -75,16 +78,9 @@ class _ChunkedForward(torch.autograd.Function):
                 raise ValueError(
                     f"chunked_forward: output {j} is a scalar, not batch-major"
                 )
-            part_sizes = [p.shape[0] for p in parts]
-            if sizes is None:
-                sizes = part_sizes
-            if part_sizes != sizes:
-                raise ValueError(
-                    "chunked_forward: every output tensor must be batch-major "
-                    f"(output {j} has chunk sizes {part_sizes}, expected {sizes})"
-                )
+            sizes.append([p.shape[0] for p in parts])
             outputs.append(torch.cat(parts))
-        ctx.sizes = sizes or []
+        ctx.sizes = sizes
         ctx.tensor_positions = tensor_positions
         holder["spec"] = spec
         # Non-tensor leaves only: the tensors are the (concatenated) outputs.
@@ -99,9 +95,12 @@ class _ChunkedForward(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grads: torch.Tensor | None) -> tuple[None, ...]:
-        offsets = [0]
-        for n in ctx.sizes:
-            offsets.append(offsets[-1] + n)
+        offsets = []
+        for output_sizes in ctx.sizes:
+            output_offsets = [0]
+            for n in output_sizes:
+                output_offsets.append(output_offsets[-1] + n)
+            offsets.append(output_offsets)
         devices = [ctx.device] if ctx.device.type == "cuda" else []
         enabled, dtype = ctx.autocast
         for i in range(ctx.num_chunks):
@@ -121,7 +120,7 @@ class _ChunkedForward(torch.autograd.Function):
                 if grad is None or not leaf.requires_grad:
                     continue
                 roots.append(leaf)
-                root_grads.append(grad[offsets[i] : offsets[i + 1]])
+                root_grads.append(grad[offsets[k][i] : offsets[k][i + 1]])
             if roots:
                 torch.autograd.backward(roots, root_grads)
             del leaves, roots, root_grads

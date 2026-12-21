@@ -59,8 +59,11 @@ def _fp32_matmul_highest():
     torch.set_float32_matmul_precision(previous)
 
 
-def _model_config() -> LatentMIMConfig:
-    """Arm M in miniature: pooler + student, pixel targets, supervision, distillation."""
+def _model_config(mixed_target: bool = False) -> LatentMIMConfig:
+    """Arm M in miniature: pooler + student, pixel targets, supervision, distillation.
+
+    ``mixed_target`` adds arm E's EMA target encoder and decoder aux head (round 4).
+    """
     common = dict(
         supported_modality_names=MODALITIES,
         num_heads=2,
@@ -85,6 +88,7 @@ def _model_config() -> LatentMIMConfig:
             decoder_embedding_size=16,
             use_attention_pooler=True,
             pooler_dim=16,
+            aux_output_head=mixed_target,
             **common,
         ),
         supervision_head_config=SupervisionHeadConfig(
@@ -106,15 +110,18 @@ def _model_config() -> LatentMIMConfig:
             back_projection_hidden=8, gram_max_tokens=10_000
         ),
         projection_only_target=True,
+        ema_target_encoder=mixed_target,
     )
 
 
 def _train_module(
-    max_forward_location_queries: int | None, cast_once: bool | None = None
+    max_forward_location_queries: int | None,
+    cast_once: bool | None = None,
+    mixed_target: bool = False,
 ) -> LatentMIMTrainModule:
     """``cast_once`` None: fp32; False: bf16 autocast; True: bf16 autocast + cast-once."""
     torch.manual_seed(0)
-    model = _model_config().build()
+    model = _model_config(mixed_target).build()
     config = LatentMIMTrainModuleConfig(
         optim_config=AdamWConfig(lr=1e-4, weight_decay=0.0),
         rank_microbatch_size=64,
@@ -131,6 +138,8 @@ def _train_module(
         pixel_targets=True,
         ema_decay=(1.0, 1.0),
         max_forward_location_queries=max_forward_location_queries,
+        ema_target_decay=(0.999, 1.0) if mixed_target else None,
+        ema_target_modalities=[S2] if mixed_target else None,
         autocast_precision=None if cast_once is None else DType.bfloat16,
         cast_linear_weights_once=bool(cast_once),
     )
@@ -166,9 +175,14 @@ def _batch(b: int = 6, hw: int = 8, t: int = 2) -> MaskedOlmoEarthSample:
 
 
 def _loss_and_grads(
-    max_forward_location_queries: int | None, patch_size: int, lqps: int
+    max_forward_location_queries: int | None,
+    patch_size: int,
+    lqps: int,
+    mixed_target: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], LatentMIMTrainModule]:
-    train_module = _train_module(max_forward_location_queries)
+    train_module = _train_module(
+        max_forward_location_queries, mixed_target=mixed_target
+    )
     batch = _batch()
     torch.manual_seed(2)  # the pixel-target draw
     loss, _, _, _, _ = train_module.model_forward(
@@ -207,6 +221,26 @@ def test_chunked_forward_matches_full_batch(
         assert grads_c.keys() == grads.keys()
         for name, g in grads.items():
             _assert_grad_close(grads_c[name], g, name)
+
+
+def test_chunked_forward_matches_full_batch_mixed_target(
+    set_random_seeds: None,
+) -> None:
+    """Round-4 best recipe: pixel targets + the EMA-encoder target, chunked = full."""
+    patch_size, lqps = 4, 1
+    loss, grads, full = _loss_and_grads(None, patch_size, lqps, mixed_target=True)
+    assert full.model.ema_target_encoder is not None
+    assert "decoder.to_aux_output_embed.weight" in grads
+    batch = _batch()
+    limit = batch.batch_size * 64 // 2
+    loss_c, grads_c, chunked = _loss_and_grads(
+        limit, patch_size, lqps, mixed_target=True
+    )
+    assert chunked.num_forward_chunks(batch, patch_size, lqps) == 2
+    torch.testing.assert_close(loss_c, loss, rtol=1e-5, atol=1e-6)
+    assert grads_c.keys() == grads.keys()
+    for name, g in grads.items():
+        _assert_grad_close(grads_c[name], g, name)
 
 
 def test_train_batch_chunked_matches_full(set_random_seeds: None) -> None:

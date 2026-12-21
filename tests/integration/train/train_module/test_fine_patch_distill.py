@@ -327,6 +327,77 @@ def test_train_batch_grads(
     assert q.grad is not None and q.grad.abs().sum() > 0
 
 
+@pytest.fixture
+def fp32_matmul_highest():  # type: ignore[no-untyped-def]
+    """Exact fp32 matmuls (importing the train callbacks sets "medium" process-wide)."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(previous)
+
+
+@pytest.mark.parametrize("num_window_samples", [1, 3])
+def test_chunked_forward_matches_full_batch(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    train_module_config: LatentMIMTrainModuleConfig,
+    fp32_matmul_highest: None,
+    num_window_samples: int,
+) -> None:
+    """Chunked (``max_forward_location_queries``) = unchunked, window in some chunks.
+
+    With one window sample the later chunks have none (an empty window output).
+    """
+    patch_size, batch = _batch(samples_without_missing_modalities)
+    assert batch.batch_size == 3
+    # The chunk-count rule needs every spatial modality on the base pixel grid.
+    off_grid = {
+        m: None
+        for name in batch.modalities
+        if Modality.get(name).is_spatial
+        and Modality.get(name).image_tile_size_factor != 1
+        for m in (name, batch.get_masked_modality_name(name))
+    }
+    batch = batch._replace(**off_grid)
+    window = (
+        torch.arange(num_window_samples) % 2,
+        torch.zeros(num_window_samples, dtype=torch.long),
+        WINDOW,
+    )
+    results = []
+    for limit in (None, 1):
+        config = copy.deepcopy(train_module_config)
+        config.max_forward_location_queries = limit
+        torch.manual_seed(0)
+        train_module, _ = _build(config, _model_config().build())
+        train_module._draw_distill_window = MagicMock(return_value=window)  # type: ignore
+        assert train_module.num_forward_chunks(batch, patch_size, None) == (
+            1 if limit is None else 3
+        )
+        torch.manual_seed(1)
+        loss = train_module.model_forward(
+            batch, patch_size, train_module.token_exit_cfg
+        )[0]
+        loss.backward()
+        results.append(
+            (
+                loss.detach(),
+                {
+                    n: p.grad.clone()
+                    for n, p in train_module.model.named_parameters()
+                    if p.grad is not None
+                },
+            )
+        )
+    (loss_full, grads_full), (loss_chunked, grads_chunked) = results
+    # The contrastive loss is exact; the gradients differ by fp32 summation order.
+    torch.testing.assert_close(loss_chunked, loss_full, rtol=1e-5, atol=1e-6)
+    assert grads_chunked.keys() == grads_full.keys()
+    assert "encoder.attention_pooler.learned_query" in grads_full
+    for name, g in grads_full.items():
+        err = (grads_chunked[name] - g).norm() / g.norm().clamp(min=1e-12)
+        assert err < 1e-4, f"{name}: relative gradient error {err:.2e}"
+
+
 def test_distill_loss_reaches_encoder_and_pooler(
     samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
     model: LatentMIM,
