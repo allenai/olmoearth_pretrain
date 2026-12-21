@@ -136,3 +136,20 @@ def fine_patch_distill_loss(
     loss = F.smooth_l1_loss(s, t, beta=beta)
     cosine = F.cosine_similarity(s.detach(), t, dim=-1).mean()
     return loss, cosine
+
+
+def gram_distill_loss(student: Tensor, teacher: Tensor) -> Tensor:
+    """Gram-anchoring loss between the student's and the teacher's window tokens.
+
+    DINOv3's Gram objective with a finer-patch teacher: both ``[n, W, W, D]`` grids
+    are L2-normalized per token and flattened to ``[n, W*W, D]``; the loss is the
+    mean squared difference of the two ``W*W x W*W`` cosine-similarity (Gram)
+    matrices of each sample. It constrains the similarity structure between the
+    window's pixels, not the feature values. Computed in float32.
+    """
+    n, d = student.shape[0], student.shape[-1]
+    s = F.normalize(student.float().reshape(n, -1, d), dim=-1)
+    t = F.normalize(teacher.float().reshape(n, -1, d), dim=-1)
+    gram_s = s @ s.transpose(1, 2)
+    gram_t = t @ t.transpose(1, 2)
+    return F.mse_loss(gram_s, gram_t)

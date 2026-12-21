@@ -34,6 +34,7 @@ from olmoearth_pretrain.train.chunked_forward import chunked_forward
 from olmoearth_pretrain.train.fine_patch_distill import (
     crop_pixel_window,
     fine_patch_distill_loss,
+    gram_distill_loss,
     load_frozen_teacher_encoder,
     num_distill_samples,
     sample_side,
@@ -93,6 +94,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             tokens (``fine_patch_distill.num_distill_samples``); sets how many
             samples of each microbatch get a teacher window.
         distill_loss_weight: Weight on the smooth-L1 distillation loss.
+        distill_gram_loss_weight: Weight on the Gram-anchoring loss between the
+            student's and the teacher's window tokens (0 = off; see
+            ``fine_patch_distill.gram_distill_loss``).
         distill_max_teacher_timesteps: If set, the teacher sees only the first this
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
@@ -127,6 +131,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_window_px: int = 32
     distill_teacher_cost_budget: float = 150_000.0
     distill_loss_weight: float = 1.0
+    distill_gram_loss_weight: float = 0.0
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
@@ -209,6 +214,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_window_px: int = 32,
         distill_teacher_cost_budget: float = 150_000.0,
         distill_loss_weight: float = 1.0,
+        distill_gram_loss_weight: float = 0.0,
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
@@ -255,6 +261,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_window_px: Pixel window side per distilled sample.
             distill_teacher_cost_budget: Teacher cost per microbatch.
             distill_loss_weight: Weight on the distillation loss.
+            distill_gram_loss_weight: Weight on the Gram-anchoring loss.
             distill_max_teacher_timesteps: Cap on the teacher's timesteps.
             distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
@@ -330,6 +337,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.distill_window_px = distill_window_px
         self.distill_teacher_cost_budget = distill_teacher_cost_budget
         self.distill_loss_weight = distill_loss_weight
+        self.distill_gram_loss_weight = distill_gram_loss_weight
         self.distill_max_teacher_timesteps = distill_max_teacher_timesteps
         self.distill_modalities = distill_modalities
         if distill_teacher_checkpoint is not None:
@@ -881,6 +889,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     if extra_metrics is None:
                         extra_metrics = {}
                     extra_metrics["fine_patch_distill_loss"] = fp_loss.detach()
+                    if self.distill_gram_loss_weight > 0:
+                        gram_loss = gram_distill_loss(
+                            student_outputs["window_location_tokens"],
+                            teacher_window_tokens,
+                        )
+                        loss = loss + self.distill_gram_loss_weight * gram_loss
+                        extra_metrics["fine_patch_gram_loss"] = gram_loss.detach()
                     extra_metrics["fine_patch_distill_cosine"] = fp_cosine
                     extra_metrics["fine_patch_distill_samples"] = torch.tensor(
                         float(teacher_window_tokens.shape[0]), device=self.device

@@ -446,3 +446,37 @@ def test_off_by_default(model: LatentMIM) -> None:
     train_module, _ = _build(config, model)
     assert train_module.distill_teacher is None
     assert "fine_patch_distill" not in train_module.total_loss_name
+
+
+def test_gram_loss_wiring(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """Total = loss without the Gram term + weight * Gram loss; off by default."""
+    from olmoearth_pretrain.train.fine_patch_distill import gram_distill_loss
+
+    patch_size, batch = _batch(samples_without_missing_modalities)
+    results = {}
+    for weight in (0.0, 2.0):
+        config = copy.deepcopy(train_module_config)
+        config.distill_gram_loss_weight = weight
+        train_module, _ = _build(config, copy.deepcopy(model))
+        torch.manual_seed(0)
+        loss, _, _, _, extra = train_module.model_forward(
+            batch, patch_size, train_module.token_exit_cfg
+        )
+        results[weight] = (loss.detach(), extra)
+    assert "fine_patch_gram_loss" not in results[0.0][1]
+    gram = results[2.0][1]["fine_patch_gram_loss"]
+    check_loss_is_a_reasonable_value(gram)
+    assert gram > 0
+    assert torch.allclose(results[2.0][0], results[0.0][0] + 2.0 * gram, atol=1e-6)
+
+    # Scale- and rotation-invariant; zero for identical similarity structure.
+    tokens = torch.randn(2, 4, 4, 16)
+    rotation = torch.linalg.qr(torch.randn(16, 16))[0]
+    assert gram_distill_loss(3.0 * tokens @ rotation, tokens) < 1e-10
+    student = torch.randn(2, 4, 4, 16, requires_grad=True)
+    gram_distill_loss(student, tokens).backward()
+    assert student.grad is not None and student.grad.abs().sum() > 0
