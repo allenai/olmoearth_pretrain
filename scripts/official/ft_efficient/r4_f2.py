@@ -7,6 +7,12 @@ leak-fixed patch embedding and arm M's pixel supervision (4096 location-query
 budget), without the mixed EMA target. The teacher is the frozen arm-E final encoder
 at patch size 2, with arm F's cost budget (150,000 linear-equivalent tokens per
 microbatch) and loss weight 1.0.
+
+The depth-4 pooler makes the location-query forward the memory peak: at the base
+chunk limit (64 * 2048 sample-queries per forward) the 88 px / 1,936-query batch
+shape peaks at 77.5 GiB on a worst-case microbatch and the smokes ran out of memory.
+``MAX_FORWARD_LOCATION_QUERIES`` halves the limit, which keeps every probed shape at
+or below 54 GiB (``r4_mem_probe.py``); the loss is unchanged by chunking.
 """
 
 import r4_best
@@ -20,6 +26,7 @@ from r4_best import (  # noqa: F401  (re-exported for tools that build the confi
 
 PATCH_SIZE = 8
 POOLER_DEPTH = 4
+MAX_FORWARD_LOCATION_QUERIES = 64 * 1024
 
 build_model_config, build_train_module_config, build_dataloader_config = (
     r4_best.make_builders(
@@ -27,6 +34,7 @@ build_model_config, build_train_module_config, build_dataloader_config = (
         max_patch_size=PATCH_SIZE,
         pooler_depth=POOLER_DEPTH,
         mixed_target=False,
+        max_forward_location_queries=MAX_FORWARD_LOCATION_QUERIES,
         distill_teacher_checkpoint=r4_best.E_FINAL_CHECKPOINT,
     )
 )
