@@ -1029,6 +1029,8 @@ class OlmoEarthDataset(Dataset):
             sample's number of timesteps before padding, and the crop's first timestep
             and number of timesteps (applied after the fill).
         """
+        # __getitem__ only takes this path with a token budget.
+        assert args.token_budget is not None
         with _open_h5(self._cached_h5_path(h5_file_path)) as h5file:
             # h5py datasets stand in for the arrays until the crop is known.
             sample_dict: dict[str, Any] = {
