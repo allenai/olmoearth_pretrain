@@ -5,7 +5,7 @@ import torch
 from einops import rearrange
 
 from olmoearth_pretrain.data.constants import Modality, ModalitySpec
-from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchEmbed
+from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchEmbed, StridedConvStem
 from olmoearth_pretrain.nn.flexi_vit import EncoderConfig
 
 
@@ -296,7 +296,7 @@ def test_conv_stem_starts_as_no_op() -> None:
 def test_conv_stem_ignores_invisible_pixels() -> None:
     """Pixels of tokens outside ``pixel_visible`` never reach visible tokens."""
     embed = _make_conv_stem_embed()
-    torch.nn.init.normal_(embed.conv_stem[-1].weight)
+    torch.nn.init.normal_(embed.conv_stem.out.weight)
     x = torch.randn(1, 24, 24, 2, 4)
     token_visible = torch.rand(1, 3, 3, 2) > 0.5
     token_visible[0, 1, 1, :] = True
@@ -322,3 +322,26 @@ def test_conv_stem_strides_must_reach_patch_size() -> None:
             embedding_size=32,
             conv_stem_channels=[8, 8],
         )
+
+
+def test_strided_conv_stem_matches_conv2d() -> None:
+    """The im2col + Linear stem equals 3x3 stride-2 Conv2d layers and a 1x1 Conv2d."""
+    torch.manual_seed(0)
+    stem = StridedConvStem(5, [8, 16], 32)
+    torch.nn.init.normal_(stem.out.weight)
+    convs = []
+    for layer in stem.layers:
+        out_ch, in9 = layer.weight.shape
+        conv = torch.nn.Conv2d(in9 // 9, out_ch, kernel_size=3, stride=2, padding=1)
+        conv.weight.data = rearrange(
+            layer.weight.data, "o (ky kx i) -> o i ky kx", ky=3, kx=3
+        )
+        conv.bias.data = layer.bias.data
+        convs += [conv, torch.nn.ReLU()]
+    final = torch.nn.Conv2d(16, 32, kernel_size=1)
+    final.weight.data = stem.out.weight.data[:, :, None, None]
+    final.bias.data = stem.out.bias.data
+    ref = torch.nn.Sequential(*convs, final)
+    x = torch.randn(3, 12, 20, 5)
+    expected = rearrange(ref(rearrange(x, "n h w c -> n c h w")), "n c h w -> n h w c")
+    assert torch.allclose(stem(x), expected, atol=1e-5)

@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from einops import rearrange
 
 from olmoearth_pretrain.data.constants import MISSING_VALUE
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
@@ -341,3 +342,49 @@ class TestSupervisionHeadConfig:
                 task_type=SupervisionTaskType.CLASSIFICATION,
                 num_output_channels=11,
             )
+
+
+@pytest.mark.parametrize("pixels_per_cell", [1, 2, 3, 4, 8])
+def test_integer_factor_head_matches_unfold_and_resize(pixels_per_cell: int) -> None:
+    """The k^2-per-cell head equals the max_ps^2 unfold + bilinear resize, with grads."""
+    torch.manual_seed(0)
+    cfg = {
+        "worldcover": SupervisionModalityConfig(
+            task_type=SupervisionTaskType.CLASSIFICATION,
+            num_output_channels=11,
+            class_values=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0],
+        ),
+    }
+    head = SupervisionHead(cfg, embedding_dim=D, max_patch_size=MAX_PATCH_SIZE)
+    torch.nn.init.normal_(head.heads["worldcover"].bias)
+    tokens = _make_location_token_grid()
+    h, w = P_H * pixels_per_cell, P_W * pixels_per_cell
+    timestamps = torch.tensor([[1, 1, 2023]], dtype=torch.long).expand(B, -1, -1)
+    batch = MaskedOlmoEarthSample(
+        timestamps=timestamps,
+        worldcover=torch.rand(B, h, w, 1, 1),
+        worldcover_mask=torch.full((B, h, w, 1, 1), MaskValue.DECODER.value),
+    )
+    pred = head(tokens, batch)["worldcover"]
+    raw = head.heads["worldcover"](tokens.unsqueeze(3))
+    reference = SupervisionHead._maybe_interpolate_to_target(
+        rearrange(
+            raw,
+            "b ph pw t (c i j) -> b (ph i) (pw j) t c",
+            c=11,
+            i=MAX_PATCH_SIZE,
+            j=MAX_PATCH_SIZE,
+        ),
+        batch.worldcover,
+    )
+    assert pred.shape == reference.shape == (B, h, w, 1, 11)
+    assert torch.allclose(pred, reference, atol=1e-5)
+    probe = torch.randn_like(pred)
+    grads = torch.autograd.grad(
+        (pred * probe).sum(), [tokens, head.heads["worldcover"].weight]
+    )
+    ref_grads = torch.autograd.grad(
+        (reference * probe).sum(), [tokens, head.heads["worldcover"].weight]
+    )
+    for g, rg in zip(grads, ref_grads, strict=True):
+        assert torch.allclose(g, rg, atol=1e-5)
