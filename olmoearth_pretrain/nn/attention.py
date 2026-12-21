@@ -224,6 +224,8 @@ class Attention(nn.Module):
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj = nn.Linear(attn_dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
+        # Set (to a dict) only around a forward whose q/k/v are read; not state.
+        self.qkv_capture: dict[str, Any] | None = None
 
     def sdpa(
         self,
@@ -422,6 +424,12 @@ class Attention(nn.Module):
             else:
                 q = apply_3d_mixed_rope(q, rope_positions, self.rope_mixed_freqs)
                 k = apply_3d_mixed_rope(k, k_positions, self.rope_mixed_freqs)
+        if self.qkv_capture is not None:
+            # Relation distillation reads the attention's own q, k (after q/k norm
+            # and RoPE) and v; see ``train/relation_distill.py``.
+            self.qkv_capture.update(
+                q=q, k=k, v=v, cu_seqlens=cu_seqlens, attn_mask=attn_mask
+            )
         x = self.sdpa(
             q,
             k,

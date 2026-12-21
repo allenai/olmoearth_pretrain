@@ -41,6 +41,13 @@ from olmoearth_pretrain.train.fine_patch_distill import (
 )
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
+from olmoearth_pretrain.train.relation_distill import (
+    capture_qkv,
+    load_frozen_relation_teacher,
+    num_relation_samples,
+    packed_qkv,
+    relation_distill_loss,
+)
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModule,
@@ -96,6 +103,21 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         distill_max_teacher_timesteps: If set, the teacher sees only the first this
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
+        relation_distill_teacher_checkpoint: If set, distill the token-token relations
+            (Q-K and V-V) of a frozen teacher encoder block into the student's last
+            block, on an extra UNMASKED student forward of a pixel window of part of
+            each microbatch (see ``olmoearth_pretrain.train.relation_distill``).
+        relation_distill_teacher_block: The teacher block (1-indexed) whose relations
+            are the target.
+        relation_distill_window_px: Side of the random pixel window per sample (capped
+            at the sample; a multiple of the patch size is used).
+        relation_distill_token_budget: Tokens per microbatch for the extra student and
+            teacher forwards; sets how many samples get the relation loss.
+        relation_distill_max_rows: Row tokens per sample whose relations (to all of
+            the sample's tokens) are matched.
+        relation_distill_num_heads: Relation heads the q / k / v are re-split into.
+        relation_distill_loss_weight: Weight on the sum of the two relation KLs.
+        relation_distill_modalities: Modalities of the unmasked forwards.
         max_forward_location_queries: If set, a microbatch with more location queries
             than this (samples x queries per sample) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
@@ -129,6 +151,14 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_loss_weight: float = 1.0
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
+    relation_distill_teacher_checkpoint: str | None = None
+    relation_distill_teacher_block: int = 9
+    relation_distill_window_px: int = 32
+    relation_distill_token_budget: int = 36864
+    relation_distill_max_rows: int = 512
+    relation_distill_num_heads: int = 6
+    relation_distill_loss_weight: float = 1.0
+    relation_distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
 
     def build(
@@ -211,6 +241,14 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_loss_weight: float = 1.0,
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
+        relation_distill_teacher_checkpoint: str | None = None,
+        relation_distill_teacher_block: int = 9,
+        relation_distill_window_px: int = 32,
+        relation_distill_token_budget: int = 36864,
+        relation_distill_max_rows: int = 512,
+        relation_distill_num_heads: int = 6,
+        relation_distill_loss_weight: float = 1.0,
+        relation_distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
     ):
         """Initialize the training module.
@@ -257,6 +295,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_loss_weight: Weight on the distillation loss.
             distill_max_teacher_timesteps: Cap on the teacher's timesteps.
             distill_modalities: Modalities the teacher sees.
+            relation_distill_teacher_checkpoint: Frozen teacher for the relation
+                distillation (see ``LatentMIMTrainModuleConfig``).
+            relation_distill_teacher_block: Teacher block (1-indexed) to match.
+            relation_distill_window_px: Pixel window side per distilled sample.
+            relation_distill_token_budget: Tokens per microbatch for the extra forwards.
+            relation_distill_max_rows: Row tokens per sample in the relation loss.
+            relation_distill_num_heads: Relation heads.
+            relation_distill_loss_weight: Weight on the relation loss.
+            relation_distill_modalities: Modalities of the unmasked forwards.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
         """
@@ -348,6 +395,31 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 f"Loaded distillation teacher from {distill_teacher_checkpoint}"
             )
             self.total_loss_name = f"{self.total_loss_name}+fine_patch_distill"
+
+        # Also a plain attribute (see distill_teacher above).
+        self.relation_distill_teacher: torch.nn.Module | None = None
+        self.relation_distill_window_px = relation_distill_window_px
+        self.relation_distill_token_budget = relation_distill_token_budget
+        self.relation_distill_max_rows = relation_distill_max_rows
+        self.relation_distill_num_heads = relation_distill_num_heads
+        self.relation_distill_loss_weight = relation_distill_loss_weight
+        self.relation_distill_modalities = relation_distill_modalities
+        if relation_distill_teacher_checkpoint is not None:
+            if not relation_distill_modalities:
+                raise ValueError(
+                    "relation distillation needs relation_distill_modalities"
+                )
+            self.relation_distill_teacher = load_frozen_relation_teacher(
+                relation_distill_teacher_checkpoint,
+                self.device,
+                relation_distill_teacher_block,
+            )
+            logger.info(
+                "Loaded relation-distillation teacher (block "
+                f"{relation_distill_teacher_block}) from "
+                f"{relation_distill_teacher_checkpoint}"
+            )
+            self.total_loss_name = f"{self.total_loss_name}+relation_distill"
 
         if (
             max_forward_location_queries is not None
@@ -612,6 +684,38 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
         return output_dict["location_tokens"]
 
+    def _draw_relation_crop(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> MaskedOlmoEarthSample | None:
+        """The unmasked pixel-window crop of the first ``n`` samples (or None)."""
+        assert self.relation_distill_modalities is not None
+        modalities = [
+            m for m in batch.modalities if m in self.relation_distill_modalities
+        ]
+        if not modalities:
+            return None
+        side = sample_side(batch, modalities)
+        window = min(self.relation_distill_window_px, side) // patch_size * patch_size
+        if window < patch_size:
+            return None
+        tokens = teacher_tokens_per_sample(batch, modalities, window, patch_size)
+        n = num_relation_samples(
+            batch.batch_size, tokens, self.relation_distill_token_budget
+        )
+        if n == 0:
+            return None
+        rows0 = torch.randint(0, side - window + 1, (n,), device=self.device)
+        cols0 = torch.randint(0, side - window + 1, (n,), device=self.device)
+        return crop_pixel_window(batch.unmask(), modalities, rows0, cols0, window)
+
+    def relation_qkv(
+        self, encoder: torch.nn.Module, crop: MaskedOlmoEarthSample, patch_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Packed ``(q, k, v, cu_seqlens)`` of ``encoder``'s last block on ``crop``."""
+        with capture_qkv(encoder.blocks[-1].attn) as captured:
+            encoder(crop, patch_size=patch_size, skip_attention_pooler=True)
+        return packed_qkv(captured)
+
     def num_forward_chunks(
         self,
         batch: MaskedOlmoEarthSample,
@@ -743,6 +847,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 teacher_window_tokens = self.distill_teacher_forward(
                     batch, pixel_window
                 )
+            relation_crop = None
+            relation_teacher = None
+            if self.relation_distill_teacher is not None:
+                relation_crop = self._draw_relation_crop(batch, patch_size)
+                if relation_crop is not None:
+                    with torch.no_grad():
+                        relation_teacher = self.relation_qkv(
+                            self.relation_distill_teacher, relation_crop, patch_size
+                        )
             (
                 latent,
                 decoded,
@@ -762,6 +875,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
+            relation_student = None
+            if relation_crop is not None:
+                # The extra student forward: the unmasked window, with gradients.
+                relation_student = self.relation_qkv(
+                    self.model.encoder, relation_crop, patch_size
+                )
             ema_target = None
             if self.model.ema_target_encoder is not None:
                 ema_target = self.ema_target_forward(batch, patch_size)
@@ -884,6 +1003,25 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["fine_patch_distill_cosine"] = fp_cosine
                     extra_metrics["fine_patch_distill_samples"] = torch.tensor(
                         float(teacher_window_tokens.shape[0]), device=self.device
+                    )
+
+                if relation_student is not None:
+                    assert relation_teacher is not None
+                    qk_loss, vv_loss = relation_distill_loss(
+                        relation_student,
+                        relation_teacher,
+                        self.relation_distill_num_heads,
+                        self.relation_distill_max_rows,
+                    )
+                    loss = loss + self.relation_distill_loss_weight * (
+                        qk_loss + vv_loss
+                    )
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["relation_distill_qk_loss"] = qk_loss.detach()
+                    extra_metrics["relation_distill_vv_loss"] = vv_loss.detach()
+                    extra_metrics["relation_distill_samples"] = torch.tensor(
+                        float(relation_student[3].shape[0] - 1), device=self.device
                     )
 
             return loss, latent, decoded, target_output, extra_metrics
