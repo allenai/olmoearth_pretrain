@@ -40,7 +40,7 @@ from olmoearth_pretrain.train.fine_patch_distill import (
     teacher_tokens_per_sample,
 )
 from olmoearth_pretrain.train.loss import LossConfig
-from olmoearth_pretrain.train.masking import MaskingConfig
+from olmoearth_pretrain.train.masking import MaskingConfig, MaskValue
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModule,
@@ -130,6 +130,9 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
+    capi_loss_weight: float = 1.0
+    capi_clustering_loss_weight: float = 1.0
+    capi_max_tokens_per_modality: int = 8192
 
     def build(
         self,
@@ -212,6 +215,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
+        capi_loss_weight: float = 1.0,
+        capi_clustering_loss_weight: float = 1.0,
+        capi_max_tokens_per_modality: int = 8192,
     ):
         """Initialize the training module.
 
@@ -259,6 +265,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
+            capi_loss_weight: With a model ``capi_head``: weight on the student's
+                cross-entropy to the clustered EMA-teacher targets.
+            capi_clustering_loss_weight: Weight on the clustering head's own loss.
+            capi_max_tokens_per_modality: Decoder-masked tokens per modality (per
+                rank microbatch, drawn at random) that enter the Sinkhorn-Knopp
+                assignment and the two CAPI losses.
         """
         super().__init__(
             model=model,
@@ -321,7 +333,21 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # With pixel_targets the frozen-projection target is one drawn pixel per
             # token cell, while the EMA target stays the cell's full-depth token: both
             # sit on the same token grid, so the aux head is scored per cell.
-            self.total_loss_name = f"{self.total_loss_name}+ema_target"
+            if self.model.capi_head is None:
+                self.total_loss_name = f"{self.total_loss_name}+ema_target"
+        self.capi_loss_weight = capi_loss_weight
+        self.capi_clustering_loss_weight = capi_clustering_loss_weight
+        self.capi_max_tokens_per_modality = capi_max_tokens_per_modality
+        if self.model.capi_head is not None:
+            if pixel_targets:
+                raise ValueError(
+                    "CAPI targets are the EMA teacher's cell tokens: pixel_targets "
+                    "(a decoder query at one drawn pixel per cell) must be off"
+                )
+            # The CAPI loss stands in for the base latent loss.
+            self.total_loss_name = self.total_loss_name.replace(
+                self.base_loss.name, "capi", 1
+            )
 
         # The teacher is a plain attribute, not a submodule of the model: it is never
         # trained, wrapped, cast-once or checkpointed (it is reloaded on resume).
@@ -535,6 +561,63 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
         target, _, _ = unpack_encoder_output(output_dict)
         return target
+
+    def capi_loss(
+        self, decoded: TokensAndMasks, ema_target: TokensAndMasks
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """CAPI latent loss: student + clustering-head cross-entropies, and metrics.
+
+        Per EMA modality, up to ``capi_max_tokens_per_modality`` of the decoder-masked
+        tokens (a random subset) get a Sinkhorn-Knopp assignment of their EMA-teacher
+        tokens, balanced over that modality's tokens of this rank's microbatch (not
+        gathered across ranks). Both losses are means over all the selected tokens.
+        """
+        head = self.model.capi_head
+        assert head is not None
+        student_sum = clustering_sum = None
+        total = 0
+        stat_sums: dict[str, torch.Tensor] = {}
+        for modality in ema_target.modalities:
+            mask_name = MaskedOlmoEarthSample.get_masked_modality_name(modality)
+            keep = getattr(decoded, mask_name) == MaskValue.DECODER.value
+            teacher = getattr(ema_target, modality)[keep]
+            student = getattr(decoded, modality)[keep]
+            n = teacher.shape[0]
+            if n == 0:
+                continue
+            if n > self.capi_max_tokens_per_modality:
+                idx = torch.randperm(n, device=teacher.device)[
+                    : self.capi_max_tokens_per_modality
+                ]
+                teacher, student = teacher[idx], student[idx]
+                n = self.capi_max_tokens_per_modality
+            s_loss, c_loss, stats = head(teacher, student)
+            student_sum = s_loss if student_sum is None else student_sum + s_loss
+            clustering_sum = (
+                c_loss if clustering_sum is None else clustering_sum + c_loss
+            )
+            total += n
+            for k, v in stats.items():
+                stat_sums[k] = stat_sums.get(k, 0) + n * v
+        if total == 0:
+            # No decoder token in this microbatch: a zero that still touches every
+            # head parameter and the predictions (as the latent losses do).
+            zero = sum(p.sum() for p in head.parameters()) * 0.0
+            for modality in ema_target.modalities:
+                zero = zero + getattr(decoded, modality).float().sum() * 0.0
+            return zero, {}
+        assert student_sum is not None and clustering_sum is not None
+        student_loss = student_sum / total
+        clustering_loss = clustering_sum / total
+        loss = (
+            self.capi_loss_weight * student_loss
+            + self.capi_clustering_loss_weight * clustering_loss
+        )
+        metrics = {f"capi/{k}": v / total for k, v in stat_sums.items()}
+        metrics["capi/student_loss"] = student_loss.detach()
+        metrics["capi/clustering_loss"] = clustering_loss.detach()
+        metrics["capi/tokens"] = torch.tensor(float(total), device=loss.device)
+        return loss, metrics
 
     @staticmethod
     def _select_modalities_fp32(
@@ -766,31 +849,45 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             if self.model.ema_target_encoder is not None:
                 ema_target = self.ema_target_forward(batch, patch_size)
 
-            with torch.no_grad():
-                logger.info("Target Encoder forward pass...")
-                target_input = batch.unmask()
-                target_patch_size = patch_size
-                if pixel_offsets is not None:
-                    # Keep only the drawn pixel of each cell and project it alone: one
-                    # target per cell, on the same grid as the patch-size targets.
-                    target_input = gather_pixels(
-                        target_input, pixel_offsets, patch_size
+            capi = self.model.capi_head is not None
+            if capi:
+                # The clustered EMA-teacher tokens are the only latent target.
+                assert ema_target is not None
+                target_output = ema_target
+            else:
+                with torch.no_grad():
+                    logger.info("Target Encoder forward pass...")
+                    target_input = batch.unmask()
+                    target_patch_size = patch_size
+                    if pixel_offsets is not None:
+                        # Keep only the drawn pixel of each cell and project it alone:
+                        # one target per cell, on the same grid as the patch-size
+                        # targets.
+                        target_input = gather_pixels(
+                            target_input, pixel_offsets, patch_size
+                        )
+                        target_patch_size = 1
+                    output_dict = self.model.target_encoder.forward(
+                        target_input,
+                        patch_size=target_patch_size,
+                        token_exit_cfg=token_exit_cfg,
                     )
-                    target_patch_size = 1
-                output_dict = self.model.target_encoder.forward(
-                    target_input,
-                    patch_size=target_patch_size,
-                    token_exit_cfg=token_exit_cfg,
-                )
-                target_output, _, _ = unpack_encoder_output(output_dict)
+                    target_output, _, _ = unpack_encoder_output(output_dict)
             # Compute losses outside autocast: the loss internals cast to fp32
             # explicitly, but under autocast ops like bmm get re-cast to bf16,
             # silently changing the loss values (e.g. the same_target_threshold
             # similarity masking). This keeps the loss identical across
             # FSDP-param-cast and autocast (ddp) precision modes.
             with torch.autocast(torch.device(self.device).type, enabled=False):
-                loss = self.loss_fn(decoded, target_output)
-                if ema_target is not None:
+                if capi:
+                    assert ema_target is not None
+                    loss, capi_metrics = self.capi_loss(decoded, ema_target)
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics.update(capi_metrics)
+                else:
+                    loss = self.loss_fn(decoded, target_output)
+                if ema_target is not None and not capi:
                     if aux_decoded is None:
                         raise ValueError(
                             "the EMA target needs the decoder aux output head"

@@ -17,6 +17,7 @@ from torch.distributed.fsdp import (
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.nn.capi import CAPIHead
 from olmoearth_pretrain.nn.conv_skip import PixelReconHead, gather_conv_features
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.location_token_distillation_head import (
@@ -96,6 +97,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         projection_only_target: bool = False,
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
+        capi_head: CAPIHead | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -120,6 +122,10 @@ class LatentMIM(nn.Module, DistributedMixins):
                 full copy of the encoder that the train module EMA-updates and runs
                 to full depth for a second latent target, predicted by the
                 decoder's aux output head (in addition to ``target_encoder``).
+            capi_head: Optional CAPI heads (``nn/capi.py``): the train module then
+                trains the decoder's predictions on Sinkhorn-Knopp cluster assignments
+                of the ``ema_target_encoder`` tokens INSTEAD of the ``target_encoder``
+                latent loss (and of the aux-head EMA regression).
         """
         super().__init__()
         self.encoder = encoder
@@ -141,6 +147,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.ema_target_encoder = deepcopy(self.encoder)
             for p in self.ema_target_encoder.parameters():
                 p.requires_grad = False
+        self.capi_head = capi_head
 
     def forward(
         self,
@@ -308,6 +315,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
             fully_shard(self.location_token_distillation_head, **fsdp_config)
+        if self.capi_head is not None:
+            fully_shard(self.capi_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -327,6 +336,11 @@ class LatentMIM(nn.Module, DistributedMixins):
         if self.supervision_head is not None:
             self.supervision_head = torch.compile(self.supervision_head)
             logger.info("Applied torch.compile to the supervision head")
+
+
+def encoder_output_size_of(encoder_config: Config) -> int:
+    """Width of the encoder's output patch tokens."""
+    return encoder_config.output_embedding_size or encoder_config.embedding_size
 
 
 @dataclass
@@ -349,6 +363,13 @@ class LatentMIMConfig(Config):
     # Second latent target from an EMA copy of the encoder at full depth (predicted by
     # the decoder's aux output head, which this requires); see LatentMIM.
     ema_target_encoder: bool = False
+    # CAPI clustered targets (nn/capi.py): number of prototypes, None = off. Replaces
+    # the target_encoder latent loss by cross-entropy to Sinkhorn-Knopp assignments of
+    # the EMA-encoder tokens; needs ema_target_encoder and no decoder aux head.
+    capi_num_prototypes: int | None = None
+    capi_target_temp: float = 0.06
+    capi_pred_temp: float = 0.12
+    capi_sk_iters: int = 3
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -391,7 +412,15 @@ class LatentMIMConfig(Config):
                     f"({self.decoder_config.pooler_dim}) must match the encoder's "
                     f"shipped location-token dim ({encoder_pooler_dim})"
                 )
-        if self.ema_target_encoder != getattr(
+        if self.capi_num_prototypes is not None:
+            if not self.ema_target_encoder:
+                raise ValueError("capi_num_prototypes requires ema_target_encoder")
+            if getattr(self.decoder_config, "aux_output_head", False):
+                raise ValueError(
+                    "CAPI targets replace the aux-head EMA regression: "
+                    "decoder_config.aux_output_head must be off"
+                )
+        elif self.ema_target_encoder != getattr(
             self.decoder_config, "aux_output_head", False
         ):
             raise ValueError(
@@ -458,6 +487,19 @@ class LatentMIMConfig(Config):
                 in_dim=decoder_out,
                 tokenization_config=self.encoder_config.tokenization_config,
             )
+        capi_head = None
+        if self.capi_num_prototypes is not None:
+            capi_head = CAPIHead(
+                teacher_dim=encoder_output_size_of(self.encoder_config),
+                student_dim=(
+                    self.decoder_config.output_embedding_size
+                    or self.decoder_config.encoder_embedding_size
+                ),
+                num_prototypes=self.capi_num_prototypes,
+                target_temp=self.capi_target_temp,
+                pred_temp=self.capi_pred_temp,
+                sk_iters=self.capi_sk_iters,
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -467,4 +509,5 @@ class LatentMIMConfig(Config):
             projection_only_target=self.projection_only_target,
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
+            capi_head=capi_head,
         )
