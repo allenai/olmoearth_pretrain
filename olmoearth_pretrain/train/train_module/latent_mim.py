@@ -42,6 +42,10 @@ from olmoearth_pretrain.train.fine_patch_distill import (
 from olmoearth_pretrain.train.loss import LossConfig
 from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
+from olmoearth_pretrain.train.token_feature_distill import (
+    first_samples,
+    token_feature_distill_loss,
+)
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModule,
     OlmoEarthTrainModuleConfig,
@@ -96,6 +100,16 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         distill_max_teacher_timesteps: If set, the teacher sees only the first this
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
+        feature_distill_teacher_checkpoint: If set, distill the patch tokens of a
+            frozen teacher encoder (loaded from this ``stepN`` checkpoint directory,
+            run on the unmasked sample at the batch's patch size) into the student's
+            encoder output tokens through the model's ``feature_distill_projector``
+            (see ``olmoearth_pretrain.train.token_feature_distill``).
+        feature_distill_cost_budget: Teacher cost per microbatch in linear-equivalent
+            tokens (as ``distill_teacher_cost_budget``); None = every sample.
+        feature_distill_loss_weight: Weight on the token-feature distillation loss.
+        feature_distill_modalities: Modalities the teacher sees and whose tokens are
+            distilled (encoder inputs only).
         max_forward_location_queries: If set, a microbatch with more location queries
             than this (samples x queries per sample) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
@@ -129,6 +143,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_loss_weight: float = 1.0
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
+    feature_distill_teacher_checkpoint: str | None = None
+    feature_distill_cost_budget: float | None = None
+    feature_distill_loss_weight: float = 1.0
+    feature_distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
 
     def build(
@@ -211,6 +229,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_loss_weight: float = 1.0,
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
+        feature_distill_teacher_checkpoint: str | None = None,
+        feature_distill_cost_budget: float | None = None,
+        feature_distill_loss_weight: float = 1.0,
+        feature_distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
     ):
         """Initialize the training module.
@@ -257,6 +279,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_loss_weight: Weight on the distillation loss.
             distill_max_teacher_timesteps: Cap on the teacher's timesteps.
             distill_modalities: Modalities the teacher sees.
+            feature_distill_teacher_checkpoint: Frozen teacher whose patch tokens are
+                distilled into the encoder output tokens (see
+                ``LatentMIMTrainModuleConfig``).
+            feature_distill_cost_budget: Teacher cost per microbatch (None = all).
+            feature_distill_loss_weight: Weight on the token-feature distillation.
+            feature_distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
         """
@@ -348,6 +376,40 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 f"Loaded distillation teacher from {distill_teacher_checkpoint}"
             )
             self.total_loss_name = f"{self.total_loss_name}+fine_patch_distill"
+
+        # Token-feature teacher: like the fine-patch teacher, a plain attribute.
+        self.feature_distill_teacher: torch.nn.Module | None = None
+        self.feature_distill_cost_budget = feature_distill_cost_budget
+        self.feature_distill_loss_weight = feature_distill_loss_weight
+        self.feature_distill_modalities = feature_distill_modalities
+        if feature_distill_teacher_checkpoint is not None:
+            if not feature_distill_modalities:
+                raise ValueError(
+                    "feature distillation needs feature_distill_modalities"
+                )
+            projector = self.model.feature_distill_projector
+            if projector is None:
+                raise ValueError(
+                    "feature distillation needs the model's feature_distill_projector "
+                    "(LatentMIMConfig.feature_distill_dim)"
+                )
+            self.feature_distill_teacher = load_frozen_teacher_encoder(
+                feature_distill_teacher_checkpoint, self.device
+            )
+            teacher_dim = (
+                self.feature_distill_teacher.output_embedding_size
+                or self.feature_distill_teacher.embedding_size
+            )
+            if projector.out_features != teacher_dim:
+                raise ValueError(
+                    f"feature_distill_projector maps to {projector.out_features}, "
+                    f"the teacher's tokens are {teacher_dim} wide"
+                )
+            logger.info(
+                "Loaded token-feature distillation teacher from "
+                f"{feature_distill_teacher_checkpoint}"
+            )
+            self.total_loss_name = f"{self.total_loss_name}+feature_distill"
 
         if (
             max_forward_location_queries is not None
@@ -612,6 +674,35 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
         return output_dict["location_tokens"]
 
+    def feature_distill_teacher_forward(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> TokensAndMasks | None:
+        """The frozen teacher's patch tokens of the first ``n`` unmasked samples.
+
+        The teacher sees only ``feature_distill_modalities``, at ``patch_size`` (the
+        student's token grid); ``n`` follows ``feature_distill_cost_budget``. None if
+        the batch has none of the modalities.
+        """
+        teacher = self.feature_distill_teacher
+        assert teacher is not None and self.feature_distill_modalities is not None
+        modalities = [
+            m for m in batch.modalities if m in self.feature_distill_modalities
+        ]
+        if not modalities:
+            return None
+        n = batch.batch_size
+        if self.feature_distill_cost_budget is not None:
+            side = sample_side(batch, modalities)
+            tokens = teacher_tokens_per_sample(batch, modalities, side, patch_size)
+            n = num_distill_samples(n, tokens, self.feature_distill_cost_budget)
+        teacher_input = first_samples(batch.unmask(), modalities, n)
+        with torch.no_grad():
+            output_dict = teacher(
+                teacher_input, patch_size=patch_size, skip_attention_pooler=True
+            )
+        tokens_and_masks, _, _ = unpack_encoder_output(output_dict)
+        return tokens_and_masks
+
     def num_forward_chunks(
         self,
         batch: MaskedOlmoEarthSample,
@@ -742,6 +833,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             if pixel_window is not None:
                 teacher_window_tokens = self.distill_teacher_forward(
                     batch, pixel_window
+                )
+            teacher_features = None
+            if self.feature_distill_teacher is not None:
+                teacher_features = self.feature_distill_teacher_forward(
+                    batch, patch_size
                 )
             (
                 latent,
@@ -884,6 +980,25 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["fine_patch_distill_cosine"] = fp_cosine
                     extra_metrics["fine_patch_distill_samples"] = torch.tensor(
                         float(teacher_window_tokens.shape[0]), device=self.device
+                    )
+
+                if teacher_features is not None:
+                    fd_loss, fd_cosine, fd_tokens = token_feature_distill_loss(
+                        latent, teacher_features, self.model.feature_distill_projector
+                    )
+                    loss = loss + self.feature_distill_loss_weight * fd_loss
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["feature_distill_loss"] = fd_loss.detach()
+                    if fd_tokens > 0:
+                        extra_metrics["feature_distill_cosine"] = fd_cosine
+                    extra_metrics["feature_distill_samples"] = torch.tensor(
+                        float(
+                            getattr(
+                                teacher_features, teacher_features.modalities[0]
+                            ).shape[0]
+                        ),
+                        device=self.device,
                     )
 
             return loss, latent, decoded, target_output, extra_metrics
