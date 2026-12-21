@@ -40,8 +40,12 @@ POOLER_DEPTH = 2
 TEACHER_PATCH_SIZE = 4
 # Smooth-L1 value term (arm F used 1.0 as its only distillation loss).
 VALUE_LOSS_WEIGHT = 0.25
-# Calibrated in the smoke so the Gram term is comparable to one supervision head.
-GRAM_LOSS_WEIGHT = 1.0
+# Calibrated in the smoke (ft_eff_r4_smoke_Gram8_w1: Gram loss 0.072 at steps 0-300) so
+# the Gram term (~0.22) is comparable to one supervision head (0.1 x worldcover ~ 0.22).
+GRAM_LOSS_WEIGHT = 3.0
+# Linear-equivalent teacher tokens per microbatch. At arm F's 150k a ps4 teacher covers
+# every sample (64 per rank) and the model step takes 0.52 s; 100k keeps the run under 5 d.
+TEACHER_COST_BUDGET = 100_000.0
 
 (
     build_model_config,
@@ -54,6 +58,7 @@ GRAM_LOSS_WEIGHT = 1.0
     mixed_target=False,
     distill_teacher_checkpoint=r4_best.E_FINAL_CHECKPOINT,
     distill_teacher_patch_size=TEACHER_PATCH_SIZE,
+    distill_teacher_cost_budget=TEACHER_COST_BUDGET,
     distill_loss_weight=VALUE_LOSS_WEIGHT,
 )
 
