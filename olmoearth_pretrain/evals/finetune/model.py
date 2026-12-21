@@ -17,9 +17,14 @@ from olmoearth_pretrain.evals.finetune.multilevel_head import MultiLevelHead
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
-HeadType = Literal["linear", "unet", "convskip", "multilevel", "multilevelskip"]
+HeadType = Literal[
+    "linear", "unet", "convskip", "convskipsum", "multilevel", "multilevelskip"
+]
 # Dense (per-pixel) heads that emit (B, num_classes, H, W) pixel-space logits.
-_PIXEL_HEADS = ("unet", "convskip", "multilevel", "multilevelskip")
+_PIXEL_HEADS = ("unet", "convskip", "convskipsum", "multilevel", "multilevelskip")
+# Conv-skip heads: per-timestep random-init stem (convskip) or temporal-summary stem
+# (convskipsum); both also serve center-pixel classification.
+_CONV_SKIP_HEADS = ("convskip", "convskipsum")
 # Multi-level heads: location tokens + the encoder's outputs after these blocks.
 DEFAULT_MULTILEVEL_BLOCKS = (3, 6, 9)
 
@@ -52,13 +57,25 @@ class BackboneWithHead(nn.Module):
         use_center_token: per-sample tasks take the center cell of the token grid
         (EvalWrapper.use_center_token) instead of pooling it.
         """
-        if head_type in _PIXEL_HEADS and task_type not in (
-            TaskType.SEGMENTATION,
-            TaskType.PER_PIXEL_REGRESSION,
+        # convskip also serves center-pixel classification (ConvSkipHead's center mode).
+        center_convskip = (
+            head_type in _CONV_SKIP_HEADS
+            and use_center_token
+            and task_type == TaskType.CLASSIFICATION
+        )
+        if (
+            head_type in _PIXEL_HEADS
+            and task_type
+            not in (
+                TaskType.SEGMENTATION,
+                TaskType.PER_PIXEL_REGRESSION,
+            )
+            and not center_convskip
         ):
             raise ValueError(
                 f"head_type={head_type!r} is only supported for SEGMENTATION and "
-                f"REGRESSION tasks, got {task_type}"
+                f"REGRESSION tasks (convskip also for use_center_token "
+                f"CLASSIFICATION), got {task_type}"
             )
         super().__init__()
         self.backbone = model
@@ -82,7 +99,9 @@ class BackboneWithHead(nn.Module):
         # emits (pixel-shuffled by _seg_logits_to_pixel); patch_size for the legacy head.
         self.logit_patch = patch_size
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
-        self.pixel_space_output: bool = head_type in _PIXEL_HEADS
+        self.pixel_space_output: bool = (
+            head_type in _PIXEL_HEADS and not center_convskip
+        )
         self.multilevel_blocks = tuple(multilevel_blocks)
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
@@ -106,8 +125,12 @@ class BackboneWithHead(nn.Module):
         label_size: int | None = None,
     ) -> None:
         """Initialize the head based on the embedding dimension."""
-        if self.head_type == "convskip":
-            self._head = ConvSkipHead(in_dim=emb_dim, num_classes=self.num_classes)
+        if self.head_type in _CONV_SKIP_HEADS:
+            self._head = ConvSkipHead(
+                in_dim=emb_dim,
+                num_classes=self.num_classes,
+                summary_stem=self.head_type == "convskipsum",
+            )
         elif self.head_type in ("multilevel", "multilevelskip"):
             self._head = MultiLevelHead(
                 in_dim=emb_dim,
@@ -159,7 +182,7 @@ class BackboneWithHead(nn.Module):
             )
         if emb.device != dev:
             emb = emb.to(dev, non_blocking=True)
-        if self.head_type == "convskip":
+        if self.head_type in _CONV_SKIP_HEADS:
             out = self._head(emb, batch, stem=pretrained_conv_skip_stem(self.backbone))
         elif self.head_type in ("multilevel", "multilevelskip"):
             out = self._head(

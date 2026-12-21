@@ -21,8 +21,9 @@ def save_training_checkpoint(
     best_state: dict[str, torch.Tensor],
     best_val_metric: float,
     backbone_unfrozen: bool,
+    extra: dict | None = None,
 ) -> None:
-    """Save a resumable training checkpoint atomically."""
+    """Save a resumable training checkpoint atomically (``extra``: more top-level keys, e.g. EMA state)."""
     dir_path = os.path.dirname(path)
     if dir_path:
         os.makedirs(dir_path, exist_ok=True)
@@ -35,6 +36,7 @@ def save_training_checkpoint(
         "best_state": best_state,
         "best_val_metric": best_val_metric,
         "backbone_unfrozen": backbone_unfrozen,
+        **(extra or {}),
     }
 
     # Write to temp file first, then atomic rename

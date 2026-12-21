@@ -4779,6 +4779,133 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/solar_farm",
       "window_size": 64
     },
+    "solar_farm_c128": {
+      "classes": [
+        "0",
+        "1"
+      ],
+      "config_json_sha256": "6e98ecf03cdeacbdff75d46d502619525136c35ea842d9f0c59f5196a718d1bb",
+      "config_repo_dir": "data/rslearn_dataset_configs/solar_farm_c128",
+      "end_time": null,
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "sentinel2_l2a"
+      ],
+      "name": "solar_farm_c128",
+      "norm_stats": {
+        "sentinel1": {
+          "vh": {
+            "max": 35.455406188964844,
+            "mean": -19.215415403278094,
+            "min": -100.00000762939453,
+            "std": 10.997965484243839
+          },
+          "vv": {
+            "max": 41.587406158447266,
+            "mean": -12.756776885244578,
+            "min": -100.00000762939453,
+            "std": 11.82331907018773
+          }
+        },
+        "sentinel2_l2a": {
+          "B01": {
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "std": 0.0
+          },
+          "B02": {
+            "max": 38104.0,
+            "mean": 1331.1180115853824,
+            "min": 0.0,
+            "std": 1894.794562957587
+          },
+          "B03": {
+            "max": 28744.0,
+            "mean": 1643.6495092885207,
+            "min": 0.0,
+            "std": 1764.8163048233043
+          },
+          "B04": {
+            "max": 23208.0,
+            "mean": 1936.9739333529628,
+            "min": 0.0,
+            "std": 1898.534074700101
+          },
+          "B05": {
+            "max": 23932.0,
+            "mean": 2290.626289709566,
+            "min": 0.0,
+            "std": 1895.3791973662967
+          },
+          "B06": {
+            "max": 20701.0,
+            "mean": 2786.844531325644,
+            "min": 0.0,
+            "std": 1706.6629700837843
+          },
+          "B07": {
+            "max": 18900.0,
+            "mean": 2984.3955829175047,
+            "min": 0.0,
+            "std": 1668.9674782379884
+          },
+          "B08": {
+            "max": 18248.0,
+            "mean": 3094.853739017161,
+            "min": 0.0,
+            "std": 1694.9018658301625
+          },
+          "B09": {
+            "max": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "std": 0.0
+          },
+          "B11": {
+            "max": 15655.0,
+            "mean": 2930.9006810068113,
+            "min": 0.0,
+            "std": 1657.0196276459003
+          },
+          "B12": {
+            "max": 15922.0,
+            "mean": 2379.3989403678843,
+            "min": 0.0,
+            "std": 1632.9636196857125
+          },
+          "B8A": {
+            "max": 17203.0,
+            "mean": 3115.219617392136,
+            "min": 0.0,
+            "std": 1613.5042886530819
+          }
+        }
+      },
+      "num_classes": 2,
+      "num_timesteps": 4,
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/solar_farm/dataset_v1/20250605",
+      "split_stats": {
+        "test": {
+          "count": 836
+        },
+        "train": {
+          "count": 1712
+        },
+        "val": {
+          "count": 886
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": null,
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/solar_farm",
+      "window_size": 128
+    },
     "surface_fuels": {
       "classes": [
         "0",

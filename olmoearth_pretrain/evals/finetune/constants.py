@@ -19,3 +19,6 @@ SCHEDULER_MIN_LR = 0.0
 SCHEDULER_COOLDOWN = 10
 # Train batches read to estimate the regression target mean/std for FT target standardization.
 REG_STATS_MAX_BATCHES = 100
+# Cosine FT schedule (ft_lr_schedule="cosine"): linear warmup over this fraction of the
+# optimizer steps, then cosine decay to 0.
+COSINE_WARMUP_FRACTION = 0.05
