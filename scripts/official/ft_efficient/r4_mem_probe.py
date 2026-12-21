@@ -121,7 +121,7 @@ def _forced_batch_params(
     """Yield the forced shapes on the full samples, ``STEPS_PER_SHAPE`` rank batches per shape."""
     full = json.load(open(SAMPLES_FILE))["indices"]
     if ALL and not SHAPES:
-        SHAPES.extend(_all_shapes(self.data_loader, patch_size_list[0], hw_p_to_sample))
+        SHAPES.extend(_all_shapes(self.data_loader, int(patch_size_list[0]), hw_p_to_sample))
         logger.info(f"MEMPROBE enumerating {len(SHAPES)} shapes")
     batch = 0
     while True:
