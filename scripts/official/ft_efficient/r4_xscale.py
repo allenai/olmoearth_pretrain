@@ -45,8 +45,10 @@ POOLER_DEPTH = 2
 TEACHER_PATCH_SIZE = 4
 # Teacher tokens per student token: (PATCH_SIZE / TEACHER_PATCH_SIZE) ** 2.
 AUX_OUTPUT_FACTOR = 4
-# Cross-scale teacher cost per microbatch (tokens * (1 + tokens / 4608) per sample).
-EMA_TARGET_COST_BUDGET = 300_000.0
+# Cross-scale teacher cost per microbatch (tokens * (1 + tokens / 4608) per sample):
+# 28 of 64 samples at 32 px x 12 timesteps, 3 of 64 at 64 px x 12, all below 24 px.
+# Smoke model time 0.315 / 0.433 / 0.724 s/step at budgets 1 / 100k / 300k.
+EMA_TARGET_COST_BUDGET = 100_000.0
 
 _build_model_config, _build_train_module_config, build_dataloader_config = (  # noqa: F811
     r4_best.make_builders(
