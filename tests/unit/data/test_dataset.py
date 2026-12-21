@@ -426,6 +426,7 @@ class TestOlmoEarthDataset:
                     assert list(actual) == list(expected)
                     for name, value in expected.items():
                         actual_value = actual[name]
+                        assert value is not None and actual_value is not None
                         assert actual_value.dtype == value.dtype, name
                         assert np.array_equal(actual_value, value), name
 
