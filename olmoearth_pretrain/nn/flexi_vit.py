@@ -24,7 +24,7 @@ from olmoearth_pretrain.datatypes import (
     MaskValue,
     TokensAndMasks,
 )
-from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.attention import Attention, Block, Mlp
 from olmoearth_pretrain.nn.conv_skip import ConvSkip, ConvSkipConfig
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
@@ -2236,6 +2236,102 @@ class AttentionPoolerConfig(Config):
         )
 
 
+class HcLookupLayer(nn.Module):
+    """One fine <-> cell exchange of arm HClookup (see ``HierarchicalClsConfig``).
+
+    ``gather``: cell tokens (``cell_dim``) read the fine tokens (``fine_dim``).
+    ``scatter``: fine tokens read the cell tokens, then pass a narrow MLP. Pre-norm
+    residual branches; the output projections start at zero. A layer built with
+    ``scatter=False`` is the final read.
+    """
+
+    def __init__(
+        self,
+        cell_dim: int,
+        fine_dim: int,
+        attn_dim: int,
+        num_heads: int,
+        mlp_dim: int,
+        qk_norm: bool,
+        scatter: bool = True,
+        **rope_kwargs: Any,
+    ) -> None:
+        """Build the gather attention and, if ``scatter``, the scatter attention + MLP."""
+        super().__init__()
+        self.norm_fine = nn.LayerNorm(fine_dim)
+        self.norm_cell_q = nn.LayerNorm(cell_dim)
+        self.gather_attn = Attention(
+            cell_dim,
+            num_heads=num_heads,
+            qkv_bias=True,
+            qk_norm=qk_norm,
+            cross_attn=True,
+            attn_dim=attn_dim,
+            kv_in_dim=fine_dim,
+            **rope_kwargs,
+        )
+        self.has_scatter = scatter
+        if scatter:
+            self.norm_cell_kv = nn.LayerNorm(cell_dim)
+            self.scatter_attn = Attention(
+                fine_dim,
+                num_heads=num_heads,
+                qkv_bias=True,
+                qk_norm=qk_norm,
+                cross_attn=True,
+                attn_dim=attn_dim,
+                kv_in_dim=cell_dim,
+                **rope_kwargs,
+            )
+            self.norm_mlp = nn.LayerNorm(fine_dim)
+            self.mlp = Mlp(fine_dim, hidden_features=mlp_dim)
+
+    def zero_init(self) -> None:
+        """Zero the residual output projections (identity at init)."""
+        outs = [self.gather_attn.proj]
+        if self.has_scatter:
+            outs += [self.scatter_attn.proj, self.mlp.fc2]
+        for lin in outs:
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+
+    def gather(
+        self,
+        cells: Tensor,
+        fine: Tensor,
+        cell_positions: Tensor,
+        fine_positions: Tensor,
+        fine_mask: Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        """Cells read the fine tokens. Returns the cells and the normed fine tokens."""
+        fine_n = self.norm_fine(fine)
+        cells = cells + self.gather_attn(
+            self.norm_cell_q(cells),
+            fine_n,
+            attn_mask=fine_mask,
+            rope_positions=cell_positions,
+            rope_positions_y=fine_positions,
+        )
+        return cells, fine_n
+
+    def scatter(
+        self,
+        fine: Tensor,
+        fine_n: Tensor,
+        cells: Tensor,
+        cell_positions: Tensor,
+        fine_positions: Tensor,
+    ) -> Tensor:
+        """Fine tokens read the cells, then the narrow MLP. ``fine_n``: from gather."""
+        fine = fine + self.scatter_attn(
+            fine_n,
+            self.norm_cell_kv(cells),
+            rope_positions=fine_positions,
+            rope_positions_y=cell_positions,
+        )
+        return fine + self.mlp(self.norm_mlp(fine))
+
+
 @dataclass
 class HierarchicalClsConfig(Config):
     """Two-stage encoder with per-patch CLS tokens (FT-efficient arm HC, 2026-12-11).
@@ -2266,6 +2362,21 @@ class HierarchicalClsConfig(Config):
     # patch (all modalities) and its patch's CLS tokens. Run packed per patch (one short
     # sequence per patch), so stage A costs no cross-patch attention.
     stage_a_local: bool = False
+    # Arm HClookup (round 4, LookupViT-style, arXiv 2407.12753): the stage-A sequence
+    # (visible tokens + CLS tokens, at ``stage_a_dim``) persists through stage B as
+    # "fine" tokens. Around every ``lookup_every``-th stage-B block: the cell tokens
+    # read the fine tokens by cross-attention (gather) before the block, and after it
+    # the fine tokens read the cell tokens by cross-attention (scatter) and pass a
+    # narrow MLP (``lookup_mlp_dim`` hidden). After the last block the cell tokens read
+    # the final fine tokens once more (``lookup_final_read``), so the encoder output is
+    # built from them. Both cross-attentions are global with RoPE and run at
+    # ``lookup_attn_dim``. 0 = off (plain HC). All residual branches are zero-initialised,
+    # so the model equals plain HC at init.
+    lookup_every: int = 0
+    lookup_attn_dim: int = 192
+    lookup_num_heads: int = 6
+    lookup_mlp_dim: int = 192
+    lookup_final_read: bool = True
 
     def validate(
         self,
@@ -2277,6 +2388,15 @@ class HierarchicalClsConfig(Config):
         num_register_tokens: int,
     ) -> None:
         """Check the HC stages against the encoder they attach to."""
+        if self.lookup_every < 0:
+            raise ValueError("lookup_every must be >= 0")
+        if self.lookup_every and self.stage_a_local:
+            raise NotImplementedError("HC lookup does not support stage_a_local")
+        if self.lookup_every and self.lookup_attn_dim % self.lookup_num_heads != 0:
+            raise ValueError(
+                f"lookup_attn_dim ({self.lookup_attn_dim}) must be divisible by "
+                f"lookup_num_heads ({self.lookup_num_heads})"
+            )
         if self.num_cls * self.stage_a_dim != embedding_size:
             raise ValueError(
                 f"num_cls * stage_a_dim ({self.num_cls} * {self.stage_a_dim}) must equal "
@@ -2528,6 +2648,8 @@ class Encoder(FlexiVitBase):
         # ``self.blocks``.
         self.hcls_config = hcls_config
         self.hc_blocks: nn.ModuleList | None = None
+        self.hc_lookup: nn.ModuleList | None = None
+        self.hc_lookup_final: HcLookupLayer | None = None
         if hcls_config is not None:
             hcls_config.validate(
                 embedding_size=embedding_size,
@@ -2571,10 +2693,42 @@ class Encoder(FlexiVitBase):
             )
             self.hc_cls = nn.Parameter(torch.zeros(hcls_config.num_cls, stage_a_dim))
             self.hc_cls_norm = nn.LayerNorm(hcls_config.num_cls * stage_a_dim)
+            if hcls_config.lookup_every:
+                # Arm HClookup: one exchange per ``lookup_every``-th stage-B block,
+                # plus the final read.
+                def lookup_layer(scatter: bool) -> HcLookupLayer:
+                    return HcLookupLayer(
+                        embedding_size,
+                        stage_a_dim,
+                        hcls_config.lookup_attn_dim,
+                        hcls_config.lookup_num_heads,
+                        hcls_config.lookup_mlp_dim,
+                        qk_norm,
+                        scatter=scatter,
+                        position_encoding=self.position_encoding,
+                        rope_base=self.rope_base,
+                        rope_mixed_base=self.rope_mixed_base,
+                        temporal_rope_dim_frac=self.temporal_rope_dim_frac,
+                        rope_temporal_base=self.rope_temporal_base,
+                    )
+
+                self.hc_lookup = nn.ModuleList(
+                    [
+                        lookup_layer(True)
+                        for _ in range(0, depth, hcls_config.lookup_every)
+                    ]
+                )
+                if hcls_config.lookup_final_read:
+                    self.hc_lookup_final = lookup_layer(False)
 
         self.apply(self._init_weights)
         if hcls_config is not None:
             nn.init.trunc_normal_(self.hc_cls, std=0.02)
+            if self.hc_lookup is not None:
+                for layer in self.hc_lookup:
+                    layer.zero_init()
+            if self.hc_lookup_final is not None:
+                self.hc_lookup_final.zero_init()
 
         # Optional pixel-resolution conv skip path (see nn/conv_skip.py). Not used by
         # Encoder.forward: LatentMIM calls it for the decoder queries, fine-tuning heads
@@ -3080,6 +3234,7 @@ class Encoder(FlexiVitBase):
             )
             if bool_mask is not None:
                 positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+            cell_cls_positions = cls_positions
             cls_tokens = (
                 self.hc_cls.to(tokens.dtype)[None, None]
                 .expand(batch_size, num_cells, num_cls, stage_a_dim)
@@ -3114,10 +3269,47 @@ class Encoder(FlexiVitBase):
 
         # ---- stage B: one token per patch cell ----
         cell_tokens = self.hc_cls_norm(cls_out)
-        for blk in self.blocks:
-            cell_tokens = blk(
-                x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
-            )
+        if self.hc_lookup is None:
+            for blk in self.blocks:
+                cell_tokens = blk(
+                    x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
+                )
+        else:
+            # Arm HClookup: the stage-A sequence persists as the fine tokens. Padding
+            # slots are masked out as gather keys (``attn_mask``); they are updated by
+            # the scatter but never read. In the cross-attentions a cell sits at its
+            # stage-A CLS position ``(t_cls, row, col)``.
+            every = self.hcls_config.lookup_every
+            fine = stage_a
+            for i, blk in enumerate(self.blocks):
+                layer = self.hc_lookup[i // every] if i % every == 0 else None
+                if layer is not None:
+                    cell_tokens, fine_n = layer.gather(
+                        cell_tokens,
+                        fine,
+                        cell_cls_positions,
+                        stage_a_positions,
+                        attn_mask,
+                    )
+                cell_tokens = blk(
+                    x=cell_tokens, attn_mask=None, rope_positions=stage_b_positions
+                )
+                if layer is not None:
+                    fine = layer.scatter(
+                        fine,
+                        fine_n,
+                        cell_tokens,
+                        cell_cls_positions,
+                        stage_a_positions,
+                    )
+            if self.hc_lookup_final is not None:
+                cell_tokens, _ = self.hc_lookup_final.gather(
+                    cell_tokens,
+                    fine,
+                    cell_cls_positions,
+                    stage_a_positions,
+                    attn_mask,
+                )
         cell_tokens = self.norm(cell_tokens)
 
         location_token_output = None
