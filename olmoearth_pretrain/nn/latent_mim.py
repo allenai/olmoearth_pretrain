@@ -136,6 +136,9 @@ class LatentMIM(nn.Module, DistributedMixins):
         patch_size: int,
         query_pixel_shift: torch.Tensor | None = None,
         location_query_patch_size: int | None = None,
+        only_decode_modalities: list[str] = [],
+        max_length_of_unmasked_tokens: int | None = None,
+        max_length_of_decoded_tokens: int | None = None,
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -156,6 +159,14 @@ class LatentMIM(nn.Module, DistributedMixins):
                 the patch grid.
             location_query_patch_size: Pixels per location query along each side (see
                 ``Encoder.forward``). None = one location query per token.
+            only_decode_modalities: Modalities the masking never shows the encoder
+                (see ``Encoder.forward``).
+            max_length_of_unmasked_tokens: The most ``MaskValue.ONLINE_ENCODER`` tokens
+                in a sample of ``x``, if known on the CPU (see
+                ``count_seq_lengths``): the encoder and decoder then cut
+                their sequences to it without reading it from the masks (a host
+                sync, and a graph break under torch.compile).
+            max_length_of_decoded_tokens: The same for ``MaskValue.DECODER`` tokens.
 
         Returns:
             latent: embeddings from encoder
@@ -176,6 +187,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
+            only_decode_modalities=only_decode_modalities,
+            max_length=max_length_of_unmasked_tokens,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
@@ -192,6 +205,14 @@ class LatentMIM(nn.Module, DistributedMixins):
             reconstructed = self.reconstructor(latent, x.timestamps, patch_size)
         if query_pixel_shift is not None:
             decoder_kwargs["query_pixel_shift"] = query_pixel_shift
+        if max_length_of_unmasked_tokens is not None:
+            decoder_kwargs["max_length_of_unmasked_tokens"] = (
+                max_length_of_unmasked_tokens
+            )
+        if max_length_of_decoded_tokens is not None:
+            decoder_kwargs["max_length_of_decoded_tokens"] = (
+                max_length_of_decoded_tokens
+            )
         decoded = self.decoder(
             latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
         )
@@ -271,7 +292,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.target_encoder.apply_compile()
             logger.info("Applied torch.compile to the target encoder")
         if self.supervision_head is not None:
-            self.supervision_head = torch.compile(self.supervision_head)
+            # In place, like the blocks: torch.compile(module) would wrap it, and the
+            # wrapper's "_orig_mod." in its state-dict keys fails the load_path
+            # compatibility check against a freshly built model.
+            self.supervision_head.compile()
             logger.info("Applied torch.compile to the supervision head")
 
 

@@ -259,8 +259,9 @@ def _compute_per_modality_losses(
     """Compute per-modality supervision losses (non-detached, unweighted).
 
     Returns a dict of raw loss values suitable for external weighting.
-    Modalities whose target is absent or entirely missing-valued contribute
-    ``0 * pred.sum()`` so that FSDP still sees gradients for all parameters.
+    Each loss is a mean over the valid pixels; a modality whose target is absent
+    or entirely missing-valued contributes a zero loss that still depends on
+    ``pred`` so that FSDP sees gradients for all parameters.
     """
     modality_configs = supervision_head.modality_configs
     first_pred = next(iter(predictions.values()))
@@ -281,10 +282,6 @@ def _compute_per_modality_losses(
             valid_mask = _build_band_valid_mask(raw_target)
         else:
             valid_mask = _build_valid_mask(raw_target, cfg.mask_negatives)
-
-        if not valid_mask.any():
-            per_modality_losses[name] = (0 * pred.sum()).to(dtype)
-            continue
 
         if cfg.task_type == SupervisionTaskType.CLASSIFICATION:
             class_values = supervision_head.get_class_values(name)
@@ -365,6 +362,11 @@ def _build_valid_mask(raw_target: Tensor, mask_negatives: bool = False) -> Tenso
     return (raw_target != MISSING_VALUE).all(dim=-1)
 
 
+def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
+    """Mean of ``values`` where ``valid`` is True; 0 when nothing is valid."""
+    return values.where(valid, 0.0).sum() / valid.sum().clamp(min=1)
+
+
 def _classification_loss(
     pred: Tensor,
     raw_target: Tensor,
@@ -390,9 +392,11 @@ def _classification_loss(
         if not valid_mask.any():
             return (0 * pred.sum()).to(pred.dtype)
 
-    pred_flat = pred[valid_mask]  # [N, num_classes]
-    target_flat = target_indices[valid_mask]  # [N]
-    return F.cross_entropy(pred_flat.float(), target_flat).to(pred.dtype)
+    loss = F.cross_entropy(
+        pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"
+    )
+    valid = valid_mask.flatten()
+    return _masked_mean(loss, valid).to(pred.dtype)
 
 
 def _binary_classification_loss(
@@ -419,25 +423,20 @@ def _binary_classification_loss(
     else:
         valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
 
-    if not pos_weight:
-        pred_flat = pred[valid_expanded]
-        target_flat = raw_target[valid_expanded]
-        return F.binary_cross_entropy_with_logits(
-            pred_flat.float(), target_flat.float()
-        ).to(pred.dtype)
-
-    # Per-channel positive rate from each channel's valid pixels in the batch.
-    valid_f = valid_expanded.float()  # [B, H, W, T, C]
-    valid_count_per_ch = valid_f.sum(dim=(0, 1, 2, 3)).clamp(min=1.0)  # [C]
-    # Invalid entries can hold MISSING_VALUE or a negative fill: zero them first.
-    target_f = torch.where(
-        valid_expanded,
-        raw_target.float(),
-        torch.zeros_like(raw_target, dtype=torch.float32),
-    )
-    pos_count_per_ch = target_f.sum(dim=(0, 1, 2, 3))  # [C]
-    p_pos = (pos_count_per_ch / valid_count_per_ch).clamp(min=1e-3, max=1.0 - 1e-3)
-    pos_weight_tensor = (1.0 - p_pos) / p_pos  # [C], broadcasts on last dim
+    pos_weight_tensor = None
+    if pos_weight:
+        # Per-channel positive rate from each channel's valid pixels in the batch.
+        valid_f = valid_expanded.float()  # [B, H, W, T, C]
+        valid_count_per_ch = valid_f.sum(dim=(0, 1, 2, 3)).clamp(min=1.0)  # [C]
+        # Invalid entries can hold MISSING_VALUE or a negative fill: zero them first.
+        target_f = torch.where(
+            valid_expanded,
+            raw_target.float(),
+            torch.zeros_like(raw_target, dtype=torch.float32),
+        )
+        pos_count_per_ch = target_f.sum(dim=(0, 1, 2, 3))  # [C]
+        p_pos = (pos_count_per_ch / valid_count_per_ch).clamp(min=1e-3, max=1.0 - 1e-3)
+        pos_weight_tensor = (1.0 - p_pos) / p_pos  # [C], broadcasts on last dim
 
     elementwise_loss = F.binary_cross_entropy_with_logits(
         pred.float(),
@@ -445,7 +444,7 @@ def _binary_classification_loss(
         pos_weight=pos_weight_tensor,
         reduction="none",
     )  # [B, H, W, T, C]
-    return elementwise_loss[valid_expanded].mean().to(pred.dtype)
+    return _masked_mean(elementwise_loss, valid_expanded).to(pred.dtype)
 
 
 def _regression_loss(
@@ -470,10 +469,9 @@ def _regression_loss(
     """
     if not norm_pix_loss:
         valid_expanded = valid_mask.unsqueeze(-1).expand_as(pred)
-        pred_flat = pred[valid_expanded]
-        target_flat = raw_target[valid_expanded]
-        loss_fn = F.l1_loss if regression_loss_type == "l1" else F.mse_loss
-        return loss_fn(pred_flat.float(), target_flat.float()).to(pred.dtype)
+        diff = pred.float() - raw_target.float()
+        elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
+        return _masked_mean(elementwise, valid_expanded).to(pred.dtype)
 
     b, h, w, t, c = pred.shape
     mps = max_patch_size
@@ -503,4 +501,4 @@ def _regression_loss(
     valid_full = valid_p_c.expand_as(pred_p)
     diff = pred_p.float() - target_normalized
     elementwise = diff.abs() if regression_loss_type == "l1" else diff * diff
-    return elementwise[valid_full].mean().to(pred.dtype)
+    return _masked_mean(elementwise, valid_full).to(pred.dtype)

@@ -14,6 +14,8 @@ from einops import rearrange, repeat
 from torch import Tensor
 
 from olmoearth_pretrain.config import Config
+from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.datatypes import _modalities
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
@@ -537,6 +539,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         self.same_target_threshold = same_target_threshold
         self.mask_negatives_for_modalities = mask_negatives_for_modalities
 
+    def _should_mask(self, modality: str) -> bool:
+        return (
+            self.mask_negatives_for_modalities is None
+            or modality in self.mask_negatives_for_modalities
+        )
+
     def _compute_modality_loss_parallel(
         self,
         all_preds: Tensor,
@@ -544,6 +552,24 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         all_targets: Tensor,
         modality: str,
     ) -> Tensor:
+        return self._grouped_losses(
+            all_preds, all_masks, all_targets, self._should_mask(modality), 1
+        )[0]
+
+    def _grouped_losses(
+        self,
+        all_preds: Tensor,
+        all_masks: Tensor,
+        all_targets: Tensor,
+        should_mask: bool,
+        num_groups: int,
+    ) -> Tensor:
+        """Per-group losses for ``num_groups`` same-shaped modalities stacked on dim 0.
+
+        Every sample is scored independently, so stacking modalities along the batch
+        dimension computes each modality's loss as on its own, up to float rounding; only
+        the final per-modality mean over contributing samples is taken per group.
+        """
         batch_size, num_tokens, dim = all_preds.shape
         decoder_mask = all_masks == MaskValue.DECODER.value
         count = decoder_mask.sum(dim=-1)  # (batch,)
@@ -575,11 +601,6 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
         # Score matrix: (batch, T, T) — each sample independent
         scores = torch.bmm(sorted_preds, sorted_targets.transpose(1, 2)) / self.tau
-
-        should_mask = (
-            self.mask_negatives_for_modalities is None
-            or modality in self.mask_negatives_for_modalities
-        )
 
         # Track which samples to skip (default: none)
         sample_skip = torch.zeros(batch_size, dtype=torch.bool, device=scores.device)
@@ -634,31 +655,77 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         sample_contributes = (count > 0) & ~sample_skip
         effective_valid = valid_mask.float() * sample_contributes.unsqueeze(1).float()
         effective_count = count.float() * sample_contributes.float()
-        num_contributing = sample_contributes.sum()
+        num_contributing = sample_contributes.view(num_groups, -1).sum(dim=1)
 
         loss_per_sample = (loss_per_pos * effective_valid).sum(
             dim=1
         ) / effective_count.clamp(min=1)
-        loss = loss_per_sample.sum() / num_contributing.float().clamp(min=1)
-
-        return loss
+        return loss_per_sample.view(num_groups, -1).sum(
+            dim=1
+        ) / num_contributing.float().clamp(min=1)
 
     def compute(
         self, predictions: TokensAndMasks, targets: TokensAndMasks, **kwargs: Any
     ) -> Tensor:
-        """Compute patch discrimination loss with masked same-target negatives (vectorized)."""
+        """Compute patch discrimination loss with masked same-target negatives (vectorized).
+
+        Modalities with the same token layout, width, dtype and negative masking are
+        scored in one batched pass (the decode-only map modalities share a shape), which
+        cuts the number of kernels launched; losses match per-modality scoring up to float
+        rounding.
+        The layout is keyed on what the modality fixes (spatial, multitemporal, tile
+        size factor, band sets), not on the token count, so that torch.compile with
+        dynamic shapes does not specialize on the count.
+        """
         modality_preds, modality_masks = (
             predictions.flatten_tokens_and_masks_per_modality()
         )
         modality_targets = targets.flatten_tokens_and_masks_per_modality()[0]
+        modalities = list(_modalities(targets))
+
+        # pred2unit standardizes with statistics pooled over a modality's batch, so
+        # stacking modalities would mix them; score those one modality at a time.
+        groups: dict[tuple, list[int]] = {}
+        for i, (preds, modality) in enumerate(zip(modality_preds, modalities)):
+            key = (
+                (i,)
+                if self.pred2unit
+                else (
+                    Modality.get(modality).is_spatial,
+                    Modality.get(modality).is_multitemporal,
+                    Modality.get(modality).image_tile_size_factor,
+                    tuple(getattr(predictions, modality).shape[-2:]),
+                    preds.dtype,
+                    modality_targets[i].dtype,
+                    self._should_mask(modality),
+                )
+            )
+            groups.setdefault(key, []).append(i)
+
+        losses: list[Tensor | None] = [None] * len(modalities)
+        for members in groups.values():
+            if len(members) == 1:
+                (i,) = members
+                losses[i] = self._compute_modality_loss_parallel(
+                    modality_preds[i],
+                    modality_masks[i],
+                    modality_targets[i],
+                    modalities[i],
+                )
+                continue
+            group_losses = self._grouped_losses(
+                torch.cat([modality_preds[i] for i in members]),
+                torch.cat([modality_masks[i] for i in members]),
+                torch.cat([modality_targets[i] for i in members]),
+                self._should_mask(modalities[members[0]]),
+                len(members),
+            )
+            for j, i in enumerate(members):
+                losses[i] = group_losses[j]
 
         total_loss = 0
-        for all_preds, all_masks, all_targets, modality in zip(
-            modality_preds, modality_masks, modality_targets, targets.modalities
-        ):
-            loss = self._compute_modality_loss_parallel(
-                all_preds, all_masks, all_targets, modality
-            )
+        for loss, modality in zip(losses, modalities):
+            assert loss is not None
             if self.modality_weights is not None:
                 loss = loss * self.modality_weights.get(modality, 1.0)
             total_loss += loss

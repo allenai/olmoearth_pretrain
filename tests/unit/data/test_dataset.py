@@ -5,6 +5,8 @@ import shutil
 from logging import getLogger
 from pathlib import Path
 
+import h5py
+import hdf5plugin
 import numpy as np
 import pytest
 import torch
@@ -23,6 +25,8 @@ from olmoearth_pretrain.data.dataset import (
     subset_sample_default,
 )
 from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
+from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
+from olmoearth_pretrain.dataset.rechunk_h5 import rechunk_h5_file
 
 logger = getLogger(__name__)
 
@@ -113,6 +117,70 @@ class TestOlmoEarthSample:
         # Verify that a valid start timestamp is returned
         for t in start_ts:
             assert 0 <= t <= current_length - max_t
+
+
+def _layout(shape: tuple[int, ...], compressed: bool) -> dict:
+    """create_dataset arguments: one zstd chunk per array, or contiguous."""
+    return {"chunks": shape, **hdf5plugin.Zstd(clevel=3)} if compressed else {}
+
+
+def _write_samples_with_missing_timesteps(
+    h5py_dir: UPath, compressed: bool = False
+) -> int:
+    """Write three 32x32 samples with missing timesteps; returns how many.
+
+    With compressed, each array is one zstd chunk, as the pretraining converter writes.
+    """
+    rng = np.random.default_rng(0)
+    size = 32
+    s2, s1, landsat = Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT
+    # Per sample, which timesteps each modality stores. A modality left out is absent.
+    stored_timesteps = [
+        {
+            s2.name: [True] * 12,
+            s1.name: [True, False] * 6,
+            landsat.name: [False, True, True] * 4,
+        },
+        {s2.name: [False] * 2 + [True] * 10, s1.name: [False] * 3 + [True] * 9},
+        {
+            s2.name: [True] * 6,
+            landsat.name: [True, False, False, True, True, False],
+        },
+    ]
+    for index, masks in enumerate(stored_timesteps):
+        num_timestamps = len(masks[s2.name])
+        h5_path = h5py_dir / ConvertToH5py.sample_file_pattern.format(index=index)
+        with h5py.File(str(h5_path), "w") as h5file:
+            for name, mask in masks.items():
+                shape = (size, size, sum(mask), Modality.get(name).num_bands)
+                h5file.create_dataset(
+                    name,
+                    data=rng.integers(1, 1000, shape).astype(np.uint16),
+                    **_layout(shape, compressed),
+                )
+            if index != 1:
+                h5file.create_dataset(
+                    Modality.WORLDCOVER.name,
+                    data=rng.integers(1, 100, (size, size, 1, 1)).astype(np.uint8),
+                    **_layout((size, size, 1, 1), compressed),
+                )
+            h5file.create_dataset(
+                "timestamps",
+                data=np.stack(
+                    [
+                        np.ones(num_timestamps, dtype=int),
+                        np.arange(num_timestamps),
+                        np.full(num_timestamps, 2021),
+                    ],
+                    axis=1,
+                ),
+            )
+            masks_group = h5file.create_group(
+                ConvertToH5py.missing_timesteps_mask_group_name
+            )
+            for name, mask in masks.items():
+                masks_group.create_dataset(name, data=np.array(mask))
+    return len(stored_timesteps)
 
 
 class TestOlmoEarthDataset:
@@ -269,6 +337,120 @@ class TestOlmoEarthDataset:
             dataset.prepare()
             copies.append(dataset)
         assert copies[0].fingerprint != copies[1].fingerprint
+
+    def test_getitem_matches_fill_then_subset(self, tmp_h5py_dir: UPath) -> None:
+        """__getitem__ crops before it fills; the sample must equal fill then subset."""
+        s2, s1, landsat = Modality.SENTINEL2_L2A, Modality.SENTINEL1, Modality.LANDSAT
+        num_samples = _write_samples_with_missing_timesteps(tmp_h5py_dir)
+
+        dataset = OlmoEarthDataset(
+            h5py_dir=tmp_h5py_dir,
+            training_modalities=[
+                s2.name,
+                s1.name,
+                landsat.name,
+                Modality.WORLDCOVER.name,
+            ],
+            dtype=np.float32,
+            normalize=False,
+        )
+
+        def fill_then_subset(args: GetItemArgs) -> OlmoEarthSample:
+            sample_dict, masks = dataset.read_h5_file(
+                dataset._get_h5_file_path(args.idx)
+            )
+            timestamps, masks = dataset._crop_timestamps_and_masks(
+                sample_dict["timestamps"], masks
+            )
+            sample_dict["timestamps"] = timestamps
+            sample_dict, current_length = dataset._pad_timestamps(sample_dict)
+            sample, _ = dataset.fill_sample_with_missing_values(sample_dict, masks)
+            return subset_sample_default(
+                sample,
+                patch_size=args.patch_size,
+                max_tokens_per_instance=args.token_budget,
+                sampled_hw_p=args.sampled_hw_p,
+                current_length=current_length,
+                missing_timesteps_masks=masks,
+                target_t=args.target_t,
+            )
+
+        # (patch_size, sampled_hw_p, token_budget, target_t)
+        shapes = [(2, 4, 600, None), (4, 8, 4000, 5), (1, 6, 800, None)]
+        for idx in range(num_samples):
+            for patch_size, sampled_hw_p, token_budget, target_t in shapes:
+                args = GetItemArgs(
+                    idx, patch_size, sampled_hw_p, token_budget, target_t=target_t
+                )
+                for seed in range(3):
+                    np.random.seed(seed)
+                    expected = fill_then_subset(args).as_dict()
+                    np.random.seed(seed)
+                    actual = dataset[args][1].as_dict()
+                    assert actual.keys() == expected.keys()
+                    for name, value in expected.items():
+                        actual_value = actual[name]
+                        assert value is not None and actual_value is not None
+                        assert actual_value.dtype == value.dtype
+                        assert np.array_equal(actual_value, value)
+
+    @pytest.mark.parametrize("chunk_px", [None, 8])
+    def test_read_crop_only_matches_full_read(
+        self, tmp_h5py_dir: UPath, tmp_path: Path, chunk_px: int | None
+    ) -> None:
+        """read_crop_only gives the same samples, from single-chunk or rechunked files."""
+        num_samples = _write_samples_with_missing_timesteps(
+            tmp_h5py_dir, compressed=True
+        )
+        h5py_dir = tmp_h5py_dir
+        if chunk_px is not None:
+            h5py_dir = UPath(tmp_path / "rechunked")
+            h5py_dir.mkdir()
+            for idx in range(num_samples):
+                name = ConvertToH5py.sample_file_pattern.format(index=idx)
+                rechunk_h5_file(tmp_h5py_dir / name, h5py_dir / name, chunk_px)
+            with h5py.File(str(h5py_dir / "sample_0.h5"), "r") as h5file:
+                assert h5file[Modality.SENTINEL2_L2A.name].chunks[:2] == (8, 8)
+        modalities = [
+            Modality.SENTINEL2_L2A.name,
+            Modality.SENTINEL1.name,
+            Modality.LANDSAT.name,
+            Modality.WORLDCOVER.name,
+            Modality.WORLDCOVER_ONEHOT.name,
+        ]
+        full_read = OlmoEarthDataset(
+            h5py_dir=tmp_h5py_dir,
+            training_modalities=modalities,
+            dtype=np.float32,
+            normalize=False,
+        )
+        crop_read = OlmoEarthDataset(
+            h5py_dir=h5py_dir,
+            training_modalities=modalities,
+            dtype=np.float32,
+            normalize=False,
+            read_crop_only=True,
+        )
+        # (patch_size, sampled_hw_p, token_budget, target_t)
+        shapes = [(2, 4, 600, None), (4, 8, 4000, 5), (1, 6, 800, None), (1, 3, 400, 2)]
+        for idx in range(num_samples):
+            for patch_size, sampled_hw_p, token_budget, target_t in shapes:
+                args = GetItemArgs(
+                    idx, patch_size, sampled_hw_p, token_budget, target_t=target_t
+                )
+                for seed in range(4):
+                    np.random.seed(seed)
+                    expected = full_read[args][1].as_dict()
+                    expected_next_draw = np.random.random()
+                    np.random.seed(seed)
+                    actual = crop_read[args][1].as_dict()
+                    # Same number of random draws, so later samples match too.
+                    assert np.random.random() == expected_next_draw
+                    assert list(actual) == list(expected)
+                    for name, value in expected.items():
+                        actual_value = actual[name]
+                        assert actual_value.dtype == value.dtype, name
+                        assert np.array_equal(actual_value, value), name
 
     def test_prepare_and_filter_sample_indices_by_dataset_percentage(
         self, setup_h5py_dir_20_samples: UPath

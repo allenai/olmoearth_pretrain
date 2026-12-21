@@ -1,10 +1,14 @@
 """OlmoEarth Pretrain DataLoader."""
 
+import copy
+import ctypes
 import functools
 import logging
 import math
 import multiprocessing as mp
+import os
 import signal
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +64,43 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
+# prctl option: the signal the kernel sends a process when its parent dies.
+_PR_SET_PDEATHSIG = 1
+
+
+def _worker_own_process_group(worker_id: int, rank_pid: int | None = None) -> None:
+    """Put a dataloader worker in a process group of its own.
+
+    On preemption, torchrun delivers SIGTERM to each rank's whole process group,
+    which a rank's dataloader workers would otherwise be part of. If the workers
+    die, PyTorch's SIGCHLD watchdog raises a RuntimeError in the middle of the
+    training step (see :func:`_worker_ignore_sigterm`). In its own group a worker
+    is not signalled, so it stays alive until the parent shuts it down.
+
+    Unlike a worker that ignores SIGTERM, it still honours the SIGTERM that
+    multiprocessing sends its live children at interpreter exit. So a process
+    that ends with workers alive -- always the case for the loader reused across
+    epochs, and for any run that stops mid-epoch -- exits without having to stop
+    them first.
+
+    Out of the rank's group it is not reached by torchrun's SIGKILL either. So on
+    Linux the kernel kills it when its parent, the rank process ``rank_pid``,
+    dies, however the rank dies; otherwise a worker whose rank was killed would
+    outlive it. ``rank_pid`` is None under forkserver (the parent is the
+    forkserver process, which a preemption's SIGTERM stops), and macOS has no
+    such signal, so there an orphan is still possible. The signal follows the
+    thread that started the worker, not the whole rank: the trainer iterates the
+    loader from the rank's main thread, but workers first started from a
+    short-lived thread would be killed when that thread ends.
+    """
+    if hasattr(os, "setpgid"):  # not on Windows
+        os.setpgid(0, 0)
+    if rank_pid is not None and sys.platform.startswith("linux"):
+        ctypes.CDLL(None).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != rank_pid:  # the rank died before prctl took effect
+            os._exit(1)
+
+
 class OlmoEarthDataLoader(DataLoaderBase):
     """OlmoEarth Pretrain dataloader.
 
@@ -82,6 +123,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         max_timesteps: int = 12,
         tile_size: int = 128,
         max_location_queries: int | None = None,
+        shared_batch_shapes: bool = True,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -152,6 +194,14 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 ``(sampled_hw_p * patch_size / s) ** 2`` fits the budget (``s ==
                 patch_size``, one location query per token, is always allowed). None leaves
                 it None (one location query per token).
+            shared_batch_shapes: If True, every data-parallel rank draws the same
+                ``(patch_size, sampled_hw_p, target_t, location_query_patch_size)`` for
+                a given global batch, so ranks do equal work and none waits at the
+                gradient all-reduce for a rank that drew a much larger shape. Each
+                rank's marginal shape distribution is unchanged (rank 0 draws exactly
+                the shapes it drew before); only the cross-rank independence goes
+                away, which changes training. If False, each rank draws its own shapes
+                from a rank-seeded generator. Defaults to True.
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -196,6 +246,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 f"max_location_queries must be positive, got {max_location_queries}"
             )
         self.max_location_queries = max_location_queries
+        self.shared_batch_shapes = shared_batch_shapes
         self.collator = collator
         self.seed = seed
         self.shuffle = shuffle
@@ -207,6 +258,11 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.persistent_workers = persistent_workers
         self.multiprocessing_context = multiprocessing_context
         self.num_dataset_repeats_per_epoch = num_dataset_repeats_per_epoch
+        # One torch DataLoader reused across epochs when workers are persistent (see
+        # _iter_batches), plus the (epoch, batches_processed) its workers will start
+        # their next epoch from, or None when that is not known.
+        self._persistent_loader: torch.utils.data.DataLoader | None = None
+        self._persistent_workers_at: tuple[int, int] | None = None
 
         # Dataloader-side masking configuration
         self.transform = transform
@@ -357,10 +413,68 @@ class OlmoEarthDataLoader(DataLoaderBase):
             )
         return np.memmap(self._global_indices_file, mode="r", dtype=np.uint32)
 
+    def _uses_persistent_loader(self) -> bool:
+        """Whether to reuse one torch DataLoader (and its workers) across epochs.
+
+        In-memory global indices live only in the main process, so a worker that
+        outlives an epoch could not see the next epoch's order; fall back to
+        building a fresh loader each epoch then.
+        """
+        return (
+            self.num_workers > 0
+            and self.persistent_workers
+            and self._global_indices is None
+        )
+
     def _iter_batches(self) -> Iterable[OlmoEarthSample]:
-        """Iterate over the dataset in batches."""
+        """Iterate over the dataset in batches.
+
+        With persistent workers, one torch DataLoader is built on the first epoch
+        and reused for every later one, so the workers (spawned processes that
+        re-import torch and this package, then refill the prefetch queue -- ~105 s
+        per epoch on 8xH100) are started once per run instead of once per epoch.
+        Each worker holds its own copy of this loader and moves that copy on to
+        the next epoch when it has yielded an epoch's last batch (see
+        :meth:`_IterableDatasetWrapper._start_next_epoch`).
+
+        The batch order and the per-batch shapes are the same as with a fresh
+        loader per epoch. Crops, transforms and masks are not: a reused worker's
+        global RNGs carry on from the previous epoch instead of being reseeded.
+        """
+        if not self._uses_persistent_loader():
+            # Stop the reused loader's workers, if any: its live iterator cannot be
+            # pickled into the new loader's workers along with this loader.
+            self._persistent_loader = None
+            return self._build_torch_loader(_IterableDatasetWrapper(self))
+        return self._iter_persistent_loader()
+
+    def _iter_persistent_loader(self) -> Iterator[OlmoEarthSample]:
+        """Iterate one epoch on the torch DataLoader reused across epochs.
+
+        The workers are only where this loader is if the previous epoch was read
+        to its end and this one is the next epoch from its first batch, which is
+        how the trainer drives the loader. Otherwise (the first epoch, an epoch
+        abandoned part-way and iterated again, a jump to another epoch) new workers
+        are started from this loader's current state.
+        """
+        epoch = self.epoch
+        if self._persistent_loader is None or self._persistent_workers_at != (
+            epoch,
+            self.batches_processed,
+        ):
+            self._persistent_loader = self._build_torch_loader(
+                _IterableDatasetWrapper(self)
+            )
+        self._persistent_workers_at = None
+        yield from self._persistent_loader
+        self._persistent_workers_at = (epoch + 1, 0)
+
+    def _build_torch_loader(
+        self, dataset: "_IterableDatasetWrapper"
+    ) -> torch.utils.data.DataLoader:
+        """Build the torch DataLoader over the given dataset wrapper."""
         return torch.utils.data.DataLoader(
-            _IterableDatasetWrapper(self),
+            dataset,
             batch_size=None,
             num_workers=self.num_workers,
             pin_memory=self.target_device_type == "cuda" and self.num_workers > 0,
@@ -371,7 +485,17 @@ class OlmoEarthDataLoader(DataLoaderBase):
             multiprocessing_context=(
                 self.multiprocessing_context if self.num_workers > 0 else None
             ),
-            worker_init_fn=_worker_ignore_sigterm if self.num_workers > 0 else None,
+            worker_init_fn=(
+                functools.partial(
+                    _worker_own_process_group,
+                    # Under spawn the workers are children of this process.
+                    rank_pid=(
+                        os.getpid() if self.multiprocessing_context == "spawn" else None
+                    ),
+                )
+                if self.num_workers > 0
+                else None
+            ),
             timeout=0,
         )
 
@@ -521,6 +645,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 (standard_hw, standard_hw, 1, Modality.CDL.num_bands), dtype=np.float32
             )
             output_dict[Modality.CDL.name] = mock_cdl
+        if Modality.WORLDCEREAL.name in self.dataset.training_modalities:
+            mock_worldcereal = rng.random(
+                (standard_hw, standard_hw, 1, Modality.WORLDCEREAL.num_bands),
+                dtype=np.float32,
+            )
+            output_dict[Modality.WORLDCEREAL.name] = mock_worldcereal
         if Modality.WORLDPOP.name in self.dataset.training_modalities:
             mock_worldpop = rng.random(
                 (standard_hw, standard_hw, 1, Modality.WORLDPOP.num_bands),
@@ -555,7 +685,13 @@ class OlmoEarthDataLoader(DataLoaderBase):
         output_dict["timestamps"] = timestamps
         return OlmoEarthSample(**output_dict)
 
-    def get_mock_batch(self) -> Any:
+    def get_mock_batch(
+        self,
+        patch_size: int = 1,
+        num_timesteps: int = 12,
+        location_query_patch_size: int | None = None,
+        sampled_hw_p: int = 6,
+    ) -> Any:
         """Get a mock batch, for dry-run of forward and backward pass.
 
         Returns the appropriate batch format based on num_masked_views:
@@ -563,15 +699,18 @@ class OlmoEarthDataLoader(DataLoaderBase):
         - 2: (patch_size, MaskedOlmoEarthSample, MaskedOlmoEarthSample,
           location_query_patch_size) - double masked
 
-        ``location_query_patch_size`` is None: at the mock batch's patch size 1 a token is a
-        pixel, so there is nothing to choose.
+        ``location_query_patch_size`` is the one given (default ``patch_size``) with a
+        ``max_location_queries`` budget and None without. The defaults (patch size 1, 12
+        timesteps, location query patch size 1) are the trainer's dry-run batch.
+        ``sampled_hw_p`` is the grid size in tokens. ``num_timesteps`` is a cap: each
+        mock sample keeps at most 1,500 tokens, so with many modalities it gets fewer
+        timesteps (5 of 12 for the v1.3 RC modalities on the 6x6 grid).
         """
         logger.info("Getting mock batch NOT FROM DATASET")
         logger.info(f"Training modalities: {self.dataset.training_modalities}")
         logger.info(f"num_masked_views: {self.num_masked_views}")
         rng = get_rng(42)
         batch_size = self.global_batch_size // self.dp_world_size
-        patch_size = 1
 
         # Generate mock samples
         mock_samples = [
@@ -579,8 +718,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 self._get_mock_sample(rng),
                 patch_size=patch_size,
                 max_tokens_per_instance=1500,
-                sampled_hw_p=6,
+                sampled_hw_p=sampled_hw_p,
                 current_length=12,
+                target_t=num_timesteps,
             )
             for _ in range(batch_size)
         ]
@@ -591,7 +731,11 @@ class OlmoEarthDataLoader(DataLoaderBase):
             [(patch_size, sample) for sample in mock_samples]
         )
 
-        return (*collated_sample, None)
+        if self.max_location_queries is None:
+            location_query_patch_size = None
+        elif location_query_patch_size is None:
+            location_query_patch_size = patch_size
+        return (*collated_sample, location_query_patch_size)
 
     def fast_forward(self, global_step: int) -> np.ndarray:
         """Fast forward the data loader to a specific global step and return the batch_indices."""
@@ -653,18 +797,51 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
     def __init__(self, data_loader: OlmoEarthDataLoader):
         """Initialize the IterableDatasetWrapper."""
         self.data_loader = data_loader
-        workers = data_loader.num_workers or 1
-        self.rngs = [
-            get_rng(
-                data_loader.seed + data_loader.epoch + data_loader.dp_rank * workers + i
-            )
-            for i in range(workers)
-        ]
+        # The collator's masking strategy can count the batches it has masked
+        # (RandomIncreasingMaskingStrategy), so a reused worker restarts each epoch
+        # from this unused copy, as a freshly spawned worker would.
+        self._initial_collator = copy.deepcopy(data_loader.collator)
+        self.rngs = self._build_shape_rngs()
         # Dataloader-side masking configuration
         self.transform = data_loader.transform
         self.masking_strategy = data_loader.masking_strategy
         self.masking_strategy_b = data_loader.masking_strategy_b
         self.num_masked_views = data_loader.num_masked_views
+
+    def _build_shape_rngs(self) -> list[np.random.Generator]:
+        """One shape generator per worker, seeded from the loader's current epoch.
+
+        These generators drive only the per-rank-batch shape draws, which never
+        depend on the sampled data. Worker i on every rank iterates the same global
+        batches in the same order, so seeding without the rank keeps every rank's
+        draws identical (shared_batch_shapes); the rank-0 seed is the same either way.
+        """
+        dl = self.data_loader
+        workers = dl.num_workers or 1
+        rank_offset = 0 if dl.shared_batch_shapes else dl.dp_rank
+        return [
+            get_rng(dl.seed + dl.epoch + rank_offset * workers + i)
+            for i in range(workers)
+        ]
+
+    def _start_next_epoch(self) -> None:
+        """In a worker, move its copy of the loader on to the next epoch.
+
+        A persistent worker holds the copy of the loader it was spawned with and
+        hears nothing from the main process between epochs. So once it has yielded
+        an epoch's last batch it does to its copy what the trainer does to the main
+        process's loader: the next epoch number and no resume offset. It also
+        rebuilds the shape generators exactly as a fresh wrapper would and takes an
+        unused collator. The worker's global RNGs (used by crops, masking and
+        transforms) are left running.
+        """
+        if self.worker_info is None:
+            # The loader is the caller's own, not a copy; the caller moves it on.
+            return
+        self.data_loader._epoch = self.data_loader.epoch + 1
+        self.data_loader.batches_processed = 0
+        self.data_loader.collator = copy.deepcopy(self._initial_collator)
+        self.rngs = self._build_shape_rngs()
 
     def _get_batch_item_params_iterator(
         self,
@@ -864,7 +1041,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             )
         )
 
-        return (
+        yield from (
             (
                 *self.data_loader.collator([item for item, _ in batch]),
                 batch[0][1],
@@ -875,6 +1052,8 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 self.data_loader.drop_last,
             )
         )
+        # Reached only when the epoch was yielded to its end.
+        self._start_next_epoch()
 
 
 @dataclass
@@ -909,6 +1088,10 @@ class OlmoEarthDataLoaderConfig(Config):
     # Per-sample location-query budget: if set, each rank batch draws a
     # location_query_patch_size (pixels per location query along each side) that fits it.
     max_location_queries: int | None = None
+    # Draw the same batch shape on every data-parallel rank so no rank waits at the
+    # gradient all-reduce for one that drew a much larger shape. False gives each
+    # rank its own shapes, which changes training; see OlmoEarthDataLoader.
+    shared_batch_shapes: bool = True
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -990,6 +1173,7 @@ class OlmoEarthDataLoaderConfig(Config):
             max_timesteps=self.max_timesteps,
             tile_size=self.tile_size,
             max_location_queries=self.max_location_queries,
+            shared_batch_shapes=self.shared_batch_shapes,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
