@@ -241,6 +241,12 @@ class OlmoEarthEvalWrapper(EvalWrapper):
             self.last_intermediates = encoder_output.get(
                 "intermediate_tokens_and_masks"
             )
+            # Final patch tokens for FT heads that read them (finetune/r4b_heads.py).
+            self.last_tokens_and_masks = (
+                encoder_output["tokens_and_masks"]
+                if self.__dict__.get("keep_tokens_and_masks")
+                else None
+            )
             if (
                 not self.eval_on_encoder_tokens
                 and getattr(self.model, "use_attention_pooler", False)

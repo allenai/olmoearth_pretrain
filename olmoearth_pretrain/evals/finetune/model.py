@@ -21,6 +21,7 @@ from olmoearth_pretrain.evals.finetune.r3a_features import (
     center_pixel_batch,
     stride_timesteps,
 )
+from olmoearth_pretrain.evals.finetune.r4b_heads import R4BHead
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
 
@@ -52,6 +53,7 @@ class BackboneWithHead(nn.Module):
         use_center_token: bool = False,
         pixel_skip: bool = False,
         timestep_stride: int = 1,
+        r4b_head: str = "",
     ) -> None:
         """Initialize the backbone with head.
 
@@ -67,6 +69,10 @@ class BackboneWithHead(nn.Module):
         pixel space; use_center_token: the center pixel). Ignored (logged) otherwise.
         timestep_stride: keep every k-th timestep of inputs with > 6 timesteps
         (r3a_features.stride_timesteps), in training and evaluation.
+        r4b_head: an R4B head variant (r4b_heads.R4B_HEADS) in place of the linear head:
+        per-pixel features -> linear; center-pixel tasks read the center pixel, other
+        per-sample tasks the mean over pixels. The ``*r`` variants run the pooler with
+        one location query per patch instead of ``location_query_patch_size``.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -78,6 +84,19 @@ class BackboneWithHead(nn.Module):
             )
         super().__init__()
         self.backbone = model
+        self.r4b: R4BHead | None = None
+        # How the R4B head reduces its per-pixel features: None (dense), center, mean.
+        self.r4b_reduce: str | None = None
+        if r4b_head:
+            if head_type != "linear" or pixel_skip:
+                raise ValueError("r4b_head needs head_type='linear' without pixel_skip")
+            self.r4b = R4BHead(r4b_head, num_classes, patch_size, model)
+            if self.r4b.coarse_readout:
+                location_query_patch_size = patch_size
+            if task_type not in (TaskType.SEGMENTATION, TaskType.PER_PIXEL_REGRESSION):
+                self.r4b_reduce = "center" if use_center_token else "mean"
+            if self.r4b.capture_blocks:
+                model.capture_block_outputs = self.r4b.capture_blocks
         self.wrapper = get_eval_wrapper(
             model,
             task_type=task_type,
@@ -87,8 +106,12 @@ class BackboneWithHead(nn.Module):
             use_pooled_tokens=use_pooled_tokens,
             eval_on_encoder_tokens=eval_on_encoder_tokens,
             location_query_patch_size=location_query_patch_size,
-            use_center_token=use_center_token,
+            use_center_token=use_center_token and self.r4b is None,
         )
+        if self.r4b is not None:
+            # The head needs the whole location-token grid, for per-sample tasks too.
+            self.wrapper.spatial_pool = True
+            self.wrapper.keep_tokens_and_masks = self.r4b.needs_final_tokens
         self.task_type = task_type
         self.patch_size = patch_size
         self.num_classes = num_classes
@@ -98,7 +121,9 @@ class BackboneWithHead(nn.Module):
         # emits (pixel-shuffled by _seg_logits_to_pixel); patch_size for the legacy head.
         self.logit_patch = patch_size
         # True when the head already outputs (B, num_classes, H, W) pixel-space logits.
-        self.pixel_space_output: bool = head_type in _PIXEL_HEADS
+        self.pixel_space_output: bool = head_type in _PIXEL_HEADS or (
+            self.r4b is not None and self.r4b_reduce is None
+        )
         self.multilevel_blocks = tuple(multilevel_blocks)
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
@@ -141,6 +166,10 @@ class BackboneWithHead(nn.Module):
         label_size: int | None = None,
     ) -> None:
         """Initialize the head based on the embedding dimension."""
+        if self.r4b is not None:
+            # R4BHead builds its own layers on its first forward.
+            self._inited = True
+            return
         if self.pixel_skip is not None:
             # Per-pixel (or center-pixel) linear head on [location token, pixel skip].
             self._head = nn.Linear(
@@ -189,6 +218,8 @@ class BackboneWithHead(nn.Module):
         """Forward pass through the model and head."""
         dev = next(self.wrapper.parameters()).device
         batch = stride_timesteps(batch, self.timestep_stride)
+        if self.r4b is not None:
+            self.r4b.begin(batch)
         emb, labels = self.wrapper(batch, labels, is_train=is_train)
         emb = cast(torch.Tensor, emb)
         emb_dim = emb.shape[-1]
@@ -202,7 +233,15 @@ class BackboneWithHead(nn.Module):
             )
         if emb.device != dev:
             emb = emb.to(dev, non_blocking=True)
-        if self.head_type == "convskip":
+        if self.r4b is not None:
+            out = self.r4b(
+                emb,
+                batch,
+                self.wrapper.__dict__.get("last_intermediates"),
+                self.wrapper.__dict__.get("last_tokens_and_masks"),
+                reduce=self.r4b_reduce,
+            )
+        elif self.head_type == "convskip":
             out = self._head(emb, batch, stem=pretrained_conv_skip_stem(self.backbone))
         elif self.head_type in ("multilevel", "multilevelskip"):
             out = self._head(

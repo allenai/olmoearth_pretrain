@@ -223,6 +223,10 @@ class DownstreamTaskConfig:
     # ft_timestep_stride: keep every k-th timestep (train, val and test) when a sample has
     # more than 6 timesteps; 1 = all.
     ft_timestep_stride: int = 1
+    # R4B (2026-12-21, off by default; finetune/r4b_heads.py): FT head variant, one of
+    # ml / mlr (multi-layer), dcr / dca (deconv pyramid), pgr / pga (pixel-guided
+    # upsampler), adr / ada (ViT-Adapter-lite). "" = the plain linear head.
+    ft_r4b_head: str = ""
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -354,6 +358,7 @@ class DownstreamEvaluator:
         self.ft_pixel_skip = task.ft_pixel_skip
         self.ft_extra_pooler_blocks = task.ft_extra_pooler_blocks
         self.ft_timestep_stride = task.ft_timestep_stride
+        self.ft_r4b_head = task.ft_r4b_head
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1133,6 +1138,7 @@ class DownstreamEvaluator:
             pixel_skip=self.ft_pixel_skip,
             extra_pooler_blocks=self.ft_extra_pooler_blocks,
             timestep_stride=self.ft_timestep_stride,
+            r4b_head=self.ft_r4b_head,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
