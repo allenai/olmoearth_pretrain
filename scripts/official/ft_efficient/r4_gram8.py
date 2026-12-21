@@ -11,9 +11,9 @@ AttentionPooler:
 * student: per-pixel location tokens on the same window
   (``AttentionPooler.forward_at_pixels``), reading all of its masked ps8 tokens;
 * loss: the mean squared difference between the student's and the teacher's
-  ``W*W x W*W`` cosine-similarity (Gram) matrices of each sample's window
-  (``fine_patch_distill.gram_distill_loss``), plus arm F's smooth-L1 value term at a
-  small weight.
+  ``W*W x W*W`` cosine-similarity (Gram) matrices of each sample's window, after
+  removing each window's mean token (``fine_patch_distill.gram_distill_loss``), plus
+  arm F's smooth-L1 value term at a small weight.
 """
 
 import sys
@@ -40,8 +40,8 @@ POOLER_DEPTH = 2
 TEACHER_PATCH_SIZE = 4
 # Smooth-L1 value term (arm F used 1.0 as its only distillation loss).
 VALUE_LOSS_WEIGHT = 0.25
-# Calibrated in the smoke (ft_eff_r4_smoke_Gram8_w1: Gram loss 0.072 at steps 0-300) so
-# the Gram term (~0.22) is comparable to one supervision head (0.1 x worldcover ~ 0.22).
+# Calibrated in the smokes so the Gram term (~0.07-0.1 unweighted at the start) is
+# comparable to one supervision head (0.1 x worldcover ~ 0.22).
 GRAM_LOSS_WEIGHT = 3.0
 # Linear-equivalent teacher tokens per microbatch. At arm F's 150k a ps4 teacher covers
 # every sample (64 per rank) and the model step takes 0.52 s; 100k keeps the run under 5 d.

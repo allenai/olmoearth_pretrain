@@ -473,10 +473,20 @@ def test_gram_loss_wiring(
     assert gram > 0
     assert torch.allclose(results[2.0][0], results[0.0][0] + 2.0 * gram, atol=1e-6)
 
-    # Scale- and rotation-invariant; zero for identical similarity structure.
+    # Scale-, rotation- and (centered) shift-invariant; zero for identical structure.
     tokens = torch.randn(2, 4, 4, 16)
     rotation = torch.linalg.qr(torch.randn(16, 16))[0]
     assert gram_distill_loss(3.0 * tokens @ rotation, tokens) < 1e-10
+    assert gram_distill_loss(tokens + 5.0 * torch.randn(16), tokens) < 1e-10
+    assert gram_distill_loss(tokens + 5.0 * torch.randn(16), tokens, center=False) > 1e-3
     student = torch.randn(2, 4, 4, 16, requires_grad=True)
     gram_distill_loss(student, tokens).backward()
     assert student.grad is not None and student.grad.abs().sum() > 0
+    # A nearly constant student still gets a gradient from the centered loss, while
+    # the uncentered loss is flat there.
+    grads = {}
+    for center in (True, False):
+        student = (torch.ones(2, 4, 4, 16) + 1e-4 * torch.randn(2, 4, 4, 16)).requires_grad_()
+        gram_distill_loss(student, tokens, center=center).backward()
+        grads[center] = student.grad.abs().sum()
+    assert grads[True] > 100 * grads[False]
