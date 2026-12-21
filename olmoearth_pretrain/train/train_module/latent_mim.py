@@ -47,6 +47,10 @@ from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModuleConfig,
 )
 from olmoearth_pretrain.train.utils import split_masked_batch
+from olmoearth_pretrain.train.warm_start import (
+    WarmStartReport,
+    warm_start_from_checkpoint,
+)
 
 logger = getLogger(__name__)
 
@@ -102,6 +106,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             (``olmoearth_pretrain.train.chunked_forward``): the losses still see the
             whole microbatch, so the loss and gradients are unchanged; only the peak
             activation memory drops, for one extra forward pass on those steps.
+        init_checkpoint: If set, warm-start the model from this pretraining checkpoint
+            when the train module is built (see
+            ``olmoearth_pretrain.train.warm_start``). A resumed run loads its own
+            checkpoint over it.
     """
 
     loss_config: LossConfig = field(
@@ -130,6 +138,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     distill_max_teacher_timesteps: int | None = None
     distill_modalities: list[str] | None = None
     max_forward_location_queries: int | None = None
+    init_checkpoint: str | None = None
 
     def build(
         self,
@@ -212,6 +221,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         distill_max_teacher_timesteps: int | None = None,
         distill_modalities: list[str] | None = None,
         max_forward_location_queries: int | None = None,
+        init_checkpoint: str | None = None,
     ):
         """Initialize the training module.
 
@@ -259,7 +269,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             distill_modalities: Modalities the teacher sees.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
+            init_checkpoint: Pretraining checkpoint to warm-start the model from.
         """
+        # Before the optimizer, compile and data-parallel wrapping see the model.
+        self.warm_start_report: WarmStartReport | None = None
+        if init_checkpoint is not None:
+            self.warm_start_report = warm_start_from_checkpoint(model, init_checkpoint)
         super().__init__(
             model=model,
             optim_config=optim_config,
