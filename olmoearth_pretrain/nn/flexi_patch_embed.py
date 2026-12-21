@@ -221,6 +221,29 @@ class FlexiPatchEmbed(nn.Module):
             )
         return rearrange(x, "b d h w -> b h w d")
 
+    def _resize_per_patch(self, x: Tensor, req_patch_size: tuple[int, int]) -> Tensor:
+        """Resize each ``req_patch_size`` patch of ``[n, c, H, W]`` to the base patch size on its own.
+
+        Cuts the image into patches first and resizes every patch independently, so no
+        pixel outside a patch reaches that patch's embedding. Resizing the whole image
+        (the previous behaviour) let the interpolation kernel read across patch borders,
+        leaking masked neighbours' pixels into visible tokens' embeddings during
+        pretraining. Rows/columns beyond a whole number of patches are dropped, as the
+        token grid already did.
+        """
+        r_h, r_w = req_patch_size
+        p_h, p_w = self.base_patch_size
+        n, c, h, w = x.shape
+        h_patches, w_patches = h // r_h, w // r_w
+        x = x[..., : h_patches * r_h, : w_patches * r_w]
+        x = rearrange(x, "n c (h ph) (w pw) -> (n h w) c ph pw", ph=r_h, pw=r_w)
+        x = F.interpolate(
+            x, size=(p_h, p_w), mode=self.interpolation, antialias=self.antialias
+        )
+        return rearrange(
+            x, "(n h w) c ph pw -> n c (h ph) (w pw)", n=n, h=h_patches, w=w_patches
+        )
+
     def forward(
         self,
         x: Tensor,
@@ -244,14 +267,7 @@ class FlexiPatchEmbed(nn.Module):
         req_patch_size = self._resolve_patch_size(patch_size)
 
         if req_patch_size != self.base_patch_size:
-            shape = x.shape[-2:]
-            new_shape = (
-                shape[0] // req_patch_size[0] * self.base_patch_size[0],
-                shape[1] // req_patch_size[1] * self.base_patch_size[1],
-            )
-            x = F.interpolate(
-                x, size=new_shape, mode=self.interpolation, antialias=self.antialias
-            )
+            x = self._resize_per_patch(x, req_patch_size)
 
         p_h, p_w = self.base_patch_size
         h_patches, w_patches = x.shape[-2] // p_h, x.shape[-1] // p_w
