@@ -44,7 +44,7 @@ def pair_average_timesteps(
 ) -> MaskedOlmoEarthSample:
     """Average adjacent timestep pairs (0,1), (2,3), ... of every multi-temporal modality.
 
-    Valid-aware: per pixel and band set, the mean runs over the pair's non-MISSING
+    Valid-aware: per pixel and channel (or band set, as the mask has it), the mean runs over the pair's non-MISSING
     timesteps; the merged timestep is MISSING only where both are, and otherwise takes
     the smaller mask value of the two (ONLINE_ENCODER in fine-tuning). An odd last
     timestep is kept as it is. Batches with fewer than MIN_PAIR_TIMESTEPS timesteps are
@@ -80,11 +80,16 @@ def pair_average_timesteps(
             continue
         if mask is None:
             raise ValueError(f"{name} has no mask")
-        valid = mask != _MISSING  # [B, H, W, T, S]
-        # band-set validity -> per-channel validity
-        chan = torch.zeros_like(data, dtype=torch.bool)
-        for s, idx in enumerate(Modality.get(name).bandsets_as_indices()):
-            chan[..., idx] = valid[..., s : s + 1]
+        valid = mask != _MISSING
+        if mask.shape == data.shape:  # per-channel mask (eval datasets)
+            chan = valid
+        else:  # [B, H, W, T, S] band-set mask -> per-channel validity
+            band_sets = Modality.get(name).bandsets_as_indices()
+            if mask.shape[-1] != len(band_sets):
+                raise ValueError(f"{name}: mask {mask.shape} vs data {data.shape}")
+            chan = torch.zeros_like(data, dtype=torch.bool)
+            for s, idx in enumerate(band_sets):
+                chan[..., idx] = valid[..., s : s + 1]
         a, b = data[:, :, :, 0 : 2 * n : 2], data[:, :, :, 1 : 2 * n : 2]
         va, vb = chan[:, :, :, 0 : 2 * n : 2], chan[:, :, :, 1 : 2 * n : 2]
         both = va & vb
