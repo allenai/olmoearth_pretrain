@@ -764,9 +764,12 @@ class OlmoEarthDataLoader(DataLoaderBase):
 
         # Pass raw samples to the collator - the batched collators handle
         # transform + masking internally when num_masked_views > 0
-        collated_sample = self.collator(
-            [(patch_size, sample) for sample in mock_samples]
-        )
+        items = [(patch_size, sample) for sample in mock_samples]
+        if self.encoder_token_budget is None:
+            collated_sample = self.collator(items)
+        else:
+            # Budgeted masking needs the visible band-set count the loader would draw.
+            collated_sample = self.collator(items, num_visible=self.max_num_visible)
 
         return (*collated_sample, None)
 

@@ -251,6 +251,23 @@ def test_encoder_token_budget_shapes(tmp_path: Path, setup_h5py_dir: Path) -> No
     assert largest[1] > largest[2] > largest[3]
 
 
+def test_encoder_token_budget_mock_batch(tmp_path: Path, setup_h5py_dir: Path) -> None:
+    """The trainer's dry-run mock batch works with budgeted masking."""
+    dl = _build_shape_sampling_dataloader(
+        tmp_path,
+        setup_h5py_dir,
+        token_budget=100,
+        sampled_hw_p_list=[2, 4],
+        time_priority_prob=1.0,
+        encoder_token_budget=600,
+        max_num_visible=3,
+    )
+    patch_size, masked, location_query_patch_size = dl.get_mock_batch()
+    assert patch_size == 1
+    assert location_query_patch_size is None
+    assert (masked.sentinel2_l2a_mask == MaskValue.ONLINE_ENCODER.value).any()
+
+
 def test_encoder_token_budget_end_to_end(tmp_path: Path, setup_h5py_dir: Path) -> None:
     """Batches carry the sampled crop (not re-capped by token_budget) and the batch's e."""
     budget = 600
