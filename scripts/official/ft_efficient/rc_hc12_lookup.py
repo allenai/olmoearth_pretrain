@@ -27,7 +27,10 @@ from rc_mp8 import (  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 
-LOOKUP_EVERY = 1
+# 1-GPU H100 FT-forward bench (2026-12-21, commit 13ebfcdf3) vs release ps4 at ps4, S2+S1 32px / PASTIS / 64px:
+# every 1 @192 1.90 / 2.03 / 2.37x, every 1 @384 1.49 / 1.59 / 1.90x, every 2 @192 2.58 / 2.74 / 3.08x,
+# every 2 @384 2.16 / 2.30 / 2.63x (HC12 4.19 / 3.31 / 4.56x). Every 2nd block at d192 keeps >= 2.5x.
+LOOKUP_EVERY = 2
 LOOKUP_ATTN_DIM = 192
 LOOKUP_NUM_HEADS = 6
 LOOKUP_MLP_DIM = 192
