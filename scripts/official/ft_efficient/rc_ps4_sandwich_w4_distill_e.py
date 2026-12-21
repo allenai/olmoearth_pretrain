@@ -42,7 +42,8 @@ from olmoearth_pretrain.train.train_module.latent_mim import (
 DISTILL_TEACHER_CHECKPOINT = "/weka/dfive-default/olmoearth_pretrain/checkpoints/favyen/ft_eff_E_mixtgt/step667200"
 DISTILL_TEACHER_PATCH_SIZE = 2
 DISTILL_WINDOW_PX = 32
-DISTILL_TEACHER_COST_BUDGET = 150_000.0
+# 150k smoked at 0.41 s/step model time (S 0.25), i.e. 4.4-5.1 d projected; 120k keeps it under 5 d.
+DISTILL_TEACHER_COST_BUDGET = 120_000.0
 DISTILL_LOSS_WEIGHT = 1.0
 
 
