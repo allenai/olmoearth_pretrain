@@ -2,6 +2,7 @@
 
 import dataclasses
 import gc
+import json
 import logging
 import os
 import random
@@ -236,6 +237,13 @@ class DownstreamTaskConfig:
     # (by val), and the best EMA copies are scored on test as extra results
     # "<task>_ema<decay>". The raw-weights result stays the task's result. () = off.
     ft_ema_decays: tuple[float, ...] = ()
+    # FT recipe (round 4, 2026-12-21): with the plateau schedule + ft_llrd_decay, ramp
+    # every group's LR linearly over the first ft_warmup_epochs epochs (per optimizer
+    # step); the plateau scheduler starts counting after the warmup. 0 = off.
+    ft_warmup_epochs: int = 0
+    # Start the FT from this backbone state dict instead of the checkpoint's encoder
+    # (e.g. the encoder of a multi-task intermediate FT, evals/finetune/multitask.py).
+    ft_init_backbone_path: str | None = None
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
@@ -373,6 +381,11 @@ class DownstreamEvaluator:
         self.ft_random_crop = task.ft_random_crop
         self.ft_random_crop_repeats = task.ft_random_crop_repeats
         self.ft_ema_decays = tuple(task.ft_ema_decays)
+        self.ft_warmup_epochs = task.ft_warmup_epochs
+        self.ft_init_backbone_path = task.ft_init_backbone_path
+        # Train-pack sample indices left out of the train loader (set by the multi-task
+        # intermediate FT for windows overlapping another task's val/test windows).
+        self.train_exclude_indices: set[int] | None = None
         if (self.ft_train_pack_dir is None) != (self.ft_random_crop is None):
             raise ValueError("ft_train_pack_dir and ft_random_crop go together")
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
@@ -704,6 +717,13 @@ class DownstreamEvaluator:
                 indices = sorted(
                     torch.randperm(n, generator=g)[: self.fast_val_max_samples].tolist()
                 )
+        if split_dir == "train" and self.train_exclude_indices:
+            n = PackedEvalDataset(local).meta["n"]
+            indices = [i for i in range(n) if i not in self.train_exclude_indices]
+            logger.info(
+                f"Packed train loader for {self.dataset}: dropping "
+                f"{n - len(indices)} of {n} excluded samples"
+            )
         eval_ds: Any = PackedEvalDataset(local, indices=indices)
         if random_crop:
             assert self.ft_random_crop is not None
@@ -714,7 +734,9 @@ class DownstreamEvaluator:
                 f"Random {self.ft_random_crop} px crops of {eval_ds.h}x{eval_ds.w} windows, "
                 f"{eval_ds.repeats} per window"
             )
-        logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
+        logger.info(
+            f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})"
+        )
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
         if seed is not None:
@@ -1165,6 +1187,8 @@ class DownstreamEvaluator:
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
             ema_decays=self.ft_ema_decays,
+            warmup_epochs=self.ft_warmup_epochs,
+            init_backbone_path=self.ft_init_backbone_path,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"
@@ -1175,6 +1199,34 @@ class DownstreamEvaluator:
         torch.cuda.empty_cache()
         gc.collect()
         return result
+
+    def multitask_spec(self) -> Any:
+        """This task's train loader + head geometry for the multi-task intermediate FT."""
+        from olmoearth_pretrain.evals.finetune.multitask import MultiTaskSpec
+
+        model = self.trainer.train_module.model
+        model = getattr(model, "encoder", model)
+        patch_size = self.patch_size
+        if hasattr(model, "patch_size"):
+            patch_size = max(patch_size, model.patch_size)
+        return MultiTaskSpec(
+            name=self.evaluation_name,
+            task_config=self.config,
+            train_loader=self._get_data_loader(
+                "train", self.ft_batch_size, seed=self.finetune_seed, shuffle=True
+            ),
+            patch_size=patch_size,
+            pooling_type=self.pooling_type,
+            epochs=self.epochs,
+            use_pooled_tokens=self.use_pooled_tokens,
+            eval_on_encoder_tokens=self.eval_on_encoder_tokens,
+            location_query_patch_size=self.location_query_patch_size,
+            head_type=self.ft_head_type,  # type: ignore[arg-type]
+            linear_head_fix=self.ft_linear_head_fix,
+            use_center_token=self.use_center_token,
+            use_dice_loss=self.use_dice_loss,
+            random_flip_aug=self.ft_random_flip,
+        )
 
     def _val_embedding_diagnostics(self) -> EvalTaskResult:
         """Compute embedding diagnostics only (no downstream task)."""
@@ -1322,6 +1374,39 @@ class DownstreamEvaluatorCallback(Callback):
     beaker_eval_clusters: list[str] | None = None
     beaker_eval_priority: str | None = None
     beaker_eval_extra_overrides: list[str] | None = None
+    multitask_ft_out: str | None = None
+    multitask_ft_step_fraction: float = 1.0 / 3.0
+    multitask_ft_exclude: str | None = None
+
+    def _run_multitask_ft(self) -> None:
+        """Joint FT of the encoder on every evaluator's train split (finetune/multitask.py)."""
+        from olmoearth_pretrain.evals.finetune.multitask import run_multitask_finetune
+        from olmoearth_pretrain.evals.finetune.train import _get_wandb_logger
+
+        assert self.multitask_ft_out is not None
+        first = self.evaluators[0]
+        if first.ft_lr is None or first.ft_llrd_decay is None:
+            raise ValueError("multi-task FT needs ft_lr and ft_llrd_decay")
+        model = self.trainer.train_module.model
+        model = getattr(model, "encoder", model)
+        if self.multitask_ft_exclude is not None:
+            with open(self.multitask_ft_exclude) as f:
+                exclude = json.load(f)
+            for e in self.evaluators:
+                if e.ft_train_pack_dir is not None or not e.fast_pack_dir:
+                    raise ValueError("multitask_ft_exclude indexes the fast train pack")
+                e.train_exclude_indices = set(exclude[e.evaluation_name])
+        run_multitask_finetune(
+            specs=[e.multitask_spec() for e in self.evaluators],
+            model=model,
+            device=first.device or self.trainer.device,
+            lr=first.ft_lr,
+            out_path=self.multitask_ft_out,
+            step_fraction=self.multitask_ft_step_fraction,
+            llrd_decay=first.ft_llrd_decay,
+            seed=first.finetune_seed,
+            wandb_logger=_get_wandb_logger(self.trainer),
+        )
 
     def _check_supported_modalities(self, evaluator: DownstreamEvaluator) -> bool:
         """Check if the evaluator is supported by the model."""
@@ -1513,6 +1598,8 @@ class DownstreamEvaluatorCallback(Callback):
                 self._launch_beaker_eval_job(
                     self.step, [evaluator.evaluation_name for evaluator in supported]
                 )
+        elif self.eval_on_startup and self.multitask_ft_out is not None:
+            self._run_multitask_ft()
         elif self.eval_on_startup:
             logger.info(f"Running {len(self.evaluators)} evaluators on startup.")
 
@@ -1828,6 +1915,18 @@ class DownstreamEvaluatorCallbackConfig(CallbackConfig):
     beaker_eval_priority: str | None = None
     # Extra CLI overrides appended verbatim to the eval launch command.
     beaker_eval_extra_overrides: list[str] | None = None
+    # Multi-task intermediate FT (round 4 FT8): when set, the eval-on-startup pass does
+    # not run the per-task evals; instead the encoder is fine-tuned jointly on the train
+    # splits of every selected task (evals/finetune/multitask.py: per-task heads,
+    # task-balanced round-robin, cosine schedule, the tasks' ft_lr / ft_llrd_decay) for
+    # multitask_ft_step_fraction of the summed per-task step budgets, and its state dict
+    # is saved here (load it with DownstreamTaskConfig.ft_init_backbone_path).
+    multitask_ft_out: str | None = None
+    multitask_ft_step_fraction: float = 1.0 / 3.0
+    # JSON {task name: [train-pack sample indices]} left out of the multi-task stage
+    # (train windows that overlap another task's val/test windows). Every selected task
+    # needs an entry.
+    multitask_ft_exclude: str | None = None
 
     def verify_input_modalities(
         self, task: DownstreamTaskConfig, config: EvalDatasetConfig
@@ -1919,4 +2018,7 @@ class DownstreamEvaluatorCallbackConfig(CallbackConfig):
             beaker_eval_clusters=self.beaker_eval_clusters,
             beaker_eval_priority=self.beaker_eval_priority,
             beaker_eval_extra_overrides=self.beaker_eval_extra_overrides,
+            multitask_ft_out=self.multitask_ft_out,
+            multitask_ft_step_fraction=self.multitask_ft_step_fraction,
+            multitask_ft_exclude=self.multitask_ft_exclude,
         )

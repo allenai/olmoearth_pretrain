@@ -159,7 +159,9 @@ class WeightEMA:
         self.num_updates = 0
         sd = module.state_dict()
         self.keys = [k for k, v in sd.items() if v.is_floating_point()]
-        self.shadow = {k: torch.zeros_like(sd[k], dtype=torch.float32) for k in self.keys}
+        self.shadow = {
+            k: torch.zeros_like(sd[k], dtype=torch.float32) for k in self.keys
+        }
 
     @torch.no_grad()
     def update(self, module: nn.Module) -> None:
@@ -371,6 +373,8 @@ def run_finetune_eval(
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
     ema_decays: tuple[float, ...] = (),
+    warmup_epochs: int = 0,
+    init_backbone_path: str | None = None,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -392,7 +396,13 @@ def run_finetune_eval(
     ema_decays: keep one WeightEMA per decay (updated every optimizer step); each val pass
         also scores every EMA copy, each keeps its own best-by-val state, and the best EMA
         states are scored on val/test as extra results "<task_name>_ema<decay>" (the
-        returned val/test results stay the raw weights').
+        returned val/test results stay the raw weights'). Each EMA's best state is also
+        saved next to best.ckpt as best_<ema key>.ckpt (for weight averaging across seeds).
+    warmup_epochs: with the plateau schedule and llrd_decay (no head warmup): ramp every
+        group's LR linearly from ~0 to its LLRD value over the optimizer steps of the first
+        warmup_epochs epochs; the plateau scheduler only sees the epochs after the warmup.
+    init_backbone_path: load this backbone state dict (e.g. the encoder saved by the
+        multi-task intermediate FT, finetune/multitask.py) before fine-tuning.
     """
     if lr_schedule not in ("plateau", "cosine"):
         raise ValueError(f"lr_schedule must be plateau or cosine, got {lr_schedule!r}")
@@ -401,7 +411,19 @@ def run_finetune_eval(
             "lr_schedule='cosine' needs llrd_decay without llrd_head_warmup "
             "(the frozen-backbone phase changes group LRs by hand)"
         )
+    if warmup_epochs and (
+        lr_schedule != "plateau" or llrd_decay is None or llrd_head_warmup
+    ):
+        raise ValueError(
+            "warmup_epochs needs the plateau schedule and llrd_decay without "
+            "llrd_head_warmup (cosine has its own warmup)"
+        )
     accum_steps = max(1, ft_grad_accum_steps)
+    if init_backbone_path is not None:
+        init_state = torch.load(init_backbone_path, map_location="cpu")
+        model.load_state_dict(init_state)
+        logger.info(f"Loaded FT init backbone weights from {init_backbone_path}")
+        del init_state
     if seed is not None:
         logger.info(f"Setting finetune random seed to {seed}")
         random.seed(seed)
@@ -482,6 +504,13 @@ def run_finetune_eval(
         opt = torch.optim.AdamW(llrd_param_groups(ft, current_lr, llrd_decay))
     else:
         opt = torch.optim.AdamW(ft.parameters(), lr=current_lr)
+    # Target LR of every group (before any resume restores mid-warmup values).
+    base_lrs = [group["lr"] for group in opt.param_groups]
+    warmup_steps = warmup_epochs * math.ceil(len(train_loader) / accum_steps)
+    if warmup_steps:
+        logger.info(
+            f"FT linear LR warmup over {warmup_epochs} epoch(s) = {warmup_steps} steps"
+        )
     higher_is_better = _primary_metric_higher_is_better(
         task_config.task_type, primary_metric
     )
@@ -594,6 +623,14 @@ def run_finetune_eval(
                 f"test score: {r.test_result}"
             )
         ft.load_state_dict(best_state)
+        if best_checkpoint_path is not None:
+            os.makedirs(os.path.dirname(best_checkpoint_path) or ".", exist_ok=True)
+            for d, st in zip(ema_decays, best_ema_states):
+                ema_path = os.path.join(
+                    os.path.dirname(best_checkpoint_path), f"best_{_ema_key(d)}.ckpt"
+                )
+                torch.save(st, ema_path)
+                logger.info(f"Saved best EMA {d:g} checkpoint to {ema_path}")
         _save_best_and_cleanup(best_state, best_checkpoint_path, resume_checkpoint_path)
         return result
 
@@ -659,6 +696,12 @@ def run_finetune_eval(
                 )
 
         for i, (masked, label) in enumerate(train_loader):
+            if epoch < warmup_epochs and i % accum_steps == 0:
+                opt_step = (
+                    epoch * math.ceil(num_batches / accum_steps) + i // accum_steps
+                )
+                for group, base_lr in zip(opt.param_groups, base_lrs):
+                    group["lr"] = base_lr * min(1.0, (opt_step + 1) / warmup_steps)
             label = label.to(device=device)
             masked = to_device(masked, device)
             if random_flip_aug:
@@ -721,7 +764,11 @@ def run_finetune_eval(
         logger.info(
             f"Finetune Epoch [{epoch + 1}/{epochs}] Validation Metric: {val_result.primary:.4f}"
         )
-        if lr_schedule == "plateau":
+        if epoch < warmup_epochs:
+            if epoch + 1 == warmup_epochs:
+                for group, base_lr in zip(opt.param_groups, base_lrs):
+                    group["lr"] = base_lr
+        elif lr_schedule == "plateau":
             scheduler.step(val_result.primary)
 
         improved = _better(val_result.primary, best_val_metric)
