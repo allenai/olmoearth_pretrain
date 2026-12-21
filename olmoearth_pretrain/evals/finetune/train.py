@@ -45,6 +45,7 @@ from olmoearth_pretrain.evals.finetune.model import (
     snapshot_state_dict,
     to_device,
 )
+from olmoearth_pretrain.evals.finetune.r4c_features import consistency_kl
 from olmoearth_pretrain.evals.linear_probe import (
     MaskedMSELoss,
     _compute_regression_target_stats,
@@ -278,6 +279,11 @@ def run_finetune_eval(
     tome_proportional: bool = True,
     tome_pooler_merged: bool = False,
     mixres_fraction: float = 0.0,
+    mixed_ps: int = 0,
+    mixed_ps_prob: float = 0.5,
+    mixed_ps_consistency_alpha: float = 0.0,
+    mixed_ps_temperature: float = 2.0,
+    timestep_pair_avg: str = "",
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -294,6 +300,9 @@ def run_finetune_eval(
         (nn/token_merging.py) for training and evaluation; ratio 0 = off.
     mixres_fraction: mixed-resolution tokens (nn/mixres.py) for training and
         evaluation; 0 = off.
+    mixed_ps / mixed_ps_prob / mixed_ps_consistency_alpha / mixed_ps_temperature /
+        timestep_pair_avg: the round-4 FTC options (DownstreamTaskConfig.ft_mixed_ps* /
+        ft_timestep_pair_avg). Evaluation always runs at ``patch_size``.
     """
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
@@ -323,7 +332,29 @@ def run_finetune_eval(
             else None
         ),
         mixres_fraction=mixres_fraction,
+        timestep_pair_avg=timestep_pair_avg,
     ).to(device)
+    if mixed_ps:
+        if mixed_ps_consistency_alpha > 0 and (
+            task_config.task_type in _REGRESSION_TYPES or task_config.is_multilabel
+        ):
+            raise ValueError(
+                "ft_mixed_ps_consistency_alpha supports single-label cls / segmentation"
+            )
+        if ft.pixel_space_output:
+            raise ValueError("ft_mixed_ps needs the linear head")
+        logger.info(
+            f"Mixed-patch-size FT: train at ps {mixed_ps} "
+            + (
+                f"and {patch_size} (consistency alpha {mixed_ps_consistency_alpha}, "
+                f"T {mixed_ps_temperature})"
+                if mixed_ps_consistency_alpha > 0
+                else f"(p={mixed_ps_prob}) or {patch_size}"
+            )
+            + f"; eval at ps {patch_size}"
+        )
+    # Own stream for the per-batch patch-size draw: flips etc. keep the baseline's RNG.
+    ps_rng = random.Random(0 if seed is None else seed)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
@@ -484,6 +515,31 @@ def run_finetune_eval(
             masked = to_device(masked, device)
             if random_flip_aug:
                 masked, label = random_flip(masked, label, keep_center=use_center_token)
+            teacher_logits = None
+            if mixed_ps and mixed_ps_consistency_alpha > 0:
+                # FT6b: the fine-patch pass first (task loss, own backward so only one
+                # graph is alive at a time); its logits are the consistency target.
+                ft.wrapper.patch_size = mixed_ps
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+                    fine_logits, fine_label = ft(masked, label)
+                    if task_config.task_type == TaskType.SEGMENTATION:
+                        fine_logits = _seg_logits_to_pixel(
+                            fine_logits,
+                            fine_label,
+                            ft.pixel_space_output,
+                            task_config.num_classes,
+                            ft.logit_patch,
+                        )
+                    fine_loss = loss_fn(fine_logits, fine_label)
+                (0.5 * fine_loss / accum_steps).backward()
+                teacher_logits = fine_logits.detach()
+                del fine_logits, fine_loss
+                ft.wrapper.patch_size = patch_size
+            elif mixed_ps:
+                # FT6a: one patch size per batch.
+                ft.wrapper.patch_size = (
+                    mixed_ps if ps_rng.random() < mixed_ps_prob else patch_size
+                )
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
                 logits, label = ft(masked, label)
                 if task_config.task_type == TaskType.SEGMENTATION:
@@ -505,6 +561,19 @@ def run_finetune_eval(
                     )
                 else:
                     raw_loss = loss_fn(logits, label)
+                if teacher_logits is not None:
+                    a = mixed_ps_consistency_alpha
+                    raw_loss = 0.5 * (
+                        (1 - a) * raw_loss
+                        + a
+                        * consistency_kl(
+                            logits,
+                            teacher_logits,
+                            label,
+                            task_config.task_type,
+                            mixed_ps_temperature,
+                        )
+                    )
                 loss = raw_loss / accum_steps
                 if wandb_logger is not None:
                     wandb_logger.log(
@@ -516,6 +585,8 @@ def run_finetune_eval(
                 logger.info(
                     f"Finetune Epoch [{epoch + 1}/{epochs}] Step [{i + 1}/{len(train_loader)}] Loss: {raw_loss.item():.4f}"
                 )
+            if mixed_ps:
+                ft.wrapper.patch_size = patch_size
             loss.backward()
             if (i + 1) % accum_steps == 0 or (i + 1) == num_batches:
                 opt.step()

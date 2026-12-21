@@ -222,6 +222,21 @@ class DownstreamTaskConfig:
     # Mixed-resolution tokens during FT train + eval (nn/mixres.py): this fraction of the
     # patch_size cells (most heterogeneous first) is split into patch_size/2 tokens.
     ft_mixres_fraction: float = 0.0
+    # Round-4 FTC (2026-12-21, all off by default; finetune/r4c_features.py):
+    # ft_mixed_ps: mixed-patch-size FT. Each train batch runs at this patch size with
+    # probability ft_mixed_ps_prob and at patch_size otherwise; val/test always run at
+    # patch_size (the deploy size). 0 = off.
+    ft_mixed_ps: int = 0
+    ft_mixed_ps_prob: float = 0.5
+    # ft_mixed_ps_consistency_alpha > 0: every train batch runs BOTH sizes. The ft_mixed_ps
+    # pass gets the task loss; the patch_size pass gets (1 - alpha) * task loss +
+    # alpha * T^2 * KL(stop-grad ft_mixed_ps logits || its logits) (ft_mixed_ps_prob unused).
+    ft_mixed_ps_consistency_alpha: float = 0.0
+    ft_mixed_ps_temperature: float = 2.0
+    # ft_timestep_pair_avg: average adjacent timestep pairs of the inputs (train, val and
+    # test) when a sample has more than 6 timesteps. "mid": timestamps = pair midpoint;
+    # "first": the pair's first timestamp; "" = off.
+    ft_timestep_pair_avg: str = ""
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -355,6 +370,11 @@ class DownstreamEvaluator:
         self.ft_tome_proportional = task.ft_tome_proportional
         self.ft_tome_pooler_merged = task.ft_tome_pooler_merged
         self.ft_mixres_fraction = task.ft_mixres_fraction
+        self.ft_mixed_ps = task.ft_mixed_ps
+        self.ft_mixed_ps_prob = task.ft_mixed_ps_prob
+        self.ft_mixed_ps_consistency_alpha = task.ft_mixed_ps_consistency_alpha
+        self.ft_mixed_ps_temperature = task.ft_mixed_ps_temperature
+        self.ft_timestep_pair_avg = task.ft_timestep_pair_avg
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1136,6 +1156,11 @@ class DownstreamEvaluator:
             tome_proportional=self.ft_tome_proportional,
             tome_pooler_merged=self.ft_tome_pooler_merged,
             mixres_fraction=self.ft_mixres_fraction,
+            mixed_ps=self.ft_mixed_ps,
+            mixed_ps_prob=self.ft_mixed_ps_prob,
+            mixed_ps_consistency_alpha=self.ft_mixed_ps_consistency_alpha,
+            mixed_ps_temperature=self.ft_mixed_ps_temperature,
+            timestep_pair_avg=self.ft_timestep_pair_avg,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

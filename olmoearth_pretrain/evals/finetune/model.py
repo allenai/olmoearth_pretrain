@@ -14,6 +14,7 @@ from olmoearth_pretrain.evals.finetune.conv_skip_head import (
     pretrained_conv_skip_stem,
 )
 from olmoearth_pretrain.evals.finetune.multilevel_head import MultiLevelHead
+from olmoearth_pretrain.evals.finetune.r4c_features import pair_average_timesteps
 from olmoearth_pretrain.evals.finetune.unet_head import UNetDecoder
 from olmoearth_pretrain.nn.token_merging import ToMeSettings
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample
@@ -44,6 +45,7 @@ class BackboneWithHead(nn.Module):
         use_center_token: bool = False,
         tome: ToMeSettings | None = None,
         mixres_fraction: float = 0.0,
+        timestep_pair_avg: str = "",
     ) -> None:
         """Initialize the backbone with head.
 
@@ -58,6 +60,8 @@ class BackboneWithHead(nn.Module):
         mixres_fraction: mixed-resolution tokens (nn/mixres.py): this fraction of the
             cells is split into patch_size/2 tokens; 0 = off (also for a model pretrained
             with a mixres_fraction_range).
+        timestep_pair_avg: average adjacent timestep pairs of inputs with > 6 timesteps
+            (r4c_features.pair_average_timesteps), in training and evaluation; "" = off.
         """
         if head_type in _PIXEL_HEADS and task_type not in (
             TaskType.SEGMENTATION,
@@ -94,6 +98,7 @@ class BackboneWithHead(nn.Module):
         # Set (or clear) on every FT run: the encoder object is shared across tasks.
         model.tome = tome
         model.mixres_fraction = mixres_fraction
+        self.timestep_pair_avg = timestep_pair_avg
         if head_type in ("multilevel", "multilevelskip"):
             # The encoder returns its per-block token dicts for these blocks
             # (Encoder.apply_attn); BackboneWithHead owns the backbone during FT.
@@ -156,6 +161,7 @@ class BackboneWithHead(nn.Module):
     ) -> torch.Tensor:
         """Forward pass through the model and head."""
         dev = next(self.wrapper.parameters()).device
+        batch = pair_average_timesteps(batch, self.timestep_pair_avg)
         emb, labels = self.wrapper(batch, labels, is_train=is_train)
         emb = cast(torch.Tensor, emb)
         emb_dim = emb.shape[-1]
