@@ -2946,6 +2946,7 @@ class PredictorBase(FlexiVitBase):
         pooler_dim: int | None = None,
         conv_skip_dim: int | None = None,
         aux_output_head: bool = False,
+        aux_output_factor: int = 1,
     ):
         """Initialize the predictor.
 
@@ -2988,6 +2989,11 @@ class PredictorBase(FlexiVitBase):
             aux_output_head: Add a second output projection ``to_aux_output_embed``
                 (same input and width as ``to_output_embed``) for a second latent
                 target; ``forward(return_aux_output=True)`` returns both predictions.
+            aux_output_factor: The aux head predicts this many target tokens per
+                decoder token (width ``aux_output_factor * output_embedding_size``):
+                4 for a cross-scale EMA target at half the student's patch size (the
+                2x2 finer tokens of each cell, row-major; see
+                ``olmoearth_pretrain.train.cross_scale_target``).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -3053,9 +3059,12 @@ class PredictorBase(FlexiVitBase):
         # Built last so the parameters (and RNG draws) of decoders without it are
         # unchanged.
         self.to_aux_output_embed: nn.Linear | None = None
+        self.aux_output_factor = aux_output_factor
         if aux_output_head:
             self.to_aux_output_embed = nn.Linear(
-                decoder_embedding_size, output_embedding_size, bias=True
+                decoder_embedding_size,
+                output_embedding_size * aux_output_factor,
+                bias=True,
             )
             self._init_weights(self.to_aux_output_embed)
 
@@ -3713,6 +3722,8 @@ class PredictorConfig(Config):
     # Second output projection for a second latent target (see LatentMIM's
     # ema_target_encoder).
     aux_output_head: bool = False
+    # Target tokens the aux head predicts per decoder token (cross-scale EMA target).
+    aux_output_factor: int = 1
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""
@@ -3733,6 +3744,10 @@ class PredictorConfig(Config):
                     raise ValueError(f"Modality {modality} is not supported")
         if self.use_attention_pooler and self.pooler_dim is None:
             raise ValueError("pooler_dim must be set when use_attention_pooler is True")
+        if self.aux_output_factor < 1:
+            raise ValueError("aux_output_factor must be positive")
+        if self.aux_output_factor > 1 and not self.aux_output_head:
+            raise ValueError("aux_output_factor > 1 requires aux_output_head")
         if self.tokenization_config is not None:
             self.tokenization_config.validate()
         if self.position_encoding not in PositionEncoding.values():

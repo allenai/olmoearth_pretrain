@@ -31,6 +31,11 @@ from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
 from olmoearth_pretrain.train.cast_once import LinearWeightCaster
 from olmoearth_pretrain.train.chunked_forward import chunked_forward
+from olmoearth_pretrain.train.cross_scale_target import (
+    aux_to_fine_grid,
+    first_samples,
+    num_cross_scale_samples,
+)
 from olmoearth_pretrain.train.fine_patch_distill import (
     crop_pixel_window,
     fine_patch_distill_loss,
@@ -81,6 +86,16 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             runs on the unmasked sample restricted to these, so decode-only map
             modalities (never encoder inputs) must be left out. Required with an
             ``ema_target_encoder``.
+        ema_target_patch_size: If set, the EMA encoder tokenises the sample at this
+            patch size instead of the microbatch's (a cross-scale target, see
+            ``olmoearth_pretrain.train.cross_scale_target``). The EMA-target loss
+            then applies to microbatches whose patch size is ``r`` times it, with
+            ``r * r`` = the decoder's ``aux_output_factor``; other microbatches (e.g.
+            the ones drawn at this patch size itself) skip it.
+        ema_target_cost_budget: Cross-scale EMA-teacher cost per microbatch in
+            linear-equivalent tokens (as ``distill_teacher_cost_budget``): the
+            teacher and the EMA-target loss cover the first ``n`` samples only.
+            None = every sample.
         distill_teacher_checkpoint: If set, distill a frozen teacher encoder (loaded
             from this pretraining checkpoint; kept out of the model and its
             checkpoints) into the student's per-pixel location tokens (see
@@ -122,6 +137,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     ema_target_decay: tuple[float, float] = (0.999, 1.0)
     ema_target_loss_weight: float = 1.0
     ema_target_modalities: list[str] | None = None
+    ema_target_patch_size: int | None = None
+    ema_target_cost_budget: float | None = None
     distill_teacher_checkpoint: str | None = None
     distill_teacher_patch_size: int = 2
     distill_window_px: int = 32
@@ -204,6 +221,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ema_target_decay: tuple[float, float] = (0.999, 1.0),
         ema_target_loss_weight: float = 1.0,
         ema_target_modalities: list[str] | None = None,
+        ema_target_patch_size: int | None = None,
+        ema_target_cost_budget: float | None = None,
         distill_teacher_checkpoint: str | None = None,
         distill_teacher_patch_size: int = 2,
         distill_window_px: int = 32,
@@ -249,6 +268,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             ema_target_loss_weight: Weight on the EMA-target latent loss.
             ema_target_modalities: Modalities the EMA target covers (encoder input
                 modalities only).
+            ema_target_patch_size: Patch size of the EMA encoder's pass (None = the
+                microbatch's; see :class:`LatentMIMTrainModuleConfig`).
+            ema_target_cost_budget: Cross-scale EMA-teacher cost per microbatch.
             distill_teacher_checkpoint: Frozen fine-patch teacher to distill (see
                 :class:`LatentMIMTrainModuleConfig`); None = off.
             distill_teacher_patch_size: The teacher's patch size.
@@ -313,6 +335,19 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.ema_target_start, self.ema_target_end = ema_target_decay
         self.ema_target_loss_weight = ema_target_loss_weight
         self.ema_target_modalities = ema_target_modalities
+        self.ema_target_patch_size = ema_target_patch_size
+        self.ema_target_cost_budget = ema_target_cost_budget
+        aux_factor = getattr(self.model.decoder, "aux_output_factor", 1)
+        if aux_factor > 1 and ema_target_patch_size is None:
+            raise ValueError(
+                "a decoder aux_output_factor > 1 needs ema_target_patch_size"
+            )
+        if ema_target_patch_size is not None and aux_factor not in (4, 9, 16):
+            raise ValueError(
+                "ema_target_patch_size needs a decoder aux_output_factor of r * r "
+                f"(r > 1), got {aux_factor}"
+            )
+        self.ema_target_ratio = round(aux_factor**0.5)
         if self.model.ema_target_encoder is not None:
             if not ema_target_modalities:
                 raise ValueError(
@@ -498,6 +533,31 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             ):
                 p_local, tp_local = get_local_tensor(p.data), get_local_tensor(tp.data)
                 tp_local.mul_(decay).add_(p_local, alpha=1 - decay)
+
+    def ema_target_plan(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> tuple[int, int, int] | None:
+        """``(teacher patch size, ratio, samples)`` of this microbatch's EMA target.
+
+        Without ``ema_target_patch_size``: the microbatch's patch size, ratio 1, every
+        sample. With it: None (no EMA-target loss) unless the microbatch's patch size
+        is ``ema_target_ratio`` times it, and then the first ``n`` samples within
+        ``ema_target_cost_budget``.
+        """
+        if self.model.ema_target_encoder is None:
+            return None
+        if self.ema_target_patch_size is None:
+            return patch_size, 1, batch.batch_size
+        if patch_size != self.ema_target_ratio * self.ema_target_patch_size:
+            return None
+        assert self.ema_target_modalities is not None
+        modalities = [m for m in batch.modalities if m in self.ema_target_modalities]
+        if not modalities:
+            return None
+        n = num_cross_scale_samples(
+            batch, modalities, self.ema_target_patch_size, self.ema_target_cost_budget
+        )
+        return self.ema_target_patch_size, self.ema_target_ratio, n
 
     def ema_target_forward(
         self, batch: MaskedOlmoEarthSample, patch_size: int
@@ -735,9 +795,17 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_window = None
         if self.distill_teacher is not None:
             pixel_window = self._draw_distill_window(batch)
+        ema_plan = self.ema_target_plan(batch, patch_size)
         with self._model_forward_context():
             # The teacher runs first, so its activations are freed before the
             # student's graph is built (peak memory = max, not sum).
+            ema_target = None
+            if ema_plan is not None and ema_plan[1] > 1:
+                # Cross-scale: the EMA encoder at the finer patch size, on the first
+                # n samples (it has ratio^2 times the student's tokens).
+                ema_target = self.ema_target_forward(
+                    first_samples(batch, ema_plan[2]), ema_plan[0]
+                )
             teacher_window_tokens = None
             if pixel_window is not None:
                 teacher_window_tokens = self.distill_teacher_forward(
@@ -762,8 +830,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
             )
-            ema_target = None
-            if self.model.ema_target_encoder is not None:
+            if ema_plan is not None and ema_plan[1] == 1:
                 ema_target = self.ema_target_forward(batch, patch_size)
 
             with torch.no_grad():
@@ -798,8 +865,19 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     # In float32: the EMA target ends in the encoder's LayerNorm (fp32
                     # under autocast) while the aux predictions are bf16.
                     ema_modalities = list(ema_target.modalities)
+                    assert ema_plan is not None
+                    if ema_plan[1] > 1:
+                        # The aux head's ratio^2 predictions per cell, on the
+                        # teacher's grid (first n samples).
+                        aux_selected = aux_to_fine_grid(
+                            aux_decoded, ema_modalities, ema_plan[1], ema_plan[2]
+                        )
+                    else:
+                        aux_selected = self._select_modalities_fp32(
+                            aux_decoded, ema_modalities
+                        )
                     ema_loss = self.loss_fn(
-                        self._select_modalities_fp32(aux_decoded, ema_modalities),
+                        aux_selected,
                         self._select_modalities_fp32(ema_target, ema_modalities),
                     )
                     if extra_metrics is None:
@@ -807,6 +885,12 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     extra_metrics["projection_target_loss"] = loss.detach()
                     extra_metrics["ema_target_loss"] = ema_loss.detach()
                     loss = loss + self.ema_target_loss_weight * ema_loss
+                elif aux_decoded is not None:
+                    # No EMA target on this microbatch (cross-scale target, patch
+                    # size without a finer teacher): keep the aux head in the graph.
+                    loss = loss + 0.0 * sum(
+                        getattr(aux_decoded, m).sum() for m in aux_decoded.modalities
+                    )
                 if self.mae_loss is not None:
                     mae_target = batch
                     if (
