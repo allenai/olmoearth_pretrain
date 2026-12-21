@@ -277,6 +277,7 @@ def run_finetune_eval(
     pixel_skip: bool = False,
     extra_pooler_blocks: int = 0,
     timestep_stride: int = 1,
+    r4b_head: str = "",
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -291,7 +292,8 @@ def run_finetune_eval(
         probe does); random flips then keep the center pixel in place.
     pixel_skip / extra_pooler_blocks / timestep_stride: the R3A FT options
         (DownstreamTaskConfig.ft_pixel_skip / ft_extra_pooler_blocks / ft_timestep_stride).
-        extra_pooler_blocks fine-tunes a copy of ``model``, so the caller's
+        r4b_head: the R4B head variant (DownstreamTaskConfig.ft_r4b_head).
+        extra_pooler_blocks and r4b_head fine-tune a copy of ``model``, so the caller's
         load_state_dict(original_state) still matches the original layout.
     """
     accum_steps = max(1, ft_grad_accum_steps)
@@ -305,6 +307,10 @@ def run_finetune_eval(
 
     if extra_pooler_blocks > 0:
         model = add_extra_pooler_blocks(copy.deepcopy(model), extra_pooler_blocks)
+    elif r4b_head:
+        # The R4B heads set capture flags / hooks on the encoder: keep them off the
+        # caller's model.
+        model = copy.deepcopy(model)
     ft = BackboneWithHead(
         model=model,
         task_type=task_config.task_type,
@@ -320,6 +326,7 @@ def run_finetune_eval(
         use_center_token=use_center_token,
         pixel_skip=pixel_skip,
         timestep_stride=timestep_stride,
+        r4b_head=r4b_head,
     ).to(device)
 
     # Trigger _init_head once with a tiny dry pass which initializes the head with the correct dimension.
