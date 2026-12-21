@@ -428,3 +428,67 @@ def test_ema_target_pass_skips_pooler_and_trains(
     check_loss_is_a_reasonable_value(
         trainer._metrics[f"train/{train_module.total_loss_name}"]
     )
+
+
+def test_tmerge_encoder_keeps_unmerged_ema_target(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    train_module_config: LatentMIMTrainModuleConfig,
+    set_random_seeds: None,
+    tmp_path: Path,
+) -> None:
+    """With temporal merging the EMA copy does not merge: full token set, full depth."""
+    from olmoearth_pretrain.nn.tmerge import TmergeConfig
+
+    def config() -> LatentMIMConfig:
+        c = _model_config()
+        c.encoder_config.tmerge_config = TmergeConfig(
+            merge_after_block=0, train_fraction_range=[0.4, 0.6], eval_fraction=0.5
+        )
+        return c
+
+    model = config().build()
+    assert model.encoder.tmerge is not None
+    assert model.ema_target_encoder is not None
+    assert model.ema_target_encoder.tmerge is None
+    # Same parameters (temporal merging has none), so the EMA update pairs them up.
+    for p, tp in zip(
+        model.encoder.parameters(), model.ema_target_encoder.parameters(), strict=True
+    ):
+        assert torch.equal(p, tp)
+
+    # The target equals a plain (no tmerge) encoder's full-depth output.
+    plain = _model_config().build()
+    assert plain.ema_target_encoder is not None
+    plain.ema_target_encoder.load_state_dict(model.ema_target_encoder.state_dict())
+    batch = _batch(samples_without_missing_modalities)
+    patch_size, masked = batch[:2]
+    plain_module, _ = _build(copy.deepcopy(train_module_config), plain)
+    train_module, trainer = _build(train_module_config, model)
+    target = train_module.ema_target_forward(masked, patch_size)
+    ref = plain_module.ema_target_forward(masked, patch_size)
+    for m in EMA_MODALITIES:
+        assert torch.equal(getattr(target, m), getattr(ref, m))
+
+    # A train step runs: gradients reach the merging encoder, none the EMA copy.
+    train_module.train_batch(batch)
+    check_loss_is_a_reasonable_value(
+        trainer._metrics[f"train/{train_module.total_loss_name}"]
+    )
+    assert "+ema_target" in train_module.total_loss_name
+    assert all(p.grad is None for p in model.ema_target_encoder.parameters())
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for p in model.encoder.blocks.parameters()
+    )
+    train_module.update_ema_target_encoder()
+
+    # Checkpoint keys are those of the model without merging, and round-trip.
+    state = model.state_dict()
+    assert state.keys() == plain.state_dict().keys()
+    dcp.save(state, checkpoint_id=str(tmp_path / "ckpt"))
+    fresh = config().build()
+    fresh_state = fresh.state_dict()
+    dcp.load(fresh_state, checkpoint_id=str(tmp_path / "ckpt"))
+    fresh.load_state_dict(fresh_state)
+    for k, v in state.items():
+        assert torch.equal(fresh.state_dict()[k], v), k

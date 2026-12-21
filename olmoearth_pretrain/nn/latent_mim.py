@@ -141,6 +141,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             self.ema_target_encoder = deepcopy(self.encoder)
             for p in self.ema_target_encoder.parameters():
                 p.requires_grad = False
+            # The EMA target is the full, unmerged token set at full depth: temporal
+            # merging (nn/tmerge.py, no parameters) is the online encoder's only.
+            if getattr(self.ema_target_encoder, "tmerge", None) is not None:
+                self.ema_target_encoder.tmerge = None
 
     def forward(
         self,
