@@ -1707,6 +1707,7 @@ class AttentionPooler(nn.Module):
         patch_size: int,
         gsd_ratio: float,
         location_query_patch_size: int | None = None,
+        location_query_window: tuple[int, int, int, int] | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         """Pool the (visible) patch tokens onto the location-query grid.
 
@@ -1726,6 +1727,11 @@ class AttentionPooler(nn.Module):
                 (:meth:`build_location_query_positions`), so ``s = 1`` gives one query per
                 pixel. The reads are global, so only the grid and its positions
                 change. None = ``p``, one query per token.
+            location_query_window: ``(row0, col0, n_h, n_w)`` keeps only that rectangle
+                of the location-query grid (in query cells): the reads still see every
+                token, the self-attention runs over the rectangle's queries, and the
+                outputs cover the rectangle only. Used to drop the queries of padded
+                pixels when a window was padded up to a multiple of the patch size.
 
         Returns:
             location_tokens: ``[B, n_h, n_w, pooler_dim]`` (with ``location_query_patch_size``,
@@ -1781,6 +1787,30 @@ class AttentionPooler(nn.Module):
                 reference_tokens.device,
                 location_query_patch_size,
             )
+        if location_query_window is not None:
+            row0, col0, win_h, win_w = location_query_window
+            if (
+                row0 < 0
+                or col0 < 0
+                or row0 + win_h > query_grid[0]
+                or col0 + win_w > query_grid[1]
+            ):
+                raise ValueError(
+                    f"location_query_window {location_query_window} is outside the "
+                    f"query grid {query_grid}"
+                )
+            if location_query_positions is not None:
+                location_query_positions = rearrange(
+                    location_query_positions,
+                    "b (h w) c -> b h w c",
+                    h=query_grid[0],
+                    w=query_grid[1],
+                )[:, row0 : row0 + win_h, col0 : col0 + win_w].reshape(
+                    batch_size, win_h * win_w, 2
+                )
+            query_grid = (win_h, win_w)
+            # Every query starts as the same learned vector, so slicing is a count.
+            location_queries = location_queries[:, : win_h * win_w].contiguous()
         # Read mask: the [B, N] key-visibility mask.
         read_attn_mask: Tensor | None = (
             visible_mask.bool() if visible_mask is not None else None
@@ -2437,6 +2467,7 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        location_query_window: tuple[int, int, int, int] | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
@@ -2644,6 +2675,7 @@ class Encoder(FlexiVitBase):
                     )
                     * self.rope_coordinate_scale,
                     location_query_patch_size=location_query_patch_size,
+                    location_query_window=location_query_window,
                 )
             )
             location_token_output = {
@@ -2671,6 +2703,7 @@ class Encoder(FlexiVitBase):
         fast_pass: bool = False,
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
+        location_query_window: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2688,6 +2721,8 @@ class Encoder(FlexiVitBase):
                 instead of the window it was cropped to. None = the stock forward.
                 See ``nn/searchlight.py``; ``searchlight.embed_domain`` runs large
                 areas in pieces.
+            location_query_window: ``(row0, col0, n_h, n_w)``: keep only this rectangle
+                of the location-query grid (:meth:`AttentionPooler.forward`).
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2712,6 +2747,7 @@ class Encoder(FlexiVitBase):
                     fast_pass=fast_pass,
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
+                    location_query_window=location_query_window,
                 )
             )
         else:

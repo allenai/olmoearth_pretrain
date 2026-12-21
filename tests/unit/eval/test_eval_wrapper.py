@@ -5,8 +5,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.evals.datasets.configs import TaskType
-from olmoearth_pretrain.evals.eval_wrapper import EvalWrapper, OlmoEarthEvalWrapper
+from olmoearth_pretrain.evals.eval_wrapper import (
+    EvalWrapper,
+    OlmoEarthEvalWrapper,
+    reflect_pad_to_patch_multiple,
+)
 from olmoearth_pretrain.nn.pooling import PoolingType
 
 
@@ -154,3 +159,83 @@ class TestPoolStudentLocationTokens:
         """A prefix width without the projected-location_tokens flag is rejected."""
         with pytest.raises(ValueError, match="eval_on_student_location_tokens"):
             self._wrapper(eval_student_dim=4, eval_on_student_location_tokens=False)
+
+
+class TestReflectPadToPatchMultiple:
+    """Windows that are not a multiple of the patch size (ps6 on 32 / 64 px)."""
+
+    @staticmethod
+    def _sample(size: int = 32, batch: int = 2) -> MaskedOlmoEarthSample:
+        s2 = torch.randn(batch, size, size, 3, 12)
+        return MaskedOlmoEarthSample(
+            timestamps=torch.zeros(batch, 3, 3, dtype=torch.long),
+            sentinel2_l2a=s2,
+            sentinel2_l2a_mask=torch.zeros(batch, size, size, 3, 3, dtype=torch.long),
+            latlon=torch.randn(batch, 2),
+            latlon_mask=torch.zeros(batch, 1, dtype=torch.long),
+        )
+
+    def test_multiple_is_untouched(self) -> None:
+        """A window that already divides is returned as is."""
+        sample = self._sample(32)
+        padded, window = reflect_pad_to_patch_multiple(sample, 8)
+        assert window is None
+        assert padded is sample
+
+    @pytest.mark.parametrize("size, padded_size, offset", [(32, 36, 2), (64, 66, 1)])
+    def test_pads_spatial_modalities(
+        self, size: int, padded_size: int, offset: int
+    ) -> None:
+        """Spatial data and masks are reflect-padded; the rest is kept."""
+        sample = self._sample(size)
+        padded, window = reflect_pad_to_patch_multiple(sample, 6)
+        assert window == (offset, offset, size, size)
+        assert padded.sentinel2_l2a.shape[1:3] == (padded_size, padded_size)
+        assert padded.sentinel2_l2a_mask.shape[1:3] == (padded_size, padded_size)
+        assert padded.latlon is sample.latlon
+        inner = padded.sentinel2_l2a[:, offset : offset + size, offset : offset + size]
+        assert torch.equal(inner, sample.sentinel2_l2a)
+        expected = torch.nn.functional.pad(
+            sample.sentinel2_l2a.permute(0, 3, 4, 1, 2).flatten(1, 2),
+            (offset, padded_size - size - offset) * 2,
+            mode="reflect",
+        )
+        assert torch.equal(
+            padded.sentinel2_l2a.permute(0, 3, 4, 1, 2).flatten(1, 2), expected
+        )
+
+    def test_wrapper_queries_only_the_window(self) -> None:
+        """The wrapper pads, asks for the window's location tokens and returns them."""
+        calls: dict = {}
+
+        class FakeEncoder(torch.nn.Module):
+            use_attention_pooler = True
+
+            def forward(self, sample, **kwargs):  # type: ignore[no-untyped-def]
+                calls.update(kwargs, shape=sample.sentinel2_l2a.shape)
+                _, _, n_h, n_w = kwargs["location_query_window"]
+                return {"location_tokens": torch.randn(2, n_h, n_w, 8)}
+
+        wrapper = OlmoEarthEvalWrapper(
+            model=FakeEncoder(),
+            task_type=TaskType.SEGMENTATION,
+            patch_size=6,
+            pooling_type=PoolingType.MEAN,
+            location_query_patch_size=1,
+        )
+        emb, _ = wrapper(self._sample(32), torch.zeros(2, 32, 32))
+        assert calls["shape"][1:3] == (36, 36)
+        assert calls["location_query_window"] == (2, 2, 32, 32)
+        assert calls["fast_pass"] is True
+        assert emb.shape == (2, 32, 32, 8)
+
+    def test_wrapper_rejects_token_grid(self) -> None:
+        """Without per-pixel location tokens the padded window cannot be cropped."""
+        wrapper = OlmoEarthEvalWrapper(
+            model=SimpleNamespace(use_attention_pooler=True),  # type: ignore[arg-type]
+            task_type=TaskType.SEGMENTATION,
+            patch_size=6,
+            pooling_type=PoolingType.MEAN,
+        )
+        with pytest.raises(ValueError, match="not a multiple of patch size"):
+            wrapper(self._sample(32), torch.zeros(2, 32, 32))

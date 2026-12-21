@@ -8,6 +8,7 @@ from einops import rearrange, reduce
 from torch import nn
 
 from olmoearth_pretrain._compat import deprecated_class_alias as _deprecated_class_alias
+from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.evals.datasets.configs import TaskType
 from olmoearth_pretrain.evals.models import (
     AnySat,
@@ -33,6 +34,52 @@ from olmoearth_pretrain.nn.st_model import STBase
 from olmoearth_pretrain.train.masking import MaskedOlmoEarthSample, MaskValue
 
 logger = getLogger(__name__)
+
+
+def _reflect_index(size: int, before: int, after: int, device: Any) -> torch.Tensor:
+    """Indices of a ``size``-long axis reflect-padded by ``before`` / ``after``."""
+    idx = torch.arange(-before, size + after, device=device).abs()
+    return torch.where(idx >= size, 2 * (size - 1) - idx, idx)
+
+
+def reflect_pad_to_patch_multiple(
+    sample: MaskedOlmoEarthSample, patch_size: int
+) -> tuple[MaskedOlmoEarthSample, tuple[int, int, int, int] | None]:
+    """Reflect-pad the spatial modalities so the window is a multiple of the patch size.
+
+    For fixed patch sizes that do not divide the task windows (ps6 on 32 / 64 px
+    windows -> 36 / 66). The padding is split evenly between the two sides. Masks are
+    padded the same way, so padded pixels stay visible and the fast pass is kept.
+
+    Returns:
+        The padded sample and ``(top, left, height, width)`` of the original window
+        inside it, in pixels; ``(sample, None)`` if no padding is needed.
+    """
+    spatial = {
+        key: val
+        for key, val in sample.as_dict(include_nones=False).items()
+        if key != "timestamps"
+        and Modality.get(sample.get_unmasked_modality_name(key)).is_spatial
+    }
+    sizes = {(val.shape[1], val.shape[2]) for val in spatial.values()}
+    if len(sizes) != 1:
+        if all(h % patch_size == 0 and w % patch_size == 0 for h, w in sizes):
+            return sample, None
+        raise ValueError(
+            f"cannot pad to a multiple of patch size {patch_size}: spatial modalities "
+            f"have sizes {sorted(sizes)}"
+        )
+    height, width = next(iter(sizes))
+    pad_h, pad_w = -height % patch_size, -width % patch_size
+    if pad_h == 0 and pad_w == 0:
+        return sample, None
+    top, left = pad_h // 2, pad_w // 2
+    updates = {}
+    for key, val in spatial.items():
+        rows = _reflect_index(height, top, pad_h - top, val.device)
+        cols = _reflect_index(width, left, pad_w - left, val.device)
+        updates[key] = val.index_select(1, rows).index_select(2, cols)
+    return sample._replace(**updates), (top, left, height, width)
 
 
 class EvalWrapper:
@@ -229,6 +276,27 @@ class OlmoEarthEvalWrapper(EvalWrapper):
             else {}
         )
         if not self.use_pooled_tokens:
+            masked_olmoearth_sample, window = reflect_pad_to_patch_multiple(
+                masked_olmoearth_sample, self.patch_size
+            )
+            if window is not None:
+                # Location tokens only on the original window's pixels. The patch
+                # tokens (eval_on_encoder_tokens) have no such crop.
+                step = self.location_query_patch_size
+                if (
+                    step is None
+                    or self.eval_on_encoder_tokens
+                    or any(v % step != 0 for v in window)
+                ):
+                    raise ValueError(
+                        f"a window that is not a multiple of patch size "
+                        f"{self.patch_size} needs location tokens with a "
+                        f"location_query_patch_size dividing the window and its "
+                        f"padding (window {window}, location_query_patch_size {step})"
+                    )
+                location_query_kwargs["location_query_window"] = tuple(
+                    v // step for v in window
+                )
             fast_pass = not self._has_missing_tokens(masked_olmoearth_sample)
             encoder_output = self.model(
                 masked_olmoearth_sample,

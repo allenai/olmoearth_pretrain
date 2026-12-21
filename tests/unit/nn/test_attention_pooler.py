@@ -287,3 +287,30 @@ def test_attention_pooler_inference_peak_memory_cuda() -> None:
     lazy_peak = peak_bytes(attention_pooler)
 
     assert reference_peak - lazy_peak >= 2.5 * token_bytes
+
+
+def test_location_query_window() -> None:
+    """A query window keeps that rectangle's positions; the full window is a no-op."""
+    attention_pooler = _build_attention_pooler(per_depth_read_proj=True, attn_dim=None)
+    patch_tokens, patch_positions, visible_mask = _make_inputs()
+    args = (patch_tokens, patch_positions, visible_mask, SPATIAL_GRID, 2, GSD_RATIO)
+    with torch.no_grad():
+        full, full_pos, _ = attention_pooler(*args, location_query_patch_size=1)
+        same, same_pos, _ = attention_pooler(
+            *args, location_query_patch_size=1, location_query_window=(0, 0, 6, 10)
+        )
+        part, part_pos, student = attention_pooler(
+            *args, location_query_patch_size=1, location_query_window=(1, 2, 4, 5)
+        )
+    assert torch.equal(full, same)
+    assert torch.equal(full_pos, same_pos)
+    assert part.shape == (2, 4, 5, full.shape[-1])
+    assert student is not None and student.shape[:3] == (2, 4, 5)
+    expected_pos = full_pos.reshape(2, 6, 10, 2)[:, 1:5, 2:7].reshape(2, 20, 2)
+    assert torch.equal(part_pos, expected_pos)
+    # The queries self-attend, so the window's tokens differ from the full grid's.
+    assert not torch.allclose(part, full[:, 1:5, 2:7], atol=1e-4)
+    with pytest.raises(ValueError, match="outside the query grid"):
+        attention_pooler(
+            *args, location_query_patch_size=1, location_query_window=(4, 0, 4, 5)
+        )
