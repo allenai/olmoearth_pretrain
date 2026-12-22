@@ -141,13 +141,14 @@ rate kept.
 | `crop_yield_maize` | R2 | 0.587 ± 0.003 (0.583) | 0.582 ± 0.015 (0.583), `1504_ln_shd1536` | 0.675 ± 0.013 (0.654), lr 1e-5 | 0.559 (0.517) | 0.535 ± 0.011 (0.479) |
 | `crop_yield_wheat` | R2 | 0.513 ± 0.014 (0.652) | 0.513 ± 0.018 (0.658), `1504_ln_shd1536` | 0.596 ± 0.012 (0.692), lr 3e-5 | 0.551 (0.622) | 0.447 ± 0.018 (0.574) |
 
-- From scratch gives the best weather-only test score on five rows: maize,
-  wheat, LFMC, burn risk and snow. The ridge is best on FLUXNET and on both
-  USDM rows. On DFMC the four references are within one standard deviation.
+- From scratch gives the best weather-only test score on four rows: maize,
+  wheat, LFMC and snow. The ridge is best on FLUXNET and on both USDM rows. On
+  DFMC the four references are within one standard deviation. Burn risk's F1
+  cannot rank the references (see the check below).
 - Pretraining lifts the frozen encoder above random init on snow, maize,
-  wheat, FLUXNET and USDM read from the last 35 days. It makes no measurable
-  difference on DFMC or burn risk. On LFMC random init is higher on test and
-  lower on val.
+  wheat, FLUXNET and USDM read from the last 35 days, and on burn risk by
+  AUROC (0.638 against 0.600 on test). On DFMC the two are level on test. On
+  LFMC pretraining is ahead on val and behind on test.
 - The frozen pretrained encoder is 0.07 to 0.10 below the same encoder trained
   from scratch on maize, wheat, LFMC and USDM read from the last 35 days.
   Fine-tuning the pretrained encoder was not run.
@@ -163,3 +164,42 @@ Windows with no ERA5 data at all are kept: 19 of 2,500 for burn risk and 30 of
 train mean.
 
 `table.json` in the results folder holds val and test for every recipe.
+
+### Check against the in-loop evals (2026-12-22)
+
+The pretraining runs score their encoder every 1,000 steps on the val windows
+only, at one fixed probe learning rate per eval, with RMSE for regression and
+accuracy for burn risk; step 0 is the untrained encoder. Those curves show a
+clear gain from pretraining on LFMC, DFMC and burn risk. Scored the same way,
+the probe results of this folder give the same numbers as the in-loop evals of
+the same runs (means of the three seeds of `era5enc_1601_doyc`):
+
+| Eval, scored the in-loop way | Untrained, val: in-loop (step 0) | Untrained, val: here | Pretrained, val: in-loop (step 50,000) | Pretrained, val: here | Untrained, test | Pretrained, test |
+|---|---|---|---|---|---|---|
+| LFMC: RMSE, probe learning rate 0.01 | 30.75 | 30.75 | 29.94 | 29.94 | 28.06 | 28.45 |
+| Burn risk: accuracy, probe learning rate 0.003 | 0.693 | 0.691 | 0.749 | 0.750 | 0.570 | 0.573 |
+| DFMC, old split (1,845 train / 907 val): RMSE, probe learning rate 0.03 | 11.47 | 11.46 | 10.71 | 10.72 | no test split | no test split |
+| DFMC, split of 2026-12-12 (the one used here): RMSE, probe learning rate 0.03 | not run | 12.83 | not run | 12.55 | 9.01 | 8.95 |
+
+The table of results above shows less gain for one reason per eval:
+
+- LFMC: the gain is on val (RMSE lower by 0.81), not on test (higher by 0.39,
+  inside the untrained encoder's seed spread of 0.43). The in-loop evals never
+  scored test. Val and test also rank the four references differently, so
+  neither 1,000-window split settles which reference is best.
+- DFMC: the in-loop evals used the old split (`dfmc1000h_grav_eval` in
+  `../direct_registry.json`), which has no test windows. On the split of
+  2026-12-12 the same encoders gain 0.28 on val and 0.06 on test, against
+  0.75 on the old val.
+- Burn risk: one third of the windows are burned, so answering "burned" for
+  every window gives an F1 of 0.50 on test, and every reference scores between
+  0.37 and 0.52. By AUROC on test: pretrained 0.638 ± 0.021 (the eight recipes
+  are between 0.631 and 0.658), random init 0.600 ± 0.023, from scratch
+  0.626 ± 0.010, ridge 0.589. The probe learning rate is picked on val AUROC
+  for the first two; the last two are still the runs selected on F1.
+
+The first two rows and the new-split row come from the stored
+`probe/*.jsonl` files, which hold every metric at every learning rate. The
+old-split row was read and probed with `eval_data.read_split` and
+`probe.probe`; the script and its output are in the results folder under
+`checks/`.
