@@ -65,16 +65,17 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             launches. Requires replicated (ddp) or no data parallelism.
         compile_model_forward: ``torch.compile(dynamic=True)`` of the whole
             training forward (model, targets and losses) as compiled graphs, with
-            Dynamo's ``specialize_float`` set process-wide. Any per-block compile
-            from ``compile_model`` is inlined into them. The distillation head and
-            the sub-patch offset loss are separate graphs, called after them.
-            Before step 1, ``pre_train`` compiles every graph with one dry-run
-            batch per shape variant, plus one with the head's location tokens
-            under ``gram_max_tokens``. On the v1.3 RC recipe that takes about 8 to
-            10 minutes with a warm compile cache and 54 to 63 minutes with an
-            empty one (8 and 1 H100s). Compile caches are per GPU: a cache filled
-            by a 1-GPU job serves only rank 0 of an 8-GPU job, and the other
-            ranks' cold compiles then outlast the 15-minute collective timeout.
+            Dynamo's ``specialize_float`` set and its automatic dynamic shapes off,
+            process-wide. Any per-block compile from ``compile_model`` is inlined
+            into them. The distillation head and the sub-patch offset loss are
+            separate graphs, called after them. Before step 1, ``pre_train``
+            compiles every graph with one dry-run batch per shape variant, plus one
+            with the head's location tokens under ``gram_max_tokens``. On the v1.3
+            RC recipe that takes about 5 minutes with a warm compile cache and 30
+            minutes with an empty one (1 H100). Compile caches are per GPU: a
+            cache filled by a 1-GPU job serves only rank 0 of an 8-GPU job, and
+            the other ranks' cold compiles then outlast the 15-minute collective
+            timeout.
             With a full target encoder (``projection_only_target=False``, a
             ``token_exit_cfg`` depth above 0, no flash attention), the first batches
             with a missing token still compile graphs mid-run: the eval-mode target
