@@ -101,7 +101,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             many timesteps (a cheaper fallback).
         distill_modalities: Modalities the teacher sees (encoder inputs only).
         max_forward_location_queries: If set, a microbatch with more location queries
-            than this (samples x queries per sample) runs the model forward in
+            than this (samples x queries per sample, plus the distillation window's
+            per-pixel queries) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
             (``olmoearth_pretrain.train.chunked_forward``): the losses still see the
             whole microbatch, so the loss and gradients are unchanged; only the peak
@@ -632,13 +633,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         batch: MaskedOlmoEarthSample,
         patch_size: int,
         location_query_patch_size: int | None,
+        pixel_window: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> int:
-        """Batch chunks for this microbatch's model forward (1 = one ordinary forward)."""
+        """Batch chunks for this microbatch's model forward (1 = one ordinary forward).
+
+        The fine-patch distillation window adds ``window ** 2`` per-pixel location
+        queries for each of its samples; they count towards the total.
+        """
         if self.max_forward_location_queries is None:
             return 1
         h_p, w_p = spatial_token_grid(batch, patch_size)
         per_token = patch_size // (location_query_patch_size or patch_size)
         total = batch.batch_size * h_p * per_token * w_p * per_token
+        if pixel_window is not None:
+            total += pixel_window[0].shape[0] * pixel_window[2] ** 2
         chunks = -(-total // self.max_forward_location_queries)
         return max(1, min(chunks, batch.batch_size))
 
@@ -658,7 +666,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ``olmoearth_pretrain.train.chunked_forward``.
         """
         num_chunks = self.num_forward_chunks(
-            batch, patch_size, location_query_patch_size
+            batch, patch_size, location_query_patch_size, pixel_window
         )
         if num_chunks == 1:
             return self.model(

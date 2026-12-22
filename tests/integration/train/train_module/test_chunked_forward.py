@@ -303,6 +303,9 @@ def test_chunk_count_rule() -> None:
     train_module.max_forward_location_queries = 100
     assert train_module.num_forward_chunks(batch, 2, 1) == 4  # ceil(384 / 100)
     assert train_module.num_forward_chunks(batch, 2, 2) == 1  # 6 x 16 = 96
+    # A distillation window on 3 samples adds 3 x 4 x 4 per-pixel queries: 96 + 48.
+    window = (torch.zeros(3, dtype=torch.long), torch.zeros(3, dtype=torch.long), 4)
+    assert train_module.num_forward_chunks(batch, 2, 2, window) == 2
     train_module.max_forward_location_queries = 1
     assert train_module.num_forward_chunks(batch, 2, 1) == 6
 
