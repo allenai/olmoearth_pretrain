@@ -429,8 +429,8 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config.cast_linear_weights_once = True
     # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
     # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
-    # 9 min of compiling per job start (about 54 min on 8 GPUs with an empty compile
-    # cache). Production-length runs should pass
+    # 5 min of compiling per job start (about 30 min with an empty compile cache; both
+    # on 1 H100). Production-length runs should pass
     # --train_module.compile_model_forward=true (about 2.5 h faster over a full run).
     # Compile used to be off because it degraded training quality; those A/Bs predate
     # PR #600, which fixed Dynamo skipping RoPE, and a compiled 30k-step A/B since
