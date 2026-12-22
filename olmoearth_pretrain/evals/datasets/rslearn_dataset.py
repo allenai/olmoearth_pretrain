@@ -226,10 +226,18 @@ def timestamps_from_time_ranges(
 ) -> torch.Tensor:
     """Convert per-timestep acquisition ranges to OlmoEarth timestamps.
 
-    Each range's *start* is used, matching how pretraining timestamps are built
-    from the stored imagery (``dataset/sample.py``: the period start of each
-    monthly mosaic), so eval-time dates are on the same convention the model
-    was trained with.
+    Each range's *start* is used. This is not the date convention pretraining
+    used. Pretraining labels every timestep with the start of its 30-day period
+    (``convert_monthly`` in
+    ``dataset_creation/rslearn_to_olmoearth/multitemporal_raster.py``: the
+    window start plus a multiple of 30 days), whereas the ranges rslearn stores
+    for the year-aligned eval layers are the source scenes' capture times,
+    which can fall anywhere in the period. The 30-day periods drift off
+    calendar months (the period starting Jan 31 is labelled January in
+    pretraining), so 67-83% of in-loop year-aligned eval timesteps get a month
+    one later than pretraining would give the same imagery. Snapping eval
+    dates to period starts moved those evals' balanced-trial metrics by under
+    one point, so capture times are kept.
 
     Args:
         time_ranges: one (start, end) datetime tuple per timestep, in the order
@@ -930,9 +938,11 @@ class RslearnToOlmoEarthDataset(Dataset):
         whole months) arrives with T < canonical_t, and its timestep i is NOT
         month i -- consuming it positionally would desynchronize the data
         from the shared timestamps tensor and its own mask. Each timestep is
-        placed into the canonical slot whose acquisition period it belongs to
-        (nearest period start, within half a period), and unfilled slots are
-        reported for MISSING-masking.
+        placed into the canonical slot whose stored start date is nearest its
+        own, if within 16 days and not already filled (otherwise it is
+        dropped), and unfilled slots are reported for MISSING-masking. The
+        canonical dates are scene capture times, not period starts, so a
+        timestep near a period boundary can land in the neighbouring slot.
 
         Args:
             modality: the modality name (for the warning).
