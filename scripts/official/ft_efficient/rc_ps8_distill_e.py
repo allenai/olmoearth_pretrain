@@ -42,6 +42,7 @@ from rc_ps8 import (  # noqa: E402
 from rc_ps8 import (  # noqa: E402
     build_train_module_config as _r8_build_train_module_config,
 )
+
 from v1_2.base import ONLY_DECODE_MODALITIES  # noqa: E402
 
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
