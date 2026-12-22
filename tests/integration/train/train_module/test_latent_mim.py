@@ -425,7 +425,7 @@ def test_pre_train_skips_compile_warm_up_when_training_complete(
     from olmoearth_pretrain.internal.utils import MockOlmoEarthDataLoader
 
     # compile_model_forward sets Dynamo config process-wide.
-    for name in ("recompile_limit", "specialize_float"):
+    for name in ("recompile_limit", "specialize_float", "automatic_dynamic_shapes"):
         monkeypatch.setattr(
             torch._dynamo.config, name, getattr(torch._dynamo.config, name)
         )
