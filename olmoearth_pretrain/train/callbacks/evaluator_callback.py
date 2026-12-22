@@ -237,6 +237,27 @@ class DownstreamTaskConfig:
     # test) when a sample has more than 6 timesteps. "mid": timestamps = pair midpoint;
     # "first": the pair's first timestamp; "" = off.
     ft_timestep_pair_avg: str = ""
+    # Round-4 FTD (2026-12-22, all off by default; finetune/r4d_features.py). Free FT knobs:
+    # inference is unchanged and FT runs no extra forward passes.
+    # ft_random_transpose: with ft_random_flip, also swap H and W of each train sample with
+    # p 0.5 (flips + transpose = all 8 rotations/reflections, incl. 90-degree rotations).
+    ft_random_transpose: bool = False
+    # ft_drop_path: stochastic depth with the linear rule over the encoder blocks (block i
+    # of N drops with ft_drop_path * i / (N - 1)), replacing the checkpoint's own drop_path
+    # modules (the released recipe: a uniform 0.1) during FT. None = keep them.
+    ft_drop_path: float | None = None
+    # ft_head_lr_mult: LR multiplier for the FT head's parameters (the LLRD top-group LR x
+    # this); the encoder and pooler groups are unchanged. Needs ft_llrd_decay.
+    ft_head_lr_mult: float = 1.0
+    # ft_l2sp_alpha > 0: L2-SP (Li et al. 2018): add alpha / 2 * ||w - w_pretrained||^2 over
+    # the backbone's parameters to the loss, and no AdamW decay toward zero for them (the
+    # head keeps AdamW's default weight decay). 0 = off.
+    ft_l2sp_alpha: float = 0.0
+    # ft_warmup_epochs: linear LR warmup of every group over the optimizer steps of the
+    # first N epochs (plateau schedule + LLRD); the plateau scheduler only steps after it.
+    ft_warmup_epochs: int = 0
+    # ft_label_smoothing: cross-entropy label smoothing for single-label classification.
+    ft_label_smoothing: float = 0.0
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -375,6 +396,12 @@ class DownstreamEvaluator:
         self.ft_mixed_ps_consistency_alpha = task.ft_mixed_ps_consistency_alpha
         self.ft_mixed_ps_temperature = task.ft_mixed_ps_temperature
         self.ft_timestep_pair_avg = task.ft_timestep_pair_avg
+        self.ft_random_transpose = task.ft_random_transpose
+        self.ft_drop_path = task.ft_drop_path
+        self.ft_head_lr_mult = task.ft_head_lr_mult
+        self.ft_l2sp_alpha = task.ft_l2sp_alpha
+        self.ft_warmup_epochs = task.ft_warmup_epochs
+        self.ft_label_smoothing = task.ft_label_smoothing
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -1161,6 +1188,12 @@ class DownstreamEvaluator:
             mixed_ps_consistency_alpha=self.ft_mixed_ps_consistency_alpha,
             mixed_ps_temperature=self.ft_mixed_ps_temperature,
             timestep_pair_avg=self.ft_timestep_pair_avg,
+            random_transpose_aug=self.ft_random_transpose,
+            drop_path=self.ft_drop_path,
+            head_lr_mult=self.ft_head_lr_mult,
+            l2sp_alpha=self.ft_l2sp_alpha,
+            warmup_epochs=self.ft_warmup_epochs,
+            label_smoothing=self.ft_label_smoothing,
         )
         logger.info(
             f"Downstream evaluator {self.evaluation_name} val score: {result.val_result}, test score: {result.test_result}"

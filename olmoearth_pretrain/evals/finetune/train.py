@@ -46,6 +46,13 @@ from olmoearth_pretrain.evals.finetune.model import (
     to_device,
 )
 from olmoearth_pretrain.evals.finetune.r4c_features import consistency_kl
+from olmoearth_pretrain.evals.finetune.r4d_features import (
+    L2SP,
+    random_transpose,
+    restore_drop_path,
+    set_linear_drop_path,
+    split_head_groups,
+)
 from olmoearth_pretrain.evals.linear_probe import (
     MaskedMSELoss,
     _compute_regression_target_stats,
@@ -244,6 +251,24 @@ def compute_eval_metrics(
 
 
 def run_finetune_eval(
+    *args: Any, drop_path: float | None = None, **kwargs: Any
+) -> EvalTaskResult:
+    """Finetune the model on a downstream task and evaluate (_run_finetune_eval).
+
+    drop_path: linear-rule stochastic depth over the encoder blocks during this FT run
+        (r4d_features.set_linear_drop_path); the encoder's own drop_path modules are put
+        back afterwards (the encoder object is shared across tasks). None = keep them.
+    """
+    model = kwargs["model"]
+    old = set_linear_drop_path(model, drop_path) if drop_path is not None else None
+    try:
+        return _run_finetune_eval(*args, **kwargs)
+    finally:
+        if old is not None:
+            restore_drop_path(model, old)
+
+
+def _run_finetune_eval(
     task_name: str,
     task_config: EvalDatasetConfig,
     trainer: Trainer,
@@ -284,6 +309,11 @@ def run_finetune_eval(
     mixed_ps_consistency_alpha: float = 0.0,
     mixed_ps_temperature: float = 2.0,
     timestep_pair_avg: str = "",
+    random_transpose_aug: bool = False,
+    head_lr_mult: float = 1.0,
+    l2sp_alpha: float = 0.0,
+    warmup_epochs: int = 0,
+    label_smoothing: float = 0.0,
 ) -> EvalTaskResult:
     """Finetune the model on a downstream task and evaluate.
 
@@ -303,7 +333,20 @@ def run_finetune_eval(
     mixed_ps / mixed_ps_prob / mixed_ps_consistency_alpha / mixed_ps_temperature /
         timestep_pair_avg: the round-4 FTC options (DownstreamTaskConfig.ft_mixed_ps* /
         ft_timestep_pair_avg). Evaluation always runs at ``patch_size``.
+    random_transpose_aug / head_lr_mult / l2sp_alpha / warmup_epochs / label_smoothing:
+        the round-4 FTD knobs (DownstreamTaskConfig.ft_random_transpose / ft_head_lr_mult /
+        ft_l2sp_alpha / ft_warmup_epochs / ft_label_smoothing; r4d_features.py). None of
+        them changes evaluation.
     """
+    if random_transpose_aug and not random_flip_aug:
+        raise ValueError("ft_random_transpose needs ft_random_flip")
+    if (head_lr_mult != 1.0 or l2sp_alpha > 0 or warmup_epochs) and (
+        llrd_decay is None or llrd_head_warmup
+    ):
+        raise ValueError(
+            "ft_head_lr_mult / ft_l2sp_alpha / ft_warmup_epochs need ft_llrd_decay "
+            "without ft_llrd_head_warmup"
+        )
     accum_steps = max(1, ft_grad_accum_steps)
     if seed is not None:
         logger.info(f"Setting finetune random seed to {seed}")
@@ -408,9 +451,22 @@ def run_finetune_eval(
 
     current_lr = lr
     if llrd_decay is not None:
-        opt = torch.optim.AdamW(llrd_param_groups(ft, current_lr, llrd_decay))
+        groups = llrd_param_groups(ft, current_lr, llrd_decay)
+        if head_lr_mult != 1.0 or l2sp_alpha > 0:
+            groups = split_head_groups(
+                groups, ft, head_lr_mult, 0.0 if l2sp_alpha > 0 else None
+            )
+        opt = torch.optim.AdamW(groups)
     else:
         opt = torch.optim.AdamW(ft.parameters(), lr=current_lr)
+    l2sp = L2SP(ft, l2sp_alpha) if l2sp_alpha > 0 else None
+    # Target LR of every group (before any resume restores mid-warmup values).
+    base_lrs = [group["lr"] for group in opt.param_groups]
+    warmup_steps = warmup_epochs * math.ceil(len(train_loader) / accum_steps)
+    if warmup_steps:
+        logger.info(
+            f"FT linear LR warmup over {warmup_epochs} epoch(s) = {warmup_steps} steps"
+        )
     higher_is_better = _primary_metric_higher_is_better(
         task_config.task_type, primary_metric
     )
@@ -426,8 +482,10 @@ def run_finetune_eval(
         loss_fn: Any = (
             nn.MultiLabelSoftMarginLoss()
             if task_config.is_multilabel
-            else nn.CrossEntropyLoss()
+            else nn.CrossEntropyLoss(label_smoothing=label_smoothing)
         )
+        if label_smoothing:
+            logger.info(f"FT label smoothing {label_smoothing}")
     elif task_config.task_type in _REGRESSION_TYPES:
         # Sparse labels (e.g. LFMC: NaN except at the labeled pixel), as in the probe.
         loss_fn = MaskedMSELoss()
@@ -511,10 +569,18 @@ def run_finetune_eval(
                 )
 
         for i, (masked, label) in enumerate(train_loader):
+            if epoch < warmup_epochs and i % accum_steps == 0:
+                opt_step = (
+                    epoch * math.ceil(num_batches / accum_steps) + i // accum_steps
+                )
+                for group, base_lr in zip(opt.param_groups, base_lrs):
+                    group["lr"] = base_lr * min(1.0, (opt_step + 1) / warmup_steps)
             label = label.to(device=device)
             masked = to_device(masked, device)
             if random_flip_aug:
                 masked, label = random_flip(masked, label, keep_center=use_center_token)
+                if random_transpose_aug:
+                    masked, label = random_transpose(masked, label)
             teacher_logits = None
             if mixed_ps and mixed_ps_consistency_alpha > 0:
                 # FT6b: the fine-patch pass first (task loss, own backward so only one
@@ -589,6 +655,11 @@ def run_finetune_eval(
                 ft.wrapper.patch_size = patch_size
             loss.backward()
             if (i + 1) % accum_steps == 0 or (i + 1) == num_batches:
+                if l2sp is not None:
+                    l2sp.add_grad(
+                        log=i == num_batches - 1
+                        or (epoch == start_epoch and i < accum_steps * 3)
+                    )
                 opt.step()
                 opt.zero_grad()
 
@@ -636,7 +707,12 @@ def run_finetune_eval(
         logger.info(
             f"Finetune Epoch [{epoch + 1}/{epochs}] Validation Metric: {val_result.primary:.4f}"
         )
-        scheduler.step(val_result.primary)
+        if epoch < warmup_epochs:
+            if epoch + 1 == warmup_epochs:
+                for group, base_lr in zip(opt.param_groups, base_lrs):
+                    group["lr"] = base_lr
+        else:
+            scheduler.step(val_result.primary)
 
         improved = (
             val_result.primary > best_val_metric
