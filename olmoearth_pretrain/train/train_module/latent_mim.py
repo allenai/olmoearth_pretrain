@@ -283,6 +283,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # Dynamo traces each graph a second time with those specialized, after
             # AOTAutograd has run on the first: over a third of a warm-cache warm-up.
             torch._dynamo.config.specialize_float = True
+            # Recompiles keep duck-sized shapes (one symbol per distinct size), as the
+            # first compile has. With automatic dynamic shapes, a size that differs from
+            # the previous compile's gets its own symbol: every modality's height,
+            # width and timesteps, ~45 symbols instead of ~11. The patch grid's max over
+            # the modalities' heights then becomes a sympy Max over all of them, in
+            # every index expression downstream, and the graphs after the first
+            # patch-size change took 2-5x longer to compile (and ~6x longer to load
+            # from a warm cache). dynamic=True already makes every size symbolic.
+            torch._dynamo.config.automatic_dynamic_shapes = False
             # Inductor's tiling analysis asks sympy whether index expressions are
             # constant; sympy substitutes random values for the symbols, and on some
             # dynamic shapes torch 2.9 then fails `assert p >= 0` in a random compile.
