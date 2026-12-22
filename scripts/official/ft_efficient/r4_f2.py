@@ -16,6 +16,11 @@ the limit did not count (128 px / 2 timesteps / 1,024 queries per sample: 77 GiB
 ``r4_mem_probe.py`` all-shapes run). The train module now counts the window queries
 and ``MAX_FORWARD_LOCATION_QUERIES`` is a quarter of the base limit; the loss is
 unchanged by chunking.
+
+With 4,096 location queries per sample through the depth-4 pooler the 300-step smoke
+ran at 0.61 s/step of model time (r4_best at ps6: 0.35), a projected 5.8-6.8 days.
+``MAX_LOCATION_QUERIES`` halves the pixel-supervision query budget to 2,048 (arm F and
+P5 ran the depth-4 pooler with 512) to bring the run under the 5.5-day limit.
 """
 
 import r4_best
@@ -30,6 +35,7 @@ from r4_best import (  # noqa: F401  (re-exported for tools that build the confi
 PATCH_SIZE = 8
 POOLER_DEPTH = 4
 MAX_FORWARD_LOCATION_QUERIES = 64 * 512
+MAX_LOCATION_QUERIES = 2048
 
 build_model_config, build_train_module_config, build_dataloader_config = (
     r4_best.make_builders(
@@ -37,6 +43,7 @@ build_model_config, build_train_module_config, build_dataloader_config = (
         max_patch_size=PATCH_SIZE,
         pooler_depth=POOLER_DEPTH,
         mixed_target=False,
+        max_location_queries=MAX_LOCATION_QUERIES,
         max_forward_location_queries=MAX_FORWARD_LOCATION_QUERIES,
         distill_teacher_checkpoint=r4_best.E_FINAL_CHECKPOINT,
     )
