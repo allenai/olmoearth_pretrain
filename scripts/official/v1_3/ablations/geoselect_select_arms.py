@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+from olmo_core.train.common import Duration
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -74,9 +75,19 @@ TES_FOLDERS = [
 ALL_FOLDERS = OE_FOLDERS + JOINT_FOLDERS + TES_FOLDERS
 
 
-def make_select_arm(arm: str, module_path: str) -> SimpleNamespace:
-    """Builders for ``arm``; folders whose filter file selects nothing are left out."""
+def make_select_arm(arm: str, module_path: str, scale: float = 1.0) -> SimpleNamespace:
+    """Builders for ``arm``; folders whose filter file selects nothing are left out.
+
+    ``scale`` stretches the schedule like ``strata2_duration_arms`` (the cosine LR reads
+    ``trainer.max_steps``; warmup stays 8,000 steps).
+    """
     base = strata2_arms.make_arm("ctrl_s1", module_path)
+    steps = round(strata2_arms.RELEASE_STEPS * scale)
+
+    def build_trainer_config(common):
+        config = base.build_trainer_config(common)
+        config.max_duration = Duration.steps(steps)
+        return config
 
     def build_dataset_config(common):
         training_modalities = base.build_dataset_config(common).training_modalities
@@ -99,7 +110,7 @@ def make_select_arm(arm: str, module_path: str) -> SimpleNamespace:
             train_module_config_builder=base.build_train_module_config,
             dataset_config_builder=build_dataset_config,
             dataloader_config_builder=base.build_dataloader_config,
-            trainer_config_builder=base.build_trainer_config,
+            trainer_config_builder=build_trainer_config,
             visualize_config_builder=strata2_arms.build_visualize_config,
         )
 
@@ -109,6 +120,6 @@ def make_select_arm(arm: str, module_path: str) -> SimpleNamespace:
         build_train_module_config=base.build_train_module_config,
         build_dataset_config=build_dataset_config,
         build_dataloader_config=base.build_dataloader_config,
-        build_trainer_config=base.build_trainer_config,
+        build_trainer_config=build_trainer_config,
         run=run,
     )
