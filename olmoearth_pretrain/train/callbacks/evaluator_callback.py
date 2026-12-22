@@ -530,7 +530,19 @@ class DownstreamEvaluator:
                     raise ValueError(
                         "config.height_width cannot be none for segmentation tasks."
                     )
-                if self.config.height_width % self.patch_size != 0:
+                # Per-pixel location tokens make the output grid independent of the
+                # patch size: the eval wrapper reflect-pads the window to a patch
+                # multiple and queries only the original window (ps6 on 32 / 64 px).
+                per_pixel_queries = (
+                    self.location_query_patch_size is not None
+                    and not self.eval_on_encoder_tokens
+                    and not self.use_pooled_tokens
+                    and self.config.height_width % self.location_query_patch_size == 0
+                )
+                if (
+                    self.config.height_width % self.patch_size != 0
+                    and not per_pixel_queries
+                ):
                     raise ValueError("Image height / width indivisable by patch size.")
 
         self.eval_function = (
