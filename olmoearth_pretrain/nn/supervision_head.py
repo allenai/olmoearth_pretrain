@@ -180,8 +180,16 @@ class SupervisionHead(nn.Module):
                     torch.tensor(cfg.class_values, dtype=torch.float32),
                 )
         # Training speed-up (set by the train module; no parameters change): predict
-        # straight at the target resolution, see _direct_prediction.
+        # straight at the target resolution, see _direct_prediction. The per-axis
+        # bilinear block weights are non-persistent buffers, so they move with the
+        # module and no host-to-device copy happens in a (CUDA-graph captured) step.
         self.direct_resolution = False
+        for q in range(1, max_patch_size + 1):
+            block = self._block_weights(q)
+            if block is not None:
+                self.register_buffer(
+                    f"_bilinear_block_{q}", block.to(torch.float32), persistent=False
+                )
 
     @staticmethod
     def bilinear_weights(out_size: int, in_size: int) -> Tensor:
@@ -224,15 +232,15 @@ class SupervisionHead(nn.Module):
         q_h, q_w = target_h // n_h, target_w // n_w
         if q_h > mps or q_w > mps:
             return None
-        a_h = self._block_weights(q_h)
-        a_w = self._block_weights(q_w)
+        a_h = getattr(self, f"_bilinear_block_{q_h}", None)
+        a_w = getattr(self, f"_bilinear_block_{q_w}", None)
         if a_h is None or a_w is None:
             return None
         head = self.heads[name]
         channels = self.modality_configs[name].num_output_channels
         weight = head.weight.view(channels, mps, mps, -1)
-        a_h = a_h.to(device=weight.device, dtype=weight.dtype)
-        a_w = a_w.to(device=weight.device, dtype=weight.dtype)
+        a_h = a_h.to(weight.dtype)
+        a_w = a_w.to(weight.dtype)
         weight = torch.einsum("ai,bj,cijd->abcd", a_h, a_w, weight)
         bias = torch.einsum(
             "ai,bj,cij->abc", a_h, a_w, head.bias.view(channels, mps, mps)
