@@ -17,7 +17,9 @@ Environment overrides (read when the config is built):
 ``FR_LEAN_BUCKETS`` (preset), ``FR_LEAN_RAM_ROWS`` (0 = pread from Weka),
 ``FR_LEAN_IO_THREADS``, ``FR_LEAN_STATIC=1`` (also compile the whole forward per
 bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it with a
-warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh).
+warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh), and the
+opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
+``FR_EMA``), also settable from a module through the builders' arguments.
 """
 
 import os
@@ -78,12 +80,19 @@ def build_dataloader_config(
 
 
 def build_train_module_config(
-    common: CommonComponents, batch_size: int, lr: float, warmup: int
+    common: CommonComponents,
+    batch_size: int,
+    lr: float,
+    warmup: int,
+    optimizer: str = "adamw",
+    schedule: str = "cos",
 ) -> LeanLatentMIMTrainModuleConfig:
     """v1.3's train module (losses, AdamW, clipping, bf16) as the lean module.
 
-    One microbatch per step, per-block compile, wall-clock cosine; no cast-once (the
-    autocast casts run inside the CUDA graph).
+    One microbatch per step, per-block compile, wall-clock cosine to 0; no cast-once
+    (the autocast casts run inside the CUDA graph). ``optimizer="muon"`` and
+    ``schedule="wsd"`` select the opt-in options (``recipe_common.optim_config``,
+    ``recipe_common.time_budget_scheduler``; FR_OPTIM / FR_SCHEDULE override them).
     """
     base = v13.build_train_module_config(common)
     fields = {
@@ -96,21 +105,25 @@ def build_train_module_config(
         cast_linear_weights_once=False,
         compile_model=True,
         compile_model_forward=False,
-        scheduler=rc.time_budget_scheduler(warmup, alpha_f=0.0),
+        scheduler=rc.time_budget_scheduler(warmup, alpha_f=0.0, schedule=schedule),
     )
     config = LeanLatentMIMTrainModuleConfig(
         **fields, compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1"
     )
     config.optim_config.lr = lr
+    config.optim_config = rc.optim_config(config.optim_config, optimizer)
     return config
 
 
-def build_trainer_config(common: CommonComponents, module_path: str):
+def build_trainer_config(
+    common: CommonComponents, module_path: str, ema: str | None = None
+):
     """The fast-recipe trainer (budget, evals off, final checkpoint) for the lean path.
 
     The W&B callback's dataset lat/lon plot reads the v1.3 loader's dataset; the lean
-    source has no lat/lon index loaded, so the upload is off.
+    source has no lat/lon index loaded, so the upload is off. ``ema``: the weight EMA
+    (``recipe_common.weight_ema_callback``; FR_EMA overrides it).
     """
-    config = rc.apply_fast_trainer(v13.build_trainer_config(common), module_path)
+    config = rc.apply_fast_trainer(v13.build_trainer_config(common), module_path, ema)
     config.callbacks["wandb"].upload_dataset_distribution_pre_train = False
     return config

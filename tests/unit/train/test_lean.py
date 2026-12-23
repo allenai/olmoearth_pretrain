@@ -702,3 +702,78 @@ def test_loader_state_dict_before_reshuffle(compact_dir: Path) -> None:
     loader = config.build(source)
     state = loader.state_dict()
     assert state["epoch"] is None and state["batches_processed"] == 0
+
+
+def test_lean_train_module_steps_with_muon_and_ema(
+    compact_dir: Path, restore_matmul_precision: None
+) -> None:
+    """Muon + fused AdamW and the weight EMA on the lean step's persistent gradients."""
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe")
+    )
+    from types import SimpleNamespace
+
+    import lean_bench
+    import recipe_common as rc
+
+    from olmoearth_pretrain.train.muon import MuonAdamW, MuonAdamWConfig
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        LeanLatentMIMTrainModuleConfig,
+    )
+    from olmoearth_pretrain.train.weight_ema import WeightEMACallback
+
+    common = lean_bench.common_components("lean_muon_test")
+    fields = lean_bench.train_module_fields(common)
+    fields.update(
+        cast_linear_weights_once=False,
+        compile_model=False,
+        autocast_precision=None,
+        optim_config=MuonAdamWConfig.from_adamw(fields["optim_config"]),
+    )
+    assert fields["optim_config"].fused
+    torch.manual_seed(0)
+    model = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+    model.encoder.blocks = model.encoder.blocks[:2]
+    loader = make_loader(compact_dir, [LeanBucket(2, 2, 4, 1)], batch=3)
+    module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=False).build(
+        model, device=torch.device("cpu")
+    )
+    module._trainer = lean_bench.StubTrainer(loader)
+    module.attach_lean_loader(loader)
+    optim = module.optimizer
+    assert isinstance(optim, MuonAdamW)
+    muon_params = optim.param_groups[1]["params"]
+    ema = WeightEMACallback(decay=0.5)
+    ema.trainer = SimpleNamespace(  # type: ignore[assignment]
+        train_module=module,
+        global_step=0,
+        callbacks={},
+        record_metric=lambda *a, **k: None,
+    )
+    ema.pre_train()
+    start = [p.detach().clone() for p in muon_params]
+    batches = iter(loader)
+    grads = None
+    for step in range(1, 4):
+        out = module.run_lean_step(next(batches))
+        assert torch.isfinite(out).all()
+        assert module._grad_params is not None
+        if grads is None:
+            grads = [p.grad for p in module._grad_params]
+        else:
+            # The optimizer step never replaces the persistent gradient buffers.
+            assert all(
+                a is b for a, b in zip(grads, (p.grad for p in module._grad_params))
+            )
+        module.optim_step()
+        ema.trainer.global_step = step  # type: ignore[attr-defined]
+        ema.post_train_batch()
+    trained = [p for p in muon_params if p.grad is not None]
+    assert trained and all("momentum_buffer" in optim.state[p] for p in trained)
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+    assert any(not torch.equal(p, s) for p, s in zip(muon_params, start))
+    assert ema.num_updates == 3
+    ema.post_train()
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            assert torch.equal(p, ema.ema[name])

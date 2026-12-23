@@ -12,6 +12,21 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
 
 The architecture of each recipe is baked into its own module (eval jobs rebuild the
 model from ``MODULE_PATH``), so each module calls :func:`set_module_evals` with its path.
+
+Opt-in training options (all off by default; see
+``/weka/dfive-default/josiah/fast_recipe/research/optim_options.md``), set by a recipe
+module through the builders' arguments, or for any recipe by environment variables read
+when the config is built (they override the module's choice):
+
+* ``FR_OPTIM=muon`` (:func:`optim_config`): Muon for the attention blocks' weight
+  matrices, the recipe's AdamW for the rest; ``FR_MUON_LR`` sets the Muon peak LR
+  (default: the AdamW LR, Moonlight's update-RMS matching);
+* ``FR_SCHEDULE=wsd`` (:func:`time_budget_scheduler`): warmup-stable-decay over the wall
+  clock; ``FR_WSD_DECAY_FRACTION`` (default 0.2), ``FR_WSD_SHAPE`` (``1-sqrt`` or
+  ``linear``), ``FR_WSD_ALPHA_F`` (default 0);
+* ``FR_EMA`` (:func:`weight_ema_callback`): an EMA of the weights becomes the final
+  checkpoint's model, the raw weights go to ``<save_folder>/raw/step<N>``; ``0.999`` is
+  a per-step decay, ``600s`` a wall-clock half-life.
 """
 
 import os
@@ -29,9 +44,14 @@ from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 from olmoearth_pretrain.nn.location_token_distillation_head import (  # noqa: E402
     LocationTokenDistillationHeadConfig,
 )
+from olmoearth_pretrain.train.muon import MuonAdamWConfig  # noqa: E402
 from olmoearth_pretrain.train.time_budget import (  # noqa: E402
     TimeBudgetCallback,
     TimeBudgetCosWithWarmup,
+    TimeBudgetWSD,
+)
+from olmoearth_pretrain.train.weight_ema import (  # noqa: E402
+    WeightEMACallback,
 )
 
 H5_705 = (
@@ -73,13 +93,72 @@ def build_v13_sized_model_config(
     return config
 
 
-def time_budget_scheduler(warmup: int, alpha_f: float = 0.1) -> TimeBudgetCosWithWarmup:
-    """Cosine over the wall-clock budget after ``warmup`` steps of linear warmup."""
-    return TimeBudgetCosWithWarmup(warmup=warmup, alpha_f=alpha_f)
+def time_budget_scheduler(
+    warmup: int,
+    alpha_f: float = 0.1,
+    schedule: str = "cos",
+    wsd_decay_fraction: float = 0.2,
+    wsd_shape: str = "1-sqrt",
+) -> TimeBudgetCosWithWarmup | TimeBudgetWSD:
+    """Wall-clock LR schedule after ``warmup`` steps of linear warmup.
+
+    ``schedule="cos"`` (default): cosine to ``alpha_f * lr`` over the budget.
+    ``schedule="wsd"``: constant, then a ``wsd_shape`` decay to ``FR_WSD_ALPHA_F * lr``
+    (default 0) over the last ``wsd_decay_fraction`` of the budget. The environment
+    variables FR_SCHEDULE, FR_WSD_DECAY_FRACTION and FR_WSD_SHAPE override the arguments.
+    """
+    schedule = os.environ.get("FR_SCHEDULE", schedule)
+    if schedule == "cos":
+        return TimeBudgetCosWithWarmup(warmup=warmup, alpha_f=alpha_f)
+    if schedule == "wsd":
+        return TimeBudgetWSD(
+            warmup=warmup,
+            decay_fraction=float(
+                os.environ.get("FR_WSD_DECAY_FRACTION", wsd_decay_fraction)
+            ),
+            decay_shape=os.environ.get("FR_WSD_SHAPE", wsd_shape),
+            alpha_f=float(os.environ.get("FR_WSD_ALPHA_F", 0.0)),
+        )
+    raise ValueError(f"unknown schedule {schedule!r} (cos or wsd)")
 
 
-def apply_fast_trainer(trainer_config, module_path: str):
-    """Budget callback, evals off, one final checkpoint; evals pointed at module_path."""
+def optim_config(base, optimizer: str = "adamw"):
+    """The recipe's AdamW config ``base``, or Muon + ``base`` for the other parameters.
+
+    ``optimizer="muon"`` (or FR_OPTIM=muon, which overrides the argument): Muon for the
+    2-D weights of every attention block (encoder, decoder, pooler), ``base``'s AdamW
+    for every other parameter. The Muon peak LR is FR_MUON_LR, by default ``base``'s LR
+    (Moonlight's update-RMS matching makes the AdamW LR and weight decay carry over).
+    """
+    optimizer = os.environ.get("FR_OPTIM", optimizer)
+    if optimizer == "adamw":
+        return base
+    if optimizer != "muon":
+        raise ValueError(f"unknown optimizer {optimizer!r} (adamw or muon)")
+    muon_lr = os.environ.get("FR_MUON_LR")
+    return MuonAdamWConfig.from_adamw(base, muon_lr=float(muon_lr) if muon_lr else None)
+
+
+def weight_ema_callback(spec: str | None = None) -> WeightEMACallback | None:
+    """The weight-EMA callback for ``spec`` (FR_EMA overrides it), or None.
+
+    ``""``/``"off"``: no EMA. ``"0.999"``: per-step decay. ``"600s"``: wall-clock
+    half-life in seconds. The final checkpoint's model is the EMA; the raw weights are
+    saved to ``<save_folder>/raw/step<N>`` (evaluable like any step dir).
+    """
+    spec = os.environ.get("FR_EMA", spec or "").strip()
+    if spec.lower() in ("", "0", "off", "none"):
+        return None
+    if spec.endswith("s"):
+        return WeightEMACallback(half_life_s=float(spec[:-1]), save_raw_weights=True)
+    return WeightEMACallback(decay=float(spec), save_raw_weights=True)
+
+
+def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None):
+    """Budget callback, evals off, one final checkpoint; evals pointed at module_path.
+
+    ``ema``: see :func:`weight_ema_callback` (default: FR_EMA, else no EMA).
+    """
     # All 32 final-eval tasks, so final-eval jobs that rebuild this module find them.
     from fast_recipe_evals import set_final_eval_tasks
 
@@ -94,6 +173,9 @@ def apply_fast_trainer(trainer_config, module_path: str):
     ckpt = trainer_config.callbacks["checkpointer"]
     ckpt.save_interval = 100_000_000
     ckpt.ephemeral_save_interval = None
+    ema_callback = weight_ema_callback(ema)
+    if ema_callback is not None:
+        trainer_config.callbacks["weight_ema"] = ema_callback
     return trainer_config
 
 
@@ -128,8 +210,18 @@ class V13Recipe:
         num_workers: int = 18,
         compile_model_forward: bool = True,
         compact_samples: int | None = None,
+        optimizer: str = "adamw",
+        schedule: str = "cos",
+        wsd_decay_fraction: float = 0.2,
+        wsd_shape: str = "1-sqrt",
+        ema: str | None = None,
     ) -> None:
-        """Bind the recipe's settings; see the class docstring."""
+        """Bind the recipe's settings; see the class docstring.
+
+        ``optimizer``, ``schedule`` (+ ``wsd_*``) and ``ema`` are the opt-in training
+        options of :func:`optim_config`, :func:`time_budget_scheduler` and
+        :func:`weight_ema_callback` (their FR_* environment variables override them).
+        """
         self.module_path = module_path
         self.size_name = size_name
         self.pooler_dim = pooler_dim
@@ -144,6 +236,11 @@ class V13Recipe:
         # None: the #705 H5 set with crop reads. N: the first N rows of the compact
         # 32x32-crop set (a uniform random subset), read into RAM at start.
         self.compact_samples = compact_samples
+        self.optimizer = optimizer
+        self.schedule = schedule
+        self.wsd_decay_fraction = wsd_decay_fraction
+        self.wsd_shape = wsd_shape
+        self.ema = ema
 
     def build_model_config(self, common: CommonComponents) -> LatentMIMConfig:
         """v1.3 model at this size and supervision weight."""
@@ -154,11 +251,18 @@ class V13Recipe:
         return config
 
     def build_train_module_config(self, common: CommonComponents):
-        """v1.3 train module with this batch, LR and the time-budget cosine."""
+        """v1.3 train module with this batch, LR, optimizer and wall-clock schedule."""
         config = v13.build_train_module_config(common)
         config.rank_microbatch_size = self.microbatch
         config.optim_config.lr = self.lr
-        config.scheduler = time_budget_scheduler(self.warmup, self.alpha_f)
+        config.optim_config = optim_config(config.optim_config, self.optimizer)
+        config.scheduler = time_budget_scheduler(
+            self.warmup,
+            self.alpha_f,
+            self.schedule,
+            self.wsd_decay_fraction,
+            self.wsd_shape,
+        )
         config.compile_model_forward = self.compile_model_forward
         return config
 
@@ -183,7 +287,9 @@ class V13Recipe:
 
     def build_trainer_config(self, common: CommonComponents):
         """Wall-clock budget, evals off, evals (when run) rebuild this module."""
-        return apply_fast_trainer(v13.build_trainer_config(common), self.module_path)
+        return apply_fast_trainer(
+            v13.build_trainer_config(common), self.module_path, self.ema
+        )
 
     def run(self) -> None:
         """Run the experiment."""
