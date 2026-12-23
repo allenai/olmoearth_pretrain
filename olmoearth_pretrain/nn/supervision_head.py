@@ -258,6 +258,43 @@ class SupervisionHead(nn.Module):
             c=channels,
         )
 
+    @torch.compiler.disable
+    def _forward_direct(
+        self, location_tokens: Tensor, batch: MaskedOlmoEarthSample
+    ) -> dict[str, Tensor]:
+        """:meth:`forward` with ``direct_resolution``, run eagerly.
+
+        Outside torch.compile: the folded weights depend on the integer number of target
+        pixels per token, which a compiled graph would specialize (one recompile per
+        location-query size).
+        """
+        predictions: dict[str, Tensor] = {}
+        for name, head in self.heads.items():
+            if name in self._non_spatial_modalities:
+                predictions[name] = head(location_tokens.mean(dim=(1, 2)))
+                continue
+            raw_target = getattr(batch, name, None)
+            direct = None
+            if raw_target is not None:
+                direct = self._direct_prediction(
+                    name,
+                    location_tokens,
+                    (int(raw_target.shape[1]), int(raw_target.shape[2])),
+                )
+            if direct is None:
+                channels = self.modality_configs[name].num_output_channels
+                mps = self.max_patch_size
+                output = rearrange(
+                    head(location_tokens.unsqueeze(3)),
+                    "b ph pw t (c i j) -> b (ph i) (pw j) t c",
+                    c=channels,
+                    i=mps,
+                    j=mps,
+                )
+                direct = self._maybe_interpolate_to_target(output, raw_target)
+            predictions[name] = direct
+        return predictions
+
     def _block_weights(self, q: int) -> Tensor | None:
         """``[q, mps]``: one token's bilinear read of its own ``mps`` sub-pixels.
 
@@ -316,22 +353,14 @@ class SupervisionHead(nn.Module):
             Dictionary mapping supervised modality name to predictions: ``[B, H, W,
             1, C]`` for spatial modalities, ``[B, C]`` for non-spatial ones.
         """
+        if self.direct_resolution:
+            return self._forward_direct(location_tokens, batch)
         mps = self.max_patch_size
         predictions: dict[str, Tensor] = {}
         for sup_name, head in self.heads.items():
             if sup_name in self._non_spatial_modalities:
                 output = head(location_tokens.mean(dim=(1, 2)))  # [B, C]
             else:
-                raw_target = getattr(batch, sup_name, None)
-                if self.direct_resolution and raw_target is not None:
-                    direct = self._direct_prediction(
-                        sup_name,
-                        location_tokens,
-                        (int(raw_target.shape[1]), int(raw_target.shape[2])),
-                    )
-                    if direct is not None:
-                        predictions[sup_name] = direct
-                        continue
                 num_channels = self.modality_configs[sup_name].num_output_channels
                 raw = head(location_tokens.unsqueeze(3))  # [B, n_h, n_w, 1, mps^2 * C]
                 output = rearrange(
