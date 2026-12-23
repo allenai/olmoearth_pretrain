@@ -35,12 +35,13 @@ def _store(path: Path, h5py_dir: Path, labels: np.ndarray, names: list[str]) -> 
 
 
 def test_merge_replaces_areas_but_keeps_point_objects() -> None:
-    """Store categories fill missing pixels and replace 30-class areas, not points."""
+    """Store categories fill missing pixels and replace broad 30-class areas only."""
     vocab = LabelVocabulary([*layer_label_names(), "brewery", "vineyard"])
-    raster = np.full((2, 2, 1, CHANNELS), MISSING_VALUE, dtype=np.float32)
-    raster[0, 1, 0, OSM_CHANNEL] = vocab.id("building")
+    raster = np.full((2, 3, 1, CHANNELS), MISSING_VALUE, dtype=np.float32)
+    raster[0, 1, 0, OSM_CHANNEL] = vocab.id("leisure area")
     raster[1, 0, 0, OSM_CHANNEL] = vocab.id("wind turbine")
-    rich = np.array([[0, 0], [0, NONE]], dtype=np.uint16)
+    raster[0, 2, 0, OSM_CHANNEL] = vocab.id("building")
+    rich = np.array([[0, 0, 0], [0, NONE, NONE]], dtype=np.uint16)
     table = np.full(NONE + 1, MISSING_VALUE, np.float32)
     table[0] = vocab.id("brewery")
     merged = merge_osm_labels(raster, rich, table, replaceable_ids(vocab))
@@ -72,7 +73,7 @@ def test_dataset_merges_store_into_osm_channel(tmp_path: Path) -> None:
             f["sentinel2_l2a"] = np.ones((8, 8, 2, 12), dtype=np.uint16)
             f["worldcover"] = np.full((8, 8, 1, 1), 40, dtype=np.uint8)
             osm = np.zeros((8, 8, 1, len(OSM_NAMES)), dtype=np.uint8)
-            osm[:, :4, 0, OSM_NAMES.index("road")] = 1
+            osm[:, :4, 0, OSM_NAMES.index("leisure area")] = 1
             f["openstreetmap_raster"] = osm
             f["timestamps"] = np.array([[1, 0, 2020], [1, 1, 2020]])
     labels = np.full((2, 8, 8), NONE, np.uint16)
@@ -98,9 +99,9 @@ def test_dataset_merges_store_into_osm_channel(tmp_path: Path) -> None:
     _, plain = dataset[args]
     _, rich = dataset[args._replace(idx=1)]
     assert plain.text_label is not None and rich.text_label is not None
-    road, vineyard = vocab.id("road"), vocab.id("vineyard")
-    assert (plain.text_label[:, :4, 0, OSM_CHANNEL] == road).all()
+    leisure, vineyard = vocab.id("leisure area"), vocab.id("vineyard")
+    assert (plain.text_label[:, :4, 0, OSM_CHANNEL] == leisure).all()
     assert (rich.text_label[:2, :, 0, OSM_CHANNEL] == vineyard).all()
-    assert (rich.text_label[2:, :4, 0, OSM_CHANNEL] == road).all()
+    assert (rich.text_label[2:, :4, 0, OSM_CHANNEL] == leisure).all()
     assert (rich.text_label[6:, 4:, 0, OSM_CHANNEL] == MISSING_VALUE).all()
     assert (rich.text_label[..., 0, LAND_COVER] == vocab.id("cropland")).all()

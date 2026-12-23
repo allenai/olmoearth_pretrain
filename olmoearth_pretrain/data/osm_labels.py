@@ -5,9 +5,9 @@ buildings and roads). An OsmLabelStore adds, per H5 sample, the ClipEarth OSM ca
 each pixel (461 categories from tag rules such as ``crop=rice`` or ``industrial=brewery``;
 the smallest area wins a pixel). Categories that name a held-out text class are never in a
 store. The dataset merges it into the text_label OSM channel: a store category replaces
-missing pixels and the 30-class area labels (buildings, roads, leisure areas, aerodromes,
-parking, ...), while the 30-class point objects (wind turbines, storage tanks, towers, ...)
-keep their pixels.
+missing pixels and the broad 30-class areas (leisure areas, aerodromes, parking, ...), while
+buildings, roads and point objects (wind turbines, storage tanks, towers, ...) keep their
+pixels.
 
 Store (written by familyb/osm_rasterize.py in the piper-text-work session):
 ``labels.npy`` uint16 [num_samples, 128, 128] category ids (``meta["none"]`` = no area),
@@ -28,12 +28,12 @@ from olmoearth_pretrain.data.text_labels import (
     LabelVocabulary,
 )
 
-# 30-class openstreetmap_raster names a store category may overwrite: areas and lines the
-# rich categories describe better. The rest are point objects, kept where present.
+# 30-class openstreetmap_raster names a store category may overwrite: broad areas the rich
+# categories describe better. Buildings, roads and point objects (wind turbines, storage
+# tanks, towers, ...) are smaller than the areas around them and keep their pixels, as the
+# smallest area wins inside the store too.
 OSM_REPLACEABLE = (
     "leisure area",
-    "building",
-    "road",
     "aerodrome",
     "airstrip",
     "parking",
