@@ -12,7 +12,7 @@ so it is likely bound by reading the eval data, not by the model).
 35 min of eval time on the reference model. ``SCREEN2_BINS`` swaps its catalog PASTIS for
 year-aligned PASTIS (about 48 min), for models trained on small crops.
 
-    python scripts/fast_recipe/eval_bins.py all|screen|screen2|screen2x   # one bin per line
+    python scripts/fast_recipe/eval_bins.py all|one|pixel|screen|screen2|screen2x   # one bin per line
 """
 
 import sys
@@ -64,6 +64,23 @@ FINAL_BINS: tuple[tuple[str, ...], ...] = (
     ),
 )
 FINAL_TASKS: tuple[str, ...] = tuple(name for b in FINAL_BINS for name in b)
+# All 32 in one job, in FINAL_BINS order: for models too cheap to need six GPUs (the
+# untrained floors in floors/). On the reference model this would be about 10.6 h of
+# embedding (bound by eval data loading, not the model): pair it with the launcher's
+# EVAL_NUM_WORKERS to stay under a job's time limit.
+ONE_BIN: tuple[tuple[str, ...], ...] = (FINAL_TASKS,)
+# A per-pixel model (the raw/stats floors) gives a dataset's ps2 and ps4 proj128 configs
+# exactly the embedding of its ps1 proj128 config (one location query per pixel either
+# way), so those 12 repeat it: the kNN scores exactly, the PASTIS linear probe up to its
+# shuffle RNG. PIXEL_BIN is the other 20, in FINAL_BINS order, for such models.
+PIXEL_TWIN_OF: dict[str, str] = {
+    c: c.replace("_ps2_", "_ps1_").replace("_ps4_", "_ps1_")
+    for c in FINAL_TASKS
+    if "_year_aligned_" in c and ("_ps2_" in c or "_ps4_" in c)
+}
+PIXEL_BIN: tuple[tuple[str, ...], ...] = (
+    tuple(c for c in FINAL_TASKS if c not in PIXEL_TWIN_OF),
+)
 
 # One job: 35 min of eval time on the reference model (m-eurosat 16 s, PASTIS 856 s,
 # Africa 282 s, Canada coarse 974 s) plus ~2 min of startup. Picked from the 35 complete
@@ -120,9 +137,12 @@ SCREENS: dict[str, tuple[tuple[str, ...], tuple[float, float]]] = {
 assert len(FINAL_TASKS) == 32 and len(set(FINAL_TASKS)) == 32
 assert set(SCREEN_TASKS) <= set(FINAL_TASKS)
 assert set(SCREEN2_TASKS) <= set(FINAL_TASKS)
+assert len(PIXEL_TWIN_OF) == 12 and set(PIXEL_TWIN_OF.values()) <= set(FINAL_TASKS)
 
 BIN_SETS = {
     "all": FINAL_BINS,
+    "one": ONE_BIN,
+    "pixel": PIXEL_BIN,
     "screen": SCREEN_BINS,
     "screen2": SCREEN2_BINS,
     "screen2x": SCREEN2X_BINS,
@@ -130,7 +150,7 @@ BIN_SETS = {
 
 
 def bins(which: str) -> tuple[tuple[str, ...], ...]:
-    """The jobs of a bin set: all (6 jobs), screen, screen2, screen2x (1 job each)."""
+    """Jobs of a bin set: all (6 jobs); one, pixel, screen, screen2, screen2x (1 each)."""
     if which not in BIN_SETS:
         raise ValueError(f"unknown bin set {which!r} ({'|'.join(BIN_SETS)})")
     return BIN_SETS[which]
