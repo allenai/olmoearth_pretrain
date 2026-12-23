@@ -308,6 +308,9 @@ def main() -> None:
     p.add_argument("--base-forward-compile", action="store_true")
     p.add_argument("--lean-static-compile", action="store_true")
     p.add_argument("--lean-dynamic-compile", action="store_true")
+    p.add_argument(
+        "--sdpa", default="cudnn", choices=["cudnn", "default"], help="lean SDPA order"
+    )
     p.add_argument("--probe", action="store_true", help="probe capture safety first")
     p.add_argument(
         "--profile",
@@ -388,10 +391,12 @@ def main() -> None:
         fields["compile_model_forward"] = compile_blocks and args.lean_dynamic_compile
         if not cuda:
             fields["autocast_precision"] = None
+        extra = {} if args.sdpa == "cudnn" else {"sdpa_backends": None}
         module = LeanLatentMIMTrainModuleConfig(
             **fields,
             cuda_graphs=graphs,
             compile_static_forward=compile_blocks and args.lean_static_compile,
+            **extra,
         ).build(build_model(), device=device)
         module._trainer = StubTrainer(loader)  # type: ignore[assignment]
         module.attach_lean_loader(loader)

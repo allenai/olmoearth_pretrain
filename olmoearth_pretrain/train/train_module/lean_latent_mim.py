@@ -25,6 +25,7 @@ graphs share one memory pool, so the activation memory is that of the largest bu
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from typing import Any
 import torch
 from olmo_core.train.common import ReduceType
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from olmoearth_pretrain.data.lean_loader import LeanBatch, LeanDataLoader, LeanRawBatch
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
@@ -71,6 +73,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             forward + losses (``_forward_and_losses``) with static shapes: one graph per
             bucket, fusing the glue around the per-block compiled blocks. Longer
             compile, less GPU time.
+        sdpa_backends: Scaled-dot-product-attention backends in priority order
+            (``SDPBackend`` names, e.g. ``["CUDNN_ATTENTION", "EFFICIENT_ATTENTION"]``);
+            each call uses the first that supports it. cuDNN handles the encoder's
+            key-padding masks 1.35-2.7x faster than the memory-efficient kernel
+            PyTorch picks by default. None keeps PyTorch's order.
     """
 
     cuda_graphs: bool = True
@@ -78,6 +85,14 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     graph_warmup_steps: int = 2
     capture_all_buckets_in_pre_train: bool = True
     compile_static_forward: bool = False
+    sdpa_backends: list[str] | None = field(
+        default_factory=lambda: [
+            "CUDNN_ATTENTION",
+            "EFFICIENT_ATTENTION",
+            "FLASH_ATTENTION",
+            "MATH",
+        ]
+    )
 
     def build(
         self,
@@ -114,6 +129,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         graph_warmup_steps: int = 2,
         capture_all_buckets_in_pre_train: bool = True,
         compile_static_forward: bool = False,
+        sdpa_backends: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -142,6 +158,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._pool: Any = None
         self._active_bounds: TokenBounds | None = None
         self.compile_static_forward = compile_static_forward
+        self.sdpa_backends = (
+            [getattr(SDPBackend, name) for name in sdpa_backends]
+            if sdpa_backends
+            else None
+        )
         if compile_static_forward:
             if self.compile_model_forward:
                 raise ValueError(
@@ -356,18 +377,24 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             grid=bucket.grid,
         )
         self._active_bounds = state.bounds
+        attention = (
+            sdpa_kernel(self.sdpa_backends, set_priority=True)
+            if self.sdpa_backends is not None and self.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
         try:
-            loss, latent, _, _, extra_metrics = self.model_forward(
-                sample,
-                bucket.patch_size,
-                self.token_exit_cfg,
-                location_query_patch_size=bucket.query_patch_size,
-                max_length_of_unmasked_tokens=state.bounds.encoder,
-                max_length_of_decoded_tokens=state.bounds.decoder,
-            )
+            with attention:
+                loss, latent, _, _, extra_metrics = self.model_forward(
+                    sample,
+                    bucket.patch_size,
+                    self.token_exit_cfg,
+                    location_query_patch_size=bucket.query_patch_size,
+                    max_length_of_unmasked_tokens=state.bounds.encoder,
+                    max_length_of_decoded_tokens=state.bounds.decoder,
+                )
+                reg_term = self.compute_regularization(latent)
         finally:
             self._active_bounds = None
-        reg_term = self.compute_regularization(latent)
         metrics: dict[str, Tensor] = {f"train/{self.total_loss_name}": loss.detach()}
         if reg_term is not None:
             loss = loss + reg_term
