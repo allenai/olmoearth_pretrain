@@ -12,7 +12,7 @@ so it is likely bound by reading the eval data, not by the model).
 35 min of eval time on the reference model. ``SCREEN2_BINS`` swaps its catalog PASTIS for
 year-aligned PASTIS (about 48 min), for models trained on small crops.
 
-    python scripts/fast_recipe/eval_bins.py all|one|pixel|screen|screen2|screen2x   # one bin per line
+    python scripts/fast_recipe/eval_bins.py all|one|pixel|screen|screen2|screen2x|diag_teacher
 """
 
 import sys
@@ -128,6 +128,44 @@ SCREEN2X_BINS: tuple[tuple[str, ...], ...] = (
     tuple(name for name in SCREEN2_TASKS if name not in SCREEN_TASKS),
 )
 
+# Diagnostic (not part of the 32): is the detached 128-d student a bottleneck? One job,
+# module scripts/fast_recipe/diag_teacher_readout.py (lean ViT-S): Africa ps1 and Canada
+# coarse ps4 under five readouts each (student[:128] with / without int8, teacher
+# location tokens with / without int8, teacher PCA-128) and PASTIS year-aligned ps4 on
+# the teacher without int8, each config embedded once (~50 min with 16 loader workers).
+_DIAG_CONFIGS = (
+    (
+        "africa_crop_mask_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_knn",
+        (
+            "diag_student128_int8",
+            "diag_student128_noq",
+            "diag_teacher_int8",
+            "diag_teacher_noq",
+            "diag_teacher_pca128_noq",
+        ),
+    ),
+    (
+        "canada_crops_coarse_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_knn",
+        (
+            "diag_student128_int8",
+            "diag_student128_noq",
+            "diag_teacher_int8",
+            "diag_teacher_noq",
+            "diag_teacher_pca128_noq",
+        ),
+    ),
+    (
+        "pastis_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat",
+        ("diag_teacher_noq",),
+    ),
+)
+DIAG_TEACHER_BINS: tuple[tuple[str, ...], ...] = (
+    tuple(
+        f"{stem}_{readout}" for stem, readouts in _DIAG_CONFIGS for readout in readouts
+    ),
+)
+DIAG_TEACHER_TASKS: tuple[str, ...] = DIAG_TEACHER_BINS[0]
+
 # Bin set -> (tasks scored, fit of the 32-config mean) for score.py --configs.
 SCREENS: dict[str, tuple[tuple[str, ...], tuple[float, float]]] = {
     "screen": (SCREEN_TASKS, SCREEN_FIT),
@@ -146,11 +184,12 @@ BIN_SETS = {
     "screen": SCREEN_BINS,
     "screen2": SCREEN2_BINS,
     "screen2x": SCREEN2X_BINS,
+    "diag_teacher": DIAG_TEACHER_BINS,
 }
 
 
 def bins(which: str) -> tuple[tuple[str, ...], ...]:
-    """Jobs of a bin set: all (6 jobs); one, pixel, screen, screen2, screen2x (1 each)."""
+    """Jobs of a bin set: all (6 jobs); the others are one job each."""
     if which not in BIN_SETS:
         raise ValueError(f"unknown bin set {which!r} ({'|'.join(BIN_SETS)})")
     return BIN_SETS[which]

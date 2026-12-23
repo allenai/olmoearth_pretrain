@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|one|pixel|screen|screen2|screen2x] [--only I,J,...] [--dry]
+#       [--test] [--bins all|one|pixel|screen|screen2|screen2x|diag_teacher] [--only I,J,...] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
@@ -21,7 +21,9 @@
 #                     job (screen with year-aligned PASTIS instead of catalog PASTIS);
 #                     screen2x: one ~27 min job with screen2's configs that screen lacks
 #                     (completes screen2 next to an existing screen run). Times are at the
-#                     tasks' own loader workers; see EVAL_NUM_WORKERS.
+#                     tasks' own loader workers; see EVAL_NUM_WORKERS. diag_teacher: the
+#                     student-vs-teacher readout diagnostic (module
+#                     scripts/fast_recipe/diag_teacher_readout.py; W&B group diag_evals).
 #   --only            launch only these bins (0-based indices into --bins, e.g. 0,1); names
 #                     keep their index (<prefix>_p<i>), so a set launched a few bins at a
 #                     time still scores as one arm (to cap the GPUs in use)
@@ -63,13 +65,17 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|one|pixel|screen|screen2|screen2x) ;; *) echo "--bins must be all, one, pixel, screen, screen2 or screen2x"; exit 2 ;; esac
+case $BINS in all|one|pixel|screen|screen2|screen2x|diag_teacher) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x or diag_teacher"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-high}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
 CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
 WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
-case $BINS in screen*) WANDB_GROUP=${WANDB_GROUP:-screen_evals} ;; *) WANDB_GROUP=${WANDB_GROUP:-final_evals} ;; esac
+case $BINS in
+  screen*) WANDB_GROUP=${WANDB_GROUP:-screen_evals} ;;
+  diag*) WANDB_GROUP=${WANDB_GROUP:-diag_evals} ;;
+  *) WANDB_GROUP=${WANDB_GROUP:-final_evals} ;;
+esac
 SUFFIX=""; [ "$TEST" = true ] && SUFFIX=_test
 LOG_DIR=${LOG_DIR:-/weka/dfive-default/josiah/fast_recipe/runs/evals/$PREFIX}
 EXTRA_OVERRIDES=${EXTRA_OVERRIDES:-}
