@@ -329,6 +329,32 @@ def test_float16_sentinel1_is_close(
         assert all(d == 0 for d in diffs.values()), diffs
 
 
+def test_two_windows_per_sample(
+    h5_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--windows-per-sample 2: every sample twice, each row matches the H5 reader."""
+    out = _build(h5_dir, tmp_path / "x2", "--windows-per-sample", "2")
+    compact = CompactCropDataset(out, TRAINING_MODALITIES)
+    assert compact.num_rows == 2 * len(SAMPLES)
+    source_index = np.asarray(compact.index["source_index"])
+    assert np.array_equal(np.bincount(source_index), [2] * len(SAMPLES))
+    plan = np.load(out / build_compact_crops.PLAN_FNAME)
+    assert np.array_equal(plan["pair_index"] // 2, source_index)
+    assert compact.meta["windows_per_sample"] == 2
+    compact.prepare()
+    h5 = OlmoEarthDataset(
+        h5py_dir=UPath(h5_dir),
+        training_modalities=TRAINING_MODALITIES,
+        dtype=np.float32,
+        read_crop_only=True,
+    )
+    for idx in range(len(compact)):
+        args = GetItemArgs(idx, 1, 12, 3072, budget_exclude_modalities=DECODE_ONLY)
+        diffs = _compare(compact, h5, args, idx, monkeypatch)
+        assert diffs.pop(S1) < 1e-3
+        assert all(d == 0 for d in diffs.values()), diffs
+
+
 def test_build_records_invalid_rows_and_prepare_filters(compact_default: Path) -> None:
     """The full-mask-but-short sample is invalid; prepare drops it and map-only rows."""
     compact = CompactCropDataset(compact_default, TRAINING_MODALITIES)
