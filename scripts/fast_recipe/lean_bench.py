@@ -298,6 +298,7 @@ def main() -> None:
     p.add_argument("--no-graphs", action="store_true")
     p.add_argument("--base-forward-compile", action="store_true")
     p.add_argument("--lean-static-compile", action="store_true")
+    p.add_argument("--lean-dynamic-compile", action="store_true")
     p.add_argument("--probe", action="store_true", help="probe capture safety first")
     p.add_argument(
         "--profile", type=int, default=-1, help="bucket index to profile (graph replays)"
@@ -369,7 +370,7 @@ def main() -> None:
         fields = train_module_fields(common, args.batch)
         fields["cast_linear_weights_once"] = False
         fields["compile_model"] = compile_blocks
-        fields["compile_model_forward"] = False
+        fields["compile_model_forward"] = compile_blocks and args.lean_dynamic_compile
         if not cuda:
             fields["autocast_precision"] = None
         module = LeanLatentMIMTrainModuleConfig(

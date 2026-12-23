@@ -192,6 +192,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         ).to(self.device)
         if self.compile_static_forward:
             self._assembler.compile(dynamic=False)
+        elif self.compile_model_forward:
+            self._assembler.compile(dynamic=True)
         self._encodable = [
             EncodableUnit(m.name, k, m.multitemporal)
             for m in layouts
