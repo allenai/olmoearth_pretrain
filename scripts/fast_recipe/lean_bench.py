@@ -13,7 +13,9 @@ so the numbers are the model step alone. Per bucket:
 Then a mixed run of the lean loader (real data, buckets drawn per step) measures the
 end-to-end samples/s including data loading. Writes one JSON with every number.
 ``--views 2 [--contrast instance|dense|none]`` times the lean path's two-view step
-(samples/s still count samples, each run as two masked views).
+(samples/s still count samples, each run as two masked views). ``--module <recipe.py>``
+builds the model with that recipe module's ``build_model_config`` instead of the v1.3
+model at ``--size`` (e.g. ``scripts/fast_recipe/lean_fact_base.py``).
 
 Usage (from the repo root)::
 
@@ -84,6 +86,17 @@ class StubTrainer:
 
     def record_metric(self, *args: Any, **kwargs: Any) -> None:
         """Drop metrics."""
+
+
+def load_recipe(path: str) -> Any:
+    """Import a recipe module from its path (as the train / eval jobs do)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(Path(path).stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def common_components(run_name: str) -> CommonComponents:
@@ -296,6 +309,12 @@ def main() -> None:
     """Run the benchmark."""
     p = argparse.ArgumentParser()
     p.add_argument("--size", default="base", choices=sorted(SIZES))
+    p.add_argument(
+        "--module",
+        default=None,
+        help="recipe module (path) whose build_model_config builds the model "
+        "(instead of --size)",
+    )
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--preset", default="v13_like")
     p.add_argument("--bucket", action="append", help="ps,grid,t,q (repeatable)")
@@ -393,9 +412,16 @@ def main() -> None:
     )
     loader.reshuffle(1)
 
+    recipe = load_recipe(args.module) if args.module else None
+
     def build_model() -> Any:
         torch.manual_seed(0)
-        model = rc.build_v13_sized_model_config(common, size_name, pooler_dim).build()
+        if recipe is not None:
+            model = recipe.build_model_config(common).build()
+        else:
+            model = rc.build_v13_sized_model_config(
+                common, size_name, pooler_dim
+            ).build()
         return model.to(device)
 
     def lean_module(compile_blocks: bool, graphs: bool) -> Any:
