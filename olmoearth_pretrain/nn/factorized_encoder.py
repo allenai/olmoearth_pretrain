@@ -398,8 +398,13 @@ class FactorizedEncoder(Encoder):
         searchlight: Any = None,
         only_decode_modalities: list[str] = [],
         max_length: int | None = None,
+        compact_pooler_read: bool = False,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
-        """Cell stage, cell read, trunk and AttentionPooler (see the module docstring)."""
+        """Cell stage, cell read, trunk and AttentionPooler (see the module docstring).
+
+        ``compact_pooler_read`` is accepted and ignored: the pooler already reads the
+        cell tokens.
+        """
         if token_exit_cfg is not None:
             raise ValueError("the factorized encoder has no token exits")
         if searchlight is not None:

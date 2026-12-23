@@ -631,6 +631,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
         return loss, extra_metrics
 
+    def _unused_token_skips(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> tuple[
+        dict[str, int] | None,
+        dict[str, tuple[torch.Tensor, int]] | None,
+        bool,
+    ]:
+        """Exact skips of work the losses never read (off here; see the lean module).
+
+        Returns the encoder's per-modality embedding bounds, the target projection's
+        token selection, and whether to skip unused pooler/decoder outputs.
+        """
+        return None, None, False
+
     def _forward_and_losses(
         self,
         batch: MaskedOlmoEarthSample,
@@ -666,6 +680,17 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 device=self.device,
             )
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
+        encoder_select, target_select, skip_outputs = self._unused_token_skips(
+            batch, patch_size
+        )
+        speedups: dict[str, Any] = {}
+        if encoder_select is not None:
+            speedups["encoder_select_bounds"] = encoder_select
+        if skip_outputs:
+            speedups["skip_unused_outputs"] = True
+        target_speedups: dict[str, Any] = {}
+        if target_select is not None:
+            target_speedups["token_select"] = target_select
         # The autocast of _model_forward_context, written out: torch.compile (Dynamo)
         # cannot trace its contextlib generator and ExitStack.
         with torch.autocast(
@@ -691,6 +716,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 ),
                 max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
                 max_length_of_decoded_tokens=max_length_of_decoded_tokens,
+                **speedups,
             )
 
             with torch.no_grad():
@@ -707,6 +733,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     target_input,
                     patch_size=target_patch_size,
                     token_exit_cfg=token_exit_cfg,
+                    **target_speedups,
                 )
                 target_output, _, _ = unpack_encoder_output(output_dict)
             # Compute losses outside autocast: the loss internals cast to fp32

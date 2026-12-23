@@ -179,6 +179,93 @@ class SupervisionHead(nn.Module):
                     f"_class_values_{name}",
                     torch.tensor(cfg.class_values, dtype=torch.float32),
                 )
+        # Training speed-up (set by the train module; no parameters change): predict
+        # straight at the target resolution, see _direct_prediction.
+        self.direct_resolution = False
+
+    @staticmethod
+    def bilinear_weights(out_size: int, in_size: int) -> Tensor:
+        """``[out_size, in_size]`` weights of ``F.interpolate(mode="bilinear")`` on one axis.
+
+        ``align_corners=False``: output ``i`` reads source ``(i + 0.5) * in / out - 0.5``
+        (clamped at 0), split between its two neighbours, the second clamped to the edge.
+        """
+        scale = in_size / out_size
+        weights = torch.zeros(out_size, in_size, dtype=torch.float64)
+        for i in range(out_size):
+            src = max((i + 0.5) * scale - 0.5, 0.0)
+            lo = min(int(src), in_size - 1)
+            hi = min(lo + 1, in_size - 1)
+            lam = src - lo
+            weights[i, lo] += 1.0 - lam
+            weights[i, hi] += lam
+        return weights
+
+    def _direct_prediction(
+        self, name: str, location_tokens: Tensor, target_hw: tuple[int, int]
+    ) -> Tensor | None:
+        """The head's interpolated prediction, computed at the target resolution directly.
+
+        The head predicts ``max_patch_size^2`` sub-pixels per location token and the
+        output is bilinearly resized to the target. When every target pixel's bilinear
+        read stays inside its own location token's sub-pixel block (an integer number
+        ``q <= max_patch_size`` of target pixels per token, true for every lean bucket),
+        the resize is a fixed linear map of each token's sub-pixels, and since the head
+        is linear the two fold into one ``Linear(D, q^2 C)`` whose weights are the
+        bilinear combinations of the head's rows: the same function (rounding aside)
+        without the ``(max_patch_size / q)^2``-times larger intermediate. Returns None
+        when the shapes do not allow it (the caller then takes the usual path).
+        """
+        n_h, n_w = location_tokens.shape[1:3]
+        target_h, target_w = target_hw
+        mps = self.max_patch_size
+        if target_h % n_h or target_w % n_w:
+            return None
+        q_h, q_w = target_h // n_h, target_w // n_w
+        if q_h > mps or q_w > mps:
+            return None
+        a_h = self._block_weights(q_h)
+        a_w = self._block_weights(q_w)
+        if a_h is None or a_w is None:
+            return None
+        head = self.heads[name]
+        channels = self.modality_configs[name].num_output_channels
+        weight = head.weight.view(channels, mps, mps, -1)
+        a_h = a_h.to(device=weight.device, dtype=weight.dtype)
+        a_w = a_w.to(device=weight.device, dtype=weight.dtype)
+        weight = torch.einsum("ai,bj,cijd->abcd", a_h, a_w, weight)
+        bias = torch.einsum(
+            "ai,bj,cij->abc", a_h, a_w, head.bias.view(channels, mps, mps)
+        )
+        out = F.linear(
+            location_tokens.unsqueeze(3),
+            weight.reshape(q_h * q_w * channels, -1),
+            bias.reshape(-1),
+        )
+        return rearrange(
+            out,
+            "b ph pw t (i j c) -> b (ph i) (pw j) t c",
+            i=q_h,
+            j=q_w,
+            c=channels,
+        )
+
+    def _block_weights(self, q: int) -> Tensor | None:
+        """``[q, mps]``: one token's bilinear read of its own ``mps`` sub-pixels.
+
+        Built from the whole-axis weights of two tokens; None if any target pixel would
+        read a neighbouring token's sub-pixel.
+        """
+        mps = self.max_patch_size
+        if q == mps:
+            return torch.eye(mps, dtype=torch.float64)
+        full = self.bilinear_weights(2 * q, 2 * mps)
+        first, second = full[:q], full[q:]
+        if first[:, mps:].abs().max() > 0 or second[:, :mps].abs().max() > 0:
+            return None
+        if not torch.allclose(first[:, :mps], second[:, mps:], rtol=0, atol=1e-9):
+            return None
+        return first[:, :mps]
 
     def get_class_values(self, name: str) -> Tensor:
         """Retrieve the cached class_values buffer for a modality."""
@@ -227,6 +314,16 @@ class SupervisionHead(nn.Module):
             if sup_name in self._non_spatial_modalities:
                 output = head(location_tokens.mean(dim=(1, 2)))  # [B, C]
             else:
+                raw_target = getattr(batch, sup_name, None)
+                if self.direct_resolution and raw_target is not None:
+                    direct = self._direct_prediction(
+                        sup_name,
+                        location_tokens,
+                        (int(raw_target.shape[1]), int(raw_target.shape[2])),
+                    )
+                    if direct is not None:
+                        predictions[sup_name] = direct
+                        continue
                 num_channels = self.modality_configs[sup_name].num_output_channels
                 raw = head(location_tokens.unsqueeze(3))  # [B, n_h, n_w, 1, mps^2 * C]
                 output = rearrange(

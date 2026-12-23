@@ -427,14 +427,34 @@ class MultiModalPatchEmbeddings(nn.Module):
                 }
             )
 
+    @staticmethod
+    def token_mask(modality_mask: Tensor, modality: str, patch_size: int) -> Tensor:
+        """Token-level mask ``[B, h, w, (t), band sets]`` of a pixel-level modality mask.
+
+        The value at each token is the mask of its patch's first pixel, as
+        :meth:`apply_embedding_to_modality` reads it.
+        """
+        spec = Modality.get(modality)
+        if not spec.is_spatial:
+            return modality_mask
+        step = patch_size * spec.image_tile_size_factor
+        return modality_mask[:, 0::step, 0::step]
+
     def apply_embedding_to_modality(
         self,
         modality: str,
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
         only_decode: bool = False,
+        select: tuple[Tensor, int] | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Apply embedding to a modality."""
+        """Apply embedding to a modality.
+
+        ``select``: ``(selected, k)``, a bool ``[B, h, w, (t), band sets]`` token mask and a
+        static bound ``k`` on any sample's selected tokens per band set. Only selected
+        tokens are embedded (with :meth:`FlexiPatchEmbed.forward_selected`, the values the
+        full pass gives them); every other token is zero. Spatial modalities only.
+        """
         masked_modality_name = input_data.get_masked_modality_name(modality)
         modality_mask = getattr(input_data, masked_modality_name)
         modality_data = getattr(input_data, modality)
@@ -494,11 +514,46 @@ class MultiModalPatchEmbeddings(nn.Module):
             embedding_module = self.per_modality_embeddings[modality][
                 self._get_embedding_module_name(modality, idx)
             ]
-            patchified_data = embedding_module(inp_data, **modality_specific_kwargs)
+            if select is not None and modality_spec.is_spatial:
+                patchified_data = self._embed_selected(
+                    embedding_module,
+                    inp_data,
+                    patch_size,
+                    select[0][..., idx],
+                    select[1],
+                )
+            else:
+                patchified_data = embedding_module(inp_data, **modality_specific_kwargs)
 
             modality_tokens.append(patchified_data)
             modality_masks.append(token_mask)
         return torch.stack(modality_tokens, dim=-2), torch.stack(modality_masks, dim=-1)
+
+    def _embed_selected(
+        self,
+        embedding_module: nn.Module,
+        inp_data: Tensor,
+        patch_size: int,
+        selected: Tensor,
+        k: int,
+    ) -> Tensor:
+        """Embed the ``selected`` tokens (at most ``k`` per sample), zeros elsewhere.
+
+        ``selected``: bool ``[B, h, w, (t)]``. Static shapes: the first ``k`` tokens of a
+        stable descending sort of ``selected`` are embedded and scattered back, the
+        unselected ones among them multiplied by zero.
+        """
+        grid = selected.shape[1:]
+        flat = selected.reshape(selected.shape[0], -1)
+        num_tokens = flat.shape[1]
+        k = min(k, num_tokens)
+        order, index = torch.sort(flat.int(), dim=1, descending=True, stable=True)
+        index, keep = index[:, :k], order[:, :k]
+        embedded = embedding_module.forward_selected(inp_data, patch_size, index)
+        embedded = embedded * keep.unsqueeze(-1).to(embedded.dtype)
+        out = embedded.new_zeros(flat.shape[0], num_tokens, embedded.shape[-1])
+        out = out.scatter(1, index.unsqueeze(-1).expand_as(embedded), embedded)
+        return out.view(flat.shape[0], *grid, embedded.shape[-1])
 
     @staticmethod
     def _apply_band_dropout(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
@@ -543,6 +598,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         input_data: MaskedOlmoEarthSample,
         patch_size: int,
         only_decode_modalities: list[str] = [],
+        token_select: dict[str, tuple[Tensor, int]] | None = None,
     ) -> dict[str, Tensor]:
         """Return flexibly patchified embeddings for each modality of the input data.
 
@@ -557,6 +613,9 @@ class MultiModalPatchEmbeddings(nn.Module):
         for the H, W dimensions
 
         ``only_decode_modalities`` get zero tokens instead of their embeddings.
+        ``token_select``: per modality, ``(selected, k)`` (see
+        :meth:`apply_embedding_to_modality`): only those tokens are embedded, the
+        others are zero.
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
@@ -564,7 +623,11 @@ class MultiModalPatchEmbeddings(nn.Module):
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
-                modality, input_data, patch_size, modality in only_decode_modalities
+                modality,
+                input_data,
+                patch_size,
+                modality in only_decode_modalities,
+                select=(token_select or {}).get(modality),
             )
             output_dict[modality] = modality_tokens
             modality_mask_name = input_data.get_masked_modality_name(modality)
@@ -2523,6 +2586,7 @@ class Encoder(FlexiVitBase):
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
         max_length: int | None = None,
+        compact_pooler_read: bool = False,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
@@ -2530,7 +2594,7 @@ class Encoder(FlexiVitBase):
         (see :meth:`AttentionPooler.forward`); it requires an AttentionPooler. ``searchlight`` runs the
         attention under a sliding neighborhood (``nn/searchlight.py``).
         ``only_decode_modalities`` keep their (zero) tokens and get zero positions.
-        ``max_length``: see :meth:`forward`.
+        ``max_length``, ``compact_pooler_read``: see :meth:`forward`.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2704,6 +2768,7 @@ class Encoder(FlexiVitBase):
         # we apply the norm before we add the removed tokens,
         # so that the norm is only computed against "real" tokens
         tokens = self.norm(tokens)
+        compact_tokens = tokens
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
         tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
@@ -2711,11 +2776,24 @@ class Encoder(FlexiVitBase):
         location_token_output = None
         if self.attention_pooler is not None:
             spatial_grid = self._patch_grid_hw(tokens_only_dict)
+            pooler_tokens, pooler_mask = tokens, bool_mask
+            if (
+                compact_pooler_read
+                and bool_mask is not None
+                and not self.use_flash_attn
+                and pooler_kv_positions is not None
+            ):
+                # The read over the compacted visible tokens: the removed ones only
+                # ever entered it as masked keys.
+                pooler_tokens, pooler_mask = compact_tokens, new_mask.bool()
+                pooler_kv_positions = self.gather_unmasked(
+                    pooler_kv_positions, indices, new_mask
+                )
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
-                    patch_tokens=tokens,
+                    patch_tokens=pooler_tokens,
                     patch_positions=pooler_kv_positions,
-                    visible_mask=bool_mask,
+                    visible_mask=pooler_mask,
                     spatial_grid=spatial_grid,
                     patch_size=patch_size,
                     gsd_ratio=CompositeEncodings.calculate_gsd_ratio(
@@ -2750,6 +2828,8 @@ class Encoder(FlexiVitBase):
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
         max_length: int | None = None,
+        embed_select_bounds: dict[str, int] | None = None,
+        compact_pooler_read: bool = False,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2773,6 +2853,12 @@ class Encoder(FlexiVitBase):
                 embedded: zero tokens and positions stand in for them.
             max_length: The most ``MaskValue.ONLINE_ENCODER`` tokens in a sample of
                 ``x``, if known on the CPU; None reads it from the masks.
+            embed_select_bounds: Training speed-up, exact: per modality, a bound on any
+                sample's ``MaskValue.ONLINE_ENCODER`` tokens per band set. Only those
+                tokens are patch-embedded (the others, which no block or read uses,
+                are zero). None embeds every token.
+            compact_pooler_read: Training speed-up, exact: the AttentionPooler reads the
+                compacted visible tokens instead of every token under a key mask.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2780,8 +2866,27 @@ class Encoder(FlexiVitBase):
         if fast_pass and token_exit_cfg is not None:
             raise ValueError("token_exit_cfg cannot be set when fast_pass is True")
 
+        token_select = None
+        if embed_select_bounds is not None and not fast_pass and token_exit_cfg is None:
+            token_select = {
+                name: (
+                    self.patch_embeddings.token_mask(
+                        getattr(
+                            x, MaskedOlmoEarthSample.get_masked_modality_name(name)
+                        ),
+                        name,
+                        patch_size,
+                    )
+                    == MaskValue.ONLINE_ENCODER.value,
+                    bound,
+                )
+                for name, bound in embed_select_bounds.items()
+                if name not in only_decode_modalities
+                and getattr(x, name, None) is not None
+                and Modality.get(name).is_spatial
+            }
         patchified_tokens_and_masks = self.patch_embeddings.forward(
-            x, patch_size, only_decode_modalities
+            x, patch_size, only_decode_modalities, token_select=token_select
         )
 
         location_token_output: dict[str, Any] | None = None
@@ -2801,6 +2906,7 @@ class Encoder(FlexiVitBase):
                     searchlight=searchlight,
                     only_decode_modalities=only_decode_modalities,
                     max_length=max_length,
+                    compact_pooler_read=compact_pooler_read,
                 )
             )
         else:
@@ -3171,8 +3277,9 @@ class Predictor(PredictorBase):
         query_pixel_shift: Tensor | None = None,
         max_length_of_decoded_tokens: int | None = None,
         max_length_of_unmasked_tokens: int | None = None,
+        decoded_only_output: bool = False,
     ) -> dict[str, Tensor]:
-        """Apply attention to the tokens."""
+        """Apply attention to the tokens (``decoded_only_output``: see :meth:`forward`)."""
         tokens_only_dict, original_masks_dict, layout = (
             self.split_tokens_masks_and_dims(x)
         )
@@ -3315,14 +3422,28 @@ class Predictor(PredictorBase):
                 unmasked_tokens, unmasked_tokens_mask.bool(), og_shape_unmasked_tokens
             )
 
-        x = self.combine_x_y(
-            tokens_to_decode=tokens_to_decode,
-            unmasked_tokens=unmasked_tokens,
-            tokens_to_decode_mask=tokens_to_decode_mask,
-            unmasked_tokens_mask=unmasked_tokens_mask,
-            indices=indices,
-        )
-        x = self.to_output_embed(self.norm(x))
+        if decoded_only_output and not self.use_flash_attn:
+            # The output norm and projection act on each token alone; the loss reads only
+            # the decoded tokens, so the others are left zero.
+            decoded = self.to_output_embed(self.norm(tokens_to_decode))
+            x = self.combine_x_y(
+                tokens_to_decode=decoded,
+                unmasked_tokens=decoded.new_zeros(
+                    (*unmasked_tokens.shape[:-1], decoded.shape[-1])
+                ),
+                tokens_to_decode_mask=tokens_to_decode_mask,
+                unmasked_tokens_mask=unmasked_tokens_mask,
+                indices=indices,
+            )
+        else:
+            x = self.combine_x_y(
+                tokens_to_decode=tokens_to_decode,
+                unmasked_tokens=unmasked_tokens,
+                tokens_to_decode_mask=tokens_to_decode_mask,
+                unmasked_tokens_mask=unmasked_tokens_mask,
+                indices=indices,
+            )
+            x = self.to_output_embed(self.norm(x))
         tokens_per_modality_dict = layout.split(x)
         tokens_per_modality_dict.update(original_masks_dict)
         return tokens_per_modality_dict
@@ -3338,6 +3459,7 @@ class Predictor(PredictorBase):
         query_pixel_shift: Tensor | None = None,
         max_length_of_decoded_tokens: int | None = None,
         max_length_of_unmasked_tokens: int | None = None,
+        decoded_only_output: bool = False,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -3359,6 +3481,9 @@ class Predictor(PredictorBase):
                 sample of ``x``, if known on the CPU; None reads it from the masks.
             max_length_of_unmasked_tokens: The same for ``MaskValue.ONLINE_ENCODER``
                 tokens.
+            decoded_only_output: Training speed-up, exact for the latent-MIM loss: run
+                the output norm and projection on the ``MaskValue.DECODER`` tokens only;
+                every other token's output is zero.
 
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
@@ -3399,6 +3524,7 @@ class Predictor(PredictorBase):
             query_pixel_shift=query_pixel_shift,
             max_length_of_decoded_tokens=max_length_of_decoded_tokens,
             max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
+            decoded_only_output=decoded_only_output,
         )
         # TODO: Factor this out into a more readable function
         output_dict = {}

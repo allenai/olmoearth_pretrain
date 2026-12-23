@@ -40,7 +40,11 @@ from upath import UPath
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import MAX_SEQUENCE_LENGTH, Modality
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
-from olmoearth_pretrain.train.lean.buckets import BUCKET_PRESETS, LeanBucket
+from olmoearth_pretrain.train.lean.buckets import (
+    BUCKET_PRESETS,
+    LeanBucket,
+    cap_location_queries,
+)
 from olmoearth_pretrain.train.masking import MaskingStrategy
 
 logger = logging.getLogger(__name__)
@@ -698,18 +702,26 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
         bucket_preset: A name in ``BUCKET_PRESETS`` when ``buckets`` is None.
         num_io_threads: Threads reading crops.
         prefetch_batches: Batches built ahead of the trainer.
+        bucket_max_location_queries: Training speed-up that changes what is trained:
+            buckets with more location queries per sample than this get coarser
+            location-query patch sizes (``buckets.cap_location_queries``). None keeps
+            the buckets as they are.
     """
 
     buckets: list[LeanBucket] | None = None
     bucket_preset: str = "v13_like"
     num_io_threads: int = 16
     prefetch_batches: int = 8
+    bucket_max_location_queries: int | None = None
 
     def resolved_buckets(self) -> list[LeanBucket]:
-        """The bucket list in use."""
-        if self.buckets is not None:
-            return list(self.buckets)
-        return list(BUCKET_PRESETS[self.bucket_preset])
+        """The bucket list in use, with ``bucket_max_location_queries`` applied."""
+        buckets = (
+            list(self.buckets)
+            if self.buckets is not None
+            else list(BUCKET_PRESETS[self.bucket_preset])
+        )
+        return cap_location_queries(buckets, self.bucket_max_location_queries)
 
     def build(  # type: ignore[override]
         self,

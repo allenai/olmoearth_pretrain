@@ -36,7 +36,10 @@ from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     CompactSourceConfig,
     LeanDataLoader,
 )
-from olmoearth_pretrain.train.lean.buckets import BUCKET_PRESETS  # noqa: E402
+from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
+    BUCKET_PRESETS,
+    cap_location_queries,
+)
 from olmoearth_pretrain.train.train_module.lean_latent_mim import (  # noqa: E402
     LeanLatentMIMTrainModuleConfig,
 )
@@ -136,12 +139,15 @@ def main() -> None:
     p.add_argument("--preset", default="v13_like")
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--compact-dir", default=lean_bench.COMPACT)
+    p.add_argument("--skip-unused", action="store_true", help="skip_unused_tokens")
+    p.add_argument("--sup-direct", action="store_true", help="supervision_direct")
+    p.add_argument("--max-queries", type=int, default=None, help="query cap")
     p.add_argument("--out", default=None)
     args = p.parse_args()
     logging.basicConfig(level=logging.WARNING)
     torch.set_float32_matmul_precision("highest")
     common = lean_bench.common_components("lean_flops")
-    buckets = list(BUCKET_PRESETS[args.preset])
+    buckets = cap_location_queries(list(BUCKET_PRESETS[args.preset]), args.max_queries)
     weights = np.array([b.weight for b in buckets])
     weights = weights / weights.sum()
     source = CompactSourceConfig(
@@ -180,9 +186,12 @@ def main() -> None:
         fields.update(
             cast_linear_weights_once=False, compile_model=False, autocast_precision=None
         )
-        module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=False).build(
-            model, device=torch.device("cpu")
-        )
+        module = LeanLatentMIMTrainModuleConfig(
+            **fields,
+            cuda_graphs=False,
+            skip_unused_tokens=args.skip_unused,
+            supervision_direct=args.sup_direct,
+        ).build(model, device=torch.device("cpu"))
         module._trainer = lean_bench.StubTrainer(loader)
         module.attach_lean_loader(loader)
         per_bucket = {}
