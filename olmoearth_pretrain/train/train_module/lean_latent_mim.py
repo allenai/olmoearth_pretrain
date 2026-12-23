@@ -75,9 +75,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             compile, less GPU time.
         sdpa_backends: Scaled-dot-product-attention backends in priority order
             (``SDPBackend`` names, e.g. ``["CUDNN_ATTENTION", "EFFICIENT_ATTENTION"]``);
-            each call uses the first that supports it. cuDNN handles the encoder's
-            key-padding masks 1.35-2.7x faster than the memory-efficient kernel
-            PyTorch picks by default. None keeps PyTorch's order.
+            each call uses the first that supports it. None (default) keeps PyTorch's
+            order (the memory-efficient kernel for the masked encoder attention).
+            cuDNN runs the masked attention 1.35-2.7x faster in isolation, but on torch
+            2.9.1 its kernels fault (illegal memory access) when replayed from a CUDA
+            graph, so only use it with ``cuda_graphs=False``.
     """
 
     cuda_graphs: bool = True
@@ -85,14 +87,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     graph_warmup_steps: int = 2
     capture_all_buckets_in_pre_train: bool = True
     compile_static_forward: bool = False
-    sdpa_backends: list[str] | None = field(
-        default_factory=lambda: [
-            "CUDNN_ATTENTION",
-            "EFFICIENT_ATTENTION",
-            "FLASH_ATTENTION",
-            "MATH",
-        ]
-    )
+    sdpa_backends: list[str] | None = None
 
     def build(
         self,
