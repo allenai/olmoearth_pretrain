@@ -54,6 +54,7 @@ environment so it keeps the locked torch, rather than ``uv run --with``):
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import hashlib
 import json
@@ -360,6 +361,10 @@ def _encode_raw(
 
         model = SentenceTransformer(model_name, device=device)
         emb = model.encode(texts, batch_size=256, show_progress_bar=False)
+        # Free the encoder (Qwen3-8B is ~32 GB in fp32) before the pixel tensors go on the GPU.
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
     return np.asarray(emb, dtype=np.float32)
 
 
