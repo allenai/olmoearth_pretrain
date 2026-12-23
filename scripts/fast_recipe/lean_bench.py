@@ -1,0 +1,497 @@
+"""Benchmark the lean 1-GPU training step against today's LatentMIM step.
+
+Builds the v1.3 model (AttentionPooler, supervision heads, [128, 64] student) at a given
+size and times training steps without the olmo-core Trainer (a stub stands in for it),
+so the numbers are the model step alone. Per bucket:
+
+* ``lean``: :class:`LeanLatentMIMTrainModule` (GPU assembly + masking, static bounds,
+  one CUDA graph per bucket, eager fused AdamW);
+* ``base``: today's :class:`LatentMIMTrainModule` (cast-once, per-block compile, optionally
+  whole-forward compile) on the same batches, assembled on the GPU by the lean assembler
+  and handed over on the CPU as the v1.3 loader hands them over.
+
+Then a mixed run of the lean loader (real data, buckets drawn per step) measures the
+end-to-end samples/s including data loading. Writes one JSON with every number.
+
+Usage (from the repo root)::
+
+    python scripts/fast_recipe/lean_bench.py --size base --batch 64 --preset v13_like \
+        --out /weka/.../bench.json
+"""
+
+import argparse
+import json
+import logging
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "official"))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from olmo_core.config import DType  # noqa: E402
+from upath import UPath  # noqa: E402
+from v1_2.base import _tokenization_config  # noqa: E402
+from v1_3 import base as v13  # noqa: E402
+
+import recipe_common as rc  # noqa: E402
+from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
+    CompactSourceConfig,
+    LeanDataLoader,
+)
+from olmoearth_pretrain.datatypes import MaskValue  # noqa: E402
+from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
+from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
+    BUCKET_PRESETS,
+    LeanBucket,
+)
+from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
+    LatentMIMTrainModuleConfig,
+)
+from olmoearth_pretrain.train.train_module.lean_latent_mim import (  # noqa: E402
+    LeanLatentMIMTrainModuleConfig,
+)
+
+log = logging.getLogger("lean_bench")
+
+SIZES = {
+    "base": ("base_shallow_decoder", 768),
+    "small": ("small_shallow_decoder", 384),
+    "tiny": ("tiny_shallow_decoder", 192),
+}
+H100_BF16_DENSE = 989e12
+COMPACT = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+
+
+class StubTrainer:
+    """The few Trainer attributes the train modules touch outside the Trainer."""
+
+    def __init__(self, data_loader: Any) -> None:
+        """Wrap a data loader."""
+        self.data_loader = data_loader
+        self.global_step = 0
+        self.max_steps = 10**9
+        self.training_complete = False
+        self.global_batch_size = data_loader.global_batch_size
+        self.dp_process_group = None
+        self.load_path = None
+
+    def record_metric(self, *args: Any, **kwargs: Any) -> None:
+        """Drop metrics."""
+
+
+def common_components(run_name: str) -> CommonComponents:
+    """The v1.3 training modalities and tokenization, without a launch config."""
+    return CommonComponents(
+        run_name=run_name,
+        save_folder=f"/tmp/{run_name}",
+        training_modalities=[
+            "sentinel2_l2a",
+            "sentinel1",
+            "landsat",
+            "worldcover",
+            "srtm",
+            "openstreetmap_raster",
+            "wri_canopy_height_map",
+            "cdl",
+            "worldcereal",
+        ],
+        tokenization_config=_tokenization_config(),
+    )
+
+
+def train_module_fields(common: CommonComponents) -> dict[str, Any]:
+    """v1.3 train-module settings, single process (no DP group), fixed LR."""
+    base = v13.build_train_module_config(common)
+    fields = {
+        f: getattr(base, f)
+        for f in LatentMIMTrainModuleConfig.__dataclass_fields__
+        if not f.startswith("_")
+    }
+    fields["dp_config"] = None
+    fields["scheduler"] = None
+    return fields
+
+
+def parse_buckets(args: argparse.Namespace) -> list[LeanBucket]:
+    """Buckets from --preset or --bucket ps,grid,t,q entries."""
+    if args.bucket:
+        out = []
+        for spec in args.bucket:
+            ps, g, t, q = (int(x) for x in spec.split(","))
+            out.append(
+                LeanBucket(patch_size=ps, grid=g, timesteps=t, location_query_patch_size=q)
+            )
+        return out
+    return list(BUCKET_PRESETS[args.preset])
+
+
+def sync(device: torch.device) -> None:
+    """Synchronize if CUDA."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def time_steps(fn: Any, steps: int, device: torch.device) -> float:
+    """Mean seconds per call of ``fn`` over ``steps`` calls (synchronized)."""
+    sync(device)
+    start = time.perf_counter()
+    for _ in range(steps):
+        fn()
+    sync(device)
+    return (time.perf_counter() - start) / steps
+
+
+def token_stats(sample: Any, patch_size: int) -> dict[str, float]:
+    """Mean encoder / decoder tokens per sample, counted on the token grid."""
+    enc = dec = 0.0
+    b = sample.timestamps.shape[0]
+    for name in sample.modalities:
+        mask = getattr(sample, sample.get_masked_modality_name(name))[
+            :, ::patch_size, ::patch_size
+        ]
+        enc += (mask == MaskValue.ONLINE_ENCODER.value).sum().item()
+        dec += (mask == MaskValue.DECODER.value).sum().item()
+    return {"enc": enc / b, "dec": dec / b}
+
+
+def count_flops(fn: Any) -> float:
+    """FLOPs (matmul/attention ops) of ``fn``, run with compiled code forced eager."""
+    from torch.utils.flop_counter import FlopCounterMode
+
+    counter = FlopCounterMode(display=False)
+    with torch.compiler.set_stance("force_eager"), counter:
+        fn()
+    return float(counter.get_total_flops())
+
+
+class Phase:
+    """Run a benchmark phase; record its error instead of stopping the job."""
+
+    def __init__(self, results: dict[str, Any], name: str) -> None:
+        """Name the phase."""
+        self.results, self.name = results, name
+
+    def __enter__(self) -> "Phase":
+        """Start."""
+        self.start = time.monotonic()
+        log.info(f"=== phase {self.name}")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        """Record duration and any error."""
+        import traceback
+
+        self.results.setdefault("phases", {})[self.name] = {
+            "seconds": time.monotonic() - self.start,
+            "error": None
+            if exc is None
+            else "".join(traceback.format_exception(exc_type, exc, tb))[-3000:],
+        }
+        if exc is not None:
+            log.error(f"phase {self.name} failed: {exc!r}")
+        return True
+
+
+def main() -> None:
+    """Run the benchmark."""
+    p = argparse.ArgumentParser()
+    p.add_argument("--size", default="base", choices=sorted(SIZES))
+    p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--preset", default="v13_like")
+    p.add_argument("--bucket", action="append", help="ps,grid,t,q (repeatable)")
+    p.add_argument("--paths", default="base,lean,mixed")
+    p.add_argument("--steps", type=int, default=30, help="timed steps per bucket")
+    p.add_argument("--mixed-steps", type=int, default=300)
+    p.add_argument("--num-samples", type=int, default=20000)
+    p.add_argument("--in-memory", action="store_true")
+    p.add_argument("--compact-dir", default=COMPACT)
+    p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--no-graphs", action="store_true")
+    p.add_argument("--base-forward-compile", action="store_true")
+    p.add_argument("--flops", action="store_true")
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--io-threads", type=int, default=16)
+    p.add_argument("--out", default=None)
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    device = torch.device(args.device)
+    cuda = device.type == "cuda"
+    if cuda:
+        torch.cuda.set_device(device)
+    torch.manual_seed(0)
+
+    size_name, pooler_dim = SIZES[args.size]
+    common = common_components(f"lean_bench_{args.size}")
+    buckets = parse_buckets(args)
+    weights = np.array([b.weight for b in buckets], dtype=np.float64)
+    weights /= weights.sum()
+    results: dict[str, Any] = {
+        "args": vars(args),
+        "torch": torch.__version__,
+        "gpu": torch.cuda.get_device_name(device) if cuda else "cpu",
+        "inductor_cache": os.environ.get("TORCHINDUCTOR_CACHE_DIR"),
+        "buckets": {str(b): {"bucket": b.key, "weight": float(w)} for b, w in zip(buckets, weights)},
+    }
+
+    def save() -> None:
+        text = json.dumps(results, indent=1, default=str)
+        if args.out:
+            os.makedirs(os.path.dirname(args.out), exist_ok=True)
+            with open(args.out, "w") as f:
+                f.write(text)
+
+    source = CompactSourceConfig(
+        compact_dir=args.compact_dir,
+        training_modalities=common.training_modalities,
+        num_samples=args.num_samples,
+        in_memory=args.in_memory,
+    ).build()
+    t0 = time.monotonic()
+    source.prepare()
+    results["source_prepare_s"] = time.monotonic() - t0
+    dl_config = v13.build_dataloader_config(common)
+    loader = LeanDataLoader(
+        source=source,
+        work_dir=UPath("/tmp/lean_bench"),
+        global_batch_size=args.batch,
+        buckets=buckets,
+        seed=1234,
+        masking_strategy=dl_config.masking_config.build(),
+        min_patch_size=dl_config.min_patch_size,
+        max_patch_size=dl_config.max_patch_size,
+        token_budget=dl_config.token_budget,
+        num_io_threads=args.io_threads,
+    )
+    loader.reshuffle(1)
+
+    def build_model() -> Any:
+        torch.manual_seed(0)
+        model = rc.build_v13_sized_model_config(common, size_name, pooler_dim).build()
+        return model.to(device)
+
+    def lean_module(compile_blocks: bool, graphs: bool) -> Any:
+        fields = train_module_fields(common)
+        fields["cast_linear_weights_once"] = False
+        fields["compile_model"] = compile_blocks
+        fields["compile_model_forward"] = False
+        if not cuda:
+            fields["autocast_precision"] = None
+        module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=graphs).build(
+            build_model(), device=device
+        )
+        module._trainer = StubTrainer(loader)  # type: ignore[assignment]
+        module.attach_lean_loader(loader)
+        return module
+
+    # Real-data batches, one per bucket, assembled on the GPU (shared by both paths).
+    assembled: dict[int, Any] = {}
+    with Phase(results, "assemble"):
+        helper = lean_module(compile_blocks=False, graphs=False)
+        results["encoder_params"] = sum(p.numel() for p in helper.model.encoder.parameters())
+        results["model_params"] = sum(p.numel() for p in helper.model.parameters())
+        assert helper._assembler is not None
+        rng = np.random.default_rng(0)
+        for i, bucket in enumerate(buckets):
+            rows = rng.choice(len(source), size=args.batch, replace=False)
+            plan = loader.plan(bucket, rows, rng)
+            raw = loader._alloc_raw(bucket, args.batch)
+            stored = source.sample_indices[rows]
+            arrays = {k: v.numpy() for k, v in raw.items()}
+            for j in range(args.batch):
+                for name in source.training_modalities:
+                    source.read_lines(
+                        name, int(stored[j]), int(plan["start_h"][j]), arrays[name][j]
+                    )
+            batch = loader._to_batch(i, raw, plan, stored)
+            data = batch.data
+            with torch.no_grad():
+                sample = helper._assembler(
+                    {k: v.to(device) for k, v in data.raw.items()},
+                    data.col0.to(device),
+                    data.slots.to(device),
+                    data.valid_mt.to(device),
+                    data.present.to(device),
+                    data.timestamps.to(device),
+                    patch_size=bucket.patch_size,
+                    grid=bucket.grid,
+                )
+            assembled[i] = (batch, sample)
+            entry = results["buckets"][str(bucket)]
+            entry["tokens_real"] = token_stats(sample, bucket.patch_size)
+            entry["tokens_real"]["st_tokens"] = 3 * bucket.grid**2 * bucket.timesteps
+            b = helper.bounds_for(bucket)
+            entry["bounds"] = {
+                "encoder": b.encoder,
+                "decoder": b.decoder,
+                "decoded_per_modality": b.decoded_per_modality,
+            }
+        del helper
+    save()
+
+    if "base" in args.paths:
+        with Phase(results, "base"):
+            fields = train_module_fields(common)
+            fields["compile_model"] = not args.no_compile
+            fields["compile_model_forward"] = args.base_forward_compile
+            if not cuda:
+                fields["autocast_precision"] = None
+                fields["cast_linear_weights_once"] = False
+            base = LatentMIMTrainModuleConfig(**fields).build(build_model(), device=device)
+            base._trainer = StubTrainer(loader)  # type: ignore[assignment]
+            for i, bucket in enumerate(buckets):
+                entry = results["buckets"][str(bucket)]
+                _, sample = assembled[i]
+                cpu = sample.to_device(torch.device("cpu"))
+                if cuda:
+                    cpu = type(cpu)(
+                        **{
+                            k: (v.pin_memory() if isinstance(v, torch.Tensor) else v)
+                            for k, v in cpu.as_dict().items()
+                        }
+                    )
+                batch = (bucket.patch_size, cpu, bucket.query_patch_size)
+
+                def base_step(batch: Any = batch) -> None:
+                    base.train_batch(batch)
+                    base.optim_step()
+                    base.zero_grads()
+
+                t0 = time.monotonic()
+                base_step()
+                sync(device)
+                entry["base_first_step_s"] = time.monotonic() - t0
+                for _ in range(2):
+                    base_step()
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats(device)
+                sec = time_steps(base_step, args.steps, device)
+                entry["base_ms"] = sec * 1e3
+                entry["base_samples_per_s"] = args.batch / sec
+                if cuda:
+                    entry["base_peak_mem_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+                log.info(f"base {bucket}: {entry['base_ms']:.1f} ms/step")
+                save()
+            del base
+            if cuda:
+                torch.cuda.empty_cache()
+
+    lean = None
+    if "lean" in args.paths:
+        with Phase(results, "lean_prepare"):
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
+            lean = lean_module(compile_blocks=not args.no_compile, graphs=not args.no_graphs)
+            t0 = time.monotonic()
+            report = lean.prepare_all_buckets()
+            results["lean_prepare_all_s"] = time.monotonic() - t0
+            for bucket in buckets:
+                entry = results["buckets"][str(bucket)]
+                entry["lean_warmup_s"] = report[str(bucket)]["warmup_s"]
+                entry["lean_capture_s"] = report[str(bucket)]["capture_s"]
+            if cuda:
+                results["lean_peak_mem_after_capture_gib"] = (
+                    torch.cuda.max_memory_allocated(device) / 2**30
+                )
+        save()
+        with Phase(results, "lean_steps"):
+            assert lean is not None
+            for i, bucket in enumerate(buckets):
+                entry = results["buckets"][str(bucket)]
+                batch, _ = assembled[i]
+
+                def lean_step(batch: Any = batch) -> None:
+                    lean.run_lean_step(batch)
+                    lean.optim_step()
+
+                for _ in range(3):
+                    lean_step()
+                sec = time_steps(lean_step, args.steps, device)
+                entry["lean_ms"] = sec * 1e3
+                entry["lean_samples_per_s"] = args.batch / sec
+                entry["lean_enc_tokens_per_s"] = entry["tokens_real"]["enc"] * args.batch / sec
+                if "base_ms" in entry:
+                    entry["speedup"] = entry["base_ms"] / entry["lean_ms"]
+                log.info(f"lean {bucket}: {entry['lean_ms']:.1f} ms/step")
+                save()
+        if args.flops:
+            with Phase(results, "flops"):
+                assert lean is not None
+                for i, bucket in enumerate(buckets):
+                    entry = results["buckets"][str(bucket)]
+                    state = lean._states[i]
+                    batch, _ = assembled[i]
+                    for key, tensor in batch.data.tensors().items():
+                        state.inputs[key].copy_(tensor)
+                    flops = count_flops(lambda state=state: lean._step(state))
+                    entry["step_flops"] = flops
+                    if "lean_ms" in entry:
+                        entry["lean_mfu"] = flops / (entry["lean_ms"] / 1e3) / H100_BF16_DENSE
+                    if "base_ms" in entry:
+                        entry["base_mfu"] = flops / (entry["base_ms"] / 1e3) / H100_BF16_DENSE
+                save()
+
+    # Weighted means over the bucket mix (each bucket timed on its own).
+    for path in ("lean", "base"):
+        ms = [results["buckets"][str(b)].get(f"{path}_ms") for b in buckets]
+        if all(m is not None for m in ms):
+            mean_ms = float(np.dot(weights, ms))
+            enc = [results["buckets"][str(b)]["tokens_real"]["enc"] for b in buckets]
+            results[f"{path}_mix"] = {
+                "ms_per_step": mean_ms,
+                "samples_per_s": args.batch / mean_ms * 1e3,
+                "enc_tokens_per_sample": float(np.dot(weights, enc)),
+                "enc_tokens_per_s": float(np.dot(weights, enc)) * args.batch / mean_ms * 1e3,
+            }
+            flops = [results["buckets"][str(b)].get("step_flops") for b in buckets]
+            if all(f is not None for f in flops):
+                results[f"{path}_mix"]["mfu"] = (
+                    float(np.dot(weights, flops)) / (mean_ms / 1e3) / H100_BF16_DENSE
+                )
+    if "lean_mix" in results and "base_mix" in results:
+        results["mix_speedup"] = (
+            results["base_mix"]["ms_per_step"] / results["lean_mix"]["ms_per_step"]
+        )
+    save()
+
+    if "mixed" in args.paths and lean is not None and args.mixed_steps > 0:
+        with Phase(results, "mixed"):
+            it = iter(loader)
+            wait = 0.0
+            losses = []
+            for _ in range(5):  # let the loader fill its queue
+                pass
+            sync(device)
+            start = time.perf_counter()
+            for step in range(args.mixed_steps):
+                t_wait = time.perf_counter()
+                batch = next(it)
+                wait += time.perf_counter() - t_wait
+                out = lean.run_lean_step(batch)
+                lean.optim_step()
+                if step % 50 == 0:
+                    losses.append(float(out[0]))
+            sync(device)
+            elapsed = time.perf_counter() - start
+            results["mixed"] = {
+                "steps": args.mixed_steps,
+                "seconds": elapsed,
+                "ms_per_step": elapsed / args.mixed_steps * 1e3,
+                "samples_per_s": args.mixed_steps * args.batch / elapsed,
+                "loader_wait_s": wait,
+                "loss_every_50": losses,
+            }
+            if cuda:
+                results["mixed"]["peak_mem_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+            log.info(f"mixed: {results['mixed']}")
+    save()
+    print(json.dumps(results, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()

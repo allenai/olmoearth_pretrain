@@ -1,0 +1,369 @@
+"""Batch assembly and ``random_time_with_decode`` masking on the GPU, at static shapes.
+
+The v1.3 data path normalizes, fills missing values and masks each sample on the CPU
+(dataset ``__getitem__`` and the collator's per-sample masking loop). The lean path
+ships the stored crops in their storage dtypes and does all of that here, vectorized
+over the batch, with no host synchronization and no data-dependent shapes, so it can be
+captured in the train step's CUDA graph.
+
+Missing values in the compact crop set are per (sample, modality, timestep): a modality
+is absent, or a timestep slot of a multitemporal modality holds no data. Pixel values are
+never ``MISSING_VALUE`` inside a present slot. Token missingness is therefore uniform over
+space and band sets, which is what lets the masking below follow
+:class:`~olmoearth_pretrain.train.masking.RandomTimeWithDecodeMaskingStrategy` rule for
+rule with batched tensor ops (it draws from the same distributions, from a different
+random stream).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
+from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
+from olmoearth_pretrain.nn.tokenization import TokenizationConfig
+
+ENC = MaskValue.ONLINE_ENCODER.value
+TGT = MaskValue.TARGET_ENCODER_ONLY.value
+DEC = MaskValue.DECODER.value
+MIS = MaskValue.MISSING.value
+
+
+def normalization_bounds(modality: str) -> tuple[np.ndarray, np.ndarray]:
+    """Per-band ``(min, max)`` the pretraining dataset normalizes ``modality`` with.
+
+    ``OlmoEarthDataset.normalize_image`` uses the computed stats (mean +- 2 std) and
+    falls back to the predefined min/max when the modality has no computed entry.
+    """
+    spec = Modality.get(modality)
+    try:
+        config = Normalizer(Strategy.COMPUTED).norm_config[spec.name]
+        mean = np.array([config[b]["mean"] for b in spec.band_order], dtype=np.float64)
+        std = np.array([config[b]["std"] for b in spec.band_order], dtype=np.float64)
+        return mean - 2 * std, mean + 2 * std
+    except KeyError:
+        config = Normalizer(Strategy.PREDEFINED).norm_config[spec.name]
+        lo = np.array([config[b]["min"] for b in spec.band_order], dtype=np.float64)
+        hi = np.array([config[b]["max"] for b in spec.band_order], dtype=np.float64)
+        return lo, hi
+
+
+@dataclass
+class ModalityLayout:
+    """How one modality is stored in a lean batch and masked.
+
+    Attributes:
+        name: Modality name.
+        multitemporal: Stored with the 12-slot timeline (else one timestep).
+        num_bands: Bands, in ``Modality.get(name).band_order``.
+        num_bandsets: Token band sets (from the tokenization config).
+        decode_only: Never encoded: every valid token is decoded.
+        unsigned16: Stored as uint16 (shipped as int16 bits, widened on the GPU).
+    """
+
+    name: str
+    multitemporal: bool
+    num_bands: int
+    num_bandsets: int
+    decode_only: bool
+    unsigned16: bool = False
+
+
+def build_layouts(
+    modalities: list[str],
+    multitemporal: list[str],
+    only_decode_modalities: list[str],
+    tokenization_config: TokenizationConfig | None,
+    unsigned16: list[str],
+) -> list[ModalityLayout]:
+    """Layouts for the training modalities, in the given order."""
+    tokenization_config = tokenization_config or TokenizationConfig()
+    layouts = []
+    for name in modalities:
+        spec = Modality.get(name)
+        if not spec.is_spatial or spec.image_tile_size_factor != 1:
+            raise ValueError(f"lean batches support base-grid spatial modalities, not {name}")
+        layouts.append(
+            ModalityLayout(
+                name=name,
+                multitemporal=name in multitemporal,
+                num_bands=spec.num_bands,
+                num_bandsets=tokenization_config.get_num_bandsets(name),
+                decode_only=name in only_decode_modalities,
+                unsigned16=name in unsigned16,
+            )
+        )
+    return layouts
+
+
+class GpuBatchAssembler(torch.nn.Module):
+    """Normalize, crop, time-gather and mask a lean raw batch on the GPU.
+
+    Holds the per-band normalization constants as buffers. Not part of the model: it
+    has no parameters and is never saved.
+    """
+
+    def __init__(
+        self,
+        layouts: list[ModalityLayout],
+        encode_ratio: float,
+        decode_ratio: float,
+        random_ratio: float,
+    ) -> None:
+        """Build the assembler for these modality layouts and masking ratios."""
+        super().__init__()
+        self.layouts = layouts
+        self.encode_ratio = float(encode_ratio)
+        self.decode_ratio = float(decode_ratio)
+        self.random_ratio = float(random_ratio)
+        if not any(m.decode_only for m in layouts):
+            # RandomTimeWithDecodeMaskingStrategy has a special case for a sample with a
+            # single encodable band set and no decode-only modality in the batch; it is
+            # unreachable whenever a decode-only modality is present, so it is not
+            # implemented here.
+            raise ValueError("lean masking requires at least one decode-only modality")
+        self.multitemporal = [m.name for m in layouts if m.multitemporal]
+        self.static = [m.name for m in layouts if not m.multitemporal]
+        for m in layouts:
+            lo, hi = normalization_bounds(m.name)
+            self.register_buffer(
+                f"_min_{m.name}", torch.tensor(lo, dtype=torch.float32), persistent=False
+            )
+            self.register_buffer(
+                f"_scale_{m.name}",
+                torch.tensor(1.0 / (hi - lo), dtype=torch.float32),
+                persistent=False,
+            )
+
+    # ----------------------------------------------------------------- assembly
+
+    def assemble(
+        self,
+        raw: dict[str, Tensor],
+        col0: Tensor,
+        slots: Tensor,
+        valid_mt: Tensor,
+        present: Tensor,
+        pixels: int,
+    ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+        """Crop, gather timesteps, normalize and fill missing values.
+
+        Args:
+            raw: Per modality ``[B, P, S, T_s, C]`` stored values: ``P = pixels`` rows of
+                the stored ``S``-column crop, starting at the sample's crop row, and
+                ``T_s`` the stored timeline (1 for single-timestep modalities).
+            col0: ``[B]`` first column of each sample's crop.
+            slots: ``[B, M_mt, T]`` stored timeline slot of each output timestep, per
+                multitemporal modality (in ``self.multitemporal`` order).
+            valid_mt: ``[B, M_mt, T]`` whether that slot holds data (and the modality is
+                present).
+            present: ``[B, M_static]`` whether each single-timestep modality is present.
+            pixels: Crop side ``P``.
+
+        Returns:
+            Per modality the normalized float32 ``[B, P, P, T_m, C]`` data (with
+            ``MISSING_VALUE`` where missing), and per modality the ``[B, T_m]`` token
+            validity.
+        """
+        batch = col0.shape[0]
+        cols = col0[:, None] + torch.arange(pixels, device=col0.device)  # [B, P]
+        data: dict[str, Tensor] = {}
+        valid: dict[str, Tensor] = {}
+        for m in self.layouts:
+            x = raw[m.name]
+            _, p, _, t_stored, c = x.shape
+            index = cols[:, None, :, None, None].expand(batch, p, pixels, t_stored, c)
+            x = x.gather(2, index)
+            if m.multitemporal:
+                j = self.multitemporal.index(m.name)
+                t = slots.shape[-1]
+                index = slots[:, j][:, None, None, :, None].expand(
+                    batch, p, pixels, t, c
+                )
+                x = x.gather(3, index)
+                ok = valid_mt[:, j]
+            else:
+                ok = present[:, self.static.index(m.name)][:, None]
+            if m.unsigned16:
+                x = x.to(torch.int32) & 0xFFFF
+            x = (x.float() - getattr(self, f"_min_{m.name}")) * getattr(
+                self, f"_scale_{m.name}"
+            )
+            x = torch.where(ok[:, None, None, :, None], x, float(MISSING_VALUE))
+            data[m.name] = x
+            valid[m.name] = ok
+        return data, valid
+
+    # ------------------------------------------------------------------ masking
+
+    @staticmethod
+    def _ranks(keys: Tensor) -> Tensor:
+        """Position of each entry in an ascending sort of ``keys`` along the last dim."""
+        order = keys.argsort(dim=-1)
+        positions = torch.arange(keys.shape[-1], device=keys.device).expand_as(order)
+        return torch.empty_like(order).scatter_(-1, order, positions)
+
+    def token_masks(
+        self, valid: dict[str, Tensor], grid: int, timesteps: int
+    ) -> dict[str, Tensor]:
+        """``random_time_with_decode`` token masks ``[B, grid, grid, T_m, band sets]``.
+
+        Per sample, as :class:`~olmoearth_pretrain.train.masking.RandomTimeWithDecodeMaskingStrategy`:
+
+        1. Decode-only modalities: every valid token DECODER.
+        2. The encodable band sets with any valid token are shuffled; the first
+           ``ceil(n * encode_ratio)`` encode, the rest decode.
+        3. With probability ``random_ratio`` (always if at most one timestep has data in
+           any multitemporal band set) the band sets are random-filled: ``int(N *
+           ratio)`` of a band set's ``N`` valid tokens get its role (encode or decode),
+           the rest TARGET_ENCODER_ONLY; a band set with ``N == 1`` encodes its token.
+           Otherwise the timesteps with data are shuffled, the first ``ceil(n_t *
+           encode_ratio)`` encode and the rest decode, and each multitemporal band set
+           gives its role to its valid tokens at its role's timesteps (random fill if it
+           has no data there; single-timestep band sets are always random-filled).
+        4. Missing tokens are MISSING.
+        """
+        enc_layouts = [m for m in self.layouts if not m.decode_only]
+        units: list[tuple[ModalityLayout, int]] = [
+            (m, k) for m in enc_layouts for k in range(m.num_bandsets)
+        ]
+        any_valid = next(iter(valid.values()))
+        batch, device = any_valid.shape[0], any_valid.device
+        cells = grid * grid
+        num_units = len(units)
+
+        # [B, U, T] token validity per timestep (single-timestep units use t = 0).
+        unit_valid = torch.zeros(
+            (batch, num_units, timesteps), dtype=torch.bool, device=device
+        )
+        unit_mt = torch.tensor(
+            [m.multitemporal for m, _ in units], dtype=torch.bool, device=device
+        )
+        for u, (m, _) in enumerate(units):
+            v = valid[m.name]
+            unit_valid[:, u, : v.shape[1]] = v
+        n_valid = cells * unit_valid.sum(-1)  # [B, U] valid tokens
+        unit_present = n_valid > 0
+
+        # Timesteps with data in any present multitemporal band set.
+        time_present = (unit_valid & (unit_present & unit_mt)[..., None]).any(1)  # [B, T]
+        n_t = time_present.sum(-1)
+        use_random = (n_t <= 1) | (
+            torch.rand(batch, device=device) < self.random_ratio
+        )
+        time_rank = self._ranks(
+            torch.where(
+                time_present, torch.rand(batch, timesteps, device=device), 2.0
+            )
+        )
+        num_encode_t = torch.ceil(n_t.double() * self.encode_ratio).long()
+        encode_t = time_present & (time_rank < num_encode_t[:, None])
+        decode_t = time_present & ~encode_t
+
+        # Band-set roles.
+        unit_rank = self._ranks(
+            torch.where(unit_present, torch.rand(batch, num_units, device=device), 2.0)
+        )
+        n_present = unit_present.sum(-1)
+        num_encode_units = torch.ceil(n_present.double() * self.encode_ratio).long()
+        encode_role = unit_present & (unit_rank < num_encode_units[:, None])
+        decode_role = unit_present & ~encode_role
+
+        # Time masking where it applies: a multitemporal unit with data at its role's
+        # timesteps.
+        role_t = torch.where(encode_role[..., None], encode_t[:, None], decode_t[:, None])
+        time_mode = (
+            ~use_random[:, None] & unit_mt[None] & (unit_valid & role_t).any(-1)
+        )  # [B, U]
+
+        # Random fill: counts per unit, then a random order over each unit's tokens.
+        single = n_valid == 1
+        n_f = n_valid.float()
+        enc_count = torch.floor(n_f * self.encode_ratio).long()
+        dec_count = torch.floor(n_f * self.decode_ratio).long()
+        n_encode = torch.where(
+            single, 1, torch.where(encode_role, enc_count, 0)
+        )  # [B, U]
+        n_decode = torch.where(decode_role & ~single, dec_count, 0)
+        # Tokens of a unit in (t, cell) order: [B, U, T * cells].
+        token_valid = unit_valid[..., None].expand(-1, -1, -1, cells).reshape(
+            batch, num_units, timesteps * cells
+        )
+        token_rank = self._ranks(
+            torch.where(
+                token_valid,
+                torch.rand(batch, num_units, timesteps * cells, device=device),
+                2.0,
+            )
+        )
+        random_value = torch.where(
+            token_rank < n_encode[..., None],
+            ENC,
+            torch.where(token_rank < (n_encode + n_decode)[..., None], DEC, TGT),
+        )
+        role_value = torch.where(encode_role, ENC, DEC)[..., None]  # [B, U, 1]
+        time_value = torch.where(role_t, role_value, TGT)  # [B, U, T]
+        time_value = time_value[..., None].expand(-1, -1, -1, cells).reshape(
+            batch, num_units, timesteps * cells
+        )
+        value = torch.where(time_mode[..., None], time_value, random_value)
+        value = torch.where(token_valid, value, MIS).to(torch.uint8)
+        # [B, U, T, grid, grid] -> per modality [B, grid, grid, T_m, band sets].
+        value = value.view(batch, num_units, timesteps, grid, grid)
+
+        masks: dict[str, Tensor] = {}
+        u = 0
+        for m in enc_layouts:
+            t_m = timesteps if m.multitemporal else 1
+            parts = [value[:, u + k, :t_m] for k in range(m.num_bandsets)]
+            u += m.num_bandsets
+            masks[m.name] = torch.stack(parts, dim=-1).permute(0, 2, 3, 1, 4)
+        for m in self.layouts:
+            if not m.decode_only:
+                continue
+            v = valid[m.name]  # [B, T_m]
+            token = torch.where(v, DEC, MIS).to(torch.uint8)
+            masks[m.name] = token[:, None, None, :, None].expand(
+                batch, grid, grid, v.shape[1], m.num_bandsets
+            )
+        return masks
+
+    def forward(
+        self,
+        raw: dict[str, Tensor],
+        col0: Tensor,
+        slots: Tensor,
+        valid_mt: Tensor,
+        present: Tensor,
+        timestamps: Tensor,
+        patch_size: int,
+        grid: int,
+    ) -> MaskedOlmoEarthSample:
+        """Assemble and mask one batch; see :meth:`assemble` and :meth:`token_masks`."""
+        pixels = grid * patch_size
+        data, valid = self.assemble(raw, col0, slots, valid_mt, present, pixels)
+        timesteps = timestamps.shape[1]
+        token_masks = self.token_masks(valid, grid, timesteps)
+        fields: dict[str, Tensor] = {"timestamps": timestamps}
+        for m in self.layouts:
+            token = token_masks[m.name]
+            b, g, _, t_m, nb = token.shape
+            pixel_mask = (
+                token[:, :, None, :, None]
+                .expand(b, g, patch_size, g, patch_size, t_m, nb)
+                .reshape(b, pixels, pixels, t_m, nb)
+            )
+            fields[m.name] = data[m.name]
+            fields[MaskedOlmoEarthSample.get_masked_modality_name(m.name)] = pixel_mask
+        return MaskedOlmoEarthSample(**fields)
+
+
+def expected_encode_count(n: int, ratio: float) -> int:
+    """``ceil(n * ratio)`` as the masking strategy computes it (Python floats)."""
+    return math.ceil(n * ratio)
