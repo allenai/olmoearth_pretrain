@@ -228,6 +228,15 @@ SUBPATCH_OFFSET_LOSS_WEIGHT = 1.0
 # runs reuse the compiled kernels.
 COMPILE_CACHE_DIR = "/weka/dfive-default/olmoearth_pretrain/compile_cache/v1_3_rc"
 
+# --- checkpoints -----------------------------------------------------------------------------
+# Ephemeral (overwritten) checkpoints every 2,500 steps instead of v1.2's 250. Each save
+# blocks training about 2.3 s (async checkpointing stages the 2 GB state on the CPU first)
+# and slows the next ~10 steps, about 3.4 s in all: at 250 that was ~14 ms per step, ~2.5 h
+# of a 667,200-step run, and ~5 TB of Weka writes. A restart now loses at most 2,500
+# steps (~6 min), small next to the restart itself. Must stay below the 5,000-step
+# permanent save_interval.
+EPHEMERAL_SAVE_INTERVAL_STEPS = 2500
+
 # --- in-loop evals -------------------------------------------------------------------------
 LOOP_EVAL_CLUSTERS = ["ai2/jupiter", "ai2/ceres"]
 # Must be a multiple of the checkpointer save_interval (5000). 80k: the 18-task student
@@ -514,6 +523,9 @@ def build_trainer_config(common: CommonComponents):
     # Keep every permanent checkpoint. olmo-core's default of 3 would delete a checkpoint
     # (5k-step saves) before its in-loop eval job (every 80k) reads it.
     config.callbacks["checkpointer"].max_checkpoints = None
+    config.callbacks[
+        "checkpointer"
+    ].ephemeral_save_interval = EPHEMERAL_SAVE_INTERVAL_STEPS
     return set_student_loop_evals(config, MODULE_PATH)
 
 
