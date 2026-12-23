@@ -5,23 +5,26 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|screen] [--dry]
+#       [--test] [--bins all|screen|screen2|screen2x] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
 #                     build_trainer_config must carry the 32 tasks (fast_recipe_evals.
 #                     set_final_eval_tasks), checked here before anything launches
-#   <name_prefix>     W&B/Beaker names: <prefix>_p0..p5 (all) or <prefix>_screen
+#   <name_prefix>     W&B/Beaker names: <prefix>_p0..p5 (all), <prefix>_screen, _screen2, _screen2x
 #   --test            also score the test split (run_on_test=true): adds eval/test/<config>;
 #                     the headline eval/<config> stays the val split. Names get _test.
-#   --bins            all (default): the six final_bins jobs; screen: one ~45 min job
+#   --bins            all (default): the six final_bins jobs; screen: one ~37 min job;
+#                     screen2: one ~50 min job (screen with year-aligned PASTIS instead of
+#                     catalog PASTIS); screen2x: one ~27 min job with screen2's configs that
+#                     screen lacks (completes screen2 next to an existing screen run)
 #   --dry             dry_run_evaluate for every job (no launch; prints the resolved config)
 #
 # Environment (defaults):
 #   REPO=<repo holding this script>  checkout to launch from: must be clean, and HEAD pushed
 #                                    (gantry checks out the pushed commit)
 #   PY=$REPO/.venv/bin/python   PRIORITY=high   CLUSTERS=[ai2/jupiter]
-#   WANDB_PROJECT=josiahs_fast_recipe   WANDB_GROUP=final_evals (screen: screen_evals)
+#   WANDB_PROJECT=josiahs_fast_recipe   WANDB_GROUP=final_evals (screen*: screen_evals)
 #   LOG_DIR=/weka/dfive-default/josiah/fast_recipe/runs/evals/<name_prefix>
 #   EXTRA_OVERRIDES=""  extra CLI overrides for every job (e.g.
 #                       "--train_module.compile_model=false"); none by default, like the
@@ -31,7 +34,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
 PY=${PY:-$REPO/.venv/bin/python}
 
-if [ $# -lt 4 ]; then sed -n '2,32p' "$0"; exit 2; fi
+if [ $# -lt 4 ]; then sed -n '2,/^set -u/p' "$0" | sed '$d'; exit 2; fi
 CKDIR=$1; STEP=$2; MODULE=$3; PREFIX=$4; shift 4
 TEST=false; BINS=all; MODE=launch
 while [ $# -gt 0 ]; do
@@ -44,13 +47,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|screen) ;; *) echo "--bins must be all or screen"; exit 2 ;; esac
+case $BINS in all|screen|screen2|screen2x) ;; *) echo "--bins must be all, screen, screen2 or screen2x"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-high}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
 CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
 WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
-if [ "$BINS" = screen ]; then WANDB_GROUP=${WANDB_GROUP:-screen_evals}; else WANDB_GROUP=${WANDB_GROUP:-final_evals}; fi
+if [ "$BINS" = all ]; then WANDB_GROUP=${WANDB_GROUP:-final_evals}; else WANDB_GROUP=${WANDB_GROUP:-screen_evals}; fi
 SUFFIX=""; [ "$TEST" = true ] && SUFFIX=_test
 LOG_DIR=${LOG_DIR:-/weka/dfive-default/josiah/fast_recipe/runs/evals/$PREFIX}
 EXTRA_OVERRIDES=${EXTRA_OVERRIDES:-}
@@ -103,7 +106,7 @@ cmd=launch_evaluate; [ "$MODE" = dry ] && cmd=dry_run_evaluate
 echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
 i=0
 for tasks in "${LINES[@]}"; do
-  if [ "$BINS" = screen ]; then name=${PREFIX}_screen$SUFFIX; else name=${PREFIX}_p$i$SUFFIX; fi
+  if [ "$BINS" = all ]; then name=${PREFIX}_p$i$SUFFIX; else name=${PREFIX}_$BINS$SUFFIX; fi
   log=$LOG_DIR/$name.$MODE.log
   # shellcheck disable=SC2086
   OE_EVAL_TASK_SUBSET="$tasks" TRAIN_SCRIPT_PATH="$MODULE" CHECKPOINT_DIR="$CKDIR" \

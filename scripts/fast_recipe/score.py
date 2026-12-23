@@ -1,13 +1,16 @@
 """Score final (or screening) evals against the reference, in the PR #707 format.
 
-    python scripts/fast_recipe/score.py ARM [ARM ...] [--configs all|screen] [--cache F]
+    python scripts/fast_recipe/score.py ARM [ARM ...] [--configs all|screen|screen2] [--cache F]
     python scripts/fast_recipe/score.py --list [--project P]   # finished eval sets per project
 
 ARM is a run-name prefix, optionally with its W&B project: ``fr_small_s0`` or
 ``josiahs_fast_recipe:fr_small_s0``. An arm's runs are every finished run in group
-final_evals / screen_evals of that project named ``<prefix>_p<i>`` or ``<prefix>_screen``
-(``_test`` names are skipped unless --test); later runs win per metric. Several ARMs
-are also averaged (e.g. two seeds: pass = 2-seed mean >= 65.3).
+final_evals / screen_evals of that project named ``<prefix>_p<i>``, ``<prefix>_screen``,
+``<prefix>_screen2`` or ``<prefix>_screen2x`` (``_test`` names are skipped unless --test);
+later runs win per metric, so a ``screen`` run plus a ``screen2x`` run make a full
+``screen2``. Several ARMs are also averaged (e.g. two seeds: pass = 2-seed mean >= 65.3).
+``--configs screen`` / ``screen2`` score that subset and add its predicted 32-config mean
+(eval_bins.SCREENS), shown only when all its configs are present.
 
 The reference is ``final_stack10b_*`` (v13_speedup_full_stack10_b, W&B
 josiahs_v1_3_full_validation/ugufln9r at step 667,200: 65.61); ``final_refv2_*``
@@ -28,7 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from eval_bins import FINAL_TASKS, SCREEN_FIT, SCREEN_TASKS  # noqa: E402
+from eval_bins import FINAL_TASKS, SCREENS  # noqa: E402
 
 ENTITY = "eai-ai2"
 REF_PROJECT = "josiahs_v1_3_full_validation"
@@ -120,7 +123,7 @@ def arm_metrics(store: Store, arm: str, test: bool) -> tuple[str, dict, list[str
     project, _, prefix = arm.rpartition(":")
     project = project or DEFAULT_PROJECT
     suffix = "_test" if test else ""
-    pat = re.compile(rf"^{re.escape(prefix)}_(p\d+|screen){suffix}$")
+    pat = re.compile(rf"^{re.escape(prefix)}_(p\d+|screen|screen2|screen2x){suffix}$")
     runs = sorted(
         (r for r in store.project_runs(project) if pat.match(r["name"])),
         key=lambda r: r["created"],
@@ -152,7 +155,7 @@ def main() -> int:
     """Print the comparison."""
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("arms", nargs="*")
-    p.add_argument("--configs", choices=("all", "screen"), default="all")
+    p.add_argument("--configs", choices=("all", *SCREENS), default="all")
     p.add_argument("--ref", default=REFERENCE, help="[project:]prefix of the reference")
     p.add_argument(
         "--context",
@@ -174,7 +177,7 @@ def main() -> int:
     if a.list:
         sets = collections.defaultdict(set)
         for r in store.project_runs(a.project):
-            m = re.match(r"^(.*)_(p\d+|screen)(_test)?$", r["name"])
+            m = re.match(r"^(.*)_(p\d+|screen|screen2|screen2x)(_test)?$", r["name"])
             if m:
                 sets[m.group(1)].update(
                     c for c in FINAL_TASKS if f"eval/{c}" in r["eval"]
@@ -185,7 +188,8 @@ def main() -> int:
     if not a.arms:
         p.error("give at least one ARM (or --list)")
 
-    configs = list(FINAL_TASKS if a.configs == "all" else SCREEN_TASKS)
+    screen_fit = None if a.configs == "all" else SCREENS[a.configs][1]
+    configs = list(FINAL_TASKS if a.configs == "all" else SCREENS[a.configs][0])
     ref_label, ref_m, ref_runs = arm_metrics(store, a.ref, test=False)
     ref = headline(ref_m, configs)
     if len(ref) != len(configs):
@@ -228,12 +232,14 @@ def main() -> int:
     print(
         f"\nReference: {ref_label} (v13_speedup_full_stack10_b, step 667,200). {n} configs, headline keys, x100."
     )
-    if a.configs == "screen":
-        b0, b1 = SCREEN_FIT
-        print(f"Screen: predicted 32-config mean = {b0:.3f} + {b1:.4f} x screen mean")
+    if screen_fit is not None:
+        b0, b1 = screen_fit
+        print(
+            f"{a.configs}: predicted 32-config mean = {b0:.3f} + {b1:.4f} x {a.configs} mean"
+        )
     print()
     hdr = "| | {n}-config mean | Diff from `stack10_b` | Within 1.4 | Worse by >1.4 | Better by >1.4 |"
-    if a.configs == "screen":
+    if screen_fit is not None:
         hdr += " Predicted 32-config mean |"
     print(hdr.format(n=n))
     print("|---" * (hdr.count("|") - 1) + "|")
@@ -254,8 +260,9 @@ def main() -> int:
         better = sum(x > SEED_GAP for x in d)
         flag = "" if len(cs) == n else f" ({len(cs)}/{n} configs)"
         line = f"| {label} | {mean:.2f}{flag} | {mean - st.mean(ref[c] for c in cs):+.2f} | {within} of {len(cs)} ({sum(x >= 0 for x in d)} at or above) | {worse} | {better} |"
-        if a.configs == "screen":
-            line += f" {SCREEN_FIT[0] + SCREEN_FIT[1] * mean:.2f} |"
+        if screen_fit is not None:
+            pred = screen_fit[0] + screen_fit[1] * mean
+            line += f" {pred:.2f} |" if len(cs) == n else " – (incomplete) |"
         print(line)
     if a.configs == "all":
         no_eth = [c for c in configs if family(c) != "ethiopia_crops"]
