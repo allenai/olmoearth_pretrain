@@ -18,6 +18,10 @@ from torch.distributed.fsdp import (
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
+from olmoearth_pretrain.nn.highres_distillation import (
+    HighresDistillationHead,
+    HighresDistillationHeadConfig,
+)
 from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
     LocationTokenDistillationHeadConfig,
@@ -94,6 +98,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
         pixel_reconstruction_head: PixelReconstructionHead | None = None,
+        highres_distillation_head: HighresDistillationHead | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -115,6 +120,9 @@ class LatentMIM(nn.Module, DistributedMixins):
             pixel_reconstruction_head: Optional linear heads regressing raw pixels
                 from the decoder's masked-token outputs (auxiliary L1). Training-only;
                 called by the train module, which holds the targets.
+            highres_distillation_head: Optional linear heads mapping the highres
+                tokens to a frozen image teacher's features. Training-only; called by
+                the train module, which holds the teacher.
         """
         super().__init__()
         self.encoder = encoder
@@ -123,6 +131,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.supervision_head = supervision_head
         self.location_token_distillation_head = location_token_distillation_head
         self.pixel_reconstruction_head = pixel_reconstruction_head
+        self.highres_distillation_head = highres_distillation_head
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -258,6 +267,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.location_token_distillation_head, **fsdp_config)
         if self.pixel_reconstruction_head is not None:
             fully_shard(self.pixel_reconstruction_head, **fsdp_config)
+        if self.highres_distillation_head is not None:
+            fully_shard(self.highres_distillation_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -293,6 +304,8 @@ class LatentMIMConfig(Config):
     projection_only_target: bool = False
     # Auxiliary L1 pixel reconstruction from the decoder's masked-token outputs.
     pixel_reconstruction_head_config: PixelReconstructionHeadConfig | None = None
+    # Distillation of a frozen image teacher into the highres tokens.
+    highres_distillation_head_config: HighresDistillationHeadConfig | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -390,6 +403,15 @@ class LatentMIMConfig(Config):
                 embedding_dim=decoder.output_embedding_size,
                 tokenization_config=encoder.patch_embeddings.tokenization_config,
             )
+        highres_distillation_head = None
+        if self.highres_distillation_head_config is not None:
+            highres_distillation_head = self.highres_distillation_head_config.build(
+                encoder_dim=(
+                    self.encoder_config.output_embedding_size
+                    or self.encoder_config.embedding_size
+                ),
+                decoder_dim=decoder.output_embedding_size,
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -398,4 +420,5 @@ class LatentMIMConfig(Config):
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
             pixel_reconstruction_head=pixel_reconstruction_head,
+            highres_distillation_head=highres_distillation_head,
         )

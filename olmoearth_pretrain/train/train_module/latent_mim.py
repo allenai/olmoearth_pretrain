@@ -235,6 +235,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 # the pixel the head would be scored on.
                 raise ValueError("the pixel reconstruction head requires pixel_targets")
             self.total_loss_name = f"{self.total_loss_name}+pixel_l1"
+        # The frozen teacher lives here, not on the model: it is never sharded,
+        # optimized or checkpointed.
+        self.highres_teacher: torch.nn.Module | None = None
+        if self.model.highres_distillation_head is not None:
+            self.total_loss_name = f"{self.total_loss_name}+hr_distill"
+            self.highres_teacher = self.model.highres_distillation_head.build_teacher()
+            self.highres_teacher.to(self.device)
 
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
@@ -420,6 +427,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     token_exit_cfg=token_exit_cfg,
                 )
                 target_output, _, _ = unpack_encoder_output(output_dict)
+                distill_head = self.model.highres_distillation_head
+                teacher_targets = None
+                if distill_head is not None:
+                    assert self.highres_teacher is not None
+                    teacher_targets = distill_head.teacher_targets(
+                        batch, latent, decoded, self.highres_teacher
+                    )
             # Compute losses outside autocast: the loss internals cast to fp32
             # explicitly, but under autocast ops like bmm get re-cast to bf16,
             # silently changing the loss values (e.g. the same_target_threshold
@@ -441,6 +455,22 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     for mod_name, mod_l1 in per_modality_l1.items():
                         extra_metrics[f"pixel_l1/{mod_name}"] = mod_l1
                     loss = loss + pixel_head.weight * pixel_l1
+                if distill_head is not None:
+                    # Cosine distillation of the teacher into the highres tokens;
+                    # all terms are also logged unweighted.
+                    distill_enc, distill_dec = distill_head(
+                        latent, decoded, teacher_targets, pixel_offsets, patch_size
+                    )
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    extra_metrics["loss_terms/base"] = loss.detach()
+                    extra_metrics["loss_terms/hr_distill_enc"] = distill_enc.detach()
+                    extra_metrics["loss_terms/hr_distill_dec"] = distill_dec.detach()
+                    loss = (
+                        loss
+                        + distill_head.encoder_weight * distill_enc
+                        + distill_head.decoder_weight * distill_dec
+                    )
                 if self.mae_loss is not None:
                     loss += self.mae_loss.compute(reconstructed, batch)
 
