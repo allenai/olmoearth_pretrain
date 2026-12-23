@@ -134,6 +134,11 @@ DROPPED_PERCEIVER_RUNTIME_FIELDS = (
 REMOVED_MODEL_FIELDS: dict[str, tuple[Any, ...]] = {
     "supervision_source": ("registers", None),  # heads on the student instead
 }
+#: Model fields dropped at any value because they add nothing to the model they describe:
+#: ``slow_ema_decay`` (the Strata-losses arms, 95385ed42) kept a frozen EMA copy of the
+#: encoder (``slow_ema_encoder.*``), never used in training. The converted checkpoint is
+#: the online model, the one those runs' in-loop evals scored; the copy is not carried.
+DROPPED_MODEL_FIELDS = ("slow_ema_decay",)
 REMOVED_SUPERVISION_HEAD_FIELDS: dict[str, tuple[Any, ...]] = {
     "register_supervision": (True,),  # heads on the decoder tokens instead
 }
@@ -141,6 +146,9 @@ REMOVED_SUPERVISION_MODALITY_FIELDS: dict[str, tuple[Any, ...]] = {
     "time_conditioned": (False,),  # day-of-year MLP heads
     "time_harmonics": (4,),
     "time_mlp_hidden_dim": (64,),
+    # Strata-losses runs (95385ed42, the v1_3_s2_* arms): target offset for the cosine
+    # regression loss only; no parameters, inert at 0.
+    "cos_target_offset": (0.0,),
 }
 
 
@@ -194,6 +202,11 @@ def convert_model_config(model: dict) -> dict:
                 dropped,
             )
     _strip_removed(model, REMOVED_MODEL_FIELDS, "model")
+    dropped_model = {
+        name: model.pop(name) for name in DROPPED_MODEL_FIELDS if name in model
+    }
+    if dropped_model:
+        logger.info("dropping eval-only model copies: %s", dropped_model)
     head = model.get("supervision_head_config")
     if isinstance(head, dict):
         _strip_removed(

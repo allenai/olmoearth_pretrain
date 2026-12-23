@@ -287,6 +287,39 @@ def test_pixel_latent_run_config_converts() -> None:
         convert.convert_model_config(active)
 
 
+def test_strata_arm_config_converts() -> None:
+    """A Strata-losses arm (v1_3_s2_*, 95385ed42) converts to the online model.
+
+    Its ``slow_ema_decay`` (an eval-only frozen encoder copy) is dropped at any value,
+    and ``cos_target_offset`` is dropped at 0 and refused otherwise.
+    """
+    import olmoearth_pretrain.nn.latent_mim  # noqa: F401
+    from olmoearth_pretrain.config import Config
+
+    legacy = json.loads((LEGACY_DIR / "v1_3_rc_pixtgt_pix512.json").read_text())[
+        "model"
+    ]
+    legacy["slow_ema_decay"] = 0.9998
+    heads = (legacy.get("supervision_head_config") or {}).get("modality_configs") or {}
+    for cfg in heads.values():
+        cfg["cos_target_offset"] = 0.0
+    converted = convert.convert_model_config(legacy)
+    assert "slow_ema_decay" not in converted
+    Config.from_dict(converted)
+    if heads:
+        name = next(iter(heads))
+        assert (
+            "cos_target_offset"
+            not in (converted["supervision_head_config"]["modality_configs"][name])
+        )
+        active = copy.deepcopy(legacy)
+        active["supervision_head_config"]["modality_configs"][name][
+            "cos_target_offset"
+        ] = 1.0
+        with pytest.raises(convert.UnconvertibleCheckpoint, match="cos_target_offset"):
+            convert.convert_model_config(active)
+
+
 @pytest.mark.parametrize("section", ["train_module", "data_loader"])
 def test_decode_only_modalities_are_kept(section: str) -> None:
     """Encoder-only loaders read only_decode_modalities, so it survives conversion."""
