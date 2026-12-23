@@ -30,6 +30,14 @@ Expected invocations (run on a machine with weka mounted):
 
 Drop --dry-run to copy. Copying is idempotent (existing files with matching
 sizes are skipped), so an interrupted run can simply be rerun.
+
+After the source is rebuilt, --match-snapshot takes the same locations as an
+existing snapshot instead of selecting anew, so probe results stay comparable:
+
+    python scripts/tools/20260611_snapshot_pretrain_eval_subset.py \
+        --src <rebuilt h5py dataset dir> --preset osm_sampling --total 98304 \
+        --match-snapshot /weka/dfive-default/presto_eval_sets/pretrain_subset/osm_sampling/h5py_data_w_missing_timesteps_zstd_3_128_x_4/cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/98304 \
+        --dry-run
 """
 
 import argparse
@@ -115,6 +123,43 @@ def select_indices(
     return np.flatnonzero(selected), rule_stats
 
 
+def match_snapshot_indices(
+    snapshot_dir: Path,
+    latlons: np.ndarray,
+    metadata_df: pd.DataFrame,
+    rules: list[list[str]],
+) -> tuple[np.ndarray, list[dict]]:
+    """Source indices of an existing snapshot's samples, in the snapshot's order.
+
+    A sample is identified by its tile's latlon and its subtile (quadrant), which is
+    its index modulo 4 in the source it came from; sample indices themselves change
+    between builds of a dataset.
+    """
+    snapshot_latlons = np.load(snapshot_dir / LATLON_FNAME)
+    snapshot_sources = np.load(snapshot_dir / "source_indices.npy")
+    by_location = {
+        (tuple(latlon), index % 4): index for index, latlon in enumerate(latlons)
+    }
+    indices = []
+    for latlon, source_index in zip(snapshot_latlons, snapshot_sources):
+        key = (tuple(latlon), int(source_index) % 4)
+        if key not in by_location:
+            raise ValueError(f"Snapshot sample at {key} is not in the source")
+        indices.append(by_location[key])
+    indices_array = np.array(indices)
+    rule_stats = []
+    for columns in rules:
+        eligible = (metadata_df[columns].to_numpy() > 0).all(axis=1)
+        rule_stats.append(
+            {
+                "columns": columns,
+                "eligible_in_source": int(eligible.sum()),
+                "satisfied_in_snapshot": int(eligible[indices_array].sum()),
+            }
+        )
+    return indices_array, rule_stats
+
+
 def copy_one(src_dir: Path, dst_dir: Path, old_index: int, new_index: int) -> None:
     """Copy one sample file, skipping if it already exists with the right size."""
     src = src_dir / f"sample_{old_index}.h5"
@@ -146,6 +191,12 @@ def main() -> None:
     parser.add_argument("--dst-root", default=DEFAULT_DST_ROOT)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--match-snapshot",
+        default=None,
+        help="Existing snapshot dir whose samples (by latlon and quadrant) to take "
+        "from --src, in the same order, instead of selecting anew",
+    )
     args = parser.parse_args()
 
     src_dir = Path(args.src)
@@ -158,9 +209,18 @@ def main() -> None:
             f"metadata has {len(metadata_df)}, latlons has {len(latlons)}"
         )
 
-    indices, rule_stats = select_indices(
-        metadata_df, PRESETS[args.preset], args.quota, args.total, args.seed
-    )
+    if args.match_snapshot is not None:
+        indices, rule_stats = match_snapshot_indices(
+            Path(args.match_snapshot), latlons, metadata_df, PRESETS[args.preset]
+        )
+        if len(indices) != args.total:
+            raise ValueError(
+                f"--match-snapshot has {len(indices)} samples but --total is {args.total}"
+            )
+    else:
+        indices, rule_stats = select_indices(
+            metadata_df, PRESETS[args.preset], args.quota, args.total, args.seed
+        )
     # corpus / format dir / modality dir, mirroring the source layout.
     dst_dir = (
         Path(args.dst_root)
@@ -182,6 +242,14 @@ def main() -> None:
     if args.dry_run:
         logger.info("Dry run; nothing copied.")
         return
+    if (dst_dir / "provenance.json").exists():
+        with open(dst_dir / "provenance.json") as f:
+            previous = json.load(f)
+        if previous.get("source") != str(src_dir):
+            raise FileExistsError(
+                f"{dst_dir} already holds a snapshot of {previous.get('source')}; "
+                "not mixing in samples from another source"
+            )
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     sub_df = metadata_df.iloc[indices].copy()
@@ -204,6 +272,7 @@ def main() -> None:
                 "total": args.total,
                 "seed": args.seed,
                 "rule_stats": rule_stats,
+                "matched_snapshot": args.match_snapshot,
                 "script": "scripts/tools/20260611_snapshot_pretrain_eval_subset.py",
             },
             f,

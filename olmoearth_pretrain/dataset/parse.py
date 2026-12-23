@@ -160,14 +160,23 @@ def parse_modality_csv(
 
 
 def parse_dataset(
-    path: UPath, supported_modalities: list[ModalitySpec] = Modality.values()
+    path: UPath,
+    supported_modalities: list[ModalitySpec] = Modality.values(),
+    modality_paths: dict[ModalitySpec, UPath] | None = None,
 ) -> dict[ModalitySpec, dict[TimeSpan, list[ModalityTile]]]:
     """Parse the various per-modality tiles present in a OlmoEarth Pretrain dataset.
+
+    Args:
+        path: the OlmoEarth Pretrain dataset path.
+        supported_modalities: the modalities to parse.
+        modality_paths: optional dataset paths for individual modalities, used instead
+            of path for both their CSV and their tiles.
 
     Returns:
         a mapping from modality -> time span (e.g. yearly / two-week) -> list of tiles.
     """
     tiles: dict[ModalitySpec, dict[TimeSpan, list[ModalityTile]]] = {}
+    modality_paths = modality_paths or {}
 
     for modality in Modality.values():
         if modality.ignore_when_parsing:
@@ -188,15 +197,17 @@ def parse_dataset(
         # For each possible time span available for this modality, parse the associated
         # CSV to get the ModalityTiles under that time span.
         tiles[modality] = {}
+        modality_path = modality_paths.get(modality, path)
         for time_span in time_spans:
             # Reconstruct the CSV filename from the grid resolution, modality, and time span.
             tile_resolution = modality.get_tile_resolution()
             csv_fname = (
-                path / f"{tile_resolution}_{modality.name}{time_span.get_suffix()}.csv"  # type: ignore
+                modality_path
+                / f"{tile_resolution}_{modality.name}{time_span.get_suffix()}.csv"  # type: ignore
             )
             logger.debug(f"Parsing {modality.name} {time_span} {csv_fname}")
             tiles[modality][time_span] = parse_modality_csv(  # type: ignore
-                path,
+                modality_path,
                 modality,
                 time_span,  # type: ignore
                 csv_fname,

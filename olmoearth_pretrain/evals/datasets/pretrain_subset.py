@@ -359,11 +359,12 @@ class PretrainSubsetDataset(Dataset):
 
     @staticmethod
     def _worldcereal_label(label: torch.Tensor) -> torch.Tensor:
-        """Binary segmentation label from a single WorldCereal classification channel.
+        """Binary segmentation label from the annual temporary crops channel.
 
-        WorldCereal stores 8 binary channels. The probe currently targets the
-        primary annual-temporary-crops channel; pixels with no positive label in
-        any channel are treated as no-data.
+        WorldCereal stores 8 channels. The probe targets the primary channel, where
+        100 is crop and 0 is not crop. Missing data is negative: WORLDCEREAL_NODATA in
+        h5 sets built after #705, or MISSING_VALUE, and is ignored. Older sets stored
+        missing data as 0, so use this with a snapshot built after #705.
         """
         label = label.float().squeeze()
         if label.ndim != 3:
@@ -374,8 +375,9 @@ class PretrainSubsetDataset(Dataset):
             channels_last = label.movedim(0, -1)
         else:
             channels_last = label
-        valid = channels_last.sum(dim=-1) > 0
-        positive = channels_last[..., WORLDCEREAL_PRIMARY_CHANNEL] > 0
+        primary = channels_last[..., WORLDCEREAL_PRIMARY_CHANNEL]
+        valid = primary >= 0
+        positive = primary > 0
         return positive.long().masked_fill(~valid, SEGMENTATION_IGNORE_LABEL)
 
     def _get_label(self, args: GetItemArgs) -> torch.Tensor:

@@ -6,6 +6,10 @@ The modalities support can be changed in the script or by overriding the support
 
 Usage:
     python run_h5_conversion.py --tile-path=TILE_PATH --supported-modality-names="\[sentinel2_l2a,sentinel1,worldcover\]" --compression=zstd --compression_opts=3 --tile_size=128
+
+The h5 folder goes under TILE_PATH unless --output_root=PATH is given. A build never
+rewrites an existing h5 folder unless --overwrite=true. A modality whose CSV and tiles
+live elsewhere can be read from its own root with --modality_tile_paths.worldcereal=PATH.
 """
 
 import logging
