@@ -41,6 +41,11 @@ H5_705 = (
     "worldcover_worldpop_wri_canopy_height_map/1139100"
 )
 
+# Compact 32x32-crop set (olmoearth_pretrain.data.compact_dataset): 650k rows in a seeded
+# random order, so the first N rows are a uniform random subset.
+COMPACT_C32 = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+COMPACT_CROP_PX = 32
+
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
 DEFAULT_BUDGET_S = 4 * 3600 - 420
@@ -122,6 +127,7 @@ class V13Recipe:
         supervision_base_weight: float = v13.SUPERVISION_BASE_WEIGHT,
         num_workers: int = 18,
         compile_model_forward: bool = True,
+        compact_samples: int | None = None,
     ) -> None:
         """Bind the recipe's settings; see the class docstring."""
         self.module_path = module_path
@@ -135,6 +141,9 @@ class V13Recipe:
         self.supervision_base_weight = supervision_base_weight
         self.num_workers = num_workers
         self.compile_model_forward = compile_model_forward
+        # None: the #705 H5 set with crop reads. N: the first N rows of the compact
+        # 32x32-crop set (a uniform random subset), read into RAM at start.
+        self.compact_samples = compact_samples
 
     def build_model_config(self, common: CommonComponents) -> LatentMIMConfig:
         """v1.3 model at this size and supervision weight."""
@@ -159,6 +168,17 @@ class V13Recipe:
         config.global_batch_size = self.batch
         config.num_workers = self.num_workers
         config.shared_batch_shapes = True
+        if self.compact_samples is not None:
+            config.tile_size = COMPACT_CROP_PX
+        return config
+
+    def build_dataset_config(self, common: CommonComponents):
+        """H5 crop reads, or the compact crop set when compact_samples is set."""
+        config = build_dataset_config(common)
+        if self.compact_samples is not None:
+            config.compact_crop_dir = COMPACT_C32
+            config.compact_num_samples = self.compact_samples
+            config.compact_prewarm = True
         return config
 
     def build_trainer_config(self, common: CommonComponents):
@@ -173,7 +193,7 @@ class V13Recipe:
             common_components_builder=v13.build_common_components,
             model_config_builder=self.build_model_config,
             train_module_config_builder=self.build_train_module_config,
-            dataset_config_builder=build_dataset_config,
+            dataset_config_builder=self.build_dataset_config,
             dataloader_config_builder=self.build_dataloader_config,
             trainer_config_builder=self.build_trainer_config,
             visualize_config_builder=v13.build_visualize_config,
