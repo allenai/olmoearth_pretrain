@@ -12,6 +12,8 @@ so the numbers are the model step alone. Per bucket:
 
 Then a mixed run of the lean loader (real data, buckets drawn per step) measures the
 end-to-end samples/s including data loading. Writes one JSON with every number.
+``--views 2 [--contrast instance|dense|none]`` times the lean path's two-view step
+(samples/s still count samples, each run as two masked views).
 
 Usage (from the repo root)::
 
@@ -322,6 +324,15 @@ def main() -> None:
         help="bucket index to profile (graph replays)",
     )
     p.add_argument("--flops", action="store_true")
+    p.add_argument(
+        "--views", type=int, default=1, help="lean path: masked views per sample"
+    )
+    p.add_argument(
+        "--contrast",
+        default=None,
+        choices=["none", "instance", "dense"],
+        help="lean path, --views 2: the view contrast (default instance)",
+    )
     p.add_argument("--device", default="cuda")
     p.add_argument("--io-threads", type=int, default=16)
     p.add_argument("--out", default=None)
@@ -399,6 +410,9 @@ def main() -> None:
             if args.sdpa == "cudnn"
             else {}
         )
+        if args.views > 1:
+            extra["num_views"] = args.views
+            extra["view_contrast"] = args.contrast or "instance"
         module = LeanLatentMIMTrainModuleConfig(
             **fields,
             cuda_graphs=graphs,

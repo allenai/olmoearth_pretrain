@@ -147,6 +147,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
     # Set on the instance once train_batch has warned that it cannot count the tokens.
     _warned_seq_lengths = False
+    # A subclass with its own losses on the location tokens sets this: then
+    # _forward_and_losses returns them even without a distillation head.
+    _wants_location_tokens = False
 
     def __init__(
         self,
@@ -573,12 +576,33 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 max_length_of_decoded_tokens=max_length_of_decoded_tokens,
             )
         )
+        loss, extra_metrics = self._location_token_losses(
+            loss,
+            extra_metrics,
+            location_tokens,
+            batch,
+            patch_size,
+            location_query_patch_size,
+        )
+        return loss, latent, decoded, target_output, extra_metrics
+
+    def _location_token_losses(
+        self,
+        loss: torch.Tensor,
+        extra_metrics: dict[str, Any] | None,
+        location_tokens: tuple[torch.Tensor, torch.Tensor | None] | None,
+        batch: MaskedOlmoEarthSample,
+        patch_size: int,
+        location_query_patch_size: int | None,
+    ) -> tuple[torch.Tensor, dict[str, Any] | None]:
+        """Add the losses on the location tokens (distillation, sub-patch offset).
+
+        After :meth:`_forward_and_losses` rather than in it: under
+        ``compile_model_forward`` each is its own graph (see ``__init__``). A call that
+        broke the main graph would have Dynamo trace it twice up to the break.
+        """
         if location_tokens is None:
-            return loss, latent, decoded, target_output, extra_metrics
-        # The losses on the location tokens, after _forward_and_losses rather than
-        # in it: under compile_model_forward each is its own graph (see __init__).
-        # A call that broke the main graph would have Dynamo trace it twice up to
-        # the break.
+            return loss, extra_metrics
         teacher_tokens, student_tokens = location_tokens
         head = self.model.location_token_distillation_head
         with torch.autocast(torch.device(self.device).type, enabled=False):
@@ -605,7 +629,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 if extra_metrics is None:
                     extra_metrics = {}
                 extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
-        return loss, latent, decoded, target_output, extra_metrics
+        return loss, extra_metrics
 
     def _forward_and_losses(
         self,
@@ -627,7 +651,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
         The function ``compile_model_forward`` compiles. Also returns
         ``(location_tokens, student_location_tokens)`` for those losses, or None
-        when there are none to compute.
+        when there are none to compute (and a subclass does not set
+        ``_wants_location_tokens``).
         """
         # Pixel targets: one uniformly drawn pixel per token cell. At ps=1 the cell IS
         # the pixel, so the standard path is already pixel-resolution.
@@ -713,6 +738,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             if student_outputs is not None and (
                 self.model.location_token_distillation_head is not None
                 or self.subpatch_offset_loss_weight > 0
+                or self._wants_location_tokens
             ):
                 location_tokens = (
                     student_outputs["location_tokens"],

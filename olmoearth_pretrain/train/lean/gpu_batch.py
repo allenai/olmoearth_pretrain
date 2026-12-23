@@ -361,12 +361,27 @@ class GpuBatchAssembler(torch.nn.Module):
         timestamps: Tensor,
         patch_size: int,
         grid: int,
+        num_views: int = 1,
     ) -> MaskedOlmoEarthSample:
-        """Assemble and mask one batch; see :meth:`assemble` and :meth:`token_masks`."""
+        """Assemble and mask one batch; see :meth:`assemble` and :meth:`token_masks`.
+
+        ``num_views > 1``: each sample is assembled once and masked ``num_views`` times
+        independently (as the v1.2 two-view collator masks one transformed batch twice);
+        the views are stacked along the batch, view-major: sample ``i`` of view ``v`` is
+        row ``v * B + i`` of the ``num_views * B`` returned rows.
+        """
         pixels = grid * patch_size
         data, valid = self.assemble(raw, col0, slots, valid_mt, present, pixels)
         timesteps = timestamps.shape[1]
-        token_masks = self.token_masks(valid, grid, timesteps)
+        if num_views > 1:
+            views = [self.token_masks(valid, grid, timesteps) for _ in range(num_views)]
+            token_masks = {
+                name: torch.cat([view[name] for view in views]) for name in views[0]
+            }
+            data = {name: torch.cat([x] * num_views) for name, x in data.items()}
+            timestamps = torch.cat([timestamps] * num_views)
+        else:
+            token_masks = self.token_masks(valid, grid, timesteps)
         fields: dict[str, Tensor] = {"timestamps": timestamps}
         for m in self.layouts:
             token = token_masks[m.name]

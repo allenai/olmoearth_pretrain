@@ -20,11 +20,20 @@ bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it wi
 warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh), and the
 opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
 ``FR_EMA``), also settable from a module through the builders' arguments.
+
+Two masked views per sample (default off; see :func:`view_settings` and
+``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
+(``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
+setting it alone turns 2 views on), ``FR_LEAN_CONTRAST_WEIGHT`` (0.05),
+``FR_LEAN_CONTRAST_TAU`` (0.1), and for ``dense``: ``FR_LEAN_DENSE_LOCS`` (16),
+``FR_LEAN_DENSE_TOKENS`` (``teacher`` | ``student``), ``FR_LEAN_DENSE_PROJECTOR``
+(1 for teacher, 0 for student), ``FR_LEAN_DENSE_SAME_SAMPLE_NEG`` (1).
 """
 
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -83,6 +92,45 @@ def build_dataloader_config(
     )
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    return default if value is None else value not in ("0", "", "false", "False")
+
+
+def view_settings(
+    num_views: int = 1, view_contrast: str = "instance"
+) -> dict[str, Any]:
+    """The train module's two-view fields: a recipe's defaults, then the environment.
+
+    ``view_contrast`` is the recipe's contrast when it runs two views. ``FR_LEAN_VIEWS``
+    overrides ``num_views``; ``FR_LEAN_CONTRAST`` overrides the contrast and, when
+    ``FR_LEAN_VIEWS`` is unset, a contrast other than ``none`` turns on two views. With
+    one view there is no contrast.
+    """
+    env_views = os.environ.get("FR_LEAN_VIEWS")
+    env_contrast = os.environ.get("FR_LEAN_CONTRAST")
+    if env_views is not None:
+        num_views = int(env_views)
+    elif env_contrast not in (None, "none"):
+        num_views = 2
+    contrast = env_contrast if env_contrast is not None else view_contrast
+    if num_views == 1:
+        if env_contrast not in (None, "none"):
+            raise ValueError(f"FR_LEAN_CONTRAST={env_contrast} needs FR_LEAN_VIEWS=2")
+        contrast = "none"
+    dense_tokens = os.environ.get("FR_LEAN_DENSE_TOKENS", "teacher")
+    return dict(
+        num_views=num_views,
+        view_contrast=contrast,
+        contrast_weight=float(os.environ.get("FR_LEAN_CONTRAST_WEIGHT", 0.05)),
+        contrast_tau=float(os.environ.get("FR_LEAN_CONTRAST_TAU", 0.1)),
+        dense_max_locations=int(os.environ.get("FR_LEAN_DENSE_LOCS", 16)),
+        dense_tokens=dense_tokens,
+        dense_projector=_env_flag("FR_LEAN_DENSE_PROJECTOR", dense_tokens == "teacher"),
+        dense_same_sample_negatives=_env_flag("FR_LEAN_DENSE_SAME_SAMPLE_NEG", True),
+    )
+
+
 def build_train_module_config(
     common: CommonComponents,
     batch_size: int,
@@ -90,6 +138,8 @@ def build_train_module_config(
     warmup: int,
     optimizer: str = "adamw",
     schedule: str = "cos",
+    num_views: int = 1,
+    view_contrast: str = "instance",
 ) -> LeanLatentMIMTrainModuleConfig:
     """v1.3's train module (losses, AdamW, clipping, bf16) as the lean module.
 
@@ -97,6 +147,8 @@ def build_train_module_config(
     (the autocast casts run inside the CUDA graph). ``optimizer="muon"`` and
     ``schedule="wsd"`` select the opt-in options (``recipe_common.optim_config``,
     ``recipe_common.time_budget_scheduler``; FR_OPTIM / FR_SCHEDULE override them).
+    ``num_views`` / ``view_contrast``: the recipe's two-view defaults (see
+    :func:`view_settings`; environment overrides).
     """
     base = v13.build_train_module_config(common)
     fields = {
@@ -112,7 +164,9 @@ def build_train_module_config(
         scheduler=rc.time_budget_scheduler(warmup, alpha_f=0.0, schedule=schedule),
     )
     config = LeanLatentMIMTrainModuleConfig(
-        **fields, compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1"
+        **fields,
+        compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1",
+        **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
