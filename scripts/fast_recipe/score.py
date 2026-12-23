@@ -5,7 +5,7 @@
 
 ARM is a run-name prefix, optionally with its W&B project: ``fr_small_s0`` or
 ``josiahs_fast_recipe:fr_small_s0``. An arm's runs are every finished run in group
-final_evals / screen_evals of that project named ``<prefix>_p<i>`` or ``<prefix>_screen``
+final_evals / screen_evals of that project named ``<prefix>_p<i>``, ``<prefix>_one`` or ``<prefix>_screen``
 (``_test`` names are skipped unless --test); later runs win per metric. Several ARMs
 are also averaged (e.g. two seeds: pass = 2-seed mean >= 65.3).
 
@@ -120,7 +120,7 @@ def arm_metrics(store: Store, arm: str, test: bool) -> tuple[str, dict, list[str
     project, _, prefix = arm.rpartition(":")
     project = project or DEFAULT_PROJECT
     suffix = "_test" if test else ""
-    pat = re.compile(rf"^{re.escape(prefix)}_(p\d+|screen){suffix}$")
+    pat = re.compile(rf"^{re.escape(prefix)}_(p\d+|one|screen){suffix}$")
     runs = sorted(
         (r for r in store.project_runs(project) if pat.match(r["name"])),
         key=lambda r: r["created"],
@@ -174,7 +174,7 @@ def main() -> int:
     if a.list:
         sets = collections.defaultdict(set)
         for r in store.project_runs(a.project):
-            m = re.match(r"^(.*)_(p\d+|screen)(_test)?$", r["name"])
+            m = re.match(r"^(.*)_(p\d+|one|screen)(_test)?$", r["name"])
             if m:
                 sets[m.group(1)].update(
                     c for c in FINAL_TASKS if f"eval/{c}" in r["eval"]

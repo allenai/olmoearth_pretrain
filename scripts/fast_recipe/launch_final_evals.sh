@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|screen] [--only I,J,...] [--dry]
+#       [--test] [--bins all|one|screen] [--only I,J,...] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
@@ -14,7 +14,9 @@
 #   <name_prefix>     W&B/Beaker names: <prefix>_p0..p5 (all) or <prefix>_screen
 #   --test            also score the test split (run_on_test=true): adds eval/test/<config>;
 #                     the headline eval/<config> stays the val split. Names get _test.
-#   --bins            all (default): the six final_bins jobs; screen: one ~45 min job
+#   --bins            all (default): the six final_bins jobs (<prefix>_p0..p5); one: all
+#                     32 in one job (<prefix>_one; cheap models, see EVAL_NUM_WORKERS);
+#                     screen: one ~45 min job (<prefix>_screen)
 #   --only            launch only these bins (0-based indices into --bins, e.g. 0,1); names
 #                     keep their index (<prefix>_p<i>), so a set launched a few bins at a
 #                     time still scores as one arm (to cap the GPUs in use)
@@ -29,12 +31,17 @@
 #   EXTRA_OVERRIDES=""  extra CLI overrides for every job (e.g.
 #                       "--train_module.compile_model=false"); none by default, like the
 #                       reference's finals
+#   EVAL_NUM_WORKERS="" raise each job's tasks' DataLoader workers (those that use any) to
+#                       at least this many. Eval time is data loading (~1 CPU-s per
+#                       year-aligned sample, single-threaded; a 1-GPU job has 18 CPUs) and
+#                       embedding loaders are sequential, so scores do not change. Unset by
+#                       default: the tasks' own 8 / 2 / 0 workers, like the reference.
 set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
 PY=${PY:-$REPO/.venv/bin/python}
 
-if [ $# -lt 4 ]; then sed -n '2,31p' "$0"; exit 2; fi
+if [ $# -lt 4 ]; then sed -n '2,38p' "$0"; exit 2; fi
 CKDIR=$1; STEP=$2; MODULE=$3; PREFIX=$4; shift 4
 TEST=false; BINS=all; MODE=launch; ONLY=
 while [ $# -gt 0 ]; do
@@ -49,7 +56,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|screen) ;; *) echo "--bins must be all or screen"; exit 2 ;; esac
+case $BINS in all|one|screen) ;; *) echo "--bins must be all, one or screen"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-high}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
@@ -59,6 +66,7 @@ if [ "$BINS" = screen ]; then WANDB_GROUP=${WANDB_GROUP:-screen_evals}; else WAN
 SUFFIX=""; [ "$TEST" = true ] && SUFFIX=_test
 LOG_DIR=${LOG_DIR:-/weka/dfive-default/josiah/fast_recipe/runs/evals/$PREFIX}
 EXTRA_OVERRIDES=${EXTRA_OVERRIDES:-}
+EVAL_NUM_WORKERS=${EVAL_NUM_WORKERS:-}
 
 cd "$REPO" || exit 1
 [ -f "$MODULE" ] || { echo "no module $REPO/$MODULE"; exit 1; }
@@ -89,7 +97,8 @@ mapfile -t LINES < <(PYTHONPATH="$HERE" "$PY" "$HERE/eval_bins.py" "$BINS")
 # The module must carry every task we are about to request (checkpoint_sweep_evals
 # raises on an unknown OE_EVAL_TASK_SUBSET name, but only inside the launched job).
 ALL_TASKS=$(IFS=,; echo "${LINES[*]}")
-PYTHONPATH="$REPO" "$PY" -W ignore - "$MODULE" "$ALL_TASKS" <<'EOF' || exit 1
+WORKERS_FILE=$(mktemp)
+PYTHONPATH="$REPO" "$PY" -W ignore - "$MODULE" "$ALL_TASKS" "$WORKERS_FILE" <<'EOF' || exit 1
 import sys
 from olmoearth_pretrain.internal.all_evals import load_user_module
 from olmoearth_pretrain.internal.checkpoint_sweep_evals import get_train_run_eval_tasks
@@ -102,15 +111,31 @@ missing = sorted(wanted - set(tasks))
 if missing:
     sys.exit(f"{module} lacks {len(missing)} requested tasks (use fast_recipe_evals.set_final_eval_tasks): {missing}")
 print(f"{module}: has all {len(wanted)} requested tasks")
+with open(sys.argv[3], "w") as f:  # each task's own DataLoader workers, for EVAL_NUM_WORKERS
+    for name in sorted(wanted):
+        f.write(f"{name} {tasks[name].num_workers}\n")
 EOF
 
 cmd=launch_evaluate; [ "$MODE" = dry ] && cmd=dry_run_evaluate
-echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS${ONLY:+ only=$ONLY} test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
+echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS${ONLY:+ only=$ONLY}${EVAL_NUM_WORKERS:+ workers>=$EVAL_NUM_WORKERS} test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
 i=0
 for tasks in "${LINES[@]}"; do
   if [ -n "$ONLY" ] && [[ ",$ONLY," != *",$i,"* ]]; then i=$((i + 1)); continue; fi
-  if [ "$BINS" = screen ]; then name=${PREFIX}_screen$SUFFIX; else name=${PREFIX}_p$i$SUFFIX; fi
+  case $BINS in
+    screen) name=${PREFIX}_screen$SUFFIX ;;
+    one) name=${PREFIX}_one$SUFFIX ;;
+    *) name=${PREFIX}_p$i$SUFFIX ;;
+  esac
   log=$LOG_DIR/$name.$MODE.log
+  worker_overrides=""
+  if [ -n "$EVAL_NUM_WORKERS" ]; then
+    for t in ${tasks//,/ }; do
+      nw=$(awk -v t="$t" '$1 == t {print $2}' "$WORKERS_FILE")
+      if [ "${nw:-0}" -gt 0 ] && [ "$nw" -lt "$EVAL_NUM_WORKERS" ]; then
+        worker_overrides+=" --trainer.callbacks.downstream_evaluator.tasks.$t.num_workers=$EVAL_NUM_WORKERS"
+      fi
+    done
+  fi
   # shellcheck disable=SC2086
   OE_EVAL_TASK_SUBSET="$tasks" TRAIN_SCRIPT_PATH="$MODULE" CHECKPOINT_DIR="$CKDIR" \
   CHECKPOINT_STEPS="$STEP" OE_LOOP_EVAL_FROM_TRAIN_CONFIG=1 PYTHONPATH="$REPO" \
@@ -120,7 +145,7 @@ for tasks in "${LINES[@]}"; do
     "--trainer.callbacks.downstream_evaluator.run_on_test=$TEST" \
     "--trainer.callbacks.wandb.project=$WANDB_PROJECT" \
     "--trainer.callbacks.wandb.group=$WANDB_GROUP" \
-    "--trainer.callbacks.wandb.name=$name" $EXTRA_OVERRIDES > "$log" 2>&1
+    "--trainer.callbacks.wandb.name=$name" $worker_overrides $EXTRA_OVERRIDES > "$log" 2>&1
   rc=$?
   url=$(grep -oE 'beaker.org/ex/[A-Z0-9]+' "$log" | head -1)
   extra=""
@@ -128,4 +153,5 @@ for tasks in "${LINES[@]}"; do
   echo "$name exit=$rc ${url:-} $extra  (log $log)" | tee -a "$LOG_DIR/launches.txt"
   i=$((i + 1))
 done
+rm -f "$WORKERS_FILE"
 [ "$MODE" = launch ] && echo "Check each job's log tail until it is past model load: beaker experiment logs <id> | tail"

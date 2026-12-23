@@ -11,7 +11,7 @@ so it is likely bound by reading the eval data, not by the model).
 ``/weka/dfive-default/josiah/fast_recipe/research/eval_pipeline.md``). It runs in about
 35 min of eval time on the reference model.
 
-    python scripts/fast_recipe/eval_bins.py all|screen   # one comma-separated bin per line
+    python scripts/fast_recipe/eval_bins.py all|one|screen   # one comma-separated bin per line
 """
 
 import sys
@@ -81,6 +81,11 @@ SCREEN_BINS: tuple[tuple[str, ...], ...] = (
     ),
 )
 SCREEN_TASKS: tuple[str, ...] = tuple(name for b in SCREEN_BINS for name in b)
+# All 32 in one job, in FINAL_BINS order: for models too cheap to need six GPUs (the
+# untrained floors in floors/). On the reference model this would be about 10.6 h of
+# embedding (bound by eval data loading, not the model): pair it with the launcher's
+# EVAL_NUM_WORKERS to stay under a job's time limit.
+ONE_BIN: tuple[tuple[str, ...], ...] = (FINAL_TASKS,)
 # predicted 32-config mean = SCREEN_FIT[0] + SCREEN_FIT[1] * screen mean (both x100).
 # The reference: screen 79.42 -> predicted 65.52 (actual 65.61).
 SCREEN_FIT: tuple[float, float] = (2.087, 0.7988)
@@ -90,12 +95,14 @@ assert set(SCREEN_TASKS) <= set(FINAL_TASKS)
 
 
 def bins(which: str) -> tuple[tuple[str, ...], ...]:
-    """``all`` -> the six final-eval bins; ``screen`` -> the one screening bin."""
+    """``all``: the six final-eval bins; ``one``: all 32 in one; ``screen``: the screen."""
     if which == "all":
         return FINAL_BINS
+    if which == "one":
+        return ONE_BIN
     if which == "screen":
         return SCREEN_BINS
-    raise ValueError(f"unknown bin set {which!r} (all|screen)")
+    raise ValueError(f"unknown bin set {which!r} (all|one|screen)")
 
 
 if __name__ == "__main__":
