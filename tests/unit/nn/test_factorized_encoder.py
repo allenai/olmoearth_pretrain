@@ -387,9 +387,13 @@ def test_checkpoint_round_trip(
     assert ta.sentinel2_l2a.shape[-1] == 768
 
 
-def test_recipe_module_exports_the_eval_builders() -> None:
+@pytest.mark.parametrize("name", ["lean_fact_base", "lean_fact_dec768"])
+def test_recipe_module_exports_the_eval_builders(name: str) -> None:
     """Final-eval jobs import these from the module; its path is its MODULE_PATH."""
-    module = recipe_module()
+    import importlib
+
+    sys.path.insert(0, str(REPO / "scripts" / "fast_recipe"))
+    module = importlib.import_module(name)
     for name in (
         "build_common_components",
         "build_model_config",
@@ -398,6 +402,7 @@ def test_recipe_module_exports_the_eval_builders() -> None:
         "build_trainer_config",
     ):
         assert callable(getattr(module, name)), name
+    assert module.__file__ is not None
     assert (REPO / module.MODULE_PATH).resolve() == Path(module.__file__).resolve()
 
 

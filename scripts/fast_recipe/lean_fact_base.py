@@ -11,8 +11,9 @@ sub-patch offset loss, projection-only frozen 768-d targets) except:
 * the decoder (same interface: cross-attends the d768 location tokens, predicts the 768-d
   targets) is ``DECODER_DEPTH`` blocks at ``DECODER_DIM``.
 
-About 4x fewer training FLOPs per sample than ViT-B v1.3 on the ``v13_like`` buckets
-(``research/factorized_encoder.md``). Training: the lean path (``lean_common``), compact
+3.7x fewer training FLOPs per sample than ViT-B v1.3 on the ``v13_like`` buckets
+(measured, ``scripts/fast_recipe/lean_flops.py``; ``research/factorized_encoder.md``).
+``lean_fact_dec768.py`` is the same model with the v1.3 decoder. Training: the lean path (``lean_common``), compact
 32 px crops, fixed shape buckets, one CUDA graph per bucket, ``BATCH`` samples per step,
 peak LR ``LR``, ``WARMUP`` warmup steps, then a cosine over the wall-clock budget.
 
