@@ -43,7 +43,11 @@ from olmoearth_pretrain.train.train_module.lean_latent_mim import (  # noqa: E40
     LeanLatentMIMTrainModuleConfig,
 )
 
-COMPACT_DIR = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+# FR_LEAN_COMPACT_DIR picks another set in the same format, e.g. .../datasets/fr_c32x2
+# (all 1.139M samples x 2 windows).
+COMPACT_DIR = os.environ.get(
+    "FR_LEAN_COMPACT_DIR", "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+)
 # Rows kept in RAM by default: ~655 KB each, so 200k rows is ~131 GB of the job's 230 GB.
 DEFAULT_RAM_ROWS = 200_000
 

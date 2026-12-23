@@ -329,13 +329,22 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
 
 
 def plan(args: argparse.Namespace) -> tuple[np.ndarray, np.ndarray]:
-    """The source sample of each row and its crop's top-left pixel (seeded)."""
+    """The source sample of each row and its crop's top-left pixel (seeded).
+
+    With one window per sample, the rows are a seeded permutation of the samples and
+    each row draws its window. With ``--windows-per-sample K > 1``, every sample gets
+    K independent windows (one draw per (sample, window) pair) and the rows are a
+    seeded permutation of the pairs. Either way any prefix of the rows is a uniform
+    random subset.
+    """
     path = os.path.join(args.out, PLAN_FNAME)
+    windows = args.windows_per_sample
     if os.path.exists(path):
         saved = np.load(path)
         if (
             int(saved["seed"]) != args.seed
             or int(saved["crop_px"]) != args.crop_px
+            or int(saved.get("windows_per_sample", 1)) != windows
             or (
                 args.num_rows is not None
                 and len(saved["source_index"]) != args.num_rows
@@ -348,19 +357,32 @@ def plan(args: argparse.Namespace) -> tuple[np.ndarray, np.ndarray]:
     )
     num_source = len(metadata)
     rng = np.random.default_rng(args.seed)
-    order = rng.permutation(num_source)
-    num_rows = args.num_rows if args.num_rows is not None else num_source
-    source_index = order[:num_rows].astype(np.int64)
-    crop_hw = rng.integers(
-        0, args.tile_px - args.crop_px + 1, size=(num_rows, 2)
-    ).astype(np.int16)
+    max_window = args.tile_px - args.crop_px + 1
+    extra: dict[str, np.ndarray] = {}
+    if windows == 1:
+        order = rng.permutation(num_source)
+        num_rows = args.num_rows if args.num_rows is not None else num_source
+        source_index = order[:num_rows].astype(np.int64)
+        crop_hw = rng.integers(0, max_window, size=(num_rows, 2)).astype(np.int16)
+    else:
+        num_pairs = num_source * windows
+        # Pair p is window p % windows of sample p // windows.
+        pair_crop_hw = rng.integers(0, max_window, size=(num_pairs, 2)).astype(np.int16)
+        order = rng.permutation(num_pairs)
+        num_rows = args.num_rows if args.num_rows is not None else num_pairs
+        pair_index = order[:num_rows].astype(np.int64)
+        source_index = pair_index // windows
+        crop_hw = pair_crop_hw[pair_index]
+        extra["pair_index"] = pair_index
     np.savez(
         path,
         seed=args.seed,
         crop_px=args.crop_px,
         num_source=num_source,
+        windows_per_sample=windows,
         source_index=source_index,
         crop_hw=crop_hw,
+        **extra,
     )
     return source_index, crop_hw
 
@@ -508,6 +530,7 @@ def finalize(
         "num_valid_rows": int(index["valid"].sum()),
         "source": args.source,
         "seed": args.seed,
+        "windows_per_sample": args.windows_per_sample,
         "modalities": [
             {
                 "name": layout.name,
@@ -558,6 +581,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--crop-px", type=int, default=32)
     parser.add_argument("--tile-px", type=int, default=128)
     parser.add_argument("--seed", type=int, default=20261222)
+    parser.add_argument(
+        "--windows-per-sample",
+        type=int,
+        default=1,
+        help="independent windows per sample; rows permute the (sample, window) pairs",
+    )
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--chunk-rows", type=int, default=256)
     parser.add_argument("--modalities", nargs="+", default=DEFAULT_MODALITIES)

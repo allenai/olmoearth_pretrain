@@ -16,6 +16,9 @@ from recipe_common import v13  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
 
 MODULE_PATH = "scripts/fast_recipe/lean_v13_small.py"
+# Final-eval jobs (checkpoint_sweep_evals) rebuild the model with this; without it they
+# fall back to default components (another tokenization) and the checkpoint will not load.
+build_common_components = v13.build_common_components
 SIZE_NAME = "small_shallow_decoder"
 POOLER_DIM = 384
 BATCH = 128
