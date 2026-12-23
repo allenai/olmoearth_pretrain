@@ -9,7 +9,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import h5py
 
@@ -43,6 +43,9 @@ from olmoearth_pretrain.datatypes import (
 )
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.types import ArrayTensor
+
+if TYPE_CHECKING:
+    from olmoearth_pretrain.data.compact_dataset import CompactCropDataset
 
 logger = logging.getLogger(__name__)
 
@@ -1282,6 +1285,17 @@ class OlmoEarthDatasetConfig(Config):
     precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
     # See OlmoEarthDataset: read only each sample's crop (same samples).
     read_crop_only: bool = False
+    # If set, build a CompactCropDataset over this compact crop set instead of reading
+    # the H5 files (see olmoearth_pretrain.data.compact_dataset). Every sample is then
+    # the set's fixed crop, so the data loader's tile_size must be at most its crop_px.
+    compact_crop_dir: str | None = None
+    # With compact_crop_dir: use only the first this-many rows (a random subset).
+    compact_num_samples: int | None = None
+    # With compact_crop_dir: threads per process reading a sample's modalities
+    # concurrently (helps when reading from Weka), and whether to read the rows in use
+    # into the page cache in prepare(). See CompactCropDataset.
+    compact_read_threads: int = 0
+    compact_prewarm: bool = False
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
@@ -1315,10 +1329,22 @@ class OlmoEarthDatasetConfig(Config):
         """Get the cache directory."""
         return UPath(self.cache_dir)
 
-    def build(self) -> OlmoEarthDataset:
+    def build(self) -> OlmoEarthDataset | CompactCropDataset:
         """Build the dataset."""
         self.validate()
-        kwargs = self.as_dict(exclude_none=True, recurse=False)
+        if self.compact_crop_dir is not None:
+            return self._build_compact()
+        if (
+            self.compact_num_samples is not None
+            or self.compact_read_threads
+            or self.compact_prewarm
+        ):
+            raise ValueError("the compact_* options need compact_crop_dir")
+        kwargs = {
+            key: value
+            for key, value in self.as_dict(exclude_none=True, recurse=False).items()
+            if not key.startswith("compact_")
+        }
         kwargs["h5py_dir"] = self.h5py_dir_upath
         kwargs["cache_dir"] = (
             self.cache_dir_upath if self.cache_dir is not None else None
@@ -1326,6 +1352,37 @@ class OlmoEarthDatasetConfig(Config):
         kwargs["dtype"] = self.get_numpy_dtype()
         logger.info(f"OlmoEarthDataset kwargs: {kwargs}")
         return OlmoEarthDataset(**kwargs)
+
+    def _build_compact(self) -> CompactCropDataset:
+        """The CompactCropDataset that compact_crop_dir selects."""
+        from olmoearth_pretrain.data.compact_dataset import CompactCropDatasetConfig
+
+        unsupported = {
+            "apply_cutmix": self.apply_cutmix,
+            "filter_idx_file": self.filter_idx_file,
+            "precomputed_modalities": self.precomputed_modalities,
+            "samples_per_sec": self.samples_per_sec,
+        }
+        if any(unsupported.values()):
+            raise ValueError(
+                "compact_crop_dir does not support "
+                f"{[k for k, v in unsupported.items() if v]}"
+            )
+        if self.cache_dir is not None:
+            logger.warning("compact_crop_dir: cache_dir is ignored")
+        config = CompactCropDatasetConfig(
+            compact_dir=self.compact_crop_dir,  # type: ignore[arg-type]
+            training_modalities=self.training_modalities,
+            dtype=self.dtype,
+            normalize=self.normalize,
+            num_samples=self.compact_num_samples,
+            dataset_percentage=self.dataset_percentage,
+            seed=self.seed,
+            read_threads=self.compact_read_threads,
+            prewarm=self.compact_prewarm,
+        )
+        logger.info(f"Building CompactCropDataset: {config}")
+        return config.build()
 
 
 HeliosSample = _deprecated_class_alias(
