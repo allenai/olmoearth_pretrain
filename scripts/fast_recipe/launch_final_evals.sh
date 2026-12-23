@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|screen] [--dry]
+#       [--test] [--bins all|screen] [--only I,J,...] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
@@ -15,6 +15,9 @@
 #   --test            also score the test split (run_on_test=true): adds eval/test/<config>;
 #                     the headline eval/<config> stays the val split. Names get _test.
 #   --bins            all (default): the six final_bins jobs; screen: one ~45 min job
+#   --only            launch only these bins (0-based indices into --bins, e.g. 0,1); names
+#                     keep their index (<prefix>_p<i>), so a set launched a few bins at a
+#                     time still scores as one arm (to cap the GPUs in use)
 #   --dry             dry_run_evaluate for every job (no launch; prints the resolved config)
 #
 # Environment (defaults):
@@ -31,14 +34,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
 PY=${PY:-$REPO/.venv/bin/python}
 
-if [ $# -lt 4 ]; then sed -n '2,32p' "$0"; exit 2; fi
+if [ $# -lt 4 ]; then sed -n '2,31p' "$0"; exit 2; fi
 CKDIR=$1; STEP=$2; MODULE=$3; PREFIX=$4; shift 4
-TEST=false; BINS=all; MODE=launch
+TEST=false; BINS=all; MODE=launch; ONLY=
 while [ $# -gt 0 ]; do
   case $1 in
     --test) TEST=true ;;
     --bins) BINS=$2; shift ;;
     --bins=*) BINS=${1#--bins=} ;;
+    --only) ONLY=$2; shift ;;
+    --only=*) ONLY=${1#--only=} ;;
     --dry) MODE=dry ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
@@ -100,9 +105,10 @@ print(f"{module}: has all {len(wanted)} requested tasks")
 EOF
 
 cmd=launch_evaluate; [ "$MODE" = dry ] && cmd=dry_run_evaluate
-echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
+echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS${ONLY:+ only=$ONLY} test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
 i=0
 for tasks in "${LINES[@]}"; do
+  if [ -n "$ONLY" ] && [[ ",$ONLY," != *",$i,"* ]]; then i=$((i + 1)); continue; fi
   if [ "$BINS" = screen ]; then name=${PREFIX}_screen$SUFFIX; else name=${PREFIX}_p$i$SUFFIX; fi
   log=$LOG_DIR/$name.$MODE.log
   # shellcheck disable=SC2086
