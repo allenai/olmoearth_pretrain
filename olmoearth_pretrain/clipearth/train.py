@@ -960,6 +960,15 @@ def main() -> None:
         help="with --native, also train these leading dims, e.g. 64",
     )
     parser.add_argument(
+        "--rd_vocab",
+        default="",
+        help="text file of unlabeled texts (one per line): a relational distillation term keeps the head's "
+        "text-text similarity rows close to the frozen encoder's over random batches of them (KgCoOp/LASP-style)",
+    )
+    parser.add_argument("--rd_weight", type=float, default=0.0, help="weight of the --rd_vocab term")
+    parser.add_argument("--rd_batch", type=int, default=512, help="texts per step for the --rd_vocab term")
+    parser.add_argument("--rd_temp", type=float, default=0.05, help="softmax temperature of the --rd_vocab term")
+    parser.add_argument(
         "--center",
         default="",
         help="with --native, npz of center_<dims> global mean unit vectors: score "
@@ -1246,6 +1255,22 @@ def main() -> None:
             args.text_cache or None,
         )
     ).to(device)
+
+    rd_emb = None
+    if args.rd_vocab and args.rd_weight > 0:
+        rd_texts = [t for t in open(args.rd_vocab).read().split("\n") if t.strip()]
+        rd_emb = torch.from_numpy(
+            encode_texts(
+                rd_texts,
+                args.text_model,
+                args.device,
+                args.text_prefix,
+                args.text_dims,
+                args.text_onnx_file,
+                args.text_cache or None,
+            )
+        ).to(device)
+        logger.info(f"relational distillation over {len(rd_texts)} texts, weight {args.rd_weight}")
 
     emb = np.stack(embeddings).astype(np.float32)
     del embeddings
@@ -1617,6 +1642,14 @@ def main() -> None:
                     )
                 )
         loss = sum(losses) / len(losses)
+        if rd_emb is not None:
+            pick = torch.randint(len(rd_emb), (args.rd_batch,), device=device)
+            raw = rd_emb[pick]
+            head = F.normalize(model.embed_text(raw), dim=-1)
+            off = ~torch.eye(len(pick), dtype=torch.bool, device=device)
+            target = torch.softmax((raw @ raw.T)[off].view(len(pick), -1) / args.rd_temp, dim=1)
+            logp = torch.log_softmax((head @ head.T)[off].view(len(pick), -1) / args.rd_temp, dim=1)
+            loss = loss + args.rd_weight * F.kl_div(logp, target, reduction="batchmean")
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
