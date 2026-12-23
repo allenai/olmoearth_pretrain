@@ -45,7 +45,7 @@ from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from olmoearth_pretrain.data.lean_loader import LeanBatch, LeanDataLoader, LeanRawBatch
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
 from olmoearth_pretrain.train.lean.buckets import (
@@ -187,6 +187,16 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             projector without new parameters.
         dense_same_sample_negatives: Dense: other locations of the same sample are
             negatives (False: only other samples' locations are).
+        skip_unused_tokens: Exact speed-up (same losses and gradients up to float
+            rounding): with each bucket's static token bounds, patch-embed only the
+            encoder-visible tokens, project targets only for the decoded tokens (the
+            only ones the loss reads), let the v1.3 AttentionPooler read the compacted
+            visible tokens, and run the decoder's output projection on decoded tokens
+            only.
+        supervision_direct: Exact speed-up (same function up to float rounding): the
+            supervision heads predict at the target resolution directly instead of
+            ``max_patch_size^2`` sub-pixels per location token that are then bilinearly
+            resized (``SupervisionHead._direct_prediction``).
     """
 
     cuda_graphs: bool = True
@@ -203,6 +213,8 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     dense_tokens: str = "teacher"
     dense_projector: bool = True
     dense_same_sample_negatives: bool = True
+    skip_unused_tokens: bool = False
+    supervision_direct: bool = False
 
     def build(
         self,
@@ -248,6 +260,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         dense_tokens: str = "teacher",
         dense_projector: bool = True,
         dense_same_sample_negatives: bool = True,
+        skip_unused_tokens: bool = False,
+        supervision_direct: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -281,6 +295,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if sdpa_backends
             else None
         )
+        self.skip_unused_tokens = skip_unused_tokens
+        if supervision_direct:
+            head = self.model.supervision_head
+            if head is None:
+                raise ValueError("supervision_direct needs supervision heads")
+            head.direct_resolution = True
         self._init_views(
             num_views,
             view_contrast,
@@ -543,6 +563,32 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
 
     # ------------------------------------------------------------------ step
+
+    def _unused_token_skips(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> tuple[dict[str, int] | None, dict[str, tuple[Tensor, int]] | None, bool]:
+        """``skip_unused_tokens``: the active bucket's static bounds (see the config)."""
+        bounds = self._active_bounds
+        if not self.skip_unused_tokens or bounds is None:
+            return None, None, False
+        only_decode = set(getattr(self.masking_strategy, "only_decode_modalities", []))
+        embeddings = self.model.encoder.patch_embeddings
+        target_select: dict[str, tuple[Tensor, int]] = {}
+        for name in bounds.encoded_per_bandset:
+            if name in only_decode or getattr(batch, name, None) is None:
+                continue
+            mask = getattr(batch, batch.get_masked_modality_name(name))
+            target_select[name] = (
+                embeddings.token_mask(mask, name, patch_size)
+                == MaskValue.DECODER.value,
+                bounds.decoded_per_modality[name],
+            )
+        encoder_select = {
+            name: bound
+            for name, bound in bounds.encoded_per_bandset.items()
+            if name not in only_decode
+        }
+        return encoder_select, target_select, True
 
     def loss_fn(self, pred: Any, targets: Any) -> Tensor:
         """The base loss, scored over each modality's decode bound when enabled."""

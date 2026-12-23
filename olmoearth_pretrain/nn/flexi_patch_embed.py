@@ -250,28 +250,15 @@ class FlexiPatchEmbed(nn.Module):
             x, "(n h w) c ph pw -> n c (h ph) (w pw)", n=n, h=h_patches, w=w_patches
         )
 
-    def forward(
-        self,
-        x: Tensor,
-        patch_size: int | tuple[int, int] | None = None,
+    def _to_base_patch_size(
+        self, x: Tensor, patch_size: int | tuple[int, int] | None
     ) -> Tensor:
-        """Forward pass for the FlexiPatchEmbed module.
-
-        Args:
-            x: Input tensor with shape [b, h, w, (t), c]
-            patch_size: Requested patch size to use for the embedding. If None, uses the base patch size.
-        """
-        batch_size = x.shape[0]
-        has_time_dim = len(x.shape) == 5
-        num_timesteps = x.shape[3] if has_time_dim else 0
-
-        if has_time_dim:
+        """``[b, h, w, (t), c]`` -> ``[(b t), c, H, W]``, resized so patches are base-sized."""
+        if len(x.shape) == 5:
             x = rearrange(x, "b h w t c -> (b t) c h w")
         else:
             x = rearrange(x, "b h w c -> b c h w")
-
         req_patch_size = self._resolve_patch_size(patch_size)
-
         if req_patch_size != self.base_patch_size:
             if self.per_patch_resize:
                 x = self._resize_per_patch(x, req_patch_size)
@@ -287,6 +274,70 @@ class FlexiPatchEmbed(nn.Module):
                     mode=self.interpolation,
                     antialias=self.antialias,
                 )
+        return x
+
+    def forward_selected(
+        self,
+        x: Tensor,
+        patch_size: int | tuple[int, int] | None,
+        index: Tensor,
+    ) -> Tensor:
+        """Embed only the tokens at ``index``: the same values as :meth:`forward`'s.
+
+        The resize still runs on the whole image (whole-image interpolation reads across
+        patch borders), then only the selected patches go through the per-pixel MLP, the
+        projection and the norm, which act on each pixel or patch alone, so the selected
+        tokens get the values :meth:`forward` gives them (up to GEMM rounding).
+
+        Args:
+            x: ``[b, h, w, (t), c]`` input, as for :meth:`forward`.
+            patch_size: As for :meth:`forward`.
+            index: ``[b, k]`` long, flat token indices in :meth:`forward`'s output order
+                (``h, w, t`` row-major).
+
+        Returns:
+            ``[b, k, embedding_size]``.
+        """
+        if not self.use_linear_patch_embed:
+            raise NotImplementedError("forward_selected needs use_linear_patch_embed")
+        batch_size = x.shape[0]
+        num_timesteps = x.shape[3] if len(x.shape) == 5 else 1
+        x = self._to_base_patch_size(x, patch_size)
+        p_h, p_w = self.base_patch_size
+        patches = rearrange(
+            x,
+            "(b t) c (h p1) (w p2) -> b (h w t) (p1 p2) c",
+            b=batch_size,
+            t=num_timesteps,
+            p1=p_h,
+            p2=p_w,
+        )
+        k = index.shape[1]
+        patches = patches.gather(
+            1, index[:, :, None, None].expand(-1, -1, *patches.shape[2:])
+        )
+        if self.pixel_proj is not None:
+            patches = self.pixel_proj(patches)
+        out = self.proj(patches.reshape(batch_size, k, -1))
+        if self.post_proj is not None:
+            out = self.post_proj(out)
+        return self.norm(out)
+
+    def forward(
+        self,
+        x: Tensor,
+        patch_size: int | tuple[int, int] | None = None,
+    ) -> Tensor:
+        """Forward pass for the FlexiPatchEmbed module.
+
+        Args:
+            x: Input tensor with shape [b, h, w, (t), c]
+            patch_size: Requested patch size to use for the embedding. If None, uses the base patch size.
+        """
+        batch_size = x.shape[0]
+        has_time_dim = len(x.shape) == 5
+        num_timesteps = x.shape[3] if has_time_dim else 0
+        x = self._to_base_patch_size(x, patch_size)
 
         p_h, p_w = self.base_patch_size
         h_patches, w_patches = x.shape[-2] // p_h, x.shape[-1] // p_w

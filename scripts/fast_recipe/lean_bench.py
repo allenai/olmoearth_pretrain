@@ -52,6 +52,7 @@ from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E40
 from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     BUCKET_PRESETS,
     LeanBucket,
+    cap_location_queries,
 )
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
@@ -352,6 +353,18 @@ def main() -> None:
         choices=["none", "instance", "dense"],
         help="lean path, --views 2: the view contrast (default instance)",
     )
+    p.add_argument(
+        "--skip-unused", action="store_true", help="lean: skip_unused_tokens (exact)"
+    )
+    p.add_argument(
+        "--sup-direct", action="store_true", help="lean: supervision_direct (exact)"
+    )
+    p.add_argument(
+        "--max-queries",
+        type=int,
+        default=None,
+        help="cap location queries per sample (coarser query patch sizes)",
+    )
     p.add_argument("--device", default="cuda")
     p.add_argument("--io-threads", type=int, default=16)
     p.add_argument("--out", default=None)
@@ -367,7 +380,7 @@ def main() -> None:
 
     size_name, pooler_dim = SIZES[args.size]
     common = common_components(f"lean_bench_{args.size}")
-    buckets = parse_buckets(args)
+    buckets = cap_location_queries(parse_buckets(args), args.max_queries)
     weights = np.array([b.weight for b in buckets], dtype=np.float64)
     weights /= weights.sum()
     results: dict[str, Any] = {
@@ -439,6 +452,8 @@ def main() -> None:
         if args.views > 1:
             extra["num_views"] = args.views
             extra["view_contrast"] = args.contrast or "instance"
+        extra["skip_unused_tokens"] = args.skip_unused
+        extra["supervision_direct"] = args.sup_direct
         module = LeanLatentMIMTrainModuleConfig(
             **fields,
             cuda_graphs=graphs,

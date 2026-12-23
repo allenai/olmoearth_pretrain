@@ -67,9 +67,14 @@ class FrozenTargetProjection(nn.Module):
         x: MaskedOlmoEarthSample,
         patch_size: int,
         token_exit_cfg: dict[str, int] | None = None,
+        token_select: dict[str, tuple[torch.Tensor, int]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Compute exit-0 targets: patch embeddings + optional projector."""
+        """Compute exit-0 targets: patch embeddings + optional projector.
+
+        ``token_select``: project only these tokens (see
+        ``MultiModalPatchEmbeddings.forward``); the others are zero.
+        """
         if token_exit_cfg is not None and any(
             exit_depth > 0 for exit_depth in token_exit_cfg.values()
         ):
@@ -78,7 +83,9 @@ class FrozenTargetProjection(nn.Module):
                 f"exit depths 0, got {token_exit_cfg}. Use the full target "
                 "encoder (projection_only_target=False) for deeper exits."
             )
-        patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
+        patchified_tokens_and_masks = self.patch_embeddings.forward(
+            x, patch_size, token_select=token_select
+        )
         output = TokensAndMasks(**patchified_tokens_and_masks)
         if self.embedding_projector is not None:
             output = self.embedding_projector(output)
@@ -148,6 +155,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         only_decode_modalities: list[str] = [],
         max_length_of_unmasked_tokens: int | None = None,
         max_length_of_decoded_tokens: int | None = None,
+        encoder_select_bounds: dict[str, int] | None = None,
+        skip_unused_outputs: bool = False,
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -176,6 +185,14 @@ class LatentMIM(nn.Module, DistributedMixins):
                 their sequences to it without reading it from the masks (a host
                 sync, and a graph break under torch.compile).
             max_length_of_decoded_tokens: The same for ``MaskValue.DECODER`` tokens.
+            encoder_select_bounds: Exact training speed-up: per modality, a bound on a
+                sample's ``MaskValue.ONLINE_ENCODER`` tokens per band set; the encoder
+                then patch-embeds only those (``Encoder.forward``'s
+                ``embed_select_bounds``).
+            skip_unused_outputs: Exact training speed-up: the AttentionPooler reads the
+                compacted visible tokens and the decoder projects only the decoded
+                tokens (their other outputs are zero, which the latent-MIM loss never
+                reads).
 
         Returns:
             latent: embeddings from encoder
@@ -192,12 +209,18 @@ class LatentMIM(nn.Module, DistributedMixins):
                 takes a token sequence.
         """
         # TODO: Input And outputs here are not consistent between encoder and decoder need a tokensandmaks++
+        speedups: dict[str, Any] = {}
+        if encoder_select_bounds is not None:
+            speedups["embed_select_bounds"] = encoder_select_bounds
+        if skip_unused_outputs:
+            speedups["compact_pooler_read"] = True
         output_dict = self.encoder(
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
             only_decode_modalities=only_decode_modalities,
             max_length=max_length_of_unmasked_tokens,
+            **speedups,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
@@ -222,6 +245,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             decoder_kwargs["max_length_of_decoded_tokens"] = (
                 max_length_of_decoded_tokens
             )
+        if skip_unused_outputs:
+            decoder_kwargs["decoded_only_output"] = True
         decoded = self.decoder(
             latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
         )

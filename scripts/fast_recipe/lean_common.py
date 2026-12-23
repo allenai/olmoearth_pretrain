@@ -21,6 +21,13 @@ warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh),
 opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
 ``FR_EMA``), also settable from a module through the builders' arguments.
 
+Speed-ups (default off; ``research/factorized_encoder.md``, Part F):
+``FR_LEAN_SKIP_UNUSED=1`` (exact: embed only visible tokens, project targets only for
+decoded tokens, compact pooler read, decoder output only for decoded tokens),
+``FR_LEAN_SUP_DIRECT=1`` (exact: supervision heads predict at the target resolution
+directly), ``FR_LEAN_MAX_QUERIES=<n>`` (changes training: buckets with more than ``n``
+location queries per sample get coarser query patch sizes).
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -89,6 +96,11 @@ def build_dataloader_config(
         tokenization_config=base.tokenization_config,
         bucket_preset=os.environ.get("FR_LEAN_BUCKETS", "v13_like"),
         num_io_threads=int(os.environ.get("FR_LEAN_IO_THREADS", 16)),
+        bucket_max_location_queries=(
+            int(os.environ["FR_LEAN_MAX_QUERIES"])
+            if os.environ.get("FR_LEAN_MAX_QUERIES")
+            else None
+        ),
     )
 
 
@@ -166,6 +178,8 @@ def build_train_module_config(
     config = LeanLatentMIMTrainModuleConfig(
         **fields,
         compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1",
+        skip_unused_tokens=_env_flag("FR_LEAN_SKIP_UNUSED", False),
+        supervision_direct=_env_flag("FR_LEAN_SUP_DIRECT", False),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr

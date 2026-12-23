@@ -16,7 +16,7 @@ exactly as the batch-maximum padding is today.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -192,12 +192,15 @@ class TokenBounds:
         decoder: Most ``DECODER`` tokens a sample can have.
         decoded_per_modality: Most ``DECODER`` tokens per modality (over its band sets).
         tokens_per_modality: All tokens of each modality (over its band sets).
+        encoded_per_bandset: Most ``ONLINE_ENCODER`` tokens of any one band set of
+            each encodable modality.
     """
 
     encoder: int
     decoder: int
     decoded_per_modality: dict[str, int]
     tokens_per_modality: dict[str, int]
+    encoded_per_bandset: dict[str, int] = field(default_factory=dict)
 
 
 def _f32_floor(n: int, ratio: float) -> int:
@@ -270,6 +273,11 @@ def token_bounds(
 
     tokens_per_modality: dict[str, int] = {}
     decoded_per_modality: dict[str, int] = {}
+    encoded_per_bandset: dict[str, int] = {}
+    for unit, enc in zip(encodable, enc_u):
+        encoded_per_bandset[unit.modality] = max(
+            encoded_per_bandset.get(unit.modality, 0), min(enc, unit_tokens(unit))
+        )
     for unit, dec in zip(encodable, dec_u):
         tokens_per_modality[unit.modality] = tokens_per_modality.get(
             unit.modality, 0
@@ -292,4 +300,42 @@ def token_bounds(
             for name, n in decoded_per_modality.items()
         },
         tokens_per_modality=tokens_per_modality,
+        encoded_per_bandset=encoded_per_bandset,
     )
+
+
+def cap_location_queries(
+    buckets: list[LeanBucket], max_queries: int | None
+) -> list[LeanBucket]:
+    """Coarsen per-pixel location queries so no bucket has more than ``max_queries``.
+
+    A bucket over the cap gets the smallest location-query patch size that divides its
+    patch size, is at least its current one and keeps it under the cap (the patch size
+    itself, one query per token, if none does). Buckets that become identical are merged,
+    their weights summed. None returns the buckets unchanged.
+    """
+    if max_queries is None:
+        return list(buckets)
+    merged: dict[tuple[int, int, int, int], LeanBucket] = {}
+    for bucket in buckets:
+        q = bucket.query_patch_size
+        if bucket.num_location_queries > max_queries:
+            choices = [
+                d
+                for d in range(q, bucket.patch_size + 1)
+                if bucket.patch_size % d == 0
+                and (bucket.pixels // d) ** 2 <= max_queries
+            ]
+            q = choices[0] if choices else bucket.patch_size
+        new = LeanBucket(
+            patch_size=bucket.patch_size,
+            grid=bucket.grid,
+            timesteps=bucket.timesteps,
+            location_query_patch_size=q,
+            weight=bucket.weight,
+        )
+        if new.key in merged:
+            merged[new.key].weight += new.weight
+        else:
+            merged[new.key] = new
+    return list(merged.values())
