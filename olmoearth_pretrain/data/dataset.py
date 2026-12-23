@@ -32,6 +32,11 @@ from olmoearth_pretrain.data.constants import (
     ModalitySpec,
 )
 from olmoearth_pretrain.data.normalize import Normalizer, Strategy
+from olmoearth_pretrain.data.osm_labels import (
+    OsmLabelStore,
+    merge_osm_labels,
+    replaceable_ids,
+)
 from olmoearth_pretrain.data.text_embedding import TextEmbeddingTable
 from olmoearth_pretrain.data.text_holdout import TextHoldout
 from olmoearth_pretrain.data.text_labels import LabelVocabulary
@@ -412,6 +417,7 @@ class OlmoEarthDataset(Dataset):
         label_vocab_dir: str | None = None,
         text_holdout_spec: str | None = None,
         text_emb_dir: str | None = None,
+        osm_label_dir: str | None = None,
     ):
         """Initialize the dataset.
 
@@ -448,6 +454,9 @@ class OlmoEarthDataset(Dataset):
             text_emb_dir: Text embedding table (data/text_embedding.py) for the
                 text_emb modality, derived from text_label after the holdout; required
                 when text_emb is a training modality (text_label must be one too).
+            osm_label_dir: OsmLabelStore (data/osm_labels.py) for this h5py_dir: its
+                ClipEarth OSM categories are merged into text_label's OSM channel.
+                Without one, that channel comes from openstreetmap_raster alone.
 
         Returns:
             None
@@ -509,6 +518,24 @@ class OlmoEarthDataset(Dataset):
             if label_vocab_dir is None:
                 raise ValueError("text_label needs label_vocab_dir")
             self.labels = LabelVocabulary.load(label_vocab_dir)
+
+        self.osm_labels: OsmLabelStore | None = None
+        if osm_label_dir is not None:
+            if self.labels is None:
+                raise ValueError("osm_label_dir needs text_label")
+            self.osm_labels = OsmLabelStore(osm_label_dir)
+            made_for = self.osm_labels.meta["h5py_dir"].rstrip("/")
+            if made_for != str(h5py_dir).rstrip("/"):
+                raise ValueError(
+                    f"OSM labels in {osm_label_dir} were made for {made_for}"
+                )
+            self._osm_label_table = self.osm_labels.id_table(self.labels)
+            self._osm_replaceable = replaceable_ids(self.labels)
+            logger.info(
+                f"OSM label store {osm_label_dir}: "
+                f"{int((self._osm_label_table != MISSING_VALUE).sum())} of "
+                f"{len(self.osm_labels.names)} categories in the vocabulary"
+            )
 
         self.text_emb: TextEmbeddingTable | None = None
         if Modality.TEXT_EMB.name in training_modalities:
@@ -978,8 +1005,11 @@ class OlmoEarthDataset(Dataset):
             index, present, height, width
         )
 
-    def _add_text_label(self, sample_dict: dict[str, Any]) -> None:
-        """Add text_label from the window's raw label layers, if they give any label."""
+    def _add_text_label(self, sample_dict: dict[str, Any], index: int) -> None:
+        """Add text_label from the raw label layers and the OSM label store, if any.
+
+        Nothing is added when neither gives a label.
+        """
         assert self.labels is not None
         layers = {
             name: sample_dict[name]
@@ -987,6 +1017,13 @@ class OlmoEarthDataset(Dataset):
             if name in sample_dict
         }
         raster = self.labels.layer_raster(layers)
+        if self.osm_labels is not None:
+            raster = merge_osm_labels(
+                raster,
+                self.osm_labels.get(index),
+                self._osm_label_table,
+                self._osm_replaceable,
+            )
         if raster is not None:
             sample_dict[Modality.TEXT_LABEL.name] = raster
 
@@ -1028,7 +1065,7 @@ class OlmoEarthDataset(Dataset):
         if self.captions is not None:
             self._add_caption_cell(sample_dict, index)
         if self.labels is not None and Modality.TEXT_LABEL.name not in sample_dict:
-            self._add_text_label(sample_dict)
+            self._add_text_label(sample_dict, index)
         if self.text_masked_windows is not None:
             self._apply_text_holdout(sample_dict, index)
         if self.text_emb is not None and Modality.TEXT_LABEL.name in sample_dict:
@@ -1121,6 +1158,7 @@ class OlmoEarthDatasetConfig(Config):
     label_vocab_dir: str | None = None
     text_holdout_spec: str | None = None
     text_emb_dir: str | None = None
+    osm_label_dir: str | None = None
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
