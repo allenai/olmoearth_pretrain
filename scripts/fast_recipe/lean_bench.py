@@ -299,6 +299,9 @@ def main() -> None:
     p.add_argument("--base-forward-compile", action="store_true")
     p.add_argument("--lean-static-compile", action="store_true")
     p.add_argument("--probe", action="store_true", help="probe capture safety first")
+    p.add_argument(
+        "--profile", type=int, default=-1, help="bucket index to profile (graph replays)"
+    )
     p.add_argument("--flops", action="store_true")
     p.add_argument("--device", default="cuda")
     p.add_argument("--io-threads", type=int, default=16)
@@ -541,6 +544,32 @@ def main() -> None:
                         entry["base_mfu"] = flops / (entry["base_ms"] / 1e3) / H100_BF16_DENSE
                 save()
 
+    if args.profile >= 0 and lean is not None and cuda:
+        with Phase(results, "profile"):
+            from torch.profiler import ProfilerActivity, profile
+
+            i = args.profile
+            batch, _ = assembled[i]
+
+            def prof_step() -> None:
+                lean.run_lean_step(batch)
+                lean.optim_step()
+
+            for _ in range(3):
+                prof_step()
+            sync(device)
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                for _ in range(5):
+                    prof_step()
+                sync(device)
+            table = prof.key_averages().table(sort_by="cuda_time_total", row_limit=60)
+            results["profile_bucket"] = str(buckets[i])
+            results["profile_table"] = table
+            out_dir = os.path.dirname(args.out) if args.out else "/tmp"
+            prof.export_chrome_trace(os.path.join(out_dir, f"trace_{buckets[i]}.json"))
+            log.info(table)
+        save()
+
     # Weighted means over the bucket mix (each bucket timed on its own).
     for path in ("lean", "base"):
         ms = [results["buckets"][str(b)].get(f"{path}_ms") for b in buckets]
@@ -575,7 +604,13 @@ def main() -> None:
             start = time.perf_counter()
             for step in range(args.mixed_steps):
                 t_wait = time.perf_counter()
-                batch = next(it)
+                try:
+                    batch = next(it)
+                except StopIteration:
+                    loader.reset()
+                    loader.reshuffle()
+                    it = iter(loader)
+                    batch = next(it)
                 wait += time.perf_counter() - t_wait
                 out = lean.run_lean_step(batch)
                 lean.optim_step()
