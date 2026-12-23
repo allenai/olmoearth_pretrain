@@ -7,7 +7,7 @@ budget, single final checkpoint, evals off) are the v1.3 fast-recipe ones from
 
 * data: the compact 32x32 crop set (``COMPACT_DIR``) read raw by
   :class:`~olmoearth_pretrain.data.lean_loader.LeanDataLoader`, in RAM
-  (``FR_LEAN_RAM_ROWS`` rows, default all that fit) or by ``pread``;
+  (``FR_LEAN_RAM_ROWS`` rows, default 200k) or by ``pread`` of all rows (``FR_LEAN_RAM_ROWS=0``);
 * shapes: a fixed list of buckets (``FR_LEAN_BUCKETS``: a preset name, default
   ``v13_like``) instead of the continuous v1.3 shape sampler;
 * step: :class:`~olmoearth_pretrain.train.train_module.lean_latent_mim.LeanLatentMIMTrainModule`
@@ -96,7 +96,7 @@ def build_train_module_config(
         cast_linear_weights_once=False,
         compile_model=True,
         compile_model_forward=False,
-        scheduler=rc.time_budget_scheduler(warmup),
+        scheduler=rc.time_budget_scheduler(warmup, alpha_f=0.0),
     )
     config = LeanLatentMIMTrainModuleConfig(
         **fields, compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1"

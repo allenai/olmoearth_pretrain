@@ -345,11 +345,17 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._grads = [p.grad for p in with_grad]  # type: ignore[misc]
             return
         known = {id(p) for p in self._grad_params}
+        got = {id(p) for p in with_grad}
         new = [p for p in with_grad if id(p) not in known]
-        if new:
+        missing = len(known - got)
+        if new or missing:
+            # More: the persistent buffers cannot cover them. Fewer: those parameters
+            # would get a zero gradient (AdamW momentum and weight decay still apply)
+            # where the v1.3 step leaves grad=None and skips them.
             raise RuntimeError(
-                f"bucket {bucket} produced gradients for {len(new)} parameters the first "
-                "bucket did not; the persistent gradient buffers cannot cover them"
+                f"bucket {bucket} produced gradients for {len(new)} parameters the "
+                f"first bucket did not, and none for {missing} that it did; every "
+                "bucket must train the same parameters"
             )
 
     # ------------------------------------------------------------------ step
