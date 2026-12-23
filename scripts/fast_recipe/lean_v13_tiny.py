@@ -1,6 +1,6 @@
 """Fast recipe: the v1.3 model and objective at ViT-Ti on the lean 1-GPU path, 4 h budget.
 
-``v13_small.py`` (encoder width 192, pooler 192, 256 samples per step, peak LR 3e-4,
+``v13_small.py`` (encoder width 192, pooler 192, 160 samples per step, peak LR 3e-4 (256 runs out of memory),
 2,000 warmup steps, wall-clock cosine) trained by the lean path (``lean_common``).
 """
 
@@ -21,7 +21,7 @@ MODULE_PATH = "scripts/fast_recipe/lean_v13_tiny.py"
 build_common_components = v13.build_common_components
 SIZE_NAME = "tiny_shallow_decoder"
 POOLER_DIM = 192
-BATCH = 256
+BATCH = 160
 LR = 0.0003
 WARMUP = 2000
 
