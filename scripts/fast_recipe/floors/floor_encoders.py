@@ -26,13 +26,16 @@ Kinds:
     The normalized band values of every month: 12 calendar-month slots x 25 bands
     (S2 12, S1 2, Landsat 11) = 300 features per pixel. Values are centred on the
     pretraining mean (0.5 after the evals' 2-std normalization); a band missing in a month
-    (``MaskValue.MISSING``, e.g. Landsat gaps) is 0, i.e. the mean. Timesteps are
-    placed by their calendar month (several in one month are averaged), so a dataset
-    with other than 12 monthly steps still lands in the same slots.
+    (``MaskValue.MISSING``, e.g. Landsat gaps) is 0, i.e. the mean. With 12 timesteps
+    (the year-aligned datasets: one composite per calendar month) timestep t is slot t.
+    Their timestamps are capture dates, which can fall in a neighbouring month (an
+    "Aug 31" September composite), so they are not used for slotting. Other inputs are
+    placed by their timestamps' calendar month (several in one month are averaged).
 ``stats``
     Per band, over the months it is observed: mean, std, min, max and the first two
-    annual harmonics (cos/sin of 1 and 2 cycles per year, of the de-meaned series) =
-    8 x 25 = 200 features per pixel, centred like ``raw``.
+    annual harmonics (cos/sin of 1 and 2 cycles per year at each timestep's time of
+    year, placed like ``raw``'s slots, of the de-meaned series) = 8 x 25 = 200 features
+    per pixel, centred like ``raw``.
 
 The features are mapped to the two outputs by fixed Gaussian random projections (one
 for the 128-d student, one for the 768-d teacher), seeded, scaled by ``gain / sqrt(n)``
@@ -135,10 +138,16 @@ def centred_bands(
 
 
 def month_phase(timestamps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Calendar month (0-11, long) and fraction of the year of each timestep ``[B, T]``.
+    """Calendar slot (0-11, long) and fraction of the year of each timestep ``[B, T]``.
 
-    ``timestamps`` is ``[B, T, 3]`` = (day, zero-indexed month, year).
+    ``timestamps`` is ``[B, T, 3]`` = (day, zero-indexed month, year). With 12 timesteps
+    (year-aligned monthly composites) timestep t is month t, at mid-month; otherwise
+    the timestamp's month and day place it.
     """
+    b, t = timestamps.shape[:2]
+    if t == N_MONTHS:
+        month = torch.arange(N_MONTHS, device=timestamps.device).expand(b, t)
+        return month, (month.float() + 0.5) / N_MONTHS
     day = timestamps[..., 0].float()
     month = timestamps[..., 1].long().clamp(0, N_MONTHS - 1)
     phase = (month.float() + (day.clamp(1, 31) - 1) / 31.0) / N_MONTHS
@@ -146,7 +155,7 @@ def month_phase(timestamps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def raw_features(x: MaskedOlmoEarthSample) -> torch.Tensor:
-    """``[B, H, W, 300]``: each calendar month's mean of each band (0 if unobserved)."""
+    """``[B, H, W, 300]``: each calendar month's value of each band (0 if unobserved)."""
     v, valid, b, h, w = centred_bands(x)
     t = v.shape[3]
     month, _ = month_phase(x.timestamps[:, :t])
