@@ -254,16 +254,29 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self.prepare_all_buckets()
 
     def prepare_all_buckets(self) -> dict[str, dict[str, float]]:
-        """Warm up and capture every bucket; returns per-bucket seconds."""
+        """Warm up every bucket, then capture every graph; returns per-bucket seconds.
+
+        All warm-ups (which compile, and run outside the graph pool) come before any
+        capture, and the allocator's cache is emptied in between, so the peak memory is
+        the larger of one eager step and the shared pool, not their sum.
+        """
         assert self._loader is not None
         start = time.monotonic()
-        report = {}
-        for i, bucket in enumerate(self._loader.buckets):
-            state = self._state(i)
-            report[str(bucket)] = {
+        for i in range(len(self._loader.buckets)):
+            if i not in self._states:
+                self._states[i] = self._warm_up(i)
+        if self.cuda_graphs:
+            torch.cuda.empty_cache()
+            for state in self._states.values():
+                if state.graph is None:
+                    self._capture(state)
+        report = {
+            str(state.bucket): {
                 "warmup_s": state.warmup_s,
                 "capture_s": state.capture_s,
             }
+            for state in self._states.values()
+        }
         logger.info(
             f"lean: prepared {len(report)} buckets in {time.monotonic() - start:.0f}s: "
             f"{report}"
@@ -273,11 +286,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
     def _state(self, bucket_index: int) -> _BucketState:
         state = self._states.get(bucket_index)
         if state is None:
-            state = self._prepare_bucket(bucket_index)
+            state = self._warm_up(bucket_index)
+            if self.cuda_graphs:
+                self._capture(state)
             self._states[bucket_index] = state
         return state
 
-    def _prepare_bucket(self, bucket_index: int) -> _BucketState:
+    def _warm_up(self, bucket_index: int) -> _BucketState:
+        """Static inputs, bounds and eager warm-up steps (compiling) of one bucket."""
         assert self._loader is not None
         bucket = self._loader.buckets[bucket_index]
         template = self._loader.get_mock_batch(bucket_index)
@@ -302,24 +318,24 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._step(state)
         state.warmup_s = time.monotonic() - start
         self._check_grads(bucket)
-        if self.cuda_graphs:
-            start = time.monotonic()
-            graph = torch.cuda.CUDAGraph()
-            # thread_local: the loader's threads may allocate pinned memory meanwhile.
-            with torch.cuda.graph(
-                graph, pool=self._pool, capture_error_mode="thread_local"
-            ):
-                self._step(state)
-            if self._pool is None:
-                self._pool = graph.pool()
-            torch.cuda.synchronize(self.device)
-            state.graph = graph
-            state.capture_s = time.monotonic() - start
-        logger.info(
-            f"lean: bucket {bucket}: warm-up {state.warmup_s:.1f}s, capture "
-            f"{state.capture_s:.1f}s"
-        )
+        logger.info(f"lean: bucket {bucket}: warm-up {state.warmup_s:.1f}s")
         return state
+
+    def _capture(self, state: _BucketState) -> None:
+        """Capture a warmed-up bucket's step as a CUDA graph in the shared pool."""
+        start = time.monotonic()
+        graph = torch.cuda.CUDAGraph()
+        # thread_local: the loader's threads may allocate pinned memory meanwhile.
+        with torch.cuda.graph(
+            graph, pool=self._pool, capture_error_mode="thread_local"
+        ):
+            self._step(state)
+        if self._pool is None:
+            self._pool = graph.pool()
+        torch.cuda.synchronize(self.device)
+        state.graph = graph
+        state.capture_s = time.monotonic() - start
+        logger.info(f"lean: bucket {state.bucket}: capture {state.capture_s:.1f}s")
 
     def _check_grads(self, bucket: LeanBucket) -> None:
         """Fix the persistent gradient buffers after the first warm-up."""
