@@ -253,23 +253,45 @@ class CompactSource:
         if self.in_memory:
             self._load_to_ram(num_rows)
 
-    def _load_to_ram(self, num_rows: int) -> None:
+    def _load_to_ram(self, num_rows: int, threads: int = 32, chunk_rows: int = 256) -> None:
+        """Read rows ``[0, num_rows)`` of every modality into RAM, in parallel chunks.
+
+        One sequential stream from Weka reads ~0.1-0.2 GB/s; many concurrent
+        ``preadv`` calls of a few MB each read several GB/s.
+        """
         start = time.monotonic()
-        total = 0
+        tasks = []
         for name in self.training_modalities:
             offset, shape, dtype = self._layout[name]
-            path = os.path.join(self.compact_dir, f"{name}.npy")
-            arr = np.fromfile(
-                path,
-                dtype=dtype,
-                count=num_rows * int(np.prod(shape[1:])),
-                offset=offset,
-            ).reshape((num_rows, *shape[1:]))
+            arr = np.empty((num_rows, *shape[1:]), dtype=dtype)
             self._ram[name] = arr
-            total += arr.nbytes
+            row_bytes = int(np.prod(shape[1:])) * dtype.itemsize
+            path = os.path.join(self.compact_dir, f"{name}.npy")
+            for a in range(0, num_rows, chunk_rows):
+                b = min(num_rows, a + chunk_rows)
+                tasks.append((path, arr, a, b, offset + a * row_bytes))
+
+        def read(task: tuple[str, np.ndarray, int, int, int]) -> int:
+            path, arr, a, b, position = task
+            view = memoryview(arr[a:b]).cast("B")
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                done = 0
+                while done < view.nbytes:
+                    got = os.preadv(fd, [view[done:]], position + done)
+                    if got <= 0:
+                        raise OSError(f"short read of {path} rows {a}:{b}")
+                    done += got
+            finally:
+                os.close(fd)
+            return done
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            total = sum(pool.map(read, tasks))
+        seconds = time.monotonic() - start
         logger.info(
             f"CompactSource: loaded {total / 2**30:.1f} GiB of {num_rows} rows into RAM in "
-            f"{time.monotonic() - start:.0f}s"
+            f"{seconds:.0f}s ({total / 2**30 / max(seconds, 1e-6):.2f} GiB/s)"
         )
 
     # ---------------------------------------------------------------- reads
