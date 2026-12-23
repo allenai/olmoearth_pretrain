@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|one|screen] [--only I,J,...] [--dry]
+#       [--test] [--bins all|one|pixel|screen] [--only I,J,...] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
@@ -16,7 +16,9 @@
 #                     the headline eval/<config> stays the val split. Names get _test.
 #   --bins            all (default): the six final_bins jobs (<prefix>_p0..p5); one: all
 #                     32 in one job (<prefix>_one; cheap models, see EVAL_NUM_WORKERS);
-#                     screen: one ~45 min job (<prefix>_screen)
+#                     pixel: the 20 configs a per-pixel model does not repeat
+#                     (eval_bins.PIXEL_BIN, <prefix>_pixel); screen: one ~45 min job
+#                     (<prefix>_screen)
 #   --only            launch only these bins (0-based indices into --bins, e.g. 0,1); names
 #                     keep their index (<prefix>_p<i>), so a set launched a few bins at a
 #                     time still scores as one arm (to cap the GPUs in use)
@@ -41,7 +43,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
 PY=${PY:-$REPO/.venv/bin/python}
 
-if [ $# -lt 4 ]; then sed -n '2,38p' "$0"; exit 2; fi
+if [ $# -lt 4 ]; then sed -n '2,40p' "$0"; exit 2; fi
 CKDIR=$1; STEP=$2; MODULE=$3; PREFIX=$4; shift 4
 TEST=false; BINS=all; MODE=launch; ONLY=
 while [ $# -gt 0 ]; do
@@ -56,7 +58,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|one|screen) ;; *) echo "--bins must be all, one or screen"; exit 2 ;; esac
+case $BINS in all|one|pixel|screen) ;; *) echo "--bins must be all, one, pixel or screen"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-high}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
@@ -124,6 +126,7 @@ for tasks in "${LINES[@]}"; do
   case $BINS in
     screen) name=${PREFIX}_screen$SUFFIX ;;
     one) name=${PREFIX}_one$SUFFIX ;;
+    pixel) name=${PREFIX}_pixel$SUFFIX ;;
     *) name=${PREFIX}_p$i$SUFFIX ;;
   esac
   log=$LOG_DIR/$name.$MODE.log
