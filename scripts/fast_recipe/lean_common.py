@@ -15,7 +15,9 @@ budget, single final checkpoint, evals off) are the v1.3 fast-recipe ones from
 
 Environment overrides (read when the config is built):
 ``FR_LEAN_BUCKETS`` (preset), ``FR_LEAN_RAM_ROWS`` (0 = pread from Weka),
-``FR_LEAN_IO_THREADS``.
+``FR_LEAN_IO_THREADS``, ``FR_LEAN_STATIC=1`` (also compile the whole forward per
+bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it with a
+warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh).
 """
 
 import os
@@ -96,7 +98,9 @@ def build_train_module_config(
         compile_model_forward=False,
         scheduler=rc.time_budget_scheduler(warmup),
     )
-    config = LeanLatentMIMTrainModuleConfig(**fields)
+    config = LeanLatentMIMTrainModuleConfig(
+        **fields, compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1"
+    )
     config.optim_config.lr = lr
     return config
 
