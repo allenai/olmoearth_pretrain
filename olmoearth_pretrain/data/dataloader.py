@@ -35,6 +35,7 @@ from olmoearth_pretrain.data.collate import (
     collate_double_masked_batched,
     collate_single_masked_batched,
 )
+from olmoearth_pretrain.data.compact_dataset import CompactCropDataset
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDataset
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.dataset import (
@@ -110,7 +111,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
 
     def __init__(
         self,
-        dataset: OlmoEarthDataset | OlmoEarthConcatDataset,
+        dataset: OlmoEarthDataset | OlmoEarthConcatDataset | CompactCropDataset,
         work_dir: UPath,
         global_batch_size: int,
         min_patch_size: int,
@@ -240,6 +241,13 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.temporal_bias = temporal_bias
         self.min_tokens_per_instance = min_tokens_per_instance
         self.max_timesteps = max_timesteps
+        # A compact crop set stores one fixed crop per sample: crops must fit in it.
+        crop_px = getattr(dataset, "crop_px", None)
+        if crop_px is not None and tile_size > crop_px:
+            raise ValueError(
+                f"tile_size={tile_size} exceeds the dataset's {crop_px} px crops; "
+                f"set data_loader.tile_size={crop_px}"
+            )
         self.tile_size = tile_size
         if max_location_queries is not None and max_location_queries < 1:
             raise ValueError(
@@ -997,7 +1005,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
             instances_processed += 1
 
     @property
-    def dataset(self) -> OlmoEarthDataset:
+    def dataset(self) -> OlmoEarthDataset | OlmoEarthConcatDataset | CompactCropDataset:
         """Get the dataset."""
         return self.data_loader.dataset
 
@@ -1113,7 +1121,7 @@ class OlmoEarthDataLoaderConfig(Config):
 
     def build(
         self,
-        dataset: OlmoEarthDataset,
+        dataset: OlmoEarthDataset | CompactCropDataset,
         dp_process_group: dist.ProcessGroup | None = None,
     ) -> "OlmoEarthDataLoader":
         """Build the OlmoEarthDataLoader."""
