@@ -74,6 +74,7 @@ if [ -n "$DIRTY" ] || [ -z "$PUSHED" ]; then
     exit 1
   fi
   echo "WARNING (dry run only): $msg"
+  [ -z "$PUSHED" ] && echo "WARNING: gantry also refuses dry_run_evaluate for an unpushed HEAD (UnpushedChangesError); push first to validate the launch config"
 fi
 
 mkdir -p "$LOG_DIR"
