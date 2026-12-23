@@ -437,7 +437,8 @@ class LeanDataLoader(DataLoaderBase):
             "dataset_fingerprint": self.dataset.fingerprint,
             "batches_processed": self.batches_processed,
             "seed": self.seed,
-            "epoch": self.epoch,
+            # None before the first reshuffle (the Trainer saves a step-0 checkpoint).
+            "epoch": getattr(self, "_epoch", None),
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:

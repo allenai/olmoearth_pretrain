@@ -612,3 +612,93 @@ def test_lean_train_module_steps_on_cpu(
         assert "subpatch_offset_loss" in names
     # Checkpoints carry exactly the model's state.
     assert set(module.model.state_dict()) == set(model.state_dict())
+
+
+def test_static_bounds_and_truncated_loss_match_dynamic_lengths(
+    compact_dir: Path, restore_matmul_precision: None
+) -> None:
+    """Same batch, same seed: the lean forward's loss equals today's dynamic-length loss."""
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe")
+    )
+    import lean_bench
+    import recipe_common as rc
+
+    from olmoearth_pretrain.data.collate import count_seq_lengths
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        LeanLatentMIMTrainModuleConfig,
+    )
+
+    common = lean_bench.common_components("lean_test")
+    fields = lean_bench.train_module_fields(common)
+    fields.update(
+        cast_linear_weights_once=False, compile_model=False, autocast_precision=None
+    )
+    torch.manual_seed(0)
+    model = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+    model.encoder.blocks = model.encoder.blocks[:2]
+    bucket = LeanBucket(2, 3, 5, 1)
+    loader = make_loader(compact_dir, [bucket], batch=4)
+    module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=False).build(
+        model, device=torch.device("cpu")
+    )
+    module._trainer = lean_bench.StubTrainer(loader)
+    module.attach_lean_loader(loader)
+    data = next(iter(loader)).data
+    assert module._assembler is not None
+    sample = module._assembler(
+        data.raw,
+        data.col0,
+        data.slots,
+        data.valid_mt,
+        data.present,
+        data.timestamps,
+        patch_size=bucket.patch_size,
+        grid=bucket.grid,
+    )
+    modalities = set(sample.modalities)
+    seq = count_seq_lengths(sample, bucket.patch_size, modalities).amax(0).tolist()
+    bounds = module.bounds_for(bucket)
+    assert seq[0] <= bounds.encoder and seq[1] <= bounds.decoder
+    module.model.train()
+    torch.manual_seed(1)
+    loss_dynamic = module.model_forward(
+        sample,
+        bucket.patch_size,
+        module.token_exit_cfg,
+        location_query_patch_size=bucket.query_patch_size,
+        max_length_of_unmasked_tokens=seq[0],
+        max_length_of_decoded_tokens=seq[1],
+    )[0]
+    torch.manual_seed(1)
+    module._active_bounds = bounds
+    loss_static = module.model_forward(
+        sample,
+        bucket.patch_size,
+        module.token_exit_cfg,
+        location_query_patch_size=bucket.query_patch_size,
+        max_length_of_unmasked_tokens=bounds.encoder,
+        max_length_of_decoded_tokens=bounds.decoder,
+    )[0]
+    module._active_bounds = None
+    torch.testing.assert_close(loss_static, loss_dynamic, rtol=1e-4, atol=1e-5)
+
+
+def test_loader_state_dict_before_reshuffle(compact_dir: Path) -> None:
+    """The Trainer checkpoints step 0 before the first reshuffle."""
+    source = CompactSourceConfig(
+        compact_dir=str(compact_dir), training_modalities=MODALITIES
+    ).build()
+    config = LeanDataLoaderConfig(
+        work_dir="/tmp/lean_test",
+        global_batch_size=4,
+        min_patch_size=1,
+        max_patch_size=8,
+        sampled_hw_p_list=[1],
+        seed=3,
+        masking_config=masking_config(),
+        buckets=[LeanBucket(2, 2, 4, 1)],
+    )
+    loader = config.build(source)
+    state = loader.state_dict()
+    assert state["epoch"] is None and state["batches_processed"] == 0
