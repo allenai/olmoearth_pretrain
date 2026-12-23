@@ -75,7 +75,10 @@ def time_budget_scheduler(warmup: int, alpha_f: float = 0.1) -> TimeBudgetCosWit
 
 def apply_fast_trainer(trainer_config, module_path: str):
     """Budget callback, evals off, one final checkpoint; evals pointed at module_path."""
-    trainer_config = v13.set_student_loop_evals(trainer_config, module_path)
+    # All 32 final-eval tasks, so final-eval jobs that rebuild this module find them.
+    from fast_recipe_evals import set_final_eval_tasks
+
+    trainer_config = set_final_eval_tasks(trainer_config, module_path)
     trainer_config.callbacks["downstream_evaluator"].enabled = False
     budget = float(os.environ.get("FR_BUDGET_S", DEFAULT_BUDGET_S))
     trainer_config.callbacks["time_budget"] = TimeBudgetCallback(
