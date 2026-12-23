@@ -21,6 +21,12 @@ step reads a value back to the host.
 Graphs are captured in :meth:`pre_train` (or on a bucket's first use), each after an
 eager warm-up that triggers the per-block ``torch.compile`` of ``compile_model``. All
 graphs share one memory pool, so the activation memory is that of the largest bucket.
+A bucket with its own ``batch_size`` (fewer rows than the loader's global batch) gets
+static inputs and a graph of that many rows; every bucket shares the gradient buffers.
+Which bucket a step replays is the loader's (host-side) choice, fixed weights or a
+progress-dependent curriculum (``lean.curriculum``); with a curriculum the step also
+logs ``lean/curriculum_progress``, ``lean/patch_size``, ``lean/timesteps`` and
+``lean/batch_size`` (host values).
 
 Opt-in two-view mode (``num_views=2``, default off): each sample is masked twice
 independently inside the same graph and both views run as one ``2B`` batch (static
@@ -784,6 +790,16 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         for i, name in enumerate(state.metric_names):
             reduce_type = ReduceType.mean if name.startswith("train/") else None
             self.trainer.record_metric(name, values[i], reduce_type)
+        if data.curriculum_progress is not None:
+            # Host values the loader already has: what the bucket curriculum drew.
+            bucket = data.bucket
+            for name, value in (
+                ("lean/curriculum_progress", data.curriculum_progress),
+                ("lean/patch_size", bucket.patch_size),
+                ("lean/timesteps", bucket.timesteps),
+                ("lean/batch_size", data.batch_size),
+            ):
+                self.trainer.record_metric(name, float(value))
 
     def zero_grads(self) -> None:
         """No-op once the gradient buffers are fixed: each step zeroes them itself."""

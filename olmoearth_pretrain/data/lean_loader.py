@@ -5,7 +5,10 @@ stored uncompressed, one ``.npy`` per modality plus small per-row index arrays; 
 written by the fr-data branch's ``build_compact_crops.py``). This module only reads it.
 
 Per step the loader draws one :class:`~olmoearth_pretrain.train.lean.buckets.LeanBucket`
-and ``global_batch_size`` rows, then on the CPU only chooses each sample's crop window and
+(with the bucket weights, or with progress-dependent probabilities from an opt-in
+:class:`~olmoearth_pretrain.train.lean.curriculum.BucketCurriculum`) and
+``global_batch_size`` rows (the bucket's own ``batch_size``, if set, of the step's rows),
+then on the CPU only chooses each sample's crop window and
 timestep window from the index arrays, with the same rules as
 ``CompactCropDataset.__getitem__`` (and so ``OlmoEarthDataset``): the cropped timeline
 between the first and last timestep any masked modality has data, a uniform crop
@@ -25,7 +28,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -45,7 +48,14 @@ from olmoearth_pretrain.train.lean.buckets import (
     LeanBucket,
     cap_location_queries,
 )
+from olmoearth_pretrain.train.lean.curriculum import (
+    BucketCurriculum,
+    BucketSchedule,
+    get_curriculum,
+    patch_size_group,
+)
 from olmoearth_pretrain.train.masking import MaskingStrategy
+from olmoearth_pretrain.train.time_budget import time_budget_progress
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +354,9 @@ class LeanRawBatch:
     present: torch.Tensor
     timestamps: torch.Tensor
     rows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    # The training progress the loader's curriculum drew the bucket at (None: no
+    # curriculum).
+    curriculum_progress: float | None = None
 
     @property
     def batch_size(self) -> int:
@@ -376,7 +389,19 @@ class LeanBatch(NamedTuple):
 
 
 class LeanDataLoader(DataLoaderBase):
-    """Yields :class:`LeanBatch` es from a :class:`CompactSource`, one bucket per step."""
+    """Yields :class:`LeanBatch` es from a :class:`CompactSource`, one bucket per step.
+
+    With ``curriculum`` (default None: fixed probabilities = the bucket weights), each
+    step's bucket probabilities are ``curriculum``'s at the training progress when the
+    step's batch is built: ``progress_fn()`` (default: the wall-clock progress that
+    :class:`~olmoearth_pretrain.train.time_budget.TimeBudgetCallback` publishes; batches
+    are built up to ``prefetch_batches`` steps ahead, a lag of under a second), or
+    ``global step / curriculum_steps`` when ``curriculum_steps`` is set (then the bucket
+    sequence depends only on the seed). Either way the draw is one ``rng.choice`` with
+    the step's seeded generator, as without a curriculum: the same seed and progress
+    give the same bucket and windows, and progress values that give the same
+    probabilities give exactly the batches the fixed-weight loader gives.
+    """
 
     def __init__(
         self,
@@ -394,6 +419,9 @@ class LeanDataLoader(DataLoaderBase):
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
+        curriculum: BucketCurriculum | None = None,
+        curriculum_steps: int | None = None,
+        progress_fn: Callable[[], float] | None = None,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -413,8 +441,31 @@ class LeanDataLoader(DataLoaderBase):
             bucket.validate(crop_px=source.crop_px, max_patch_size=max_patch_size)
             if bucket.timesteps > MAX_SEQUENCE_LENGTH:
                 raise ValueError(f"bucket {bucket} has more than 12 timesteps")
+            bucket.resolved_batch_size(global_batch_size)  # at most the global batch
         weights = np.array([b.weight for b in self.buckets], dtype=np.float64)
         self.bucket_probs = weights / weights.sum()
+        if curriculum_steps is not None and curriculum_steps < 1:
+            raise ValueError(f"curriculum_steps must be >= 1, got {curriculum_steps}")
+        self.schedule: BucketSchedule | None = (
+            curriculum.bind(self.buckets) if curriculum is not None else None
+        )
+        self.curriculum_steps = curriculum_steps
+        self.progress_fn = progress_fn or time_budget_progress
+        self._logged_decile = -1
+        if self.schedule is not None:
+            logger.info(
+                f"lean loader: bucket curriculum {self.schedule.name!r} over "
+                f"{len(self.buckets)} buckets, progress from "
+                + (
+                    f"global step / {curriculum_steps}"
+                    if curriculum_steps
+                    else "the wall-clock time budget"
+                )
+                + "; step shares by patch-size group at progress 0 / 0.5 / 1: "
+                + " / ".join(
+                    self.describe_mixture(self.schedule.probs(p)) for p in (0, 0.5, 1)
+                )
+            )
         self.seed = seed
         self.masking_strategy = masking_strategy
         self.min_patch_size = min_patch_size
@@ -520,6 +571,41 @@ class LeanDataLoader(DataLoaderBase):
         """The generator of a step's bucket and windows (resumable, order-free)."""
         return np.random.default_rng([self.seed, self.epoch, step, 1])
 
+    def describe_mixture(self, probs: np.ndarray) -> str:
+        """Step shares by patch-size group, e.g. ``fine 25% mid 12% coarse 63%``."""
+        shares: dict[str, float] = {}
+        for bucket, p in zip(self.buckets, probs):
+            group = patch_size_group(bucket)
+            shares[group] = shares.get(group, 0.0) + float(p)
+        return " ".join(
+            f"{g} {shares[g]:.0%}" for g in ("fine", "mid", "coarse") if g in shares
+        )
+
+    def progress(self, step: int) -> float:
+        """The training progress the curriculum reads for epoch-step ``step``."""
+        if self.curriculum_steps is not None:
+            epoch = self._epoch if self._epoch is not None else 1
+            global_step = (epoch - 1) * self.total_batches + step
+            return min(global_step / self.curriculum_steps, 1.0)
+        return float(self.progress_fn())
+
+    def draw_bucket(
+        self, step: int, rng: np.random.Generator
+    ) -> tuple[int, float | None]:
+        """The step's bucket index (and the curriculum progress it was drawn at)."""
+        if self.schedule is None:
+            return int(rng.choice(len(self.buckets), p=self.bucket_probs)), None
+        progress = self.progress(step)
+        probs = self.schedule.probs(progress)
+        decile = int(min(max(progress, 0.0), 1.0) * 10)
+        if decile > self._logged_decile:
+            self._logged_decile = decile
+            logger.info(
+                f"lean loader: curriculum {self.schedule.name!r} at progress "
+                f"{progress:.2f}: {self.describe_mixture(probs)}"
+            )
+        return int(rng.choice(len(self.buckets), p=probs)), progress
+
     def plan(
         self, bucket: LeanBucket, rows: np.ndarray, rng: np.random.Generator
     ) -> dict[str, np.ndarray]:
@@ -594,6 +680,7 @@ class LeanDataLoader(DataLoaderBase):
         raw: dict[str, torch.Tensor],
         plan: dict[str, np.ndarray],
         rows: np.ndarray,
+        curriculum_progress: float | None = None,
     ) -> LeanBatch:
         pin = torch.cuda.is_available()
 
@@ -613,16 +700,20 @@ class LeanDataLoader(DataLoaderBase):
             present=pinned(plan["present"], torch.bool),
             timestamps=pinned(plan["timestamps"], torch.int32),
             rows=rows,
+            curriculum_progress=curriculum_progress,
         )
         return LeanBatch(bucket.patch_size, data, bucket.query_patch_size)
 
     def _make_batch(self, step: int) -> LeanBatch:
         assert self._perm is not None
         rng = self.step_rng(step)
-        bucket_index = int(rng.choice(len(self.buckets), p=self.bucket_probs))
+        bucket_index, progress = self.draw_bucket(step, rng)
         bucket = self.buckets[bucket_index]
-        b = self.global_batch_size
-        rows = self._perm[step * b : (step + 1) * b]
+        # A bucket with its own (smaller) batch size takes the first rows of the step's
+        # global_batch_size rows, so every step keeps its place in the epoch's order.
+        b = bucket.resolved_batch_size(self.global_batch_size)
+        start = step * self.global_batch_size
+        rows = self._perm[start : start + b]
         plan = self.plan(bucket, rows, rng)
         raw = self._alloc_raw(bucket, b)
         src = self.dataset
@@ -648,13 +739,13 @@ class LeanDataLoader(DataLoaderBase):
                 )
 
         list(self._executor().map(fill, range(b)))
-        return self._to_batch(bucket_index, raw, plan, stored_rows)
+        return self._to_batch(bucket_index, raw, plan, stored_rows, progress)
 
     def _synthetic_batch(self, bucket_index: int) -> LeanBatch:
         """Random raw values, every modality and timestep present."""
         bucket = self.buckets[bucket_index]
         src = self.dataset
-        b = self.global_batch_size
+        b = bucket.resolved_batch_size(self.global_batch_size)
         rng = np.random.default_rng([self.seed, 7, bucket_index])
         raw = self._alloc_raw(bucket, b)
         for name, tensor in raw.items():
@@ -706,6 +797,11 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             buckets with more location queries per sample than this get coarser
             location-query patch sizes (``buckets.cap_location_queries``). None keeps
             the buckets as they are.
+        curriculum: Name of a bucket curriculum (``lean.curriculum.CURRICULA``, e.g.
+            ``coarse_to_fine``, ``fine_late``): progress-dependent bucket probabilities.
+            None (default) or ``"none"``: fixed probabilities = the bucket weights.
+        curriculum_steps: Drive the curriculum by ``global step / curriculum_steps``
+            instead of the wall-clock time-budget progress (seed-only bucket sequence).
     """
 
     buckets: list[LeanBucket] | None = None
@@ -713,6 +809,8 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     num_io_threads: int = 16
     prefetch_batches: int = 8
     bucket_max_location_queries: int | None = None
+    curriculum: str | None = None
+    curriculum_steps: int | None = None
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -746,4 +844,6 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             prefetch_batches=self.prefetch_batches,
             dp_world_size=get_world_size(dp_process_group),
             dp_rank=get_rank(dp_process_group),
+            curriculum=get_curriculum(self.curriculum),
+            curriculum_steps=self.curriculum_steps,
         )

@@ -28,6 +28,14 @@ decoded tokens, compact pooler read, decoder output only for decoded tokens),
 directly), ``FR_LEAN_MAX_QUERIES=<n>`` (changes training: buckets with more than ``n``
 location queries per sample get coarser query patch sizes).
 
+Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
+``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
+:mod:`olmoearth_pretrain.train.lean.curriculum`) makes the bucket probabilities a function
+of the wall-clock training progress (host-side draw; the same buckets and CUDA graphs);
+``FR_LEAN_CURRICULUM_STEPS=<n>`` drives it by step / n instead. ``FR_LEAN_BUCKETS=
+v13_like_eval`` adds the 16x16 px eval geometries at patch sizes 1 and 2 (per-pixel
+queries) at reduced per-bucket batch sizes.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -99,6 +107,12 @@ def build_dataloader_config(
         bucket_max_location_queries=(
             int(os.environ["FR_LEAN_MAX_QUERIES"])
             if os.environ.get("FR_LEAN_MAX_QUERIES")
+            else None
+        ),
+        curriculum=os.environ.get("FR_LEAN_CURRICULUM") or None,
+        curriculum_steps=(
+            int(os.environ["FR_LEAN_CURRICULUM_STEPS"])
+            if os.environ.get("FR_LEAN_CURRICULUM_STEPS")
             else None
         ),
     )

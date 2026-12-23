@@ -475,12 +475,13 @@ def main() -> None:
         assert helper._assembler is not None
         rng = np.random.default_rng(0)
         for i, bucket in enumerate(buckets):
-            rows = rng.choice(len(source), size=args.batch, replace=False)
+            bucket_batch = bucket.resolved_batch_size(args.batch)
+            rows = rng.choice(len(source), size=bucket_batch, replace=False)
             plan = loader.plan(bucket, rows, rng)
-            raw = loader._alloc_raw(bucket, args.batch)
+            raw = loader._alloc_raw(bucket, bucket_batch)
             stored = source.sample_indices[rows]
             arrays = {k: v.numpy() for k, v in raw.items()}
-            for j in range(args.batch):
+            for j in range(bucket_batch):
                 for name in source.training_modalities:
                     source.read_lines(
                         name, int(stored[j]), int(plan["start_h"][j]), arrays[name][j]
@@ -551,7 +552,9 @@ def main() -> None:
                     torch.cuda.reset_peak_memory_stats(device)
                 sec = time_steps(base_step, args.steps, device)
                 entry["base_ms"] = sec * 1e3
-                entry["base_samples_per_s"] = args.batch / sec
+                entry["base_samples_per_s"] = (
+                    bucket.resolved_batch_size(args.batch) / sec
+                )
                 if cuda:
                     entry["base_peak_mem_gib"] = (
                         torch.cuda.max_memory_allocated(device) / 2**30
@@ -612,9 +615,10 @@ def main() -> None:
                     lean_step()
                 sec = time_steps(lean_step, args.steps, device)
                 entry["lean_ms"] = sec * 1e3
-                entry["lean_samples_per_s"] = args.batch / sec
+                bucket_batch = bucket.resolved_batch_size(args.batch)
+                entry["lean_samples_per_s"] = bucket_batch / sec
                 entry["lean_enc_tokens_per_s"] = (
-                    entry["tokens_real"]["enc"] * args.batch / sec
+                    entry["tokens_real"]["enc"] * bucket_batch / sec
                 )
                 if "base_ms" in entry:
                     entry["speedup"] = entry["base_ms"] / entry["lean_ms"]
@@ -670,6 +674,8 @@ def main() -> None:
         save()
 
     # Weighted means over the bucket mix (each bucket timed on its own).
+    batches = np.array([b.resolved_batch_size(args.batch) for b in buckets])
+    mean_batch = float(np.dot(weights, batches))
     for path in ("lean", "base"):
         ms = [results["buckets"][str(b)].get(f"{path}_ms") for b in buckets]
         if all(m is not None for m in ms):
@@ -677,10 +683,10 @@ def main() -> None:
             enc = [results["buckets"][str(b)]["tokens_real"]["enc"] for b in buckets]
             results[f"{path}_mix"] = {
                 "ms_per_step": mean_ms,
-                "samples_per_s": args.batch / mean_ms * 1e3,
-                "enc_tokens_per_sample": float(np.dot(weights, enc)),
-                "enc_tokens_per_s": float(np.dot(weights, enc))
-                * args.batch
+                "samples_per_s": mean_batch / mean_ms * 1e3,
+                "enc_tokens_per_sample": float(np.dot(weights * batches, enc))
+                / mean_batch,
+                "enc_tokens_per_s": float(np.dot(weights * batches, enc))
                 / mean_ms
                 * 1e3,
             }
@@ -699,6 +705,7 @@ def main() -> None:
         with Phase(results, "mixed"):
             it = iter(loader)
             wait = 0.0
+            samples = 0
             losses = []
             for _ in range(5):  # let the loader fill its queue
                 pass
@@ -714,6 +721,7 @@ def main() -> None:
                     it = iter(loader)
                     batch = next(it)
                 wait += time.perf_counter() - t_wait
+                samples += batch.data.batch_size
                 out = lean.run_lean_step(batch)
                 lean.optim_step()
                 if step % 50 == 0:
@@ -724,7 +732,7 @@ def main() -> None:
                 "steps": args.mixed_steps,
                 "seconds": elapsed,
                 "ms_per_step": elapsed / args.mixed_steps * 1e3,
-                "samples_per_s": args.mixed_steps * args.batch / elapsed,
+                "samples_per_s": samples / elapsed,
                 "loader_wait_s": wait,
                 "loss_every_50": losses,
             }
