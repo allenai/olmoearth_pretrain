@@ -43,12 +43,21 @@ class FrozenTargetProjection(nn.Module):
 
     ``project_aggregated`` is intentionally not computed: both latent-MIM train
     modules only consume ``tokens_and_masks`` from the target output.
+
+    An encoder whose online patch embedding is not the target projection (e.g. the
+    narrow tokenizer of ``nn.factorized_encoder``) supplies it with a
+    ``build_target_patch_embeddings()`` method.
     """
 
     def __init__(self, encoder: nn.Module):
         """Copy and freeze the projection submodules of ``encoder``."""
         super().__init__()
-        self.patch_embeddings = deepcopy(encoder.patch_embeddings)
+        build_target = getattr(encoder, "build_target_patch_embeddings", None)
+        self.patch_embeddings = (
+            build_target()
+            if build_target is not None
+            else deepcopy(encoder.patch_embeddings)
+        )
         self.embedding_projector = deepcopy(encoder.embedding_projector)
         for p in self.parameters():
             p.requires_grad = False
