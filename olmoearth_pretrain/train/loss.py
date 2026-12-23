@@ -563,12 +563,18 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         all_targets: Tensor,
         should_mask: bool,
         num_groups: int,
+        max_decoded: int | None = None,
     ) -> Tensor:
         """Per-group losses for ``num_groups`` same-shaped modalities stacked on dim 0.
 
         Every sample is scored independently, so stacking modalities along the batch
         dimension computes each modality's loss as on its own, up to float rounding; only
         the final per-modality mean over contributing samples is taken per group.
+
+        ``max_decoded``: a bound on any sample's decoder tokens, known in advance (the
+        lean trainer's static bucket bound). Only that many sorted tokens are scored:
+        the rest are never decoder tokens, so their rows and columns are masked out
+        anyway, and the loss is the same up to float rounding. None scores all tokens.
         """
         batch_size, num_tokens, dim = all_preds.shape
         decoder_mask = all_masks == MaskValue.DECODER.value
@@ -576,6 +582,9 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
         # Sort so decoder tokens come first per sample
         _, sort_indices = decoder_mask.long().sort(dim=1, descending=True, stable=True)
+        if max_decoded is not None and max_decoded < num_tokens:
+            num_tokens = max_decoded
+            sort_indices = sort_indices[:, :num_tokens]
         sort_expanded = sort_indices.unsqueeze(-1).expand(-1, -1, dim)
         sorted_preds = all_preds.gather(1, sort_expanded).float()
         sorted_targets = all_targets.gather(1, sort_expanded).float()
@@ -665,7 +674,11 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         ) / num_contributing.float().clamp(min=1)
 
     def compute(
-        self, predictions: TokensAndMasks, targets: TokensAndMasks, **kwargs: Any
+        self,
+        predictions: TokensAndMasks,
+        targets: TokensAndMasks,
+        max_decoded_tokens: dict[str, int] | None = None,
+        **kwargs: Any,
     ) -> Tensor:
         """Compute patch discrimination loss with masked same-target negatives (vectorized).
 
@@ -676,6 +689,9 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         The layout is keyed on what the modality fixes (spatial, multitemporal, tile
         size factor, band sets), not on the token count, so that torch.compile with
         dynamic shapes does not specialize on the count.
+
+        ``max_decoded_tokens``: optional per-modality bound on a sample's decoder tokens
+        (see ``_grouped_losses``); a modality without an entry is scored over all tokens.
         """
         modality_preds, modality_masks = (
             predictions.flatten_tokens_and_masks_per_modality()
@@ -702,9 +718,17 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             )
             groups.setdefault(key, []).append(i)
 
+        def group_bound(members: list[int]) -> int | None:
+            if max_decoded_tokens is None:
+                return None
+            bounds = [max_decoded_tokens.get(modalities[i]) for i in members]
+            if any(b is None for b in bounds):
+                return None
+            return max(b for b in bounds if b is not None)
+
         losses: list[Tensor | None] = [None] * len(modalities)
         for members in groups.values():
-            if len(members) == 1:
+            if len(members) == 1 and max_decoded_tokens is None:
                 (i,) = members
                 losses[i] = self._compute_modality_loss_parallel(
                     modality_preds[i],
@@ -719,6 +743,7 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                 torch.cat([modality_targets[i] for i in members]),
                 self._should_mask(modalities[members[0]]),
                 len(members),
+                max_decoded=group_bound(members),
             )
             for j, i in enumerate(members):
                 losses[i] = group_losses[j]

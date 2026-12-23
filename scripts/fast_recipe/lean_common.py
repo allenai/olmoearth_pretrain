@@ -1,0 +1,116 @@
+"""Shared builders for recipes on the lean 1-GPU training path.
+
+A recipe opts in by building its data, data loader and train module with the functions
+here (see ``lean_v13_base.py``); the model, losses, optimizer and trainer (wall-clock
+budget, single final checkpoint, evals off) are the v1.3 fast-recipe ones from
+``recipe_common``. What changes:
+
+* data: the compact 32x32 crop set (``COMPACT_DIR``) read raw by
+  :class:`~olmoearth_pretrain.data.lean_loader.LeanDataLoader`, in RAM
+  (``FR_LEAN_RAM_ROWS`` rows, default all that fit) or by ``pread``;
+* shapes: a fixed list of buckets (``FR_LEAN_BUCKETS``: a preset name, default
+  ``v13_like``) instead of the continuous v1.3 shape sampler;
+* step: :class:`~olmoearth_pretrain.train.train_module.lean_latent_mim.LeanLatentMIMTrainModule`
+  (GPU batch assembly and masking, one CUDA graph per bucket).
+
+Environment overrides (read when the config is built):
+``FR_LEAN_BUCKETS`` (preset), ``FR_LEAN_RAM_ROWS`` (0 = pread from Weka),
+``FR_LEAN_IO_THREADS``, ``FR_LEAN_STATIC=1`` (also compile the whole forward per
+bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it with a
+warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh).
+"""
+
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import recipe_common as rc  # noqa: E402
+from recipe_common import v13  # noqa: E402
+
+from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
+    CompactSourceConfig,
+    LeanDataLoaderConfig,
+)
+from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
+from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
+    LatentMIMTrainModuleConfig,
+)
+from olmoearth_pretrain.train.train_module.lean_latent_mim import (  # noqa: E402
+    LeanLatentMIMTrainModuleConfig,
+)
+
+COMPACT_DIR = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+# Rows kept in RAM by default: ~655 KB each, so 200k rows is ~131 GB of the job's 230 GB.
+DEFAULT_RAM_ROWS = 200_000
+
+
+def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
+    """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
+    ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
+    return CompactSourceConfig(
+        compact_dir=COMPACT_DIR,
+        training_modalities=common.training_modalities,
+        num_samples=ram_rows if ram_rows > 0 else None,
+        in_memory=ram_rows > 0,
+    )
+
+
+def build_dataloader_config(
+    common: CommonComponents, batch_size: int
+) -> LeanDataLoaderConfig:
+    """v1.3's loader settings (masking, seed, patch sizes) on the lean loader."""
+    base = v13.build_dataloader_config(common)
+    return LeanDataLoaderConfig(
+        work_dir=base.work_dir,
+        global_batch_size=batch_size,
+        min_patch_size=base.min_patch_size,
+        max_patch_size=base.max_patch_size,
+        sampled_hw_p_list=base.sampled_hw_p_list,
+        seed=base.seed,
+        token_budget=base.token_budget,
+        masking_config=base.masking_config,
+        tokenization_config=base.tokenization_config,
+        bucket_preset=os.environ.get("FR_LEAN_BUCKETS", "v13_like"),
+        num_io_threads=int(os.environ.get("FR_LEAN_IO_THREADS", 16)),
+    )
+
+
+def build_train_module_config(
+    common: CommonComponents, batch_size: int, lr: float, warmup: int
+) -> LeanLatentMIMTrainModuleConfig:
+    """v1.3's train module (losses, AdamW, clipping, bf16) as the lean module.
+
+    One microbatch per step, per-block compile, wall-clock cosine; no cast-once (the
+    autocast casts run inside the CUDA graph).
+    """
+    base = v13.build_train_module_config(common)
+    fields = {
+        name: getattr(base, name)
+        for name in LatentMIMTrainModuleConfig.__dataclass_fields__
+        if not name.startswith("_")
+    }
+    fields.update(
+        rank_microbatch_size=batch_size,
+        cast_linear_weights_once=False,
+        compile_model=True,
+        compile_model_forward=False,
+        scheduler=rc.time_budget_scheduler(warmup),
+    )
+    config = LeanLatentMIMTrainModuleConfig(
+        **fields, compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1"
+    )
+    config.optim_config.lr = lr
+    return config
+
+
+def build_trainer_config(common: CommonComponents, module_path: str):
+    """The fast-recipe trainer (budget, evals off, final checkpoint) for the lean path.
+
+    The W&B callback's dataset lat/lon plot reads the v1.3 loader's dataset; the lean
+    source has no lat/lon index loaded, so the upload is off.
+    """
+    config = rc.apply_fast_trainer(v13.build_trainer_config(common), module_path)
+    config.callbacks["wandb"].upload_dataset_distribution_pre_train = False
+    return config

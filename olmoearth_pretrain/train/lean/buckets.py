@@ -1,0 +1,295 @@
+"""Fixed batch-shape buckets for the lean training path, and their static token bounds.
+
+The v1.3 data loader draws a new ``(patch_size, grid, timesteps, location-query patch
+size)`` for every rank batch from a continuous sampler, so no two steps need to share
+tensor shapes. The lean path instead draws each step's shape from a short list of
+:class:`LeanBucket` s, so each bucket can be compiled once and captured as a CUDA graph.
+
+Every tensor of a bucket's step has a static shape, including the encoder and decoder
+sequence lengths, which the model otherwise cuts to the batch maximum read from the
+masks. :func:`token_bounds` gives upper bounds on those lengths that follow from the
+``random_time_with_decode`` masking rules alone, so cutting the sorted sequences to the
+bound never drops a token: padding positions are masked out of attention and losses
+exactly as the batch-maximum padding is today.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from olmoearth_pretrain.config import Config
+
+
+@dataclass
+class LeanBucket(Config):
+    """One static batch shape.
+
+    Args:
+        patch_size: Token patch size in pixels.
+        grid: Tokens along each side; the crop is ``grid * patch_size`` pixels square.
+        timesteps: Timesteps of the multitemporal modalities.
+        location_query_patch_size: Pixels per AttentionPooler location query along each
+            side; must divide ``patch_size``. None = ``patch_size`` (one query per
+            token).
+        weight: Relative probability of drawing this bucket for a step.
+    """
+
+    patch_size: int
+    grid: int
+    timesteps: int
+    location_query_patch_size: int | None = None
+    weight: float = 1.0
+
+    @property
+    def pixels(self) -> int:
+        """Crop side in pixels."""
+        return self.grid * self.patch_size
+
+    @property
+    def query_patch_size(self) -> int:
+        """The location-query patch size, resolved."""
+        if self.location_query_patch_size is None:
+            return self.patch_size
+        return self.location_query_patch_size
+
+    @property
+    def num_location_queries(self) -> int:
+        """Location queries per sample."""
+        side = self.pixels // self.query_patch_size
+        return side * side
+
+    @property
+    def key(self) -> tuple[int, int, int, int]:
+        """``(patch_size, grid, timesteps, location_query_patch_size)``."""
+        return (self.patch_size, self.grid, self.timesteps, self.query_patch_size)
+
+    def validate(self, crop_px: int | None = None, max_patch_size: int = 8) -> None:
+        """Check the bucket fits the crop and the model."""
+        if self.patch_size < 1 or self.patch_size > max_patch_size:
+            raise ValueError(
+                f"patch_size {self.patch_size} not in [1, {max_patch_size}]"
+            )
+        if self.grid < 1 or self.timesteps < 1:
+            raise ValueError(f"bad bucket {self}")
+        if self.patch_size % self.query_patch_size != 0:
+            raise ValueError(
+                f"location_query_patch_size {self.query_patch_size} does not divide "
+                f"patch_size {self.patch_size}"
+            )
+        if crop_px is not None and self.pixels > crop_px:
+            raise ValueError(
+                f"bucket {self.key} needs {self.pixels} px, the crops are {crop_px} px"
+            )
+        if self.weight <= 0:
+            raise ValueError(f"bucket weight must be positive, got {self.weight}")
+
+    def __str__(self) -> str:
+        """Short name, e.g. ``ps2_g8_t12_q1``."""
+        return f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
+
+
+def _buckets(rows: list[tuple[int, int, int, int, float]]) -> list[LeanBucket]:
+    return [
+        LeanBucket(
+            patch_size=ps, grid=g, timesteps=t, location_query_patch_size=q, weight=w
+        )
+        for ps, g, t, q, w in rows
+    ]
+
+
+# Approximates the v1.3 shape sampler (token budget 3072 counted over 6 band sets, token
+# floor 228, temporal bias 2.75, time-priority 0.5, grids 1-16 + coarse tail, 512
+# location queries) on 32 px tiles: each patch size keeps its 1/8 share, split between a
+# full-year small grid (t >= 9, ~50-80% of draws) and a larger grid with fewer
+# timesteps, with the location-query sizes the sampler draws most. Weights are the
+# sampler's frequencies (200k simulated draws), rounded.
+V13_LIKE: list[LeanBucket] = _buckets(
+    [
+        (1, 4, 12, 1, 0.52),
+        (1, 10, 4, 1, 0.48),
+        (2, 4, 12, 1, 0.27),
+        (2, 4, 12, 2, 0.27),
+        (2, 10, 4, 2, 0.46),
+        (3, 4, 12, 3, 0.32),
+        (3, 4, 12, 1, 0.32),
+        (3, 8, 6, 3, 0.36),
+        (4, 4, 12, 4, 0.24),
+        (4, 4, 12, 2, 0.24),
+        (4, 4, 12, 1, 0.23),
+        (4, 7, 7, 4, 0.29),
+        (5, 4, 12, 5, 0.55),
+        (5, 4, 12, 1, 0.24),
+        (5, 5, 7, 5, 0.21),
+        (6, 3, 12, 6, 0.27),
+        (6, 3, 12, 3, 0.27),
+        (6, 3, 12, 2, 0.26),
+        (6, 4, 7, 3, 0.20),
+        (7, 3, 12, 7, 0.54),
+        (7, 3, 12, 1, 0.27),
+        (7, 4, 7, 7, 0.19),
+        (8, 3, 12, 8, 0.27),
+        (8, 3, 12, 4, 0.27),
+        (8, 3, 12, 2, 0.27),
+        (8, 4, 7, 4, 0.19),
+    ]
+)
+
+# One bucket per patch size with its most common shape (fewer graphs to capture).
+V13_SMALL: list[LeanBucket] = _buckets(
+    [
+        (1, 4, 12, 1, 1.0),
+        (1, 10, 4, 1, 1.0),
+        (2, 4, 12, 2, 1.0),
+        (2, 10, 4, 2, 1.0),
+        (3, 4, 12, 3, 1.0),
+        (4, 4, 12, 4, 1.0),
+        (4, 4, 12, 1, 1.0),
+        (5, 4, 12, 5, 1.0),
+        (6, 3, 12, 6, 1.0),
+        (7, 3, 12, 7, 1.0),
+        (8, 3, 12, 8, 1.0),
+        (8, 4, 7, 4, 1.0),
+    ]
+)
+
+# The eval geometry: 16x16 px windows, 12 monthly steps, patch sizes 1/2/4, location
+# queries at pixel resolution (and at the token grid for ps 4).
+EVAL16: list[LeanBucket] = _buckets(
+    [
+        (1, 16, 12, 1, 1.0),
+        (2, 8, 12, 1, 1.0),
+        (2, 8, 12, 2, 1.0),
+        (4, 4, 12, 1, 1.0),
+        (4, 4, 12, 4, 1.0),
+    ]
+)
+
+BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
+    "v13_like": V13_LIKE,
+    "v13_small": V13_SMALL,
+    "eval16": EVAL16,
+}
+
+
+@dataclass(frozen=True)
+class EncodableUnit:
+    """One encode/decode band set of a modality (e.g. sentinel2_l2a band set 0)."""
+
+    modality: str
+    bandset: int
+    multitemporal: bool
+
+
+@dataclass(frozen=True)
+class TokenBounds:
+    """Static per-sample token bounds of a bucket under ``random_time_with_decode``.
+
+    Attributes:
+        encoder: Most ``ONLINE_ENCODER`` tokens a sample can have.
+        decoder: Most ``DECODER`` tokens a sample can have.
+        decoded_per_modality: Most ``DECODER`` tokens per modality (over its band sets).
+        tokens_per_modality: All tokens of each modality (over its band sets).
+    """
+
+    encoder: int
+    decoder: int
+    decoded_per_modality: dict[str, int]
+    tokens_per_modality: dict[str, int]
+
+
+def _f32_floor(n: int, ratio: float) -> int:
+    """``int(n_tensor * ratio)`` as the masking code computes it (float32 product)."""
+    return int(np.float32(n) * np.float32(ratio))
+
+
+def _round_up(n: int, multiple: int, cap: int) -> int:
+    return min(cap, -(-n // multiple) * multiple) if n > 0 else 0
+
+
+def token_bounds(
+    bucket: LeanBucket,
+    encodable: list[EncodableUnit],
+    decode_only: dict[str, tuple[int, int]],
+    encode_ratio: float,
+    decode_ratio: float,
+    pad_multiple: int = 8,
+) -> TokenBounds:
+    """Upper bounds on a bucket's encoder and decoder tokens per sample.
+
+    Mirrors :class:`~olmoearth_pretrain.train.masking.RandomTimeWithDecodeMaskingStrategy`:
+    ``ceil(n * encode_ratio)`` of the ``n`` present band sets encode, the rest decode;
+    a random-filled band set with ``N`` valid tokens gets ``int(N * ratio)`` of its role
+    (one encoder token, whatever the role, when ``N == 1``); a time-masked one gets
+    every valid token at ``ceil(n_t * encode_ratio)`` (encode) or the remaining (decode)
+    of its ``n_t`` present timesteps; decode-only modalities decode every valid token.
+
+    Args:
+        bucket: The bucket.
+        encodable: The encode/decode band sets.
+        decode_only: ``{modality: (timesteps, band sets)}`` of the decode-only
+            modalities.
+        encode_ratio: The masking strategy's encode ratio.
+        decode_ratio: The masking strategy's decode ratio.
+        pad_multiple: Round the sequence bounds up to a multiple of this (capped at
+            the total token count).
+    """
+    cells = bucket.grid * bucket.grid
+    t = bucket.timesteps
+
+    def unit_tokens(unit: EncodableUnit) -> int:
+        return cells * (t if unit.multitemporal else 1)
+
+    enc_u: list[int] = []
+    dec_u: list[int] = []
+    for unit in encodable:
+        n = unit_tokens(unit)
+        enc = max(_f32_floor(n, encode_ratio), 1)
+        dec = _f32_floor(n, decode_ratio) if n != 1 else 0
+        if unit.multitemporal and t >= 2:
+            enc = max(enc, cells * math.ceil(t * encode_ratio))
+            dec = max(
+                dec,
+                cells
+                * max(nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1)),
+            )
+        enc_u.append(enc)
+        dec_u.append(dec)
+    k = len(encodable)
+    max_encode_roles = math.ceil(k * encode_ratio) if k else 0
+    max_decode_roles = max(
+        (n - math.ceil(n * encode_ratio) for n in range(k + 1)), default=0
+    )
+    encoder = sum(sorted(enc_u, reverse=True)[:max_encode_roles])
+    if cells == 1:
+        # A decode band set with a single valid token encodes it (masking quirk).
+        encoder += max_decode_roles
+    decoder = sum(sorted(dec_u, reverse=True)[:max_decode_roles])
+
+    tokens_per_modality: dict[str, int] = {}
+    decoded_per_modality: dict[str, int] = {}
+    for unit, dec in zip(encodable, dec_u):
+        tokens_per_modality[unit.modality] = tokens_per_modality.get(
+            unit.modality, 0
+        ) + unit_tokens(unit)
+        decoded_per_modality[unit.modality] = decoded_per_modality.get(
+            unit.modality, 0
+        ) + min(dec, unit_tokens(unit))
+    for name, (timesteps, bandsets) in decode_only.items():
+        n = cells * timesteps * bandsets
+        tokens_per_modality[name] = n
+        decoded_per_modality[name] = n
+        decoder += n
+
+    total = sum(tokens_per_modality.values())
+    return TokenBounds(
+        encoder=_round_up(encoder, pad_multiple, total),
+        decoder=_round_up(decoder, pad_multiple, total),
+        decoded_per_modality={
+            name: _round_up(n, pad_multiple, tokens_per_modality[name])
+            for name, n in decoded_per_modality.items()
+        },
+        tokens_per_modality=tokens_per_modality,
+    )
