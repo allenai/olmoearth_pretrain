@@ -532,6 +532,7 @@ class LeanDataLoader(DataLoaderBase):
         return {
             "start_h": start_h,
             "start_w": start_w,
+            "start_t": start_t,
             "slots": slots.astype(np.int64),
             "valid_mt": valid_mt,
             "present": present,
@@ -599,9 +600,13 @@ class LeanDataLoader(DataLoaderBase):
         def fill(i: int) -> None:
             for name in src.training_modalities:
                 if name in mt_index:
-                    if not plan["mt_present"][i, mt_index[name]]:
-                        continue
-                elif not plan["present"][i, st_index[name]]:
+                    present = plan["mt_present"][i, mt_index[name]]
+                else:
+                    present = plan["present"][i, st_index[name]]
+                if not present:
+                    # Never used (missing on the GPU); zeroed so batches are
+                    # deterministic.
+                    arrays[name][i].fill(0)
                     continue
                 src.read_lines(
                     name, int(stored_rows[i]), int(plan["start_h"][i]), arrays[name][i]

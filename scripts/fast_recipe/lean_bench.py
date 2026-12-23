@@ -223,6 +223,8 @@ def main() -> None:
     device = torch.device(args.device)
     cuda = device.type == "cuda"
     if cuda:
+        if device.index is None:
+            device = torch.device("cuda", 0)
         torch.cuda.set_device(device)
     torch.manual_seed(0)
 
