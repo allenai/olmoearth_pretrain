@@ -15,6 +15,7 @@ exactly as the batch-maximum padding is today.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass, field
 
@@ -35,6 +36,11 @@ class LeanBucket(Config):
             side; must divide ``patch_size``. None = ``patch_size`` (one query per
             token).
         weight: Relative probability of drawing this bucket for a step.
+        batch_size: Samples in this bucket's steps. None (default) = the loader's
+            ``global_batch_size``; a smaller value (at most ``global_batch_size``) lets
+            a much larger shape (e.g. the 16x16 px eval geometry at patch size 1) fit
+            in memory next to the others. The step's loss is a mean over its samples,
+            as for any batch size, so these steps carry fewer samples, not less weight.
     """
 
     patch_size: int
@@ -42,6 +48,7 @@ class LeanBucket(Config):
     timesteps: int
     location_query_patch_size: int | None = None
     weight: float = 1.0
+    batch_size: int | None = None
 
     @property
     def pixels(self) -> int:
@@ -85,10 +92,24 @@ class LeanBucket(Config):
             )
         if self.weight <= 0:
             raise ValueError(f"bucket weight must be positive, got {self.weight}")
+        if self.batch_size is not None and self.batch_size < 1:
+            raise ValueError(f"bucket batch_size must be >= 1, got {self.batch_size}")
+
+    def resolved_batch_size(self, global_batch_size: int) -> int:
+        """Samples in this bucket's steps under a loader's ``global_batch_size``."""
+        if self.batch_size is None:
+            return global_batch_size
+        if self.batch_size > global_batch_size:
+            raise ValueError(
+                f"bucket {self} has batch_size {self.batch_size} > the global batch "
+                f"size {global_batch_size}"
+            )
+        return self.batch_size
 
     def __str__(self) -> str:
-        """Short name, e.g. ``ps2_g8_t12_q1``."""
-        return f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
+        """Short name, e.g. ``ps2_g8_t12_q1`` (``_b16`` appended with a batch size)."""
+        name = f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
+        return name if self.batch_size is None else f"{name}_b{self.batch_size}"
 
 
 def _buckets(rows: list[tuple[int, int, int, int, float]]) -> list[LeanBucket]:
@@ -167,10 +188,25 @@ EVAL16: list[LeanBucket] = _buckets(
     ]
 )
 
+# ``v13_like`` plus the two eval geometries it lacks, at reduced batch sizes: 16x16 px at
+# patch size 1 (9,216 S1+S2+Landsat tokens per sample, encoder bound 3,072; ~22 ms per
+# sample for ViT-B, ~20x a ``v13_like`` sample) and at patch size 2 with per-pixel
+# location queries (16x16 px at ps 4 with per-pixel queries, ``ps4_g4_t12_q1``, is
+# already in ``v13_like``). Each gets ~1% of the steps (``v13_like``'s weights sum to
+# ~8): together ~0.6% of the samples and, ViT-B at 64/step, ~4-5% of the GPU time
+# (``research/buckets.md``). The ``eval_late`` curriculum raises them to ~5% of the
+# steps each late in training.
+V13_LIKE_EVAL: list[LeanBucket] = [
+    *(dataclasses.replace(b) for b in V13_LIKE),
+    LeanBucket(1, 16, 12, 1, weight=0.08, batch_size=8),
+    LeanBucket(2, 8, 12, 1, weight=0.08, batch_size=32),
+]
+
 BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like": V13_LIKE,
     "v13_small": V13_SMALL,
     "eval16": EVAL16,
+    "v13_like_eval": V13_LIKE_EVAL,
 }
 
 
@@ -312,11 +348,12 @@ def cap_location_queries(
     A bucket over the cap gets the smallest location-query patch size that divides its
     patch size, is at least its current one and keeps it under the cap (the patch size
     itself, one query per token, if none does). Buckets that become identical are merged,
-    their weights summed. None returns the buckets unchanged.
+    their weights summed (buckets with different batch sizes are kept apart). None returns
+    the buckets unchanged.
     """
     if max_queries is None:
         return list(buckets)
-    merged: dict[tuple[int, int, int, int], LeanBucket] = {}
+    merged: dict[tuple[tuple[int, int, int, int], int | None], LeanBucket] = {}
     for bucket in buckets:
         q = bucket.query_patch_size
         if bucket.num_location_queries > max_queries:
@@ -333,9 +370,11 @@ def cap_location_queries(
             timesteps=bucket.timesteps,
             location_query_patch_size=q,
             weight=bucket.weight,
+            batch_size=bucket.batch_size,
         )
-        if new.key in merged:
-            merged[new.key].weight += new.weight
+        key = (new.key, new.batch_size)
+        if key in merged:
+            merged[key].weight += new.weight
         else:
-            merged[new.key] = new
+            merged[key] = new
     return list(merged.values())

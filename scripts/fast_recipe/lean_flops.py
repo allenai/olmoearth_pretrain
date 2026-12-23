@@ -198,10 +198,13 @@ def main() -> None:
         for i, bucket in enumerate(buckets):
             state = module._warm_up(i)
             flops = count(module, state)
-            per_bucket[str(bucket)] = {k: v / args.batch for k, v in flops.items()}
+            bucket_batch = bucket.resolved_batch_size(args.batch)
+            per_bucket[str(bucket)] = {k: v / bucket_batch for k, v in flops.items()}
             print(
                 f"{name:16s} {str(bucket):16s} "
-                + " ".join(f"{k} {v / args.batch / 1e9:.1f}" for k, v in flops.items()),
+                + " ".join(
+                    f"{k} {v / bucket_batch / 1e9:.1f}" for k, v in flops.items()
+                ),
                 flush=True,
             )
         keys = sorted({k for v in per_bucket.values() for k in v})
