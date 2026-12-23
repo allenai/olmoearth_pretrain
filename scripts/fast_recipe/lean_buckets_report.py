@@ -121,6 +121,35 @@ class Timing:
         self.name = name
         self.batch = batch
         self.ms = ms
+        # Buckets whose ms come from the linear cost model (--fill-linear).
+        self.estimated: set[str] = set()
+
+    def fill_linear(self, buckets: list[LeanBucket], bounds: Any) -> None:
+        """Estimate the missing full-batch buckets with a linear cost model.
+
+        ``ms ~ a + b * encoder bound + c * decoder bound + d * location queries``,
+        fitted on this timing's measured full-batch buckets (on ``v13_like`` with the
+        ViT-B tables: RMSE ~1.5 ms, worst 4.4 ms). Not for reduced-batch or very long
+        (quadratic-attention) shapes such as the 16x16 px ps1 bucket.
+        """
+
+        def features(b: LeanBucket) -> list[float]:
+            bd = bounds(b)
+            return [1.0, bd.encoder, bd.decoder, b.num_location_queries]
+
+        known = {
+            str(b): b
+            for preset in BUCKET_PRESETS.values()
+            for b in preset
+            if b.batch_size is None and str(b) in self.ms
+        }
+        x = np.array([features(b) for b in known.values()])
+        y = np.array([self.ms[k] for k in known])
+        coef, *_ = np.linalg.lstsq(x, y, rcond=None)
+        for b in buckets:
+            if str(b) not in self.ms and b.batch_size is None:
+                self.ms[str(b)] = float(np.array(features(b)) @ coef)
+                self.estimated.add(str(b))
 
     def cost(self, buckets: list[LeanBucket]) -> np.ndarray:
         """Ms per step of each bucket (nan where unknown)."""
@@ -138,15 +167,15 @@ def load_timings(specs: list[str], estimates: list[str]) -> list[Timing]:
         key, path = spec.split("=", 1)
         name, batch = key.split("@", 1)
         data = json.loads(Path(path).read_text())
-        out[name] = Timing(
-            name,
-            int(batch),
-            {
+        if "buckets" in data:  # a lean_bench.py JSON
+            ms = {
                 k: float(v["lean_ms"])
                 for k, v in data["buckets"].items()
                 if "lean_ms" in v
-            },
-        )
+            }
+        else:  # {"ms": {bucket: ms per step}, ...}
+            ms = {k: float(v) for k, v in data["ms"].items()}
+        out[name] = Timing(name, int(batch), ms)
     for spec in estimates:
         key, value = spec.split("=", 1)
         name, bucket = key.split(":", 1)
@@ -199,7 +228,12 @@ def preset_report(
     for i, b in enumerate(buckets):
         bd = bounds(b)
         ms = " | ".join(
-            ("-" if np.isnan(c[i]) else f"{c[i]:.1f}") for c in cost.values()
+            (
+                "-"
+                if np.isnan(c[i])
+                else ("~" if str(b) in t.estimated else "") + f"{c[i]:.1f}"
+            )
+            for t, c in zip(timings, cost.values())
         )
         rel = " | ".join(f"{usable[t][i] / mean[t]:.2f}" for t in names)
         share = " | ".join(pct(probs[i] * usable[t][i] / mean[t]) for t in names)
@@ -209,12 +243,30 @@ def preset_report(
             f"{int(batch[i])} | {pct(probs[i])} | {ms} | {rel} | {share} |"
         )
     lines.append("")
+    reference = BUCKET_PRESETS["v13_like"]
+    ref_probs = np.array([b.weight for b in reference])
+    ref_probs = ref_probs / ref_probs.sum()
     for t in names:
         per_step = float(probs @ batches[t])
-        lines.append(
+        line = (
             f"Mean step ({t}): {mean[t]:.1f} ms, {per_step:.1f} samples/step, "
-            f"{per_step / mean[t] * 1e3:.0f} samples/s (model step only)."
+            f"{per_step / mean[t] * 1e3:.0f} samples/s"
         )
+        timing = next(x for x in timings if x.name == t)
+        ref_cost = timing.cost(reference)
+        if not np.isnan(ref_cost).any():
+            ref_ms = float(ref_probs @ ref_cost)
+            ref_sps = float(ref_probs @ timing.batches(reference)) / ref_ms * 1e3
+            line += (
+                f"; vs v13_like {mean[t] / ref_ms:.2f}x the step time, "
+                f"{per_step / mean[t] * 1e3 / ref_sps:.2f}x the samples/s"
+            )
+        lines.append(line + ".")
+    estimated = sorted(
+        {k for t in timings for k in t.estimated if k in map(str, buckets)}
+    )
+    if estimated:
+        lines.append(f"~ = linear cost-model estimate (not measured): {estimated}.")
     if missing:
         lines.append(f"No timing for every bucket in: {missing}.")
     lines.append("")
@@ -328,10 +380,22 @@ def main() -> None:
     p.add_argument(
         "--estimate", action="append", default=[], help="name:bucket=ms (no bench)"
     )
+    p.add_argument(
+        "--fill-linear",
+        action="append",
+        default=[],
+        help="timing name: estimate its missing full-batch buckets (linear model)",
+    )
     p.add_argument("--out", default=None)
     args = p.parse_args()
     timings = load_timings(args.timing, args.estimate)
     bounds = bounds_fn()
+    wanted = [
+        b for preset in args.preset or ["v13_like"] for b in BUCKET_PRESETS[preset]
+    ]
+    for timing in timings:
+        if timing.name in args.fill_linear:
+            timing.fill_linear(wanted, bounds)
     lines: list[str] = []
     for preset in args.preset or ["v13_like"]:
         buckets = list(BUCKET_PRESETS[preset])

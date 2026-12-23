@@ -418,3 +418,38 @@ def restore_matmul_precision() -> Any:
     precision = torch.get_float32_matmul_precision()
     yield
     torch.set_float32_matmul_precision(precision)
+
+
+@pytest.mark.parametrize(
+    ("preset", "geometry_share"),
+    [("eval_ps124", (0.05, 0.11)), ("eval_ps124_heavy", (0.22, 0.28))],
+)
+def test_eval_ps124_presets(preset: str, geometry_share: tuple[float, float]) -> None:
+    """Only ps 1/2/4, v13_like's shapes for them, eval geometries at the given share."""
+    buckets = BUCKET_PRESETS[preset]
+    probs = base_probs(buckets)
+    assert {b.patch_size for b in buckets} == {1, 2, 4}
+    names = {str(b) for b in buckets}
+    # Every v13_like shape at these patch sizes is kept (grids, timesteps, queries).
+    assert {str(b) for b in V13 if b.patch_size in (1, 2, 4)} <= names
+    # Eval geometries: ps4 at the full batch, ps1 at 8/step, ps2 at 32/step.
+    geometry = [b for b in buckets if is_eval_geometry(b)]
+    assert sorted(str(b) for b in geometry) == [
+        "ps1_g16_t12_q1_b8",
+        "ps2_g8_t12_q1_b32",
+        "ps4_g4_t12_q1",
+    ]
+    low, high = geometry_share
+    assert low <= shares(buckets, probs, is_eval_geometry)[True] <= high
+    # The other buckets: per patch size the same total weight as in v13_like (so a
+    # third of the steps each, the ps4 eval-geometry bucket aside), several timesteps.
+    rest = [b for b in buckets if not is_eval_geometry(b)]
+    for ps in (1, 2, 4):
+        want = sum(
+            b.weight for b in V13 if b.patch_size == ps and not is_eval_geometry(b)
+        )
+        got = sum(b.weight for b in rest if b.patch_size == ps)
+        assert got == pytest.approx(want)
+    assert {b.timesteps for b in rest} == {4, 6, 7, 12}
+    for bucket in buckets:
+        bucket.validate(crop_px=32, max_patch_size=8)

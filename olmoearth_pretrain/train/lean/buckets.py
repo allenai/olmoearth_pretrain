@@ -202,11 +202,58 @@ V13_LIKE_EVAL: list[LeanBucket] = [
     LeanBucket(2, 8, 12, 1, weight=0.08, batch_size=32),
 ]
 
+
+def _eval_ps124(
+    ps4_pixel_query: float, ps1_16px: float, ps2_16px: float
+) -> list[LeanBucket]:
+    """Patch sizes 1, 2 and 4 as ``v13_like`` draws them, plus the eval geometries.
+
+    The weights are those of the eval-geometry buckets (``ps4_g4_t12_q1`` is
+    ``v13_like``'s own bucket).
+    """
+    return [
+        # ps1: v13_like's full-year 4x4 grid; its 10x10 x 4 t bucket (2x the mean step
+        # cost) shares the few-timestep weight with a 6x6 x 6 t one.
+        LeanBucket(1, 4, 12, 1, weight=0.52),
+        LeanBucket(1, 6, 6, 1, weight=0.33),
+        LeanBucket(1, 10, 4, 1, weight=0.15),
+        # ps2: likewise (6x6 x 6 t with the large bucket's query size).
+        LeanBucket(2, 4, 12, 1, weight=0.27),
+        LeanBucket(2, 4, 12, 2, weight=0.27),
+        LeanBucket(2, 6, 6, 2, weight=0.31),
+        LeanBucket(2, 10, 4, 2, weight=0.15),
+        # ps4: v13_like's three full-year query sizes; 7x7 x 7 t shares with 5x5 x 7 t.
+        LeanBucket(4, 4, 12, 4, weight=0.24),
+        LeanBucket(4, 4, 12, 2, weight=0.24),
+        LeanBucket(4, 4, 12, 1, weight=ps4_pixel_query),
+        LeanBucket(4, 5, 7, 4, weight=0.19),
+        LeanBucket(4, 7, 7, 4, weight=0.10),
+        # The 16x16 px eval geometries at ps1 and ps2, at reduced batch sizes.
+        LeanBucket(1, 16, 12, 1, weight=ps1_16px, batch_size=8),
+        LeanBucket(2, 8, 12, 1, weight=ps2_16px, batch_size=32),
+    ]
+
+
+# Only the eval patch sizes (1, 2, 4; one third of the other steps each), with
+# ``v13_like``'s grids, timesteps and location-query sizes for them, except that each
+# patch size's few-timestep, large-grid bucket (2x the mean step cost at ps 1-2) gives
+# part of its weight to a medium grid with ~6 timesteps (6x6 x 6 t at ps 1-2, 5x5 x 7 t
+# at ps4), so the mean step stays near ``v13_like``'s (~1.09x for ViT-B + Muon + the
+# exact flags, ~0.90x its samples/s; ``research/buckets.md``). The eval geometries
+# (16x16 px, 12 t, per-pixel queries: ps4 at the full batch, ps1 at 8/step, ps2 at
+# 32/step) are ~10% of the steps.
+EVAL_PS124: list[LeanBucket] = _eval_ps124(0.23, 0.04, 0.04)
+# The same with ~25% of the steps on the eval geometries (~1.22x the mean step, ~0.74x
+# the samples/s of ``v13_like``).
+EVAL_PS124_HEAVY: list[LeanBucket] = _eval_ps124(0.45, 0.22, 0.27)
+
 BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like": V13_LIKE,
     "v13_small": V13_SMALL,
     "eval16": EVAL16,
     "v13_like_eval": V13_LIKE_EVAL,
+    "eval_ps124": EVAL_PS124,
+    "eval_ps124_heavy": EVAL_PS124_HEAVY,
 }
 
 
