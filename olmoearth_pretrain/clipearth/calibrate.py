@@ -188,13 +188,29 @@ def encode_with(a_: dict, texts: list[str]) -> torch.Tensor:
         encode_texts(
             texts,
             a_["text_model"],
-            "cpu",
+            "cuda" if torch.cuda.is_available() else "cpu",
             a_.get("text_prefix", ""),
             a_.get("text_dims"),
             a_.get("text_onnx_file", "model_q4.onnx"),
-            a_.get("text_cache") or None,
+            _own_cache(a_.get("text_cache") or None),
         )
     )
+
+
+# Runs trained by piperw point at her text cache; read a copy instead so scoring new texts never writes there.
+_CACHE_COPIES = {
+    "/weka/dfive-default/agent/piperbots/2026-10-22-piperw-clipearth-v2/data/text_cache_gemma_q4.npz": (
+        "/weka/dfive-default/agent/favyen/2026-12-23-favyen-piper-text-work/clipearth/cache/text_cache_gemma_q4.npz"
+    ),
+}
+
+
+def _own_cache(path: str | None) -> str | None:
+    if path and path.startswith("/weka/dfive-default/agent/piperbots/"):
+        if path not in _CACHE_COPIES:
+            raise ValueError(f"no local copy of text cache {path}")
+        return _CACHE_COPIES[path]
+    return path
 
 
 def load_model(ckpt: dict, image_dim: int, text_dim: int) -> Aligner:
