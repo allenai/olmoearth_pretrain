@@ -105,8 +105,13 @@ def common_components(run_name: str) -> CommonComponents:
     )
 
 
-def train_module_fields(common: CommonComponents) -> dict[str, Any]:
-    """v1.3 train-module settings, single process (no DP group), fixed LR."""
+def train_module_fields(
+    common: CommonComponents, batch_size: int | None = None
+) -> dict[str, Any]:
+    """v1.3 train-module settings, single process (no DP group), fixed LR.
+
+    ``batch_size`` sets the microbatch to the whole batch (the fast recipes' setting).
+    """
     base = v13.build_train_module_config(common)
     fields = {
         f: getattr(base, f)
@@ -115,6 +120,8 @@ def train_module_fields(common: CommonComponents) -> dict[str, Any]:
     }
     fields["dp_config"] = None
     fields["scheduler"] = None
+    if batch_size is not None:
+        fields["rank_microbatch_size"] = batch_size
     return fields
 
 
@@ -170,6 +177,82 @@ def count_flops(fn: Any) -> float:
     return float(counter.get_total_flops())
 
 
+class CaptureProbe:
+    """Record ops in an eager step that a CUDA graph cannot capture.
+
+    Host-to-device copies (a CPU tensor input to an op with a CUDA output), host
+    syncs (``item``, ``nonzero``, boolean-mask indexing). Each hit keeps its Python
+    stack.
+    """
+
+    SYNC_OPS = {
+        "aten._local_scalar_dense",
+        "aten.nonzero",
+        "aten.masked_select",
+        "aten._unique2",
+        "aten.unique_consecutive",
+        "aten.unique_dim",
+    }
+
+    def __init__(self) -> None:
+        """Start with no hits."""
+        self.hits: dict[str, dict[str, Any]] = {}
+
+    def run(self, fn: Any) -> None:
+        """Run ``fn`` eagerly under the probe."""
+        import traceback
+
+        from torch.utils import _pytree as pytree
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        probe = self
+
+        class Mode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                kwargs = kwargs or {}
+                name = str(func.overloadpacket)
+                leaves = pytree.tree_leaves((args, kwargs))
+                cpu_in = [
+                    t
+                    for t in leaves
+                    if isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dim() > 0
+                ]
+                bool_index = name in ("aten.index", "aten.index_put", "aten.index_put_") and any(
+                    isinstance(t, torch.Tensor) and t.dtype == torch.bool for t in leaves[1:]
+                )
+                out = func(*args, **kwargs)
+                out_cuda = any(
+                    isinstance(t, torch.Tensor) and t.is_cuda for t in pytree.tree_leaves(out)
+                )
+                reason = None
+                if cpu_in and out_cuda:
+                    reason = "h2d"
+                elif name in CaptureProbe.SYNC_OPS:
+                    reason = "sync"
+                elif bool_index:
+                    reason = "bool-index"
+                if reason is not None:
+                    frames = [
+                        f
+                        for f in traceback.extract_stack()[:-1]
+                        if "/olmoearth_pretrain/" in f.filename
+                    ]
+                    where = (
+                        f"{frames[-1].filename.split('/olmoearth_pretrain/')[-1]}:"
+                        f"{frames[-1].lineno}"
+                        if frames
+                        else "?"
+                    )
+                    key = f"{reason} {name} @ {where}"
+                    stack = "".join(traceback.format_list(frames[-6:]))
+                    hit = probe.hits.setdefault(key, {"count": 0, "stack": stack})
+                    hit["count"] += 1
+                return out
+
+        with torch.compiler.set_stance("force_eager"), Mode():
+            fn()
+
+
 class Phase:
     """Run a benchmark phase; record its error instead of stopping the job."""
 
@@ -214,6 +297,8 @@ def main() -> None:
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--no-graphs", action="store_true")
     p.add_argument("--base-forward-compile", action="store_true")
+    p.add_argument("--lean-static-compile", action="store_true")
+    p.add_argument("--probe", action="store_true", help="probe capture safety first")
     p.add_argument("--flops", action="store_true")
     p.add_argument("--device", default="cuda")
     p.add_argument("--io-threads", type=int, default=16)
@@ -278,15 +363,17 @@ def main() -> None:
         return model.to(device)
 
     def lean_module(compile_blocks: bool, graphs: bool) -> Any:
-        fields = train_module_fields(common)
+        fields = train_module_fields(common, args.batch)
         fields["cast_linear_weights_once"] = False
         fields["compile_model"] = compile_blocks
         fields["compile_model_forward"] = False
         if not cuda:
             fields["autocast_precision"] = None
-        module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=graphs).build(
-            build_model(), device=device
-        )
+        module = LeanLatentMIMTrainModuleConfig(
+            **fields,
+            cuda_graphs=graphs,
+            compile_static_forward=compile_blocks and args.lean_static_compile,
+        ).build(build_model(), device=device)
         module._trainer = StubTrainer(loader)  # type: ignore[assignment]
         module.attach_lean_loader(loader)
         return module
@@ -338,7 +425,7 @@ def main() -> None:
 
     if "base" in args.paths:
         with Phase(results, "base"):
-            fields = train_module_fields(common)
+            fields = train_module_fields(common, args.batch)
             fields["compile_model"] = not args.no_compile
             fields["compile_model_forward"] = args.base_forward_compile
             if not cuda:
@@ -382,6 +469,22 @@ def main() -> None:
             del base
             if cuda:
                 torch.cuda.empty_cache()
+
+    if args.probe and cuda:
+        with Phase(results, "probe"):
+            probe_module = lean_module(compile_blocks=False, graphs=False)
+            probe = CaptureProbe()
+            for i, bucket in enumerate(buckets[:3]):
+                state = probe_module._state(i)
+                batch, _ = assembled[i]
+                for key, tensor in batch.data.tensors().items():
+                    state.inputs[key].copy_(tensor)
+                probe.run(lambda state=state: probe_module._step(state))
+            results["probe_hits"] = probe.hits
+            for key, hit in probe.hits.items():
+                log.warning(f"probe: {key} x{hit['count']}\n{hit['stack']}")
+            del probe_module
+        save()
 
     lean = None
     if "lean" in args.paths:

@@ -130,6 +130,17 @@ class GpuBatchAssembler(torch.nn.Module):
             raise ValueError("lean masking requires at least one decode-only modality")
         self.multitemporal = [m.name for m in layouts if m.multitemporal]
         self.static = [m.name for m in layouts if not m.multitemporal]
+        units_mt = [
+            m.multitemporal
+            for m in layouts
+            if not m.decode_only
+            for _ in range(m.num_bandsets)
+        ]
+        # A buffer, not a per-call tensor: creating a tensor from a Python list inside
+        # the step would be a host-to-device copy, which a CUDA graph cannot capture.
+        self.register_buffer(
+            "_unit_mt", torch.tensor(units_mt, dtype=torch.bool), persistent=False
+        )
         for m in layouts:
             lo, hi = normalization_bounds(m.name)
             self.register_buffer(
@@ -242,9 +253,7 @@ class GpuBatchAssembler(torch.nn.Module):
         unit_valid = torch.zeros(
             (batch, num_units, timesteps), dtype=torch.bool, device=device
         )
-        unit_mt = torch.tensor(
-            [m.multitemporal for m, _ in units], dtype=torch.bool, device=device
-        )
+        unit_mt = self._unit_mt
         for u, (m, _) in enumerate(units):
             v = valid[m.name]
             unit_valid[:, u, : v.shape[1]] = v

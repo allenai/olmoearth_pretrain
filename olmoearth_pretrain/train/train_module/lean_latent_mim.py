@@ -67,12 +67,17 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         graph_warmup_steps: Eager steps per bucket before its capture.
         capture_all_buckets_in_pre_train: Capture every bucket before step 1 (else each
             on first use).
+        compile_static_forward: Also ``torch.compile`` the batch assembly and the
+            forward + losses (``_forward_and_losses``) with static shapes: one graph per
+            bucket, fusing the glue around the per-block compiled blocks. Longer
+            compile, less GPU time.
     """
 
     cuda_graphs: bool = True
     truncate_loss_to_decoded: bool = True
     graph_warmup_steps: int = 2
     capture_all_buckets_in_pre_train: bool = True
+    compile_static_forward: bool = False
 
     def build(
         self,
@@ -108,6 +113,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         truncate_loss_to_decoded: bool = True,
         graph_warmup_steps: int = 2,
         capture_all_buckets_in_pre_train: bool = True,
+        compile_static_forward: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -135,6 +141,23 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._grad_params: list[torch.nn.Parameter] | None = None
         self._pool: Any = None
         self._active_bounds: TokenBounds | None = None
+        self.compile_static_forward = compile_static_forward
+        if compile_static_forward:
+            if self.compile_model_forward:
+                raise ValueError(
+                    "compile_static_forward replaces compile_model_forward; set one"
+                )
+            # One graph per bucket (and per code object), so lift the recompile limit.
+            torch._dynamo.config.recompile_limit = max(
+                torch._dynamo.config.recompile_limit, 256
+            )
+            torch._dynamo.config.accumulated_recompile_limit = max(
+                torch._dynamo.config.accumulated_recompile_limit, 4096
+            )
+            torch._dynamo.config.automatic_dynamic_shapes = False
+            self._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+                self._forward_and_losses, dynamic=False
+            )
 
     # ------------------------------------------------------------------ setup
 
@@ -167,6 +190,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             decode_ratio=strategy.decode_ratio,
             random_ratio=strategy.random_ratio,
         ).to(self.device)
+        if self.compile_static_forward:
+            self._assembler.compile(dynamic=False)
         self._encodable = [
             EncodableUnit(m.name, k, m.multitemporal)
             for m in layouts
