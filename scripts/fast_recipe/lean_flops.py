@@ -68,29 +68,63 @@ def component(module_name: str) -> str | None:
 
 
 def count(module: Any, state: Any) -> dict[str, float]:
-    """FLOPs of one step by component.
+    """FLOPs of one training step (``total``) and of its forward by component.
 
-    FlopCounterMode reports every module with its submodules included, so each
-    component sums only its outermost matching modules.
+    The step (forward, losses, backward) is counted whole: FlopCounterMode's module
+    attribution of backward ops is unreliable, so the split (``fwd/<component>``) is
+    taken from a second, forward-only pass on the same batch. FlopCounterMode reports
+    every module with its submodules included, so each component sums only its
+    outermost matching modules.
     """
     counter = FlopCounterMode(display=False)
     with counter:
         module._step(state)
+    out: dict[str, float] = {
+        "total": float(sum(counter.get_flop_counts()["Global"].values()))
+    }
+    inputs = state.inputs
+    raw = {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")}
+    bucket = state.bucket
+    counter = FlopCounterMode(display=False)
+    with torch.no_grad(), counter:
+        sample = module._assembler(
+            raw,
+            inputs["col0"],
+            inputs["slots"],
+            inputs["valid_mt"],
+            inputs["present"],
+            inputs["timestamps"],
+            patch_size=bucket.patch_size,
+            grid=bucket.grid,
+        )
+        module._active_bounds = state.bounds
+        try:
+            module.model_forward(
+                sample,
+                bucket.patch_size,
+                module.token_exit_cfg,
+                location_query_patch_size=bucket.query_patch_size,
+                max_length_of_unmasked_tokens=state.bounds.encoder,
+                max_length_of_decoded_tokens=state.bounds.decoder,
+            )
+        finally:
+            module._active_bounds = None
     per_module = counter.get_flop_counts()
-    total = float(sum(per_module["Global"].values()))
+    forward = float(sum(per_module["Global"].values()))
     matched = {
         name: (comp, float(sum(ops.values())))
         for name, ops in per_module.items()
         if name != "Global" and (comp := component(name)) is not None
     }
-    out: dict[str, float] = {}
+    split: dict[str, float] = {}
     for name, (comp, flops) in matched.items():
         parts = name.split(".")
         if any(".".join(parts[:i]) in matched for i in range(1, len(parts))):
             continue
-        out[comp] = out.get(comp, 0.0) + flops
-    out["other"] = total - sum(out.values())
-    out["total"] = total
+        split[comp] = split.get(comp, 0.0) + flops
+    split["other"] = forward - sum(split.values())
+    out["forward"] = forward
+    out.update({f"fwd/{k}": v for k, v in split.items()})
     return out
 
 
