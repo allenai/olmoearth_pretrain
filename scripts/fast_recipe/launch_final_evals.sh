@@ -1,0 +1,124 @@
+#!/bin/bash
+# Launch the 32-config final evals (6 x 1-GPU jobs) or the 1-job screening eval for one
+# checkpoint, with the flags the reference's final_stack10b_p0..p5 ran with
+# (checkpoint_sweep_evals.py, OE_LOOP_EVAL_FROM_TRAIN_CONFIG=1, run_on_test=false).
+#
+# Usage:
+#   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
+#       [--test] [--bins all|screen] [--dry]
+#
+#   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
+#   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
+#                     build_trainer_config must carry the 32 tasks (fast_recipe_evals.
+#                     set_final_eval_tasks), checked here before anything launches
+#   <name_prefix>     W&B/Beaker names: <prefix>_p0..p5 (all) or <prefix>_screen
+#   --test            also score the test split (run_on_test=true): adds eval/test/<config>;
+#                     the headline eval/<config> stays the val split. Names get _test.
+#   --bins            all (default): the six final_bins jobs; screen: one ~45 min job
+#   --dry             dry_run_evaluate for every job (no launch; prints the resolved config)
+#
+# Environment (defaults):
+#   REPO=<repo holding this script>  checkout to launch from: must be clean, and HEAD pushed
+#                                    (gantry checks out the pushed commit)
+#   PY=$REPO/.venv/bin/python   PRIORITY=high   CLUSTERS=[ai2/jupiter]
+#   WANDB_PROJECT=josiahs_fast_recipe   WANDB_GROUP=final_evals (screen: screen_evals)
+#   LOG_DIR=/weka/dfive-default/josiah/fast_recipe/runs/evals/<name_prefix>
+#   EXTRA_OVERRIDES=""  extra CLI overrides for every job (e.g.
+#                       "--train_module.compile_model=false"); none by default, like the
+#                       reference's finals
+set -u -o pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=${REPO:-$(cd "$HERE/../.." && pwd)}
+PY=${PY:-$REPO/.venv/bin/python}
+
+if [ $# -lt 4 ]; then sed -n '2,32p' "$0"; exit 2; fi
+CKDIR=$1; STEP=$2; MODULE=$3; PREFIX=$4; shift 4
+TEST=false; BINS=all; MODE=launch
+while [ $# -gt 0 ]; do
+  case $1 in
+    --test) TEST=true ;;
+    --bins) BINS=$2; shift ;;
+    --bins=*) BINS=${1#--bins=} ;;
+    --dry) MODE=dry ;;
+    *) echo "unknown option $1"; exit 2 ;;
+  esac
+  shift
+done
+case $BINS in all|screen) ;; *) echo "--bins must be all or screen"; exit 2 ;; esac
+
+PRIORITY=${PRIORITY:-high}
+CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
+CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
+WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
+if [ "$BINS" = screen ]; then WANDB_GROUP=${WANDB_GROUP:-screen_evals}; else WANDB_GROUP=${WANDB_GROUP:-final_evals}; fi
+SUFFIX=""; [ "$TEST" = true ] && SUFFIX=_test
+LOG_DIR=${LOG_DIR:-/weka/dfive-default/josiah/fast_recipe/runs/evals/$PREFIX}
+EXTRA_OVERRIDES=${EXTRA_OVERRIDES:-}
+
+cd "$REPO" || exit 1
+[ -f "$MODULE" ] || { echo "no module $REPO/$MODULE"; exit 1; }
+[ -d "$CKDIR/step$STEP" ] || { echo "no checkpoint $CKDIR/step$STEP"; exit 1; }
+[ -d "$CKDIR/step$STEP/model_and_optim" ] || [ -f "$CKDIR/step$STEP/weights.pth" ] \
+  || { echo "step$STEP has neither model_and_optim/ nor weights.pth (save not finished?)"; exit 1; }
+
+# Gantry launches the pushed HEAD commit: refuse a dirty tree or an unpushed HEAD.
+G="git -c safe.directory=*"
+HEAD=$($G rev-parse HEAD)
+DIRTY=$($G status --porcelain | head -5)
+PUSHED=$($G branch -r --contains "$HEAD" 2>/dev/null | head -1)
+if [ -n "$DIRTY" ] || [ -z "$PUSHED" ]; then
+  msg="REPO=$REPO: $( [ -n "$DIRTY" ] && echo "dirty tree ($(echo "$DIRTY" | wc -l)+ paths)") $( [ -z "$PUSHED" ] && echo "HEAD ${HEAD:0:9} not on any remote branch")"
+  if [ "$MODE" = launch ]; then
+    echo "refusing to launch: $msg"
+    echo "use a clean checkout at a pushed commit, e.g. git worktree add .claude/worktrees/eval-<sha> <sha>; REPO=... $0 ..."
+    exit 1
+  fi
+  echo "WARNING (dry run only): $msg"
+fi
+
+mkdir -p "$LOG_DIR"
+mapfile -t LINES < <(PYTHONPATH="$HERE" "$PY" "$HERE/eval_bins.py" "$BINS")
+[ ${#LINES[@]} -gt 0 ] || { echo "no bins from eval_bins.py $BINS"; exit 1; }
+
+# The module must carry every task we are about to request (checkpoint_sweep_evals
+# raises on an unknown OE_EVAL_TASK_SUBSET name, but only inside the launched job).
+ALL_TASKS=$(IFS=,; echo "${LINES[*]}")
+PYTHONPATH="$REPO" "$PY" -W ignore - "$MODULE" "$ALL_TASKS" <<'EOF' || exit 1
+import sys
+from olmoearth_pretrain.internal.all_evals import load_user_module
+from olmoearth_pretrain.internal.checkpoint_sweep_evals import get_train_run_eval_tasks
+from olmoearth_pretrain.internal.common import build_common_components as default_common
+module, wanted = sys.argv[1], set(sys.argv[2].split(","))
+mod = load_user_module(module)
+common = getattr(mod, "build_common_components", default_common)(module, "dry_run_evaluate", "task_check", "ai2/jupiter", [])
+tasks = get_train_run_eval_tasks(mod, common) or {}
+missing = sorted(wanted - set(tasks))
+if missing:
+    sys.exit(f"{module} lacks {len(missing)} requested tasks (use fast_recipe_evals.set_final_eval_tasks): {missing}")
+print(f"{module}: has all {len(wanted)} requested tasks")
+EOF
+
+cmd=launch_evaluate; [ "$MODE" = dry ] && cmd=dry_run_evaluate
+echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS test=$TEST step=$STEP ckpt=$CKDIR module=$MODULE commit=${HEAD:0:9} priority=$PRIORITY clusters=$CLUSTERS wandb=$WANDB_PROJECT/$WANDB_GROUP" >> "$LOG_DIR/launches.txt"
+i=0
+for tasks in "${LINES[@]}"; do
+  if [ "$BINS" = screen ]; then name=${PREFIX}_screen$SUFFIX; else name=${PREFIX}_p$i$SUFFIX; fi
+  log=$LOG_DIR/$name.$MODE.log
+  # shellcheck disable=SC2086
+  OE_EVAL_TASK_SUBSET="$tasks" TRAIN_SCRIPT_PATH="$MODULE" CHECKPOINT_DIR="$CKDIR" \
+  CHECKPOINT_STEPS="$STEP" OE_LOOP_EVAL_FROM_TRAIN_CONFIG=1 PYTHONPATH="$REPO" \
+  timeout -s KILL 600 "$PY" -W ignore olmoearth_pretrain/internal/checkpoint_sweep_evals.py \
+    $cmd "$name" "$CLUSTER1" "--launch.clusters=$CLUSTERS" "--launch.priority=$PRIORITY" \
+    --launch.follow=false --launch.num_gpus=1 --launch.task_name=eval \
+    "--trainer.callbacks.downstream_evaluator.run_on_test=$TEST" \
+    "--trainer.callbacks.wandb.project=$WANDB_PROJECT" \
+    "--trainer.callbacks.wandb.group=$WANDB_GROUP" \
+    "--trainer.callbacks.wandb.name=$name" $EXTRA_OVERRIDES > "$log" 2>&1
+  rc=$?
+  url=$(grep -oE 'beaker.org/ex/[A-Z0-9]+' "$log" | head -1)
+  extra=""
+  [ "$MODE" = dry ] && extra=$(grep -oE "Would evaluate [0-9]+ checkpoints: \[[0-9, ]*\]" "$log" | head -1)
+  echo "$name exit=$rc ${url:-} $extra  (log $log)" | tee -a "$LOG_DIR/launches.txt"
+  i=$((i + 1))
+done
+[ "$MODE" = launch ] && echo "Check each job's log tail until it is past model load: beaker experiment logs <id> | tail"
