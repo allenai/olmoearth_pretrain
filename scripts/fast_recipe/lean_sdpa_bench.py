@@ -31,9 +31,15 @@ BACKENDS = {
 
 def run(b: int, h: int, nq: int, nk: int, d: int, backend: str, masked: bool) -> float:
     """Mean ms of forward+backward."""
-    q = torch.randn(b, h, nq, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(b, h, nk, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(b, h, nk, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q = torch.randn(
+        b, h, nq, d, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    k = torch.randn(
+        b, h, nk, d, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    v = torch.randn(
+        b, h, nk, d, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
     mask = None
     if masked:
         keep = torch.rand(b, nk, device="cuda") > 0.05

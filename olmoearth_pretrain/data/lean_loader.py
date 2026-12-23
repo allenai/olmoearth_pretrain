@@ -135,12 +135,15 @@ class CompactSource:
             if name not in stored:
                 raise ValueError(f"{name} is not stored in {self.compact_dir}")
         self.storage_dtype = {
-            name: str(stored[name]["storage_dtype"]) for name in self.training_modalities
+            name: str(stored[name]["storage_dtype"])
+            for name in self.training_modalities
         }
         self.multitemporal = [
             m for m in self.training_modalities if m in self.stored_multitemporal
         ]
-        self.static = [m for m in self.training_modalities if m not in self.multitemporal]
+        self.static = [
+            m for m in self.training_modalities if m not in self.multitemporal
+        ]
         self.unsigned16 = [
             m for m in self.training_modalities if self.storage_dtype[m] == "uint16"
         ]
@@ -199,7 +202,9 @@ class CompactSource:
         if num_rows > self.num_rows:
             raise ValueError(f"num_samples {num_rows} > {self.num_rows} rows")
         index = {
-            name: np.asarray(np.load(os.path.join(idx_dir, f"{name}.npy"), mmap_mode="r")[:num_rows])
+            name: np.asarray(
+                np.load(os.path.join(idx_dir, f"{name}.npy"), mmap_mode="r")[:num_rows]
+            )
             for name in self.INDEX_ARRAYS
         }
         col = {name: i for i, name in enumerate(self.stored_order)}
@@ -253,7 +258,9 @@ class CompactSource:
         if self.in_memory:
             self._load_to_ram(num_rows)
 
-    def _load_to_ram(self, num_rows: int, threads: int = 32, chunk_rows: int = 256) -> None:
+    def _load_to_ram(
+        self, num_rows: int, threads: int = 32, chunk_rows: int = 256
+    ) -> None:
         """Read rows ``[0, num_rows)`` of every modality into RAM, in parallel chunks.
 
         One sequential stream from Weka reads ~0.1-0.2 GB/s; many concurrent
@@ -430,7 +437,7 @@ class LeanDataLoader(DataLoaderBase):
             "dataset_fingerprint": self.dataset.fingerprint,
             "batches_processed": self.batches_processed,
             "seed": self.seed,
-            "epoch": self._epoch,
+            "epoch": self.epoch,
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -439,7 +446,8 @@ class LeanDataLoader(DataLoaderBase):
             logger.warning("Restoring lean loader state from a different data source")
         self.seed = state_dict["seed"]
         self.batches_processed = state_dict["batches_processed"]
-        self._epoch = state_dict["epoch"] or self._epoch
+        if state_dict["epoch"] is not None:
+            self._epoch = int(state_dict["epoch"])
 
     def reshuffle(self, epoch: int | None = None, **kwargs: Any) -> None:
         """Fix the epoch's row order."""

@@ -99,3 +99,14 @@ def build_train_module_config(
     config = LeanLatentMIMTrainModuleConfig(**fields)
     config.optim_config.lr = lr
     return config
+
+
+def build_trainer_config(common: CommonComponents, module_path: str):
+    """The fast-recipe trainer (budget, evals off, final checkpoint) for the lean path.
+
+    The W&B callback's dataset lat/lon plot reads the v1.3 loader's dataset; the lean
+    source has no lat/lon index loaded, so the upload is off.
+    """
+    config = rc.apply_fast_trainer(v13.build_trainer_config(common), module_path)
+    config.callbacks["wandb"].upload_dataset_distribution_pre_train = False
+    return config

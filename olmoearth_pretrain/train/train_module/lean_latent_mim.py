@@ -184,16 +184,17 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             strategy.tokenization_config,
             source.unsigned16,
         )
-        self._assembler = GpuBatchAssembler(
+        assembler = GpuBatchAssembler(
             layouts,
             encode_ratio=strategy.encode_ratio,
             decode_ratio=strategy.decode_ratio,
             random_ratio=strategy.random_ratio,
         ).to(self.device)
         if self.compile_static_forward:
-            self._assembler.compile(dynamic=False)
+            assembler.compile(dynamic=False)
         elif self.compile_model_forward:
-            self._assembler.compile(dynamic=True)
+            assembler.compile(dynamic=True)
+        self._assembler = assembler
         self._encodable = [
             EncodableUnit(m.name, k, m.multitemporal)
             for m in layouts
@@ -263,7 +264,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             k: v.to(self.device, non_blocking=True).clone()
             for k, v in template.data.tensors().items()
         }
-        state = _BucketState(bucket=bucket, bounds=self.bounds_for(bucket), inputs=inputs)
+        state = _BucketState(
+            bucket=bucket, bounds=self.bounds_for(bucket), inputs=inputs
+        )
         logger.info(f"lean: bucket {bucket} bounds {state.bounds}")
         start = time.monotonic()
         if self.cuda_graphs:
@@ -325,7 +328,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if (
             bounds is not None
             and self.truncate_loss_to_decoded
-            and isinstance(self.base_loss, ModalityPatchDiscriminationMaskedNegativesVec)
+            and isinstance(
+                self.base_loss, ModalityPatchDiscriminationMaskedNegativesVec
+            )
         ):
             return self.base_loss.compute(
                 pred, targets, max_decoded_tokens=bounds.decoded_per_modality

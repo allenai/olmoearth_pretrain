@@ -184,11 +184,12 @@ def make_assembler(source: CompactSource) -> GpuBatchAssembler:
 
 def reference_timeline(source: CompactSource, row: int) -> dict[str, Any]:
     """CompactCropDataset._timeline, per row (stored row index)."""
-    idx = {k: np.load(Path(source.compact_dir) / "index" / f"{k}.npy") for k in ("has_mask", "masks", "timestamps")}
+    idx = {
+        k: np.load(Path(source.compact_dir) / "index" / f"{k}.npy")
+        for k in ("has_mask", "masks", "timestamps")
+    }
     masks = {
-        m: idx["masks"][row, j]
-        for j, m in enumerate(MT)
-        if idx["has_mask"][row, j]
+        m: idx["masks"][row, j] for j, m in enumerate(MT) if idx["has_mask"][row, j]
     }
     if not masks:
         first, last = 0, 12
@@ -209,14 +210,20 @@ def reference_timeline(source: CompactSource, row: int) -> dict[str, Any]:
 
 
 def reference_sample(
-    source: CompactSource, row: int, start_h: int, start_w: int, start_t: int, t: int, px: int
+    source: CompactSource,
+    row: int,
+    start_h: int,
+    start_w: int,
+    start_t: int,
+    t: int,
+    px: int,
 ) -> dict[str, np.ndarray]:
     """CompactCropDataset.__getitem__ for a fixed window: normalized float32 arrays."""
     tl = reference_timeline(source, row)
     present = np.load(Path(source.compact_dir) / "index" / "present.npy")[row]
     filled = np.load(Path(source.compact_dir) / "index" / "filled.npy")[row]
     has_mask = np.load(Path(source.compact_dir) / "index" / "has_mask.npy")[row]
-    out = {}
+    out: dict[str, Any] = {}
     for i, name in enumerate(MODALITIES):
         arr = np.load(Path(source.compact_dir) / f"{name}.npy", mmap_mode="r")
         if not present[i]:
@@ -253,6 +260,7 @@ def test_plan_follows_dataset_window_rules(compact_dir: Path) -> None:
     rows = np.arange(len(source))
     for _ in range(5):
         plan = loader.plan(bucket, rows, rng)
+        assert source.sample_indices is not None
         for i, r in enumerate(rows):
             stored = int(source.sample_indices[r])
             if source.no_data[r]:
@@ -268,7 +276,9 @@ def test_plan_follows_dataset_window_rules(compact_dir: Path) -> None:
             assert 0 <= plan["start_h"][i] <= CROP - bucket.pixels
 
 
-@pytest.mark.parametrize("bucket", [LeanBucket(2, 3, 5, 1), LeanBucket(1, 8, 12, 1), LeanBucket(4, 2, 3, 2)])
+@pytest.mark.parametrize(
+    "bucket", [LeanBucket(2, 3, 5, 1), LeanBucket(1, 8, 12, 1), LeanBucket(4, 2, 3, 2)]
+)
 def test_gpu_assembly_matches_dataset(compact_dir: Path, bucket: LeanBucket) -> None:
     """Cropped, time-gathered, normalized data equal CompactCropDataset's arrays."""
     loader = make_loader(compact_dir, [bucket])
@@ -278,11 +288,18 @@ def test_gpu_assembly_matches_dataset(compact_dir: Path, bucket: LeanBucket) -> 
     source = loader.dataset
     assembler = make_assembler(source)
     sample = assembler(
-        data.raw, data.col0, data.slots, data.valid_mt, data.present, data.timestamps,
-        patch_size=bucket.patch_size, grid=bucket.grid,
+        data.raw,
+        data.col0,
+        data.slots,
+        data.valid_mt,
+        data.present,
+        data.timestamps,
+        patch_size=bucket.patch_size,
+        grid=bucket.grid,
     )
     rng = loader.step_rng(0)
     rng.choice(1, p=[1.0])  # the bucket draw
+    assert loader._perm is not None
     plan = loader.plan(bucket, loader._perm[: loader.global_batch_size], rng)
     for i in range(data.batch_size):
         ref = reference_sample(
@@ -300,7 +317,9 @@ def test_gpu_assembly_matches_dataset(compact_dir: Path, bucket: LeanBucket) -> 
             if ref[name] is None:
                 assert (got == MISSING_VALUE).all(), name
             else:
-                np.testing.assert_allclose(got, ref[name], rtol=1e-5, atol=1e-5, err_msg=name)
+                np.testing.assert_allclose(
+                    got, ref[name], rtol=1e-5, atol=1e-5, err_msg=name
+                )
 
 
 def random_validity(
@@ -370,7 +389,9 @@ def test_token_masks_follow_strategy_rules(grid: int, t: int) -> None:
     n_present = sum((valid[n].any(1)).long() for n in MT)
     roles = torch.stack([unit_roles(masks, n) for n in MT], 1)
     single = torch.stack([valid[n].sum(1) * cells == 1 for n in MT], 1)
-    encode_units = ((roles == 1) | ((roles == 0) & single & (n_present[:, None] > 0))).sum(1)
+    encode_units = (
+        (roles == 1) | ((roles == 0) & single & (n_present[:, None] > 0))
+    ).sum(1)
     expected_enc = torch.tensor([math.ceil(n * 0.5) for n in n_present.tolist()])
     # Single-token units encode their token whatever their role, so a decode-role
     # single unit can look like an encode unit; allow that.
@@ -391,9 +412,7 @@ def test_token_masks_follow_strategy_rules(grid: int, t: int) -> None:
                 assert n_enc[b] + n_dec[b] == 1
                 continue
             per_t = masks[name][b].reshape(cells, t)  # [cells, T]
-            whole_timesteps = all(
-                len(set(per_t[:, j].tolist())) == 1 for j in range(t)
-            )
+            whole_timesteps = all(len(set(per_t[:, j].tolist())) == 1 for j in range(t))
             if n_enc[b] > 0:
                 assert n_dec[b] == 0
                 assert n_enc[b] == n // 2 or (whole_timesteps and n_enc[b] % cells == 0)
@@ -413,8 +432,11 @@ def test_token_masks_follow_strategy_rules(grid: int, t: int) -> None:
     dec_total = sum((masks[n] == DEC).flatten(1).sum(1) for n in MODALITIES)
     assert int(enc_total.max()) <= bounds.encoder
     assert int(dec_total.max()) <= bounds.decoder
-    for n in MODALITIES:
-        assert int((masks[n] == DEC).flatten(1).sum(1).max()) <= bounds.decoded_per_modality[n]
+    for name in MODALITIES:
+        assert (
+            int((masks[name] == DEC).flatten(1).sum(1).max())
+            <= bounds.decoded_per_modality[name]
+        )
 
 
 def test_token_mask_statistics_match_cpu_strategy() -> None:
@@ -483,7 +505,9 @@ def test_loss_truncation_is_exact() -> None:
     torch.manual_seed(0)
     b, h, w, t, d = 4, 3, 3, 4, 16
     loss = ModalityPatchDiscriminationMaskedNegativesVec(
-        tau=0.1, same_target_threshold=0.999, mask_negatives_for_modalities=["worldcover"]
+        tau=0.1,
+        same_target_threshold=0.999,
+        mask_negatives_for_modalities=["worldcover"],
     )
     fields: dict[str, Any] = {}
     targets: dict[str, Any] = {}
@@ -499,7 +523,9 @@ def test_loss_truncation_is_exact() -> None:
         targets[name] = torch.randn(b, h, w, tm, 1, d)
         targets[f"{name}_mask"] = mask
         bound[name] = n_dec
-    targets["worldcover"][0, 0, 0] = targets["worldcover"][0, 0, 1]  # a same-target pair
+    targets["worldcover"][0, 0, 0] = targets["worldcover"][
+        0, 0, 1
+    ]  # a same-target pair
     pred = TokensAndMasks(**fields)
     tgt = TokensAndMasks(**targets)
     full = loss.compute(pred, tgt)
@@ -526,17 +552,28 @@ def test_loader_resumes_at_the_same_batch(compact_dir: Path) -> None:
         assert torch.equal(got.data.tensors()[key], value), key
 
 
+@pytest.fixture
+def restore_matmul_precision() -> Any:
+    """Undo the float32 matmul precision the recipe imports set (it leaks into other tests)."""
+    precision = torch.get_float32_matmul_precision()
+    yield
+    torch.set_float32_matmul_precision(precision)
+
+
 @pytest.mark.parametrize("bucket", [LeanBucket(2, 2, 4, 1), LeanBucket(4, 2, 3, 4)])
-def test_lean_train_module_steps_on_cpu(compact_dir: Path, bucket: LeanBucket) -> None:
+def test_lean_train_module_steps_on_cpu(
+    compact_dir: Path, bucket: LeanBucket, restore_matmul_precision: None
+) -> None:
     """Two eager lean steps of a small v1.3 model: finite loss, persistent gradients."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe"))
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe")
+    )
     import lean_bench
+    import recipe_common as rc
 
     from olmoearth_pretrain.train.train_module.lean_latent_mim import (
         LeanLatentMIMTrainModuleConfig,
     )
-
-    import recipe_common as rc
 
     common = lean_bench.common_components("lean_test")
     fields = lean_bench.train_module_fields(common)
@@ -559,10 +596,13 @@ def test_lean_train_module_steps_on_cpu(compact_dir: Path, bucket: LeanBucket) -
     for _ in range(2):
         out = module.run_lean_step(next(batches))
         assert torch.isfinite(out).all()
+        assert module._grad_params is not None
         if grads is None:
             grads = [p.grad for p in module._grad_params]
         else:
-            assert all(a is b for a, b in zip(grads, (p.grad for p in module._grad_params)))
+            assert all(
+                a is b for a, b in zip(grads, (p.grad for p in module._grad_params))
+            )
         module.optim_step()
     names = module._states[0].metric_names
     assert names[0].startswith("train/")

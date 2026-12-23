@@ -22,9 +22,9 @@ Usage (from the repo root)::
 import argparse
 import json
 import logging
-import math
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -33,13 +33,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "official"))
 
 import numpy as np  # noqa: E402
+import recipe_common as rc  # noqa: E402
 import torch  # noqa: E402
-from olmo_core.config import DType  # noqa: E402
 from upath import UPath  # noqa: E402
 from v1_2.base import _tokenization_config  # noqa: E402
 from v1_3 import base as v13  # noqa: E402
 
-import recipe_common as rc  # noqa: E402
 from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     CompactSourceConfig,
     LeanDataLoader,
@@ -89,7 +88,7 @@ def common_components(run_name: str) -> CommonComponents:
     """The v1.3 training modalities and tokenization, without a launch config."""
     return CommonComponents(
         run_name=run_name,
-        save_folder=f"/tmp/{run_name}",
+        save_folder=os.path.join(tempfile.gettempdir(), run_name),
         training_modalities=[
             "sentinel2_l2a",
             "sentinel1",
@@ -132,7 +131,9 @@ def parse_buckets(args: argparse.Namespace) -> list[LeanBucket]:
         for spec in args.bucket:
             ps, g, t, q = (int(x) for x in spec.split(","))
             out.append(
-                LeanBucket(patch_size=ps, grid=g, timesteps=t, location_query_patch_size=q)
+                LeanBucket(
+                    patch_size=ps, grid=g, timesteps=t, location_query_patch_size=q
+                )
             )
         return out
     return list(BUCKET_PRESETS[args.preset])
@@ -215,14 +216,22 @@ class CaptureProbe:
                 cpu_in = [
                     t
                     for t in leaves
-                    if isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dim() > 0
+                    if isinstance(t, torch.Tensor)
+                    and t.device.type == "cpu"
+                    and t.dim() > 0
                 ]
-                bool_index = name in ("aten.index", "aten.index_put", "aten.index_put_") and any(
-                    isinstance(t, torch.Tensor) and t.dtype == torch.bool for t in leaves[1:]
+                bool_index = name in (
+                    "aten.index",
+                    "aten.index_put",
+                    "aten.index_put_",
+                ) and any(
+                    isinstance(t, torch.Tensor) and t.dtype == torch.bool
+                    for t in leaves[1:]
                 )
                 out = func(*args, **kwargs)
                 out_cuda = any(
-                    isinstance(t, torch.Tensor) and t.is_cuda for t in pytree.tree_leaves(out)
+                    isinstance(t, torch.Tensor) and t.is_cuda
+                    for t in pytree.tree_leaves(out)
                 )
                 reason = None
                 if cpu_in and out_cuda:
@@ -301,7 +310,10 @@ def main() -> None:
     p.add_argument("--lean-dynamic-compile", action="store_true")
     p.add_argument("--probe", action="store_true", help="probe capture safety first")
     p.add_argument(
-        "--profile", type=int, default=-1, help="bucket index to profile (graph replays)"
+        "--profile",
+        type=int,
+        default=-1,
+        help="bucket index to profile (graph replays)",
     )
     p.add_argument("--flops", action="store_true")
     p.add_argument("--device", default="cuda")
@@ -327,7 +339,10 @@ def main() -> None:
         "torch": torch.__version__,
         "gpu": torch.cuda.get_device_name(device) if cuda else "cpu",
         "inductor_cache": os.environ.get("TORCHINDUCTOR_CACHE_DIR"),
-        "buckets": {str(b): {"bucket": b.key, "weight": float(w)} for b, w in zip(buckets, weights)},
+        "buckets": {
+            str(b): {"bucket": b.key, "weight": float(w)}
+            for b, w in zip(buckets, weights)
+        },
     }
 
     def save() -> None:
@@ -349,7 +364,7 @@ def main() -> None:
     dl_config = v13.build_dataloader_config(common)
     loader = LeanDataLoader(
         source=source,
-        work_dir=UPath("/tmp/lean_bench"),
+        work_dir=UPath(os.path.join(tempfile.gettempdir(), "lean_bench")),
         global_batch_size=args.batch,
         buckets=buckets,
         seed=1234,
@@ -386,7 +401,9 @@ def main() -> None:
     assembled: dict[int, Any] = {}
     with Phase(results, "assemble"):
         helper = lean_module(compile_blocks=False, graphs=False)
-        results["encoder_params"] = sum(p.numel() for p in helper.model.encoder.parameters())
+        results["encoder_params"] = sum(
+            p.numel() for p in helper.model.encoder.parameters()
+        )
         results["model_params"] = sum(p.numel() for p in helper.model.parameters())
         assert helper._assembler is not None
         rng = np.random.default_rng(0)
@@ -435,7 +452,9 @@ def main() -> None:
             if not cuda:
                 fields["autocast_precision"] = None
                 fields["cast_linear_weights_once"] = False
-            base = LatentMIMTrainModuleConfig(**fields).build(build_model(), device=device)
+            base = LatentMIMTrainModuleConfig(**fields).build(
+                build_model(), device=device
+            )
             base._trainer = StubTrainer(loader)  # type: ignore[assignment]
             for i, bucket in enumerate(buckets):
                 entry = results["buckets"][str(bucket)]
@@ -467,7 +486,9 @@ def main() -> None:
                 entry["base_ms"] = sec * 1e3
                 entry["base_samples_per_s"] = args.batch / sec
                 if cuda:
-                    entry["base_peak_mem_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+                    entry["base_peak_mem_gib"] = (
+                        torch.cuda.max_memory_allocated(device) / 2**30
+                    )
                 log.info(f"base {bucket}: {entry['base_ms']:.1f} ms/step")
                 save()
             del base
@@ -495,7 +516,9 @@ def main() -> None:
         with Phase(results, "lean_prepare"):
             if cuda:
                 torch.cuda.reset_peak_memory_stats(device)
-            lean = lean_module(compile_blocks=not args.no_compile, graphs=not args.no_graphs)
+            lean = lean_module(
+                compile_blocks=not args.no_compile, graphs=not args.no_graphs
+            )
             t0 = time.monotonic()
             report = lean.prepare_all_buckets()
             results["lean_prepare_all_s"] = time.monotonic() - t0
@@ -523,7 +546,9 @@ def main() -> None:
                 sec = time_steps(lean_step, args.steps, device)
                 entry["lean_ms"] = sec * 1e3
                 entry["lean_samples_per_s"] = args.batch / sec
-                entry["lean_enc_tokens_per_s"] = entry["tokens_real"]["enc"] * args.batch / sec
+                entry["lean_enc_tokens_per_s"] = (
+                    entry["tokens_real"]["enc"] * args.batch / sec
+                )
                 if "base_ms" in entry:
                     entry["speedup"] = entry["base_ms"] / entry["lean_ms"]
                 log.info(f"lean {bucket}: {entry['lean_ms']:.1f} ms/step")
@@ -540,9 +565,13 @@ def main() -> None:
                     flops = count_flops(lambda state=state: lean._step(state))
                     entry["step_flops"] = flops
                     if "lean_ms" in entry:
-                        entry["lean_mfu"] = flops / (entry["lean_ms"] / 1e3) / H100_BF16_DENSE
+                        entry["lean_mfu"] = (
+                            flops / (entry["lean_ms"] / 1e3) / H100_BF16_DENSE
+                        )
                     if "base_ms" in entry:
-                        entry["base_mfu"] = flops / (entry["base_ms"] / 1e3) / H100_BF16_DENSE
+                        entry["base_mfu"] = (
+                            flops / (entry["base_ms"] / 1e3) / H100_BF16_DENSE
+                        )
                 save()
 
     if args.profile >= 0 and lean is not None and cuda:
@@ -559,14 +588,16 @@ def main() -> None:
             for _ in range(3):
                 prof_step()
             sync(device)
-            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            with profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+            ) as prof:
                 for _ in range(5):
                     prof_step()
                 sync(device)
             table = prof.key_averages().table(sort_by="cuda_time_total", row_limit=60)
             results["profile_bucket"] = str(buckets[i])
             results["profile_table"] = table
-            out_dir = os.path.dirname(args.out) if args.out else "/tmp"
+            out_dir = os.path.dirname(args.out) if args.out else tempfile.gettempdir()
             prof.export_chrome_trace(os.path.join(out_dir, f"trace_{buckets[i]}.json"))
             log.info(table)
         save()
@@ -581,7 +612,10 @@ def main() -> None:
                 "ms_per_step": mean_ms,
                 "samples_per_s": args.batch / mean_ms * 1e3,
                 "enc_tokens_per_sample": float(np.dot(weights, enc)),
-                "enc_tokens_per_s": float(np.dot(weights, enc)) * args.batch / mean_ms * 1e3,
+                "enc_tokens_per_s": float(np.dot(weights, enc))
+                * args.batch
+                / mean_ms
+                * 1e3,
             }
             flops = [results["buckets"][str(b)].get("step_flops") for b in buckets]
             if all(f is not None for f in flops):
@@ -628,7 +662,9 @@ def main() -> None:
                 "loss_every_50": losses,
             }
             if cuda:
-                results["mixed"]["peak_mem_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+                results["mixed"]["peak_mem_gib"] = (
+                    torch.cuda.max_memory_allocated(device) / 2**30
+                )
             log.info(f"mixed: {results['mixed']}")
     save()
     print(json.dumps(results, indent=1, default=str))

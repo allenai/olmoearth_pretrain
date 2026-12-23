@@ -14,7 +14,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lean_common as lc  # noqa: E402
-import recipe_common as rc  # noqa: E402
 from recipe_common import v13  # noqa: E402
 
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
@@ -42,7 +41,7 @@ def build_dataloader_config(common: CommonComponents):
 
 def build_trainer_config(common: CommonComponents):
     """Wall-clock budget, evals off, evals (when run) rebuild this module."""
-    return rc.apply_fast_trainer(v13.build_trainer_config(common), MODULE_PATH)
+    return lc.build_trainer_config(common, MODULE_PATH)
 
 
 def run() -> None:

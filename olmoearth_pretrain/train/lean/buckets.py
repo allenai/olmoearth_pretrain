@@ -69,7 +69,9 @@ class LeanBucket(Config):
     def validate(self, crop_px: int | None = None, max_patch_size: int = 8) -> None:
         """Check the bucket fits the crop and the model."""
         if self.patch_size < 1 or self.patch_size > max_patch_size:
-            raise ValueError(f"patch_size {self.patch_size} not in [1, {max_patch_size}]")
+            raise ValueError(
+                f"patch_size {self.patch_size} not in [1, {max_patch_size}]"
+            )
         if self.grid < 1 or self.timesteps < 1:
             raise ValueError(f"bad bucket {self}")
         if self.patch_size % self.query_patch_size != 0:
@@ -86,9 +88,7 @@ class LeanBucket(Config):
 
     def __str__(self) -> str:
         """Short name, e.g. ``ps2_g8_t12_q1``."""
-        return (
-            f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
-        )
+        return f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
 
 
 def _buckets(rows: list[tuple[int, int, int, int, float]]) -> list[LeanBucket]:
@@ -259,7 +259,9 @@ def token_bounds(
         dec_u.append(dec)
     k = len(encodable)
     max_encode_roles = math.ceil(k * encode_ratio) if k else 0
-    max_decode_roles = max((n - math.ceil(n * encode_ratio) for n in range(k + 1)), default=0)
+    max_decode_roles = max(
+        (n - math.ceil(n * encode_ratio) for n in range(k + 1)), default=0
+    )
     encoder = sum(sorted(enc_u, reverse=True)[:max_encode_roles])
     if cells == 1:
         # A decode band set with a single valid token encodes it (masking quirk).

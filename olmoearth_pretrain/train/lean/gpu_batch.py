@@ -88,7 +88,9 @@ def build_layouts(
     for name in modalities:
         spec = Modality.get(name)
         if not spec.is_spatial or spec.image_tile_size_factor != 1:
-            raise ValueError(f"lean batches support base-grid spatial modalities, not {name}")
+            raise ValueError(
+                f"lean batches support base-grid spatial modalities, not {name}"
+            )
         layouts.append(
             ModalityLayout(
                 name=name,
@@ -144,7 +146,9 @@ class GpuBatchAssembler(torch.nn.Module):
         for m in layouts:
             lo, hi = normalization_bounds(m.name)
             self.register_buffer(
-                f"_min_{m.name}", torch.tensor(lo, dtype=torch.float32), persistent=False
+                f"_min_{m.name}",
+                torch.tensor(lo, dtype=torch.float32),
+                persistent=False,
             )
             self.register_buffer(
                 f"_scale_{m.name}",
@@ -261,15 +265,13 @@ class GpuBatchAssembler(torch.nn.Module):
         unit_present = n_valid > 0
 
         # Timesteps with data in any present multitemporal band set.
-        time_present = (unit_valid & (unit_present & unit_mt)[..., None]).any(1)  # [B, T]
+        time_present = (unit_valid & (unit_present & unit_mt)[..., None]).any(
+            1
+        )  # [B, T]
         n_t = time_present.sum(-1)
-        use_random = (n_t <= 1) | (
-            torch.rand(batch, device=device) < self.random_ratio
-        )
+        use_random = (n_t <= 1) | (torch.rand(batch, device=device) < self.random_ratio)
         time_rank = self._ranks(
-            torch.where(
-                time_present, torch.rand(batch, timesteps, device=device), 2.0
-            )
+            torch.where(time_present, torch.rand(batch, timesteps, device=device), 2.0)
         )
         num_encode_t = torch.ceil(n_t.double() * self.encode_ratio).long()
         encode_t = time_present & (time_rank < num_encode_t[:, None])
@@ -286,7 +288,9 @@ class GpuBatchAssembler(torch.nn.Module):
 
         # Time masking where it applies: a multitemporal unit with data at its role's
         # timesteps.
-        role_t = torch.where(encode_role[..., None], encode_t[:, None], decode_t[:, None])
+        role_t = torch.where(
+            encode_role[..., None], encode_t[:, None], decode_t[:, None]
+        )
         time_mode = (
             ~use_random[:, None] & unit_mt[None] & (unit_valid & role_t).any(-1)
         )  # [B, U]
@@ -301,8 +305,10 @@ class GpuBatchAssembler(torch.nn.Module):
         )  # [B, U]
         n_decode = torch.where(decode_role & ~single, dec_count, 0)
         # Tokens of a unit in (t, cell) order: [B, U, T * cells].
-        token_valid = unit_valid[..., None].expand(-1, -1, -1, cells).reshape(
-            batch, num_units, timesteps * cells
+        token_valid = (
+            unit_valid[..., None]
+            .expand(-1, -1, -1, cells)
+            .reshape(batch, num_units, timesteps * cells)
         )
         token_rank = self._ranks(
             torch.where(
@@ -318,8 +324,10 @@ class GpuBatchAssembler(torch.nn.Module):
         )
         role_value = torch.where(encode_role, ENC, DEC)[..., None]  # [B, U, 1]
         time_value = torch.where(role_t, role_value, TGT)  # [B, U, T]
-        time_value = time_value[..., None].expand(-1, -1, -1, cells).reshape(
-            batch, num_units, timesteps * cells
+        time_value = (
+            time_value[..., None]
+            .expand(-1, -1, -1, cells)
+            .reshape(batch, num_units, timesteps * cells)
         )
         value = torch.where(time_mode[..., None], time_value, random_value)
         value = torch.where(token_valid, value, MIS).to(torch.uint8)

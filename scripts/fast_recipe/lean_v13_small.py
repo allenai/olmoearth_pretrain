@@ -40,7 +40,7 @@ def build_dataloader_config(common: CommonComponents):
 
 def build_trainer_config(common: CommonComponents):
     """Wall-clock budget, evals off, evals (when run) rebuild this module."""
-    return rc.apply_fast_trainer(v13.build_trainer_config(common), MODULE_PATH)
+    return lc.build_trainer_config(common, MODULE_PATH)
 
 
 def run() -> None:
