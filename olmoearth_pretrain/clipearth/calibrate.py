@@ -213,6 +213,10 @@ def load_model(ckpt: dict, image_dim: int, text_dim: int) -> Aligner:
         True,
         a_.get("text_linear", False),
         context_widths or None,
+        a_.get("pair_latent"),
+        a_.get("pair_hidden", 256),
+        a_.get("pair_residual", False),
+        a_.get("text_layers", 2),
     )
     model.load_state_dict(ckpt["state_dict"])
     return model.eval()

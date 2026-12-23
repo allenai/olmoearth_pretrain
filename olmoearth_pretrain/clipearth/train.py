@@ -60,11 +60,13 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from olmoearth_pretrain.clipearth.splits import (
     HELD_CLASS,
@@ -506,6 +508,14 @@ class Aligner(nn.Module):
     ``context_widths`` adds a linear context head per image width, summed onto the image
     side: ``normalize(x + W c + b)`` for pixel ``x`` and context mean ``c``. It starts at
     zero, so training begins from the pixel-only aligner, and the text head is unchanged.
+
+    ``pair_latent`` replaces the cosine with a learned pair score: each side goes through
+    a linear map to ``pair_latent`` (normalized), and the concatenated pair through two
+    layers (``pair_hidden``, GELU, 1). ``similarity`` gives the scores either way.
+
+    ``pair_residual`` (with ``native``) keeps the native cosine and adds that pair score,
+    computed from the two embedded sides; its output layer starts at zero, so training
+    begins from the plain head. ``text_layers`` sets the native text MLP's depth.
     """
 
     def __init__(
@@ -517,6 +527,10 @@ class Aligner(nn.Module):
         native: bool = False,
         text_linear: bool = False,
         context_widths: list[int] | None = None,
+        pair_latent: int | None = None,
+        pair_hidden: int = 256,
+        pair_residual: bool = False,
+        text_layers: int = 2,
     ) -> None:
         """Build the projections and the learnable temperature."""
         super().__init__()
@@ -533,7 +547,14 @@ class Aligner(nn.Module):
                 nn.Linear(text_dim, image_dim)
                 if text_linear
                 else nn.Sequential(
-                    nn.Linear(text_dim, hidden), nn.GELU(), nn.Linear(hidden, image_dim)
+                    nn.Linear(text_dim, hidden),
+                    nn.GELU(),
+                    *[
+                        m
+                        for _ in range(text_layers - 2)
+                        for m in (nn.Linear(hidden, hidden), nn.GELU())
+                    ],
+                    nn.Linear(hidden, image_dim),
                 )
             )
         else:
@@ -544,8 +565,52 @@ class Aligner(nn.Module):
                 nn.Linear(hidden, dim),
             )
             self.text = nn.Linear(text_dim, dim)
+        self.pair: nn.ModuleDict | None = None
+        self.pair_residual = pair_residual
+        if pair_residual and (pair_latent is None or not native):
+            raise ValueError("pair_residual needs native and pair_latent")
+        if pair_latent is not None:
+            if not pair_residual:
+                self.image = nn.Linear(image_dim, pair_latent)
+                self.text = nn.Linear(text_dim, pair_latent)
+            self.pair = nn.ModuleDict(
+                {
+                    "hidden": nn.Linear(2 * pair_latent, pair_hidden),
+                    "out": nn.Linear(pair_hidden, 1),
+                }
+            )
+            if pair_residual:
+                self.pair["image"] = nn.Linear(image_dim, pair_latent)
+                self.pair["text"] = nn.Linear(image_dim, pair_latent)
+                nn.init.zeros_(self.pair["out"].weight)
+                nn.init.zeros_(self.pair["out"].bias)
         self.logit_scale = nn.Parameter(
             torch.tensor(np.log(1 / 0.07), dtype=torch.float32)
+        )
+
+    def _pair_scores(self, a: Tensor, b: Tensor) -> Tensor:
+        assert self.pair is not None
+        return self.pair["out"](F.gelu(a[:, None, :] + b[None, :, :])).squeeze(-1)
+
+    def similarity(self, image: Tensor, text: Tensor, chunk: int = 128) -> Tensor:
+        """``[N, K]`` scores of embedded images against embedded texts."""
+        if self.pair is None:
+            return image @ text.T
+        base = image @ text.T if self.pair_residual else 0
+        if self.pair_residual:
+            image, text = self.pair["image"](image), self.pair["text"](text)
+        # hidden([a; b]) = W_a a + W_b b + c: one [chunk, K, hidden] broadcast per chunk.
+        latent = image.shape[-1]
+        w = self.pair["hidden"].weight
+        a = image @ w[:, :latent].T + self.pair["hidden"].bias
+        b = text @ w[:, latent:].T
+        if not torch.is_grad_enabled():
+            return base + torch.cat([self._pair_scores(x, b) for x in a.split(chunk)])
+        return base + torch.cat(
+            [
+                checkpoint(self._pair_scores, x, b, use_reentrant=False)
+                for x in a.split(chunk)
+            ]
         )
 
     def embed_image(
@@ -585,6 +650,10 @@ def native_view(
     return x if center is None else x - center
 
 
+def _dot(image: Tensor, text: Tensor) -> Tensor:
+    return image @ text.T
+
+
 def contrastive_loss(
     image: Tensor,
     text: Tensor,
@@ -593,6 +662,7 @@ def contrastive_loss(
     negatives: Tensor | None = None,
     negative_mask: Tensor | None = None,
     exclude: Tensor | None = None,
+    similarity: Callable[[Tensor, Tensor], Tensor] | None = None,
 ) -> Tensor:
     """Symmetric loss with all regions of a class as positives for its text.
 
@@ -606,12 +676,16 @@ def contrastive_loss(
         negative_mask: ``[B, E]`` which regions each extra text is a negative for.
         exclude: ``[B, U]`` region-text pairs that are neither positive nor negative
             (related classes); never a region's own text.
+        similarity: ``[B, D] x [U, D] -> [B, U]`` scores; the dot product by default.
     """
-    logits = scale * image @ text.T  # [B, U]
+    sim = similarity or _dot
+    logits = scale * sim(image, text)  # [B, U]
     if exclude is not None:
         logits = logits.masked_fill(exclude, float("-inf"))
     if negatives is not None and negative_mask is not None:
-        extra = (scale * image @ negatives.T).masked_fill(~negative_mask, float("-inf"))
+        extra = (scale * sim(image, negatives)).masked_fill(
+            ~negative_mask, float("-inf")
+        )
         image_to_text = F.cross_entropy(torch.cat([logits, extra], 1), labels)
     else:
         image_to_text = F.cross_entropy(logits, labels)
@@ -643,10 +717,15 @@ def average_precision(scores: np.ndarray, relevant: np.ndarray) -> float:
 
 
 def evaluate(
-    image: Tensor, labels: np.ndarray, class_emb: Tensor, candidates: np.ndarray
+    image: Tensor,
+    labels: np.ndarray,
+    class_emb: Tensor,
+    candidates: np.ndarray,
+    similarity: Callable[[Tensor, Tensor], Tensor] | None = None,
 ) -> dict[str, float]:
     """Zero-shot classification and retrieval among ``candidates`` class indices."""
-    scores = (image @ class_emb[candidates].T).cpu().numpy()  # [N, C]
+    sim = similarity or _dot
+    scores = sim(image, class_emb[candidates]).cpu().numpy()  # [N, C]
     position = {c: i for i, c in enumerate(candidates)}
     target = np.array([position[c] for c in labels])
     ranks = (scores > scores[np.arange(len(target)), target][:, None]).sum(1)
@@ -666,9 +745,13 @@ def evaluate(
     }
 
 
-def caption_retrieval(image: Tensor, text: Tensor) -> dict[str, float]:
+def caption_retrieval(
+    image: Tensor,
+    text: Tensor,
+    similarity: Callable[[Tensor, Tensor], Tensor] | None = None,
+) -> dict[str, float]:
     """Text-to-image retrieval where text ``i`` describes image ``i``."""
-    scores = text @ image.T  # [N, N]
+    scores = (similarity or _dot)(image, text).T  # [N, N]
     ranks = (scores > scores.diagonal()[:, None]).sum(1).cpu().numpy()
     return {
         "recall_at_1": float((ranks < 1).mean()),
@@ -812,6 +895,20 @@ def main() -> None:
     parser.add_argument("--text_prefix", default="")
     parser.add_argument("--text_dims", type=int, default=None)
     parser.add_argument("--text_linear", action="store_true")
+    parser.add_argument(
+        "--pair_latent",
+        type=int,
+        help="score pairs with Aligner's pair head: each side linear to this width",
+    )
+    parser.add_argument("--pair_hidden", type=int, default=256)
+    parser.add_argument(
+        "--pair_residual",
+        action="store_true",
+        help="with --native and --pair_latent: cosine plus a zero-initialized pair score",
+    )
+    parser.add_argument(
+        "--text_layers", type=int, default=2, help="with --native: text MLP depth"
+    )
     parser.add_argument(
         "--text_onnx_file",
         default="model_q4.onnx",
@@ -1173,6 +1270,10 @@ def main() -> None:
         [int(d) for d in args.matryoshka.split(",") if d] + [emb.shape[1]]
         if args.context
         else None,
+        args.pair_latent,
+        args.pair_hidden,
+        args.pair_residual,
+        args.text_layers,
     ).to(device)
     prefixes: list[int | None] = [None] + [
         int(d) for d in args.matryoshka.split(",") if d and args.native
@@ -1372,6 +1473,7 @@ def main() -> None:
                         labels_all[val_rows],
                         class_emb,
                         seen_classes,
+                        model.similarity,
                     )
                     if len(unseen_rows):
                         metrics["unseen" + suffix] = evaluate(
@@ -1379,6 +1481,7 @@ def main() -> None:
                             labels_all[unseen_rows],
                             class_emb,
                             np.unique(labels_all[unseen_rows]),
+                            model.similarity,
                         )
                 if len(held):
                     for lv in levels:
@@ -1388,6 +1491,7 @@ def main() -> None:
                             metrics[f"caption_{lv}{suffix}"] = caption_retrieval(
                                 projected_rows(np.array(with_text)),
                                 model.embed_text(view_emb[first], dims),
+                                model.similarity,
                             )
                 for name, rows, text_ids, target in pixel_eval:
                     metrics[name + suffix] = evaluate(
@@ -1395,6 +1499,7 @@ def main() -> None:
                         target,
                         model.embed_text(view_emb[text_ids], dims),
                         np.arange(len(text_ids)),
+                        model.similarity,
                     )
             osm_val = np.flatnonzero((source_a == "osm") & (split_a == "osm_val"))
             if len(osm_val):
@@ -1404,9 +1509,13 @@ def main() -> None:
                     candidates_val = np.unique(osm_labels[osm_val])
                     projected = project(dims, osm_val)
                     metrics["osm_val" + suffix] = evaluate(
-                        projected, osm_labels[osm_val], category_emb, candidates_val
+                        projected,
+                        osm_labels[osm_val],
+                        category_emb,
+                        candidates_val,
+                        model.similarity,
                     )
-                    scores = (projected @ category_emb.T).cpu().numpy()
+                    scores = model.similarity(projected, category_emb).cpu().numpy()
                     metrics["osm_val_category_ap" + suffix] = {
                         osm_categories[c]: average_precision(
                             scores[:, c], osm_labels[osm_val] == c
@@ -1504,6 +1613,7 @@ def main() -> None:
                         else model.embed_text(view_emb[negatives], dims),
                         negative_mask,
                         exclude,
+                        model.similarity,
                     )
                 )
         loss = sum(losses) / len(losses)
