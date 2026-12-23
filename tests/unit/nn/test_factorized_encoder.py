@@ -294,12 +294,14 @@ def recipe_module() -> Any:
     return lean_fact_base
 
 
-def recipe_model() -> Any:
-    """The recipe's model (full size), built as a final-eval job builds it."""
+def recipe_model(name: str = "lean_fact_base") -> Any:
+    """A recipe's model (full size), built as a final-eval job builds it."""
+    import importlib
+
     sys.path.insert(0, str(REPO / "scripts" / "fast_recipe"))
     import lean_bench
 
-    module = recipe_module()
+    module = importlib.import_module(name)
     torch.manual_seed(0)
     return module.build_model_config(lean_bench.common_components("fact_test")).build()
 
@@ -352,6 +354,26 @@ def test_eval_forward_on_16px_windows(
     assert labels.shape == (2,)
 
 
+@pytest.mark.parametrize(("patch_size", "query"), [(1, None), (4, 1)])
+def test_small_trunk_recipe_eval_forward(
+    patch_size: int,
+    query: int | None,
+    restore_matmul_precision: None,  # noqa: F811
+) -> None:
+    """lean_fact_small: ViT-S trunk, 384-d location tokens and target, 128-d student."""
+    model = recipe_model("lean_fact_small").eval()
+    assert model.encoder.embedding_size == 384
+    assert len(model.encoder.blocks) == 12
+    assert model.target_encoder.patch_embeddings.embedding_size == 384
+    sample = make_sample(2, 16, 12, (ENC, ENC, ENC, MIS), seed=6)
+    with torch.no_grad():
+        out = model.encoder(
+            sample, patch_size=patch_size, location_query_patch_size=query
+        )
+    assert out["location_tokens"].shape == (2, 16, 16, 384)
+    assert out["student_location_tokens"].shape == (2, 16, 16, 128)
+
+
 def test_eval_interface_attributes(recipe_model_eval: Any) -> None:
     """What the final-eval jobs read off the encoder."""
     encoder = recipe_model_eval.encoder
@@ -387,7 +409,9 @@ def test_checkpoint_round_trip(
     assert ta.sentinel2_l2a.shape[-1] == 768
 
 
-@pytest.mark.parametrize("name", ["lean_fact_base", "lean_fact_dec768"])
+@pytest.mark.parametrize(
+    "name", ["lean_fact_base", "lean_fact_dec768", "lean_fact_small"]
+)
 def test_recipe_module_exports_the_eval_builders(name: str) -> None:
     """Final-eval jobs import these from the module; its path is its MODULE_PATH."""
     import importlib
