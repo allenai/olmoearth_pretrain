@@ -21,6 +21,13 @@ step reads a value back to the host.
 Graphs are captured in :meth:`pre_train` (or on a bucket's first use), each after an
 eager warm-up that triggers the per-block ``torch.compile`` of ``compile_model``. All
 graphs share one memory pool, so the activation memory is that of the largest bucket.
+
+Opt-in two-view mode (``num_views=2``, default off): each sample is masked twice
+independently inside the same graph and both views run as one ``2B`` batch (static
+shapes), with every v1.3 loss on both views and an optional contrastive term between
+them (``view_contrast``: ``"instance"``, v1.2's pooled InfoNCE, or ``"dense"``,
+per-location InfoNCE on the location tokens). With one view the step runs exactly the
+operations it ran before the option existed.
 """
 
 from __future__ import annotations
@@ -32,11 +39,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from olmo_core.train.common import ReduceType
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from olmoearth_pretrain.data.lean_loader import LeanBatch, LeanDataLoader, LeanRawBatch
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
 from olmoearth_pretrain.train.lean.buckets import (
     EncodableUnit,
@@ -54,6 +64,75 @@ from olmoearth_pretrain.train.train_module.latent_mim import (
 from olmoearth_pretrain.train.train_module.train_module import OlmoEarthTrainModule
 
 logger = logging.getLogger(__name__)
+
+VIEW_CONTRASTS = ("none", "instance", "dense")
+
+
+def info_nce(
+    a: Tensor,
+    b: Tensor,
+    tau: float,
+    symmetric: bool = False,
+    exclude: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """InfoNCE of the rows of ``a`` against the rows of ``b``, positives on the diagonal.
+
+    As :class:`~olmoearth_pretrain.train.loss.InfoNCELoss` (v1.2's contrastive term,
+    with weight 1): L2-normalize, ``logits = a @ b.T``, cross entropy of ``logits / tau``
+    with row ``i``'s label ``i`` (``a`` retrieves ``b``).
+
+    Args:
+        a: ``[N, D]``.
+        b: ``[N, D]``.
+        tau: Softmax temperature.
+        symmetric: Average with the ``b``-retrieves-``a`` direction.
+        exclude: Optional ``[N, N]`` bool: off-diagonal pairs left out of the softmax.
+
+    Returns:
+        The loss and the top-1 accuracy of ``a`` retrieving ``b`` (detached).
+    """
+    a = F.normalize(a, p=2, dim=-1)
+    b = F.normalize(b, p=2, dim=-1)
+    logits = a @ b.transpose(-2, -1)
+    if exclude is not None:
+        logits = logits.masked_fill(exclude, float("-inf"))
+    labels = torch.arange(len(a), device=a.device)
+    loss = F.cross_entropy(logits / tau, labels)
+    if symmetric:
+        loss = 0.5 * (loss + F.cross_entropy(logits.transpose(-2, -1) / tau, labels))
+    top1 = (logits.detach().argmax(-1) == labels).float().mean()
+    return loss, top1
+
+
+def sample_location_pairs(tokens: Tensor, max_locations: int) -> tuple[Tensor, Tensor]:
+    """The same random location queries of both views, flattened.
+
+    Args:
+        tokens: ``[2B, N, D]``: view A in rows ``[:B]``, view B in ``[B:]``.
+        max_locations: Locations ``k`` drawn per sample (uniform, without replacement;
+            all ``N`` when ``N <= k``).
+
+    Returns:
+        View A's and view B's tokens, each ``[B * k, D]``, sample-major (row
+        ``i * k + j`` is location ``j`` of sample ``i``): row ``r`` of one is the
+        positive of row ``r`` of the other.
+    """
+    view_a, view_b = tokens.chunk(2)
+    batch, num, dim = view_a.shape
+    k = min(num, max_locations)
+    if k < num:
+        index = torch.rand(batch, num, device=tokens.device).topk(k, dim=-1).indices
+        index = index[..., None].expand(batch, k, dim)
+        view_a = view_a.gather(1, index)
+        view_b = view_b.gather(1, index)
+    return view_a.reshape(batch * k, dim), view_b.reshape(batch * k, dim)
+
+
+def same_sample_pairs(rows: int, per_sample: int, device: torch.device) -> Tensor:
+    """``[rows, rows]`` bool: distinct rows of the same sample (``per_sample`` each)."""
+    sample = torch.arange(rows, device=device) // per_sample
+    same = sample[:, None] == sample[None, :]
+    return same & ~torch.eye(rows, dtype=torch.bool, device=device)
 
 
 @dataclass
@@ -80,6 +159,34 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             cuDNN runs the masked attention 1.35-2.7x faster in isolation, but on torch
             2.9.1 its kernels fault (illegal memory access) when replayed from a CUDA
             graph, so only use it with ``cuda_graphs=False``.
+        num_views: Masked views per sample (1 or 2). With 2, every sample is assembled
+            once and masked twice independently (same bucket shape), and both views
+            run as one ``2B`` batch in the same captured step: every v1.3 loss is
+            computed on the ``2B`` rows (the mean over both views). 1 (default) is the
+            unchanged one-view step.
+        view_contrast: Contrastive term between the two views (needs ``num_views=2``
+            and an AttentionPooler): ``"none"``; ``"instance"``, InfoNCE between the
+            views' pooled representations as the v1.2
+            :class:`~olmoearth_pretrain.train.train_module.contrastive_latentmim.ContrastiveLatentMIMTrainModule`
+            scores them (the encoder's ``project_and_aggregate``: mean over the
+            location tokens, then its projection; L2-normalized, view A against view
+            B, positives on the diagonal); or ``"dense"``, InfoNCE between the views'
+            location tokens (positives: the same sample and location query; negatives:
+            every other sampled location of every sample; symmetric).
+        contrast_weight: Weight of the contrastive term (v1.2: 0.05).
+        contrast_tau: Its softmax temperature (v1.2's InfoNCE default: 0.1).
+        dense_max_locations: Dense: location queries drawn per sample (the same ones
+            in both views), uniformly without replacement; all when a bucket has
+            fewer. The logits are ``(B * k) x (B * k)``.
+        dense_tokens: Dense: ``"teacher"`` (the ``pooler_dim`` location tokens the
+            decoder and supervision heads read; gradients reach the pooler and
+            encoder) or ``"student"`` (the detached low-dim student the evals read; its
+            input is detached, so the term trains only the student projection).
+        dense_projector: Dense, teacher tokens: score the tokens after the encoder's
+            (otherwise unused) ``project_and_aggregate.projection``, a SimCLR-style
+            projector without new parameters.
+        dense_same_sample_negatives: Dense: other locations of the same sample are
+            negatives (False: only other samples' locations are).
     """
 
     cuda_graphs: bool = True
@@ -88,6 +195,14 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     capture_all_buckets_in_pre_train: bool = True
     compile_static_forward: bool = False
     sdpa_backends: list[str] | None = None
+    num_views: int = 1
+    view_contrast: str = "none"
+    contrast_weight: float = 0.05
+    contrast_tau: float = 0.1
+    dense_max_locations: int = 16
+    dense_tokens: str = "teacher"
+    dense_projector: bool = True
+    dense_same_sample_negatives: bool = True
 
     def build(
         self,
@@ -125,6 +240,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         capture_all_buckets_in_pre_train: bool = True,
         compile_static_forward: bool = False,
         sdpa_backends: list[str] | None = None,
+        num_views: int = 1,
+        view_contrast: str = "none",
+        contrast_weight: float = 0.05,
+        contrast_tau: float = 0.1,
+        dense_max_locations: int = 16,
+        dense_tokens: str = "teacher",
+        dense_projector: bool = True,
+        dense_same_sample_negatives: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -158,6 +281,16 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if sdpa_backends
             else None
         )
+        self._init_views(
+            num_views,
+            view_contrast,
+            contrast_weight,
+            contrast_tau,
+            dense_max_locations,
+            dense_tokens,
+            dense_projector,
+            dense_same_sample_negatives,
+        )
         if compile_static_forward:
             if self.compile_model_forward:
                 raise ValueError(
@@ -176,6 +309,57 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
 
     # ------------------------------------------------------------------ setup
+
+    def _init_views(
+        self,
+        num_views: int,
+        view_contrast: str,
+        contrast_weight: float,
+        contrast_tau: float,
+        dense_max_locations: int,
+        dense_tokens: str,
+        dense_projector: bool,
+        dense_same_sample_negatives: bool,
+    ) -> None:
+        """Check and store the two-view settings."""
+        if num_views not in (1, 2):
+            raise ValueError(f"num_views must be 1 or 2, got {num_views}")
+        if view_contrast not in VIEW_CONTRASTS:
+            raise ValueError(
+                f"view_contrast must be one of {VIEW_CONTRASTS}, got {view_contrast!r}"
+            )
+        if dense_tokens not in ("teacher", "student"):
+            raise ValueError(
+                f"dense_tokens must be 'teacher' or 'student', got {dense_tokens!r}"
+            )
+        self.num_views = num_views
+        self.view_contrast = view_contrast
+        self.contrast_weight = contrast_weight
+        self.contrast_tau = contrast_tau
+        self.dense_max_locations = dense_max_locations
+        self.dense_tokens = dense_tokens
+        self.dense_projector = dense_projector
+        self.dense_same_sample_negatives = dense_same_sample_negatives
+        if view_contrast == "none":
+            return
+        if num_views != 2:
+            raise ValueError(f"view_contrast={view_contrast!r} needs num_views=2")
+        if contrast_tau <= 0 or dense_max_locations < 1:
+            raise ValueError("contrast_tau must be > 0 and dense_max_locations >= 1")
+        pooler = getattr(self.model.encoder, "attention_pooler", None)
+        if pooler is None:
+            raise ValueError("the view contrast reads the AttentionPooler's tokens")
+        if view_contrast == "dense" and dense_tokens == "student":
+            if pooler.student is None:
+                raise ValueError("dense_tokens='student' needs a pooler student")
+            if dense_projector:
+                raise ValueError(
+                    "dense_projector applies to the teacher tokens (it is pooler_dim "
+                    "wide); set it False with dense_tokens='student'"
+                )
+        # _forward_and_losses returns the location tokens even without a distillation
+        # head.
+        self._wants_location_tokens = True
 
     def on_attach(self) -> None:
         """Run the base checks, then set up the GPU assembly from the lean loader."""
@@ -383,6 +567,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         bucket = state.bucket
         inputs = state.inputs
         raw = {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")}
+        # One view: the call (and so the compiled assembly) exactly as before views.
+        views = {"num_views": self.num_views} if self.num_views > 1 else {}
         sample = self._assembler(
             raw,
             inputs["col0"],
@@ -392,6 +578,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             inputs["timestamps"],
             patch_size=bucket.patch_size,
             grid=bucket.grid,
+            **views,
         )
         self._active_bounds = state.bounds
         attention = (
@@ -399,16 +586,22 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if self.sdpa_backends is not None and self.device.type == "cuda"
             else contextlib.nullcontext()
         )
+        contrast: tuple[Tensor, Tensor] | None = None
         try:
             with attention:
-                loss, latent, _, _, extra_metrics = self.model_forward(
-                    sample,
-                    bucket.patch_size,
-                    self.token_exit_cfg,
-                    location_query_patch_size=bucket.query_patch_size,
-                    max_length_of_unmasked_tokens=state.bounds.encoder,
-                    max_length_of_decoded_tokens=state.bounds.decoder,
-                )
+                if self.num_views == 1:
+                    loss, latent, _, _, extra_metrics = self.model_forward(
+                        sample,
+                        bucket.patch_size,
+                        self.token_exit_cfg,
+                        location_query_patch_size=bucket.query_patch_size,
+                        max_length_of_unmasked_tokens=state.bounds.encoder,
+                        max_length_of_decoded_tokens=state.bounds.decoder,
+                    )
+                else:
+                    loss, latent, extra_metrics, contrast = self._views_forward(
+                        sample, state
+                    )
                 reg_term = self.compute_regularization(latent)
         finally:
             self._active_bounds = None
@@ -416,6 +609,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if reg_term is not None:
             loss = loss + reg_term
             metrics[f"train/{self.regularizer.name}"] = reg_term.detach()  # type: ignore[union-attr]
+        if contrast is not None:
+            # Logged unweighted (the InfoNCE value), plus its top-1 retrieval accuracy.
+            contrast_loss, contrast_top1 = contrast
+            loss = loss + self.contrast_weight * contrast_loss
+            metrics[f"train/contrast_{self.view_contrast}"] = contrast_loss.detach()
+            metrics[f"contrast/{self.view_contrast}_top1"] = contrast_top1
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -429,6 +628,91 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             state.out = torch.zeros_like(values)
             state.metric_names = list(metrics)
         state.out.copy_(values)
+
+    def _views_forward(
+        self, sample: MaskedOlmoEarthSample, state: _BucketState
+    ) -> tuple[
+        Tensor, TokensAndMasks, dict[str, Any] | None, tuple[Tensor, Tensor] | None
+    ]:
+        """Forward and v1.3 losses of the stacked views, plus the view contrast.
+
+        :meth:`model_forward` on the ``2B`` rows, split to keep the location tokens.
+        Returns the loss, the encoder output, the extra metrics and the unweighted
+        contrastive loss with its top-1 accuracy (None without a view contrast).
+        """
+        bucket = state.bucket
+        loss, latent, _, _, extra_metrics, location_tokens = self._forward_and_losses(
+            sample,
+            bucket.patch_size,
+            self.token_exit_cfg,
+            location_query_patch_size=bucket.query_patch_size,
+            max_length_of_unmasked_tokens=state.bounds.encoder,
+            max_length_of_decoded_tokens=state.bounds.decoder,
+        )
+        loss, extra_metrics = self._location_token_losses(
+            loss,
+            extra_metrics,
+            location_tokens,
+            sample,
+            bucket.patch_size,
+            bucket.query_patch_size,
+        )
+        if self.view_contrast == "none":
+            return loss, latent, extra_metrics, None
+        assert location_tokens is not None
+        teacher, student = location_tokens
+        return loss, latent, extra_metrics, self._view_contrast_loss(teacher, student)
+
+    def _view_contrast_loss(
+        self, teacher: Tensor, student: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
+        """InfoNCE between the two views (rows ``[:B]`` and ``[B:]``); see the config.
+
+        Args:
+            teacher: ``[2B, N, pooler_dim]`` location tokens of both views.
+            student: ``[2B, N, d]`` detached student tokens, or None.
+
+        Returns:
+            The unweighted loss and the top-1 accuracy of view A retrieving view B.
+        """
+        device_type = torch.device(self.device).type
+        encoder = self.model.encoder
+        # The projections run under the model's autocast (as inside the encoder), the
+        # scores in fp32 (as the v1.3 losses).
+        autocast = torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        )
+        if self.view_contrast == "instance":
+            # The encoder's own contrastive head on the location tokens: what its
+            # project_aggregated output (v1.2's pooled_a / pooled_b) holds.
+            with autocast:
+                pooled = encoder.project_and_aggregate(teacher)
+            with torch.autocast(device_type, enabled=False):
+                pooled_a, pooled_b = pooled.float().chunk(2)
+                return info_nce(pooled_a, pooled_b, self.contrast_tau)
+        tokens = teacher if self.dense_tokens == "teacher" else student
+        assert tokens is not None
+        view_a, view_b = sample_location_pairs(tokens, self.dense_max_locations)
+        if self.dense_projector:
+            with autocast:
+                projected = encoder.project_and_aggregate.projection(
+                    torch.cat([view_a, view_b])
+                )
+            view_a, view_b = projected.chunk(2)
+        exclude = None
+        if not self.dense_same_sample_negatives:
+            per_sample = view_a.shape[0] // (tokens.shape[0] // 2)
+            exclude = same_sample_pairs(view_a.shape[0], per_sample, tokens.device)
+        with torch.autocast(device_type, enabled=False):
+            return info_nce(
+                view_a.float(),
+                view_b.float(),
+                self.contrast_tau,
+                symmetric=True,
+                exclude=exclude,
+            )
 
     def train_batch(self, batch: tuple[Any, ...], dry_run: bool = False) -> None:
         """Train one lean batch: copy it into the bucket's inputs, replay the graph."""

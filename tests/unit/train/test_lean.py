@@ -702,3 +702,316 @@ def test_loader_state_dict_before_reshuffle(compact_dir: Path) -> None:
     loader = config.build(source)
     state = loader.state_dict()
     assert state["epoch"] is None and state["batches_processed"] == 0
+
+
+# ------------------------------------------------------------------ two views
+
+
+def tiny_lean_module(
+    compact_dir: Path, bucket: LeanBucket, batch: int, **view_fields: Any
+) -> tuple[Any, LeanDataLoader]:
+    """A small v1.3 model on the lean module (eager, fp32, CPU) and its loader."""
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe")
+    )
+    import lean_bench
+    import recipe_common as rc
+
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        LeanLatentMIMTrainModuleConfig,
+    )
+
+    common = lean_bench.common_components("lean_test")
+    fields = lean_bench.train_module_fields(common)
+    fields.update(
+        cast_linear_weights_once=False, compile_model=False, autocast_precision=None
+    )
+    torch.manual_seed(0)
+    model = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+    model.encoder.blocks = model.encoder.blocks[:2]
+    loader = make_loader(compact_dir, [bucket], batch=batch)
+    module = LeanLatentMIMTrainModuleConfig(
+        **fields, cuda_graphs=False, **view_fields
+    ).build(model, device=torch.device("cpu"))
+    module._trainer = lean_bench.StubTrainer(loader)
+    module.attach_lean_loader(loader)
+    return module, loader
+
+
+def test_two_views_share_data_and_draw_independent_masks(compact_dir: Path) -> None:
+    """num_views=2: data repeated, view A = the one-view masks, view B masked anew."""
+    batch, bucket = 8, LeanBucket(2, 3, 5, 1)
+    loader = make_loader(compact_dir, [bucket], batch=batch)
+    assembler = make_assembler(loader.dataset)
+    data = next(iter(loader)).data
+    args = (
+        data.raw,
+        data.col0,
+        data.slots,
+        data.valid_mt,
+        data.present,
+        data.timestamps,
+    )
+    torch.manual_seed(0)
+    one = assembler(*args, patch_size=bucket.patch_size, grid=bucket.grid)
+    torch.manual_seed(0)
+    two = assembler(*args, patch_size=bucket.patch_size, grid=bucket.grid, num_views=2)
+    assert two.batch_size == 2 * batch
+    assert torch.equal(two.timestamps[:batch], data.timestamps)
+    assert torch.equal(two.timestamps[batch:], data.timestamps)
+    differs = torch.zeros(batch, dtype=torch.bool)
+    for name in MODALITIES:
+        x, mask = getattr(two, name), getattr(two, f"{name}_mask")
+        assert x.shape == (2 * batch, *getattr(one, name).shape[1:])
+        assert torch.equal(x[:batch], getattr(one, name))
+        assert torch.equal(x[batch:], getattr(one, name))
+        # The same random stream up to view A: one view is view A.
+        assert torch.equal(mask[:batch], getattr(one, f"{name}_mask"))
+        # Missing tokens are data, not masking: the same in both views.
+        assert torch.equal(mask[:batch] == MIS, mask[batch:] == MIS)
+        if name in MAPS:
+            assert torch.equal(mask[:batch], mask[batch:])
+        else:
+            differs |= (mask[:batch] != mask[batch:]).flatten(1).any(1)
+    assert differs.float().mean() >= 0.75
+
+
+def test_info_nce_matches_the_v12_contrastive_loss() -> None:
+    """info_nce is InfoNCELoss (weight 1); symmetric and exclusion variants."""
+    import torch.nn.functional as F
+
+    from olmoearth_pretrain.train.loss import InfoNCELoss
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        info_nce,
+        same_sample_pairs,
+    )
+
+    torch.manual_seed(0)
+    a, b = torch.randn(8, 16), torch.randn(8, 16)
+    loss, top1 = info_nce(a, b, 0.1)
+    assert torch.equal(loss, InfoNCELoss(tau=0.1, weight=1).compute(a, b))
+    assert 0.0 <= float(top1) <= 1.0
+    symmetric, _ = info_nce(a, b, 0.1, symmetric=True)
+    torch.testing.assert_close(symmetric, 0.5 * (loss + info_nce(b, a, 0.1)[0]))
+    matched, matched_top1 = info_nce(a, 3.0 * a, 0.05)
+    assert float(matched_top1) == 1.0 and float(matched) < float(loss)
+
+    exclude = same_sample_pairs(8, 4, torch.device("cpu"))
+    expected = torch.zeros(8, 8, dtype=torch.bool)
+    expected[:4, :4] = expected[4:, 4:] = True
+    assert torch.equal(exclude, expected & ~torch.eye(8, dtype=torch.bool))
+    logits = F.normalize(a, dim=-1) @ F.normalize(b, dim=-1).T
+    logits = logits.masked_fill(exclude, float("-inf"))
+    reference = F.cross_entropy(logits / 0.1, torch.arange(8))
+    torch.testing.assert_close(info_nce(a, b, 0.1, exclude=exclude)[0], reference)
+
+
+def test_sample_location_pairs_keep_positives_aligned() -> None:
+    """The same k locations of each sample in both views, sample-major."""
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        sample_location_pairs,
+    )
+
+    torch.manual_seed(0)
+    batch, num, dim, k = 3, 10, 5, 4
+    view_a = torch.randn(batch, num, dim)
+    tokens = torch.cat([view_a, 2.0 * view_a])
+    a, b = sample_location_pairs(tokens, k)
+    assert a.shape == b.shape == (batch * k, dim)
+    assert torch.equal(b, 2.0 * a)
+    for row in range(batch * k):
+        hits = [j for j in range(num) if torch.equal(a[row], view_a[row // k, j])]
+        assert len(hits) == 1
+    for i in range(batch):  # k distinct locations per sample
+        assert len({tuple(r.tolist()) for r in a[i * k : (i + 1) * k]}) == k
+    every_a, every_b = sample_location_pairs(tokens, num + 5)
+    assert torch.equal(every_a, view_a.reshape(batch * num, dim))
+    assert torch.equal(every_b, 2.0 * every_a)
+
+
+@pytest.mark.parametrize(
+    "view_fields",
+    [
+        {"view_contrast": "none"},
+        {"view_contrast": "instance"},
+        {"view_contrast": "dense"},
+        {"view_contrast": "dense", "dense_same_sample_negatives": False},
+        {"view_contrast": "dense", "dense_tokens": "student", "dense_projector": False},
+    ],
+    ids=["none", "instance", "dense", "dense_other_samples", "dense_student"],
+)
+def test_two_view_steps_train_on_cpu(
+    compact_dir: Path, view_fields: dict[str, Any], restore_matmul_precision: None
+) -> None:
+    """Two views, 2B rows per step: finite losses that go down on a fixed batch."""
+    batch, bucket = 3, LeanBucket(4, 2, 3, 1)  # 8 x 8 px: 64 location queries
+    module, loader = tiny_lean_module(
+        compact_dir,
+        bucket,
+        batch,
+        num_views=2,
+        contrast_weight=1.0,
+        dense_max_locations=8,
+        **view_fields,
+    )
+    mode = view_fields["view_contrast"]
+    shapes: list[tuple[int, ...]] = []
+    contrast_loss = module._view_contrast_loss
+
+    def recording(teacher: torch.Tensor, student: Any) -> Any:
+        shapes.append(tuple(teacher.shape))
+        return contrast_loss(teacher, student)
+
+    module._view_contrast_loss = recording
+    fixed = next(iter(loader))
+    outs = []
+    for _ in range(8):
+        torch.manual_seed(5)  # the same masks every step: a fixed objective
+        out = module.run_lean_step(fixed)
+        assert torch.isfinite(out).all()
+        outs.append(out)
+        module.optim_step()
+    names = module._states[0].metric_names
+    total = outs[0].new_tensor([float(o[0]) for o in outs])
+    if mode != "none":
+        assert names[1:3] == [f"train/contrast_{mode}", f"contrast/{mode}_top1"]
+        contrast = outs[0].new_tensor([float(o[1]) for o in outs])
+        # The student reads the detached teacher, which the first update moves a lot
+        # on a fresh tiny model: its contrast goes down from the second step on.
+        assert float(contrast[-1]) < float(contrast[1])
+        if view_fields.get("dense_tokens", "teacher") == "teacher":
+            assert float(contrast[-1]) < float(contrast[0])
+        total = total + contrast
+        assert shapes and all(s[0] == 2 * batch for s in shapes)
+    else:
+        assert not any("contrast" in n for n in names) and not shapes
+    assert float(total[-1]) < float(total[0])
+    assert any(n.startswith("supervision/") for n in names)
+    assert any(n.startswith("student/") for n in names)
+    projector_trained = mode == "instance" or (
+        mode == "dense" and view_fields.get("dense_projector", True)
+    )
+    projection = module.model.encoder.project_and_aggregate
+    assert all(
+        (p.grad is not None) == projector_trained for p in projection.parameters()
+    )
+    # The model (and so the checkpoint) is the v1.3 one.
+    assert set(module.model.state_dict()) == set(fresh_model_state_keys())
+
+
+def fresh_model_state_keys() -> list[str]:
+    """State-dict keys of a freshly built tiny v1.3 model (for comparison)."""
+    import lean_bench
+    import recipe_common as rc
+
+    common = lean_bench.common_components("lean_test")
+    model = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+    model.encoder.blocks = model.encoder.blocks[:2]
+    return list(model.state_dict())
+
+
+def test_one_view_step_is_assembly_plus_model_forward(
+    compact_dir: Path, restore_matmul_precision: None
+) -> None:
+    """Default (off): nothing but the v1.3 forward between assembly and backward."""
+    bucket = LeanBucket(2, 2, 4, 1)
+    module, loader = tiny_lean_module(compact_dir, bucket, 3)
+    assert module.num_views == 1 and module.view_contrast == "none"
+    assert not module._wants_location_tokens
+    batch = next(iter(loader))
+    module.run_lean_step(batch)
+    torch.manual_seed(7)
+    out = module.run_lean_step(batch)
+    state = module._states[0]
+    assert not any("contrast" in n for n in state.metric_names)
+    projection = module.model.encoder.project_and_aggregate
+    assert all(p.grad is None for p in projection.parameters())
+    torch.manual_seed(7)
+    inputs = state.inputs
+    sample = module._assembler(
+        {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")},
+        inputs["col0"],
+        inputs["slots"],
+        inputs["valid_mt"],
+        inputs["present"],
+        inputs["timestamps"],
+        patch_size=bucket.patch_size,
+        grid=bucket.grid,
+    )
+    module._active_bounds = state.bounds
+    loss = module.model_forward(
+        sample,
+        bucket.patch_size,
+        module.token_exit_cfg,
+        location_query_patch_size=bucket.query_patch_size,
+        max_length_of_unmasked_tokens=state.bounds.encoder,
+        max_length_of_decoded_tokens=state.bounds.decoder,
+    )[0]
+    module._active_bounds = None
+    assert torch.equal(out[0], loss.detach())
+
+
+def test_two_view_settings_are_checked(
+    compact_dir: Path, restore_matmul_precision: None
+) -> None:
+    """Contradictory two-view settings fail at build."""
+    bucket = LeanBucket(2, 2, 4, 1)
+    cases: list[dict[str, Any]] = [
+        {"num_views": 3},
+        {"view_contrast": "instance"},  # one view
+        {"num_views": 2, "view_contrast": "pixel"},
+        {"num_views": 2, "view_contrast": "dense", "dense_tokens": "student"},
+    ]
+    for fields in cases:
+        with pytest.raises(ValueError):
+            tiny_lean_module(compact_dir, bucket, 3, **fields)
+
+
+def test_recipe_view_settings_from_env(
+    monkeypatch: pytest.MonkeyPatch, restore_matmul_precision: None
+) -> None:
+    """lean_common.view_settings: recipe defaults, env overrides, the 2-view module."""
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe")
+    )
+    import lean_bench
+    import lean_common as lc
+    import lean_v13_base_2view as two_view
+    from recipe_common import v13
+
+    for var in (
+        "FR_LEAN_VIEWS",
+        "FR_LEAN_CONTRAST",
+        "FR_LEAN_CONTRAST_WEIGHT",
+        "FR_LEAN_CONTRAST_TAU",
+        "FR_LEAN_DENSE_LOCS",
+        "FR_LEAN_DENSE_TOKENS",
+        "FR_LEAN_DENSE_PROJECTOR",
+        "FR_LEAN_DENSE_SAME_SAMPLE_NEG",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    off = lc.view_settings()
+    assert off["num_views"] == 1 and off["view_contrast"] == "none"
+    assert lc.view_settings(2)["view_contrast"] == "instance"
+    monkeypatch.setenv("FR_LEAN_CONTRAST", "dense")
+    dense = lc.view_settings()
+    assert dense["num_views"] == 2 and dense["view_contrast"] == "dense"
+    assert dense["dense_projector"] and dense["dense_tokens"] == "teacher"
+    monkeypatch.setenv("FR_LEAN_DENSE_TOKENS", "student")
+    assert not lc.view_settings()["dense_projector"]
+    monkeypatch.setenv("FR_LEAN_VIEWS", "1")
+    with pytest.raises(ValueError):
+        lc.view_settings()
+    monkeypatch.setenv("FR_LEAN_VIEWS", "2")
+    monkeypatch.setenv("FR_LEAN_CONTRAST", "none")
+    plain = lc.view_settings()
+    assert plain["num_views"] == 2 and plain["view_contrast"] == "none"
+    for var in ("FR_LEAN_VIEWS", "FR_LEAN_CONTRAST", "FR_LEAN_DENSE_TOKENS"):
+        monkeypatch.delenv(var)
+
+    assert two_view.build_common_components is v13.build_common_components
+    config = two_view.build_train_module_config(
+        lean_bench.common_components("lean_test")
+    )
+    assert config.num_views == 2 and config.view_contrast == "instance"
+    assert config.contrast_weight == 0.05 and config.contrast_tau == 0.1
