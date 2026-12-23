@@ -4,11 +4,12 @@
 (W&B ``josiahs_v1_3_full_validation/ugufln9r``, step 667,200) was scored on, split into
 the six one-GPU jobs ``final_stack10b_p0..p5`` ran (same split as
 ``/weka/dfive-default/josiah/v13d_handoff/final_bins.txt``). Each job takes 1.5-1.9 h on
-one H100; embedding extraction (data-bound) is ~98% of it.
+one H100; embedding extraction is ~98% of it (patch size 1 and 4 take the same time,
+so it is likely bound by reading the eval data, not by the model).
 
 ``SCREEN_BINS`` is one job whose mean tracks the 32-config mean (see
 ``/weka/dfive-default/josiah/fast_recipe/research/eval_pipeline.md``). It runs in about
-40 min of eval time on the reference model.
+35 min of eval time on the reference model.
 
     python scripts/fast_recipe/eval_bins.py all|screen   # one comma-separated bin per line
 """
@@ -63,22 +64,26 @@ FINAL_BINS: tuple[tuple[str, ...], ...] = (
 )
 FINAL_TASKS: tuple[str, ...] = tuple(name for b in FINAL_BINS for name in b)
 
-# One job, ~40 min of eval time on the reference model (plus ~3 min of startup).
-# Chosen from the 14 complete final evals in W&B (see the research note): its mean,
-# mapped through SCREEN_FIT, predicts the 32-config mean.
+# One job: 35 min of eval time on the reference model (m-eurosat 16 s, PASTIS 856 s,
+# Africa 282 s, Canada coarse 974 s) plus ~2 min of startup. Picked from the 35 complete
+# 32-config results in W&B (14 final evals, the reference's and stack10_worldcover's
+# in-loop evals at 80k-640k, the 15k/30k compile A/B): covers the d768 location tokens
+# (EuroSAT kNN, PASTIS linear probe), the student at patch size 1 and at patch size 4
+# with per-pixel queries, and leaves out Ethiopia (noise). Its mean, through SCREEN_FIT,
+# predicts the 32-config mean with r = 0.991 and a leave-one-run-out RMSE of 0.42
+# points over 55.9-66.3 (research note: eval_pipeline.md).
 SCREEN_BINS: tuple[tuple[str, ...], ...] = (
     (
-        "pastis",
-        "m-eurosat",
         "africa_crop_mask_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_knn_proj128",
-        "canada_crops_coarse_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_knn_proj128",
-        "descals_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_knn_proj128",
-        "lcmap_lu_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_knn_proj128",
+        "canada_crops_coarse_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_knn_proj128",
+        "m-eurosat",
+        "pastis",
     ),
 )
 SCREEN_TASKS: tuple[str, ...] = tuple(name for b in SCREEN_BINS for name in b)
 # predicted 32-config mean = SCREEN_FIT[0] + SCREEN_FIT[1] * screen mean (both x100).
-SCREEN_FIT: tuple[float, float] = (0.0, 1.0)
+# The reference: screen 79.42 -> predicted 65.52 (actual 65.61).
+SCREEN_FIT: tuple[float, float] = (2.087, 0.7988)
 
 assert len(FINAL_TASKS) == 32 and len(set(FINAL_TASKS)) == 32
 assert set(SCREEN_TASKS) <= set(FINAL_TASKS)

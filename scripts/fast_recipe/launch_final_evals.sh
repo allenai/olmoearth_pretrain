@@ -90,7 +90,7 @@ from olmoearth_pretrain.internal.checkpoint_sweep_evals import get_train_run_eva
 from olmoearth_pretrain.internal.common import build_common_components as default_common
 module, wanted = sys.argv[1], set(sys.argv[2].split(","))
 mod = load_user_module(module)
-common = getattr(mod, "build_common_components", default_common)(module, "dry_run_evaluate", "task_check", "ai2/jupiter", [])
+common = getattr(mod, "build_common_components", default_common)(module, "evaluate", "task_check", "local", [])
 tasks = get_train_run_eval_tasks(mod, common) or {}
 missing = sorted(wanted - set(tasks))
 if missing:

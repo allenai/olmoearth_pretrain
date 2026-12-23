@@ -62,7 +62,7 @@ def module_tasks(module_path: str) -> dict:
     mod = load_user_module(module_path)
     build_common = getattr(mod, "build_common_components", default_common)
     common = build_common(
-        module_path, "dry_run_evaluate", "check_tasks", "ai2/jupiter", []
+        module_path, "evaluate", "check_tasks", "local", []
     )
     return dict(
         mod.build_trainer_config(common).callbacks["downstream_evaluator"].tasks
