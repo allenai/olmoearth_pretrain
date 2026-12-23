@@ -4,8 +4,12 @@ A frozen ViT teacher (DINOv3; patch 16) reads the same RGB pixels the student's
 ``highres`` tokens are embedded from: per sample one present highres timestep, cropped
 to a window of at most ``max_window_tokens`` student tokens per side (the same window
 for the whole batch), which bounds the teacher's sequence length. A student token holds
-``token_pixels`` (32) pixels per side, i.e. ``k x k`` teacher patches with
-``k = token_pixels / teacher_patch_size`` (2).
+``token_pixels`` pixels per side, i.e. ``k x k`` teacher patches with
+``k = token_pixels / teacher_patch_size``. When the token is smaller than a teacher
+patch (8 vs 16) the teacher reads the window upsampled (bilinear) by
+``teacher_patch_size / token_pixels``, so one teacher patch covers one token (``k = 1``).
+The highres tokens may sit on a fine grid (``m x m`` per base token): the window and
+both terms are in highres tokens.
 
 Two cosine terms, both only on ``highres`` tokens of that timestep and window:
 
@@ -87,10 +91,13 @@ class HighresDistillationHeadConfig(Config):
             raise ValueError(
                 f"highres distillation needs a fixed-input RGB modality: {self.modality}"
             )
-        if spec.token_pixels % self.teacher_patch_size:
+        if (
+            spec.token_pixels % self.teacher_patch_size
+            and self.teacher_patch_size % spec.token_pixels
+        ):
             raise ValueError(
-                f"token_pixels {spec.token_pixels} is not a multiple of the teacher "
-                f"patch size {self.teacher_patch_size}"
+                f"token_pixels {spec.token_pixels} and the teacher patch size "
+                f"{self.teacher_patch_size} must divide one another"
             )
         if self.max_window_tokens < 1:
             raise ValueError("max_window_tokens must be >= 1")
@@ -117,7 +124,11 @@ class HighresDistillationHead(nn.Module):
         spec = Modality.get(config.modality)
         assert spec.token_pixels is not None
         self.token_pixels: int = spec.token_pixels
-        self.patches_per_token = self.token_pixels // config.teacher_patch_size
+        # Tokens smaller than a teacher patch: the teacher sees the pixels upsampled.
+        self.teacher_upsample = max(1, config.teacher_patch_size // self.token_pixels)
+        self.patches_per_token = (
+            self.token_pixels * self.teacher_upsample // config.teacher_patch_size
+        )
         k = self.patches_per_token
         self.encoder_head = nn.Linear(encoder_dim, k * k * config.teacher_dim)
         self.decoder_head = nn.Linear(decoder_dim, config.teacher_dim)
@@ -197,6 +208,13 @@ class HighresDistillationHead(nn.Module):
         image = image.float() * self.pixel_scale + self.pixel_shift
         # The teacher's mean color where there is no data; those tokens are not scored.
         image = image.masked_fill(missing, 0.0).permute(0, 3, 1, 2)
+        if self.teacher_upsample > 1:
+            image = F.interpolate(
+                image,
+                scale_factor=self.teacher_upsample,
+                mode="bilinear",
+                align_corners=False,
+            )
         features = teacher.forward_features(image)[:, teacher.num_prefix_tokens :]
         k = self.patches_per_token
         features = features.float().reshape(len(samples), wh * k, ww * k, -1)
@@ -216,8 +234,10 @@ class HighresDistillationHead(nn.Module):
             latent: The encoder output (its masks mark the visible tokens).
             decoded: The decoder output (its masks mark the predicted tokens).
             targets: ``teacher_targets`` of this batch, or None (both terms are 0).
-            pixel_offsets: ``[B, h_p, w_p, 2]`` drawn pixel of each token cell, or None
-                when the decoder queries sit at the token centers.
+            pixel_offsets: ``[B, h_p, w_p, 2]`` drawn pixel of each base-grid cell, or
+                None when the decoder queries sit at the token centers. On a fine grid
+                every highres token of a cell is queried at the same relative position
+                of its own footprint.
             patch_size: Patch size of the batch.
         """
         # Both heads are in the graph every step (zero gradient without highres), so
@@ -253,7 +273,10 @@ class HighresDistillationHead(nn.Module):
             if pixel_offsets is None:
                 frac = torch.full((n, wh, ww, 2), 0.5, device=device)
             else:
-                offsets = pixel_offsets[samples, i0 : i0 + wh, j0 : j0 + ww]
+                fine = getattr(decoded, mask_name).shape[1] // pixel_offsets.shape[1]
+                offsets = pixel_offsets.repeat_interleave(fine, 1).repeat_interleave(
+                    fine, 2
+                )[samples, i0 : i0 + wh, j0 : j0 + ww]
                 frac = (offsets.float() + 0.5) / patch_size
             rows = torch.arange(wh, device=device).view(1, wh, 1) + frac[..., 0]
             cols = torch.arange(ww, device=device).view(1, 1, ww) + frac[..., 1]

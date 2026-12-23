@@ -31,13 +31,18 @@ def spatial_token_grid(
     A modality stored on a finer pixel grid (``image_tile_size_factor = f > 1``, e.g.
     ``naip_10``) tokenizes ``p * f`` of its own pixels per token, so it shares the base
     grid. A fixed-input modality (``token_pixels`` set, e.g. ``highres``) holds
-    ``token_pixels`` pixels per token at every patch size. Raises if a spatial modality
-    is on a coarser grid (``f < 1``) or if the spatial modalities disagree.
+    ``token_pixels`` pixels per token at every patch size; its grid may be an integer
+    multiple of the shared (base) grid, so it only defines the grid when it is the
+    only kind of spatial modality. Raises if a spatial modality is on a coarser grid
+    (``f < 1``) or if the spatial modalities disagree.
     """
     grid: tuple[int, int] | None = None
-    for name in sample.modalities:
+    spatial = [n for n in sample.modalities if Modality.get(n).is_spatial]
+    has_base = any(Modality.get(n).token_pixels is None for n in spatial)
+    for name in spatial:
         spec = Modality.get(name)
-        if not spec.is_spatial:
+        if has_base and spec.token_pixels is not None:
+            # May sit on a finer grid nested in the base grid; see gather_pixels.
             continue
         factor = spec.image_tile_size_factor
         if factor < 1:
@@ -186,7 +191,9 @@ def gather_pixels(
     the ``f x f`` block under the drawn base pixel instead (see
     :func:`_gather_block`), which is again one token per cell at ``patch_size=1``.
     A fixed-input modality (``token_pixels``) gets the drawn base pixel's block
-    resampled to a full token (see :func:`_gather_token_pixels`). Non-spatial modalities and the timestamps are passed through unchanged.
+    resampled to a full token (see :func:`_gather_token_pixels`); on a fine grid
+    (``m x m`` tokens per cell) each fine token keeps the same relative sub-square
+    of its own footprint. Non-spatial modalities and the timestamps are passed through unchanged.
     """
     batch_size, h_p, w_p, _ = offsets.shape
     device = offsets.device
@@ -209,9 +216,22 @@ def gather_pixels(
             if value is None:
                 continue
             if spec.token_pixels is not None:
+                # Fine grid: every fine token of a cell takes the cell's draw,
+                # relative to its own footprint.
+                fine = value.shape[1] // spec.token_pixels // h_p
+                if fine < 1 or value.shape[1] != fine * spec.token_pixels * h_p:
+                    raise ValueError(
+                        f"{name} height {value.shape[1]} is not nested in the "
+                        f"{h_p}-token base grid"
+                    )
+                fine_offsets = offsets
+                if fine > 1:
+                    fine_offsets = offsets.repeat_interleave(
+                        fine, dim=1
+                    ).repeat_interleave(fine, dim=2)
                 updates[field_name] = _gather_token_pixels(
                     value,
-                    offsets,
+                    fine_offsets,
                     patch_size,
                     spec.token_pixels,
                     is_mask=field_name == mask_name,

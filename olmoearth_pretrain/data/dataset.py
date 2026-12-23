@@ -657,6 +657,9 @@ class GetItemArgs(NamedTuple):
     # Keep at most this many of the sample's budgeted (not budget-excluded) modalities,
     # a uniform random subset; the rest are dropped as if absent. None keeps all.
     num_kept_modalities: int | None = None
+    # Fixed-input (token_pixels) modalities get fine_factor x fine_factor tokens per
+    # base token.
+    fine_factor: int = 1
 
 
 # TODO should training modalities be str or modality_spec
@@ -1294,13 +1297,15 @@ class OlmoEarthDataset(Dataset):
         missing_timesteps_masks: dict[str, Any],
         crop: dict[str, int],
         sampled_hw_p: int,
+        fine_factor: int = 1,
     ) -> list[str]:
         """Add the fixed-input modalities, cropped like the rest of the sample.
 
         The stored image (image_tile_size_factor pixels per base pixel, only its present
         timesteps) is cropped to the sample's spatial window, resampled to
-        token_pixels per token and placed at its timesteps within the sample's time
-        window; everything else is MISSING_VALUE.
+        token_pixels per token (``fine_factor`` tokens per base token along each side)
+        and placed at its timesteps within the sample's time window; everything else is
+        MISSING_VALUE.
 
         Returns:
             the modalities with no data in the crop (to skip in normalization).
@@ -1310,7 +1315,7 @@ class OlmoEarthDataset(Dataset):
             spec = Modality.get(name)
             assert spec.token_pixels is not None
             factor = spec.image_tile_size_factor
-            out_size = sampled_hw_p * spec.token_pixels
+            out_size = sampled_hw_p * fine_factor * spec.token_pixels
             out = np.full(
                 (out_size, out_size, crop["num_t"], spec.num_bands),
                 MISSING_VALUE,
@@ -1474,6 +1479,7 @@ class OlmoEarthDataset(Dataset):
                 missing_timesteps_masks,
                 crop,
                 args.sampled_hw_p,
+                args.fine_factor,
             )
 
         # Compute NDVI from raw (un-normalized) S2 L2A bands if requested

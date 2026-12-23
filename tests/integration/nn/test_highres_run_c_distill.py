@@ -28,6 +28,7 @@ from tests.integration.nn.test_highres_run_c import (
     HR,
     SRTM,
     TOKENIZATION,
+    TP,
     B,
     _batch,
     _run_c_masking,
@@ -81,8 +82,10 @@ def test_run_c_distill_step(patch_size: int) -> None:
     masked = _masked(patch_size)
     model = _small_model(encoder_weight=0.5, decoder_weight=0.25)
     head = model.highres_distillation_head
-    assert head is not None and head.patches_per_token == 2
-    assert head.encoder_head.out_features == 4 * 384
+    # 8-pixel tokens, upsampled 2 x for the patch-16 teacher: one patch per token.
+    assert head is not None and head.patches_per_token == 1
+    assert head.teacher_upsample * TP == 16
+    assert head.encoder_head.out_features == 384
     assert head.decoder_head.out_features == 384
     train_module = _small_train_module(model)
     assert train_module.total_loss_name.endswith("+hr_distill")
@@ -147,7 +150,7 @@ class _RecordingTeacher(torch.nn.Module):
 
 @pytest.mark.parametrize("max_window_tokens", [10, 2])
 def test_teacher_input(max_window_tokens: int) -> None:
-    """The teacher gets (x / 255 - mean) / std of the chosen timestep's window."""
+    """The teacher gets (x / 255 - mean) / std of the chosen timestep's window, 2 x up."""
     patch_size = 2
     masked = _masked(patch_size)
     model = _small_model(max_window_tokens=max_window_tokens)
@@ -159,15 +162,15 @@ def test_teacher_input(max_window_tokens: int) -> None:
     targets = head.teacher_targets(masked, latent, decoded, teacher)
     assert targets is not None
     i0, j0, wh, ww = targets.window
-    grid = masked.highres.shape[1] // 32
+    grid = masked.highres.shape[1] // TP
     assert wh == ww == min(grid, max_window_tokens)
     # Sample 2 has no highres; the others have it at t=1 only.
     assert targets.samples.tolist() == [b for b in range(B) if b != 2]
     assert (targets.timesteps == 1).all()
-    assert targets.features.shape == (B - 1, wh * 2, ww * 2, 3)
+    assert targets.features.shape == (B - 1, wh, ww, 3)
     lo, hi = Normalizer(Strategy.COMPUTED).min_max(Modality.HIGHRES)
     raw = masked.highres[
-        targets.samples, i0 * 32 : (i0 + wh) * 32, j0 * 32 : (j0 + ww) * 32, 1
+        targets.samples, i0 * TP : (i0 + wh) * TP, j0 * TP : (j0 + ww) * TP, 1
     ]
     assert (raw != MISSING_VALUE).all()
     raw = raw * torch.tensor(hi - lo, dtype=torch.float32) + torch.tensor(
@@ -176,10 +179,17 @@ def test_teacher_input(max_window_tokens: int) -> None:
     expected = (raw / 255 - torch.tensor(head.config.teacher_mean)) / torch.tensor(
         head.config.teacher_std
     )
-    assert torch.allclose(teacher.image, expected.permute(0, 3, 1, 2), atol=1e-4)
-    # Patch (0, 0) of the feature map is the mean of the window's top-left 16 x 16.
+    expected = torch.nn.functional.interpolate(
+        expected.permute(0, 3, 1, 2),
+        scale_factor=16 // TP,
+        mode="bilinear",
+        align_corners=False,
+    )
+    assert teacher.image.shape[-2:] == (wh * 16, ww * 16)
+    assert torch.allclose(teacher.image, expected, atol=1e-4)
+    # Patch (0, 0) of the feature map is the mean of the window's top-left token.
     assert torch.allclose(
-        targets.features[:, 0, 0], expected[:, :16, :16].mean(dim=(1, 2)), atol=1e-4
+        targets.features[:, 0, 0], expected[:, :, :16, :16].mean(dim=(2, 3)), atol=1e-4
     )
 
 
@@ -262,3 +272,83 @@ def test_hr_c_distill_script_model_forward() -> None:
     loss.backward()
     assert (head.encoder_head.weight.grad != 0).any()
     assert (head.decoder_head.weight.grad != 0).any()
+
+
+@pytest.mark.parametrize("fine", [2, 3, 4])
+@pytest.mark.parametrize("patch_size", [1, 2, 4, 8])
+def test_fine_distill_step(patch_size: int, fine: int) -> None:
+    """Fine highres grid: the window, both terms and the query positions follow it."""
+    from tests.integration.nn.test_highres_fine import _fine_batch, _fine_masking
+
+    batch = _fine_batch(patch_size, fine)
+    for seed in range(40):
+        torch.manual_seed(100 * patch_size + seed)
+        masked = _fine_masking(64, 64).build().apply_mask(batch, patch_size, 2)
+        mask = getattr(masked, f"{HR}_mask")
+        if (mask == MaskValue.DECODER.value).any() and (
+            mask == MaskValue.ONLINE_ENCODER.value
+        ).any():
+            break
+    model = _small_model(max_window_tokens=6)
+    head = model.highres_distillation_head
+    assert head is not None
+    train_module = _small_train_module(model)
+    out = model(masked, patch_size)
+    targets = head.teacher_targets(masked, out[0], out[1], _RecordingTeacher())
+    assert targets is not None
+    grid = masked.highres.shape[1] // TP
+    assert grid == masked.sentinel2_l2a.shape[1] // patch_size * fine
+    assert targets.window[2:] == (min(grid, 6),) * 2
+    model.zero_grad()
+    loss, *_rest, metrics = train_module.model_forward(
+        masked, patch_size, train_module.token_exit_cfg, location_query_patch_size=1
+    )
+    assert metrics is not None and torch.isfinite(loss)
+    assert torch.isfinite(metrics["loss_terms/hr_distill_enc"])
+    assert torch.isfinite(metrics["loss_terms/hr_distill_dec"])
+    loss.backward()
+    grad = head.decoder_head.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
+
+
+def test_decoder_target_is_the_teacher_map_at_the_query_position() -> None:
+    """Fine grid + pixel offsets: every token is queried at its own footprint's pixel."""
+    from olmoearth_pretrain.nn.highres_distillation import TeacherTargets
+    from tests.integration.nn.test_highres_fine import _fine_batch, _fine_masking
+
+    patch_size, fine = 4, 2
+    torch.manual_seed(3)
+    masked = (
+        _fine_masking().build().apply_mask(_fine_batch(patch_size, fine), patch_size, 2)
+    )
+    model = _small_model(max_window_tokens=100)
+    head = model.highres_distillation_head
+    assert head is not None
+    out = model(masked, patch_size)
+    latent, decoded = out[0], out[1]
+    h = decoded.highres.shape[1]
+    base = h // fine
+    # Teacher "features" = the (row, col) coordinate of each patch center, in tokens.
+    coords = torch.stack(
+        torch.meshgrid(torch.arange(h) + 0.5, torch.arange(h) + 0.5, indexing="ij"), -1
+    )
+    samples = torch.tensor([0, 1])
+    features = torch.zeros(2, h, h, 384)
+    features[..., :2] = coords
+    targets = TeacherTargets(features, samples, torch.tensor([1, 1]), (0, 0, h, h))
+    offsets = torch.randint(0, patch_size, (B, base, base, 2))
+    captured = {}
+    original = torch.nn.functional.cosine_similarity
+
+    def record(pred: torch.Tensor, target: torch.Tensor, dim: int) -> torch.Tensor:
+        captured[target.shape[-2] if target.dim() == 3 else "dec"] = target
+        return original(pred, target, dim=dim)
+
+    with patch("torch.nn.functional.cosine_similarity", record):
+        head(latent, decoded, targets, offsets, patch_size)
+    mask = decoded.highres_mask[samples, :, :, 1, 0] == MaskValue.DECODER.value
+    assert mask.any()
+    frac = (offsets[samples].float() + 0.5) / patch_size
+    frac = frac.repeat_interleave(fine, 1).repeat_interleave(fine, 2)
+    want = (coords - 0.5 + frac).clamp(0.5, h - 0.5)[mask]
+    assert torch.allclose(captured["dec"][:, :2], want, atol=1e-4)

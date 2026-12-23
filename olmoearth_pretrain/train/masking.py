@@ -176,14 +176,25 @@ class MaskingStrategy:
         patch_size_at_16: int,
         encode_ratio: float | None = None,
         decode_ratio: float | None = None,
+        stride: int | None = None,
     ) -> ArrayTensor:
-        """This function assumes B=1."""
+        """This function assumes B=1.
+
+        ``stride`` overrides the pixel side of one masking unit of a spatial modality
+        (default: one token). Fixed-input modalities on a fine grid pass the pixel
+        side of a base-grid cell, so all the fine tokens of a cell share one value;
+        pixels that were MISSING stay MISSING.
+        """
         assert mask.shape[0] == 1, (
             f"_random_fill_unmasked does not support B != 1, got input shape {mask.shape}"
         )
         device = mask.device
+        full_res_missing = None
         if modality.is_spatial:
             patch_size = modality.patch_pixels(patch_size_at_16)
+            if stride is not None and stride != patch_size:
+                patch_size = stride
+                full_res_missing = mask == MaskValue.MISSING.value
             # the first two dimensions are spatial; lets turn them
             # from h, w to p_h, p_w
             mask = mask[:, 0::patch_size, 0::patch_size]
@@ -228,6 +239,9 @@ class MaskingStrategy:
             mask = repeat(
                 mask, "b h w ... -> b (h hp) (w wp) ...", hp=patch_size, wp=patch_size
             )
+            if full_res_missing is not None:
+                mask = mask.clone()
+                mask[full_res_missing] = MaskValue.MISSING.value
 
         return mask
 
@@ -1804,6 +1818,20 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
       the maps). The first solo modality is always visible; the others (e.g.
       highres_nir) join it when the batch's ``num_visible`` allows more than one (or
       there is no per-batch count), so the crop's encoder budget still holds.
+
+    Fine grids: a fixed-input (``token_pixels``) modality whose token grid is ``m``
+    times the base grid of the other spatial modalities is masked per base-grid cell
+    (all ``m x m`` fine tokens of a cell and timestep share one value), and:
+
+    * ``max_visible_fixed_input_tokens``: per instance and fixed-input band set, at
+      most this many ONLINE_ENCODER fine tokens (divided by the batch's
+      ``num_visible`` when given, so the encoder budget the crop was sized for still
+      holds); a random subset of whole (cell, timestep) units is kept and the rest
+      become DECODER (with ``decode_visible_remainder``) or TARGET_ENCODER_ONLY.
+    * ``max_fixed_input_decode_tokens``: per instance, at most this many DECODER
+      tokens over the fixed-input modalities, applied before ``max_decode_tokens``
+      so fine tokens cannot crowd every other modality out of the decoder. Both
+      decode caps drop single fine tokens, so within a cell some stay DECODER.
     """
 
     def __init__(
@@ -1818,6 +1846,8 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         decode_cap_skips_decode_only: bool = False,
         solo_visible_prob: float = 0.0,
         solo_visible_modalities: list[str] | None = None,
+        max_visible_fixed_input_tokens: int | None = None,
+        max_fixed_input_decode_tokens: int | None = None,
     ):
         """Random masking strategy except for decode modalities, which only get decoded.
 
@@ -1834,6 +1864,9 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
         solo_visible_prob: probability that an instance encodes only the
                            solo_visible_modalities (see the class docstring).
         solo_visible_modalities: modalities encoded alone, the first one required.
+        max_visible_fixed_input_tokens: cap on visible fine tokens per fixed-input
+                                        band set (see the class docstring).
+        max_fixed_input_decode_tokens: cap on DECODER tokens of fixed-input modalities.
         """
         self._encode_ratio = encode_ratio
         self._decode_ratio = decode_ratio
@@ -1859,6 +1892,92 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
             raise ValueError("solo_visible_prob needs solo_visible_modalities")
         self.solo_visible_prob = solo_visible_prob
         self.solo_visible_modalities = list(solo_visible_modalities or [])
+        for name, value in (
+            ("max_visible_fixed_input_tokens", max_visible_fixed_input_tokens),
+            ("max_fixed_input_decode_tokens", max_fixed_input_decode_tokens),
+        ):
+            if value is not None and value < 1:
+                raise ValueError(f"{name} must be >= 1, got {value}")
+        self.max_visible_fixed_input_tokens = max_visible_fixed_input_tokens
+        self.max_fixed_input_decode_tokens = max_fixed_input_decode_tokens
+
+    @staticmethod
+    def _fixed_input_cells(
+        output_dict: dict[str, ArrayTensor | None], patch_size: int
+    ) -> dict[str, int]:
+        """Pixel side of one base-grid cell for each present fixed-input modality.
+
+        The base grid is that of the other spatial modalities; a fixed-input modality
+        whose token grid is ``m`` times it has cells of ``m * token_pixels`` pixels.
+        Without another spatial modality (or a non-nested grid) a cell is one token.
+        """
+        base_hw: int | None = None
+        fixed: dict[str, int] = {}
+        for name, value in output_dict.items():
+            if value is None or name == "timestamps" or name.endswith("_mask"):
+                continue
+            modality = Modality.get(name)
+            if not modality.is_spatial:
+                continue
+            if modality.token_pixels is not None:
+                fixed[name] = value.shape[1]
+            elif base_hw is None:
+                base_hw = value.shape[1] // modality.patch_pixels(patch_size)
+        cells: dict[str, int] = {}
+        for name, height in fixed.items():
+            token_pixels = Modality.get(name).token_pixels
+            assert token_pixels is not None
+            cell = token_pixels
+            if base_hw and height % base_hw == 0:
+                candidate = height // base_hw
+                if candidate % token_pixels == 0:
+                    cell = candidate
+            cells[name] = cell
+        return cells
+
+    def _cap_visible_fixed_input(
+        self,
+        output_dict: dict[str, ArrayTensor | None],
+        instance_idx: int,
+        cells: dict[str, int],
+        max_tokens: int,
+    ) -> None:
+        """Keep at most ``max_tokens`` visible fine tokens per fixed-input band set."""
+        demoted_value = (
+            MaskValue.DECODER.value
+            if self.decode_visible_remainder
+            else MaskValue.TARGET_ENCODER_ONLY.value
+        )
+        for name, cell in cells.items():
+            mask = output_dict[MaskedOlmoEarthSample.get_masked_modality_name(name)]
+            assert isinstance(mask, torch.Tensor)
+            token_pixels = Modality.get(name).token_pixels
+            assert token_pixels is not None
+            tokens_per_unit = (cell // token_pixels) ** 2
+            max_units = max(1, max_tokens // tokens_per_unit)
+            inst = mask[instance_idx]  # H, W, T, bandsets
+            units = inst[::cell, ::cell].clone()
+            changed = False
+            for bandset_idx in range(units.shape[-1]):
+                flat = units[..., bandset_idx].reshape(-1)
+                positions = torch.nonzero(
+                    flat == MaskValue.ONLINE_ENCODER.value
+                ).flatten()
+                if len(positions) <= max_units:
+                    continue
+                drop = positions[
+                    torch.randperm(len(positions), device=positions.device)[max_units:]
+                ]
+                flat[drop] = demoted_value
+                units[..., bandset_idx] = flat.view(units.shape[:-1])
+                changed = True
+            if not changed:
+                continue
+            expanded = units.repeat_interleave(cell, dim=0).repeat_interleave(
+                cell, dim=1
+            )
+            expanded[inst == MaskValue.MISSING.value] = MaskValue.MISSING.value
+            mask[instance_idx] = expanded
 
     def _solo_split(
         self,
@@ -2052,6 +2171,8 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
             > 0
         )
 
+        cells = self._fixed_input_cells(output_dict, patch_size)
+
         for i in range(batch.batch_size):
             encode_decode_bandsets: list[tuple[str, int]] = []
             missing_per_time: torch.Tensor | None = None
@@ -2111,6 +2232,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                     patch_size,
                     self.encode_ratio,
                     self.decode_ratio,
+                    stride=cells.get(modality_name),
                 )
             else:
                 np.random.shuffle(encode_decode_bandsets)
@@ -2153,6 +2275,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             patch_size,
                             self.encode_ratio,
                             self.decode_ratio if self.decode_visible_remainder else 0,
+                            stride=cells.get(modality_name),
                         )
                     else:
                         output_dict[masked_modality_name][
@@ -2196,6 +2319,7 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             patch_size,
                             0,
                             self.decode_ratio,
+                            stride=cells.get(modality_name),
                         )
                     else:
                         output_dict[masked_modality_name][
@@ -2208,6 +2332,25 @@ class RandomTimeWithDecodeMaskingStrategy(MaskingStrategy):
                             MaskValue.DECODER.value,
                         )
 
+        if cells and self.max_visible_fixed_input_tokens is not None:
+            max_visible = self.max_visible_fixed_input_tokens // (num_visible or 1)
+            for i in range(batch.batch_size):
+                self._cap_visible_fixed_input(output_dict, i, cells, max_visible)
+        if cells and self.max_fixed_input_decode_tokens is not None:
+            not_fixed = frozenset(
+                MaskedOlmoEarthSample.get_unmasked_modality_name(name)
+                for name in output_dict
+                if name.endswith("_mask")
+                and MaskedOlmoEarthSample.get_unmasked_modality_name(name) not in cells
+            )
+            for i in range(batch.batch_size):
+                self._cap_decode_tokens(
+                    output_dict,
+                    i,
+                    patch_size,
+                    self.max_fixed_input_decode_tokens,
+                    not_fixed,
+                )
         if self.max_decode_tokens is not None:
             skip = (
                 frozenset(self.only_decode_modalities)

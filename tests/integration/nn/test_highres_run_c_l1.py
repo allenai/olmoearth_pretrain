@@ -199,7 +199,13 @@ def test_hr_c_l1_script_model_forward(patch_size: int) -> None:
     batch = OlmoEarthSample(
         **{k: v[:2] for k, v in batch.as_dict().items() if v is not None}
     )
-    masked = masking.apply_mask(batch, patch_size, num_visible=2)
+    # Highres is rarely decoded when the window is a single token: redraw until it is.
+    for seed in range(100):
+        torch.manual_seed(seed)
+        masked = masking.apply_mask(batch, patch_size, num_visible=2)
+        assert masked.highres_mask is not None
+        if (masked.highres_mask == MaskValue.DECODER.value).any():
+            break
     loss, _latent, _decoded, _target, metrics = train_module.model_forward(
         masked, patch_size, train_module.token_exit_cfg, location_query_patch_size=1
     )

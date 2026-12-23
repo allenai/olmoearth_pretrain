@@ -129,6 +129,8 @@ class ModalitySpec:
                         token_pixels pixels (patch_size * image_tile_size_factor stored pixels
                         are averaged down or interpolated up), so the in-memory pixel grid is
                         token_pixels per token instead of patch_size * image_tile_size_factor.
+                        The token grid may be an integer multiple (the fine factor) of the
+                        base token grid.
         max_present_timesteps: for a sparse multitemporal modality (present at only a few
                         timesteps of a sample), the most timesteps it can be present at. The
                         token budget charges it as max_present_timesteps fixed timesteps
@@ -254,8 +256,11 @@ class Modality:
     # satellites, NAIP, ...) stored at 0.625 m/pixel (16x the 10 m grid) as 8-bit display
     # RGB, at up to max_present_timesteps of the sample's monthly timesteps. NIR is a
     # separate modality since only some sources have it. Each token is embedded from a
-    # fixed 32x32 input: native at patch size 2, averaged down for larger patch sizes and
-    # interpolated up at patch size 1 (see token_pixels).
+    # fixed 8x8 input (see token_pixels). The tokens sit on their own grid nested in the
+    # base grid: a base token holds m x m highres tokens (m = the batch's fine factor,
+    # read off the tensor shapes), each covering patch_size * 10 / m metres. Native
+    # resolution (0.625 m/pixel) is m = 2 * patch_size; coarser tokens are averaged down
+    # and finer ones interpolated up.
     HIGHRES = ModalitySpec(
         name="highres",
         tile_resolution_factor=16,
@@ -263,7 +268,7 @@ class Modality:
         is_multitemporal=True,
         ignore_when_parsing=True,
         image_tile_size_factor=16,
-        token_pixels=32,
+        token_pixels=8,
         max_present_timesteps=3,
     )
 
@@ -274,7 +279,7 @@ class Modality:
         is_multitemporal=True,
         ignore_when_parsing=True,
         image_tile_size_factor=16,
-        token_pixels=32,
+        token_pixels=8,
         max_present_timesteps=3,
     )
 

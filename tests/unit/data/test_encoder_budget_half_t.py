@@ -99,11 +99,11 @@ def test_two_visible_matches_all_token_shapes(
     enc_items = _shapes(enc, 6000)
     full_items = _shapes(full, 3000)
     by_e: dict[int, set] = {}
-    for _idx, _ps, hw, t, _lps, e, _k in enc_items:
+    for _idx, _ps, hw, t, _lps, e, _k, _m in enc_items:
         assert e in (1, 2, 3, 4)
         assert 2 * 10 <= e * hw * hw * t <= 2 * 128, (e, hw, t)
         by_e.setdefault(e, set()).add((hw, t))
-    full_shapes = {(hw, t) for _i, _p, hw, t, _l, _e, _k in full_items}
+    full_shapes = {(hw, t) for _i, _p, hw, t, _l, _e, _k, _m in full_items}
     assert all(10 <= hw * hw * t <= 128 for hw, t in full_shapes)
     assert by_e[2] == full_shapes
     # Fewer visible band sets allow larger crops, more visible smaller ones.

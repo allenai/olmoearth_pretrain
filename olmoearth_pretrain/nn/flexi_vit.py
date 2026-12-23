@@ -667,6 +667,37 @@ class ReconstructorConfig(Config):
         return Reconstructor(**kwargs)
 
 
+def fixed_input_fine_factors(tokens_dict: dict[str, Tensor]) -> dict[str, int]:
+    """Fine factor ``m`` of every fixed-input (``token_pixels``) modality in a dict.
+
+    A fixed-input modality may sit on a token grid ``m`` times finer than the base
+    grid of the other spatial modalities (``m x m`` of its tokens per base token).
+    ``m`` is read off the grid heights; it is 1 when there is no other spatial
+    modality to compare with or when the grids are not nested.
+    """
+    base_height: int | None = None
+    fixed: dict[str, int] = {}
+    for name, tokens in tokens_dict.items():
+        if name.endswith("_mask") or name not in Modality.names():
+            continue
+        modality = Modality.get(name)
+        if not modality.is_spatial:
+            continue
+        if modality.token_pixels is not None:
+            fixed[name] = tokens.shape[1]
+        else:
+            height = tokens.shape[1]
+            base_height = height if base_height is None else min(base_height, height)
+    return {
+        name: height // base_height if base_height and height % base_height == 0 else 1
+        for name, height in fixed.items()
+    }
+
+
+# Frequencies of the token-size encoding (applied to log2 of the token size).
+TOKEN_SIZE_FREQS = (0.25, 0.5, 1.0, 2.0)
+
+
 class CompositeEncodings(nn.Module):
     """Composite encodings for FlexiVit models."""
 
@@ -758,7 +789,36 @@ class CompositeEncodings(nn.Module):
                     channel_embeddings = nn.Parameter(torch.zeros(shape), **args)
                 self.per_modality_channel_embeddings[modality.name] = channel_embeddings
 
+        # Token-size encoding of fixed-input modalities: their tokens cover a ground
+        # footprint that depends on the patch size and the fine factor, which a
+        # masked query cannot read off its pixels. Zero-initialized.
+        self.token_size_embed: nn.Linear | None = None
+        if any(m.token_pixels is not None for m in self.supported_modalities):
+            self.token_size_embed = nn.Linear(
+                2 * len(TOKEN_SIZE_FREQS), embedding_size, bias=False
+            )
+            self.token_size_embed._skip_custom_init = True  # type: ignore[assignment]
+
         self.apply(self._init_weights)
+        if self.token_size_embed is not None:
+            nn.init.zeros_(self.token_size_embed.weight)
+
+    def token_size_encoding(
+        self, patch_size: int, input_res: float, fine_factor: int, device: torch.device
+    ) -> Tensor:
+        """``[D]`` encoding of a fixed-input token's side in base (10 m) units."""
+        assert self.token_size_embed is not None
+        size = self.calculate_gsd_ratio(input_res, patch_size) / fine_factor
+        log_size = math.log2(size)
+        feats = [
+            f(log_size * freq)
+            for freq in TOKEN_SIZE_FREQS
+            for f in (math.sin, math.cos)
+        ]
+        weight = self.token_size_embed.weight
+        return self.token_size_embed(
+            torch.tensor(feats, device=device, dtype=weight.dtype)
+        )
 
     def _init_weights(self, m: nn.Module) -> None:
         if getattr(m, "_skip_custom_init", False):
@@ -932,14 +992,22 @@ class CompositeEncodings(nn.Module):
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
         )
+        fine_factors = fixed_input_fine_factors(
+            {name: per_modality_input_tokens[name] for name in modalities_to_process}
+        )
         for modality_name in modalities_to_process:
-            output_dict[modality_name] = self._apply_encodings_per_modality(
+            tokens = self._apply_encodings_per_modality(
                 modality_name,
                 per_modality_input_tokens[modality_name],
                 timestamps=timestamps,
                 patch_size=patch_size,
                 input_res=input_res,
             )
+            if modality_name in fine_factors and self.token_size_embed is not None:
+                tokens = tokens + self.token_size_encoding(
+                    patch_size, input_res, fine_factors[modality_name], tokens.device
+                ).to(tokens.dtype)
+            output_dict[modality_name] = tokens
         return output_dict
 
 
@@ -1160,10 +1228,14 @@ class FlexiVitBase(nn.Module):
                 self.rope_temporal_coordinate_scale
             )
 
+        fine_factors = fixed_input_fine_factors(
+            {name: tokens_only_dict[name] for name in modalities_to_process}
+        )
         position_dict = {}
         for modality_name in modalities_to_process:
             tokens = tokens_only_dict[modality_name]
             modality = Modality.get(modality_name)
+            fine_factor = fine_factors.get(modality_name, 1)
             if is_3d:
                 positions = self._build_3d_rope_positions_for_modality(
                     modality_name=modality_name,
@@ -1171,6 +1243,7 @@ class FlexiVitBase(nn.Module):
                     tokens=tokens,
                     gsd_ratio=gsd_ratio,
                     days_per_timestep=days_per_timestep,
+                    fine_factor=fine_factor,
                 )
             else:
                 positions = self._build_2d_rope_positions_for_modality(
@@ -1179,6 +1252,7 @@ class FlexiVitBase(nn.Module):
                     tokens=tokens,
                     gsd_ratio=gsd_ratio,
                     query_pixel_shift=query_pixel_shift,
+                    fine_factor=fine_factor,
                 )
             position_dict[modality_name] = positions
 
@@ -1192,15 +1266,17 @@ class FlexiVitBase(nn.Module):
         Used by the dynamic AttentionPooler to size + place its grid to match the
         patches. All spatial modalities share the GSD-scaled coordinate frame, so the
         max over them gives the finest grid (and the largest coordinate extent).
+        Fixed-input modalities, which may sit on a finer grid nested in that base
+        grid, only count when they are the only spatial modalities.
         """
         available_modalities = return_modalities_from_dict(tokens_only_dict)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
         )
+        spatial = [m for m in modalities_to_process if Modality.get(m).is_spatial]
+        base = [m for m in spatial if Modality.get(m).token_pixels is None]
         h_max = w_max = 0
-        for modality_name in modalities_to_process:
-            if not Modality.get(modality_name).is_spatial:
-                continue
+        for modality_name in base or spatial:
             h, w = tokens_only_dict[modality_name].shape[1:3]
             h_max, w_max = max(h_max, h), max(w_max, w)
         if h_max == 0 or w_max == 0:
@@ -1221,8 +1297,14 @@ class FlexiVitBase(nn.Module):
         modality_name: str,
         tokens: Tensor,
         gsd_ratio: float,
+        fine_factor: int = 1,
     ) -> tuple[int, Tensor, Tensor]:
-        """Build row/col patch coordinates for a spatial modality."""
+        """Build row/col patch coordinates for a spatial modality.
+
+        With ``fine_factor = m > 1`` the grid is ``m`` times finer than the base grid
+        and nested in it: fine token ``i`` has its centre at
+        ``(i + 0.5) / m - 0.5`` base-token units.
+        """
         if tokens.ndim not in (5, 6):
             raise ValueError(
                 f"Expected spatial tokens for {modality_name} to have 5 "
@@ -1231,6 +1313,9 @@ class FlexiVitBase(nn.Module):
         batch_size, height, width = tokens.shape[:3]
         grid_row = torch.arange(height, device=tokens.device, dtype=torch.float32)
         grid_col = torch.arange(width, device=tokens.device, dtype=torch.float32)
+        if fine_factor != 1:
+            grid_row = (grid_row + 0.5) / fine_factor - 0.5
+            grid_col = (grid_col + 0.5) / fine_factor - 0.5
         return batch_size, grid_row * gsd_ratio, grid_col * gsd_ratio
 
     def _build_2d_rope_positions_for_modality(
@@ -1240,21 +1325,31 @@ class FlexiVitBase(nn.Module):
         tokens: Tensor,
         gsd_ratio: float,
         query_pixel_shift: Tensor | None = None,
+        fine_factor: int = 1,
     ) -> Tensor:
         """Build ``(row, col)`` RoPE coordinates for one modality.
 
         ``query_pixel_shift``: optional ``[B, h, w, 2]`` per-cell shift in patch
-        units, added to every token of the cell (all timesteps and band sets).
+        units, added to every token of the cell (all timesteps and band sets). On a
+        fine grid (``fine_factor = m``) every fine token of the cell takes the cell's
+        shift scaled to its own size (``shift / m``).
         """
         if not modality.is_spatial:
             return self._zero_rope_positions(tokens, coord_dim=2)
 
         batch_size, grid_row, grid_col = self._spatial_grid(
-            modality_name, tokens, gsd_ratio
+            modality_name, tokens, gsd_ratio, fine_factor
         )
         row_g, col_g = torch.meshgrid(grid_row, grid_col, indexing="ij")
         grid = torch.stack([row_g, col_g], dim=-1)
         grid = repeat(grid, "h w p -> b h w p", b=batch_size)
+        if query_pixel_shift is not None and fine_factor != 1:
+            query_pixel_shift = (
+                query_pixel_shift.repeat_interleave(fine_factor, dim=1)
+                .repeat_interleave(fine_factor, dim=2)
+                .to(torch.float32)
+                / fine_factor
+            )
         if query_pixel_shift is not None:
             if query_pixel_shift.shape != grid.shape:
                 raise ValueError(
@@ -1282,6 +1377,7 @@ class FlexiVitBase(nn.Module):
         tokens: Tensor,
         gsd_ratio: float,
         days_per_timestep: Tensor,
+        fine_factor: int = 1,
     ) -> Tensor:
         """Build ``(t, row, col)`` RoPE coordinates for one modality."""
         positions = self._zero_rope_positions(tokens, coord_dim=3)
@@ -1298,7 +1394,7 @@ class FlexiVitBase(nn.Module):
             return positions
 
         batch_size, grid_row, grid_col = self._spatial_grid(
-            modality_name, tokens, gsd_ratio
+            modality_name, tokens, gsd_ratio, fine_factor
         )
         row_g, col_g = torch.meshgrid(grid_row, grid_col, indexing="ij")
 

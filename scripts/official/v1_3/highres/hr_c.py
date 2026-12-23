@@ -1,6 +1,9 @@
 """Highres pretraining hr_c (card t-yqqszk, 2026-12-03).
 
 R1, the baseline: run C minus NISAR/naip_10 plus highres + highres_nir (highres_common docstring).
+
+The runs up to hr_c_distill used 32 x 32 highres tokens (commit 81dd1de06 and before);
+from favyen/20261223-highres-fine on they are 8 x 8 (see hr_c_fine.py).
 """
 
 import sys

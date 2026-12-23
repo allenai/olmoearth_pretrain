@@ -112,7 +112,7 @@ def test_drop_modalities_beyond_keeps_a_uniform_subset() -> None:
 def test_kept_count_is_per_rank_batch_and_sizes_the_crop(
     tmp_path: Path, setup_h5py_dir: Path
 ) -> None:
-    """k is constant within a rank batch, both choices occur, and k * hw^2 * t fits."""
+    """K is constant within a rank batch, both choices occur, and k * hw^2 * t fits."""
     budget, floor = 400, 30
     dl = _build(
         tmp_path,
@@ -131,7 +131,7 @@ def test_kept_count_is_per_rank_batch_and_sizes_the_crop(
     for start in range(0, len(items), 4):
         assert len({it[6] for it in items[start : start + 4]}) == 1
     largest: dict[int, int] = {}
-    for _idx, _ps, hw, t, _lps, nv, k in items:
+    for _idx, _ps, hw, t, _lps, nv, k, _m in items:
         assert nv is None and k in (1, 2)
         assert floor <= k * hw * hw * t <= budget, (k, hw, t)
         largest[k] = max(largest.get(k, 0), hw * hw * t)

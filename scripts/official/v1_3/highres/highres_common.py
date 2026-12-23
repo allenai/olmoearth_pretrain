@@ -8,8 +8,10 @@ shapes on every rank, grid ``hw <= 20``; 667,200 steps) with:
 
 * no NISAR and no naip_10; ``highres`` (R, G, B) and ``highres_nir`` instead. Both are
   stored at 0.625 m (16 pixels per 10 m pixel) and every token is embedded from a fixed
-  32 x 32 input (``Modality.HIGHRES.token_pixels``): native at patch size 2,
-  bilinear-up at 1, area-averaged at 4 (1.25 m) and 8 (2.5 m).
+  ``Modality.HIGHRES.token_pixels`` square input. Up to hr_c_distill that was 32 x 32
+  (native at patch size 2, bilinear-up at 1, area-averaged at 4 and 8); on this branch
+  it is 8 x 8 and the hr_c_fine* runs put ``m x m`` highres tokens in each base token
+  (``FINE_*`` below; native 0.625 m at patch size ``p`` when ``m = 2 p``).
 * data: set A = 500K osm_sampling samples without NAIP (128 x 128 tiles, highres
   absent), plus the highres chip sets at 64 and 32 (10 m pixels), each with up to 3
   highres images within the sample's 12 months and the v1.3 modalities. Every
@@ -79,6 +81,18 @@ HIGHRES_GROUP = "highres"
 # have ~9 TiB free in /tmp): filled during the first epoch, read from there afterwards;
 # a restarted job starts the copy again (2026-12-06, from favyen/20261206-gan-loss).
 LOCAL_H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"
+
+# Fine highres tokens (hr_c_fine*): every highres-set rank batch draws m; each base
+# token then holds m x m highres tokens (8 x 8 input each), so at patch size p a
+# highres token covers 10 p / m metres. m = 4 is the expensive one.
+FINE_FACTOR_CHOICES = [1, 2, 3, 4]
+FINE_FACTOR_PROBS = [0.2, 0.4, 0.2, 0.2]
+# Largest highres token grid side (base grid * m): 40 x 40 tokens = 320 x 320 pixels.
+MAX_FINE_GRID = 40
+# Visible highres tokens per sample and band set (divided by the batch's visible
+# count, like the encoder budget) and predicted highres tokens per sample.
+MAX_VISIBLE_FINE_TOKENS = 512
+MAX_FINE_DECODE_TOKENS = 512
 
 WANDB_PROJECT = "2026_12_03_highres_pretrain"
 MAX_STEPS = 667_200
@@ -161,10 +175,19 @@ def build_dataset_config(
     return OlmoEarthConcatDatasetConfig(dataset_configs=configs)
 
 
-def build_train_module_config(common: CommonComponents, solo_visible_prob: float = 0.0):
-    """Run C's train module; optionally highres-alone visible (see the masking docs)."""
+def build_train_module_config(
+    common: CommonComponents,
+    solo_visible_prob: float = 0.0,
+    fine_tokens: bool = False,
+):
+    """Run C's train module; optionally highres-alone visible (see the masking docs).
+
+    ``fine_tokens``: the fine-grid token caps of the masking (``FINE_*`` above).
+    """
     config = nisar_naip_c.build_train_module_config(common)
     _set_solo(config.masking_config, common, solo_visible_prob)
+    if fine_tokens:
+        _set_fine(config.masking_config)
     return config
 
 
@@ -173,16 +196,23 @@ def build_dataloader_config(
     solo_visible_prob: float = 0.0,
     highres_batch_fraction: float | None = None,
     num_workers: int | None = None,
+    fine_tokens: bool = False,
 ) -> OlmoEarthDataLoaderConfig:
     """Run C's loader, one sub-dataset per global batch.
 
     ``highres_batch_fraction``: share of batches from the highres sets (None = by size).
     ``num_workers``: data loader workers per rank (None = run C's 16).
+    ``fine_tokens``: highres on a fine grid nested in the base grid (``FINE_*`` above).
     """
     config = nisar_naip_c.build_dataloader_config(common)
     if num_workers is not None:
         config.num_workers = num_workers
     _set_solo(config.masking_config, common, solo_visible_prob)
+    if fine_tokens:
+        _set_fine(config.masking_config)
+        config.fine_factor_choices = list(FINE_FACTOR_CHOICES)
+        config.fine_factor_probs = list(FINE_FACTOR_PROBS)
+        config.max_fine_grid = MAX_FINE_GRID
     config.batch_per_sub_dataset = True
     if highres_batch_fraction is not None:
         config.sampling_group_fractions = {
@@ -190,6 +220,12 @@ def build_dataloader_config(
             HIGHRES_GROUP: highres_batch_fraction,
         }
     return config
+
+
+def _set_fine(masking_config) -> None:
+    strategy = masking_config.strategy_config
+    strategy["max_visible_fixed_input_tokens"] = MAX_VISIBLE_FINE_TOKENS
+    strategy["max_fixed_input_decode_tokens"] = MAX_FINE_DECODE_TOKENS
 
 
 def _set_solo(masking_config, common: CommonComponents, prob: float) -> None:

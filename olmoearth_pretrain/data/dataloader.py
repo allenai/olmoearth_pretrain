@@ -99,6 +99,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
         num_kept_modalities_choices: list[int] | None = None,
         batch_per_sub_dataset: bool = False,
         sampling_group_fractions: dict[str, float] | None = None,
+        fine_factor_choices: list[int] | None = None,
+        fine_factor_probs: list[float] | None = None,
+        max_fine_grid: int | None = None,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -212,6 +215,17 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 token_budget`` (and ``>= min_tokens_per_instance``), so with fewer
                 modalities kept the crops are larger. Every budgeted (not decode-only)
                 training modality must have exactly one band set.
+            fine_factor_choices: If set (e.g. ``[1, 2, 3, 4]``), every rank batch of a
+                sub-dataset with a fixed-input (``token_pixels``) modality draws a fine
+                factor ``m`` from these (with ``fine_factor_probs``, else uniformly): the
+                fixed-input modalities get ``m x m`` tokens per base token, i.e. a
+                ``(sampled_hw_p * m)^2`` token grid nested in the base grid. The
+                (grid, t) shape is still sized on the base grid; the masking strategy
+                bounds the visible / predicted fine tokens. Other batches use ``m = 1``.
+            fine_factor_probs: Probabilities of ``fine_factor_choices``.
+            max_fine_grid: Largest fine grid side ``sampled_hw_p * m`` (grids above it
+                are not candidates for the drawn ``m``; ``m`` falls back to 1 if none
+                fits).
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -277,6 +291,24 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.max_num_visible = max_num_visible
         self.encoder_budget_half_t = encoder_budget_half_t
         self.sync_shapes_across_ranks = sync_shapes_across_ranks
+        if fine_factor_choices is not None:
+            if not fine_factor_choices or min(fine_factor_choices) < 1:
+                raise ValueError(
+                    f"fine_factor_choices must be positive, got {fine_factor_choices}"
+                )
+            if fine_factor_probs is not None and (
+                len(fine_factor_probs) != len(fine_factor_choices)
+                or abs(sum(fine_factor_probs) - 1) > 1e-6
+            ):
+                raise ValueError(
+                    f"fine_factor_probs {fine_factor_probs} must match "
+                    f"fine_factor_choices {fine_factor_choices} and sum to 1"
+                )
+        elif fine_factor_probs is not None:
+            raise ValueError("fine_factor_probs needs fine_factor_choices")
+        self.fine_factor_choices = fine_factor_choices
+        self.fine_factor_probs = fine_factor_probs
+        self.max_fine_grid = max_fine_grid
         if num_kept_modalities_choices is not None:
             if not num_kept_modalities_choices or min(num_kept_modalities_choices) < 1:
                 raise ValueError(
@@ -396,6 +428,14 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self._group_ends = np.cumsum([len(d) for d in sub_datasets])
         self._group_tile_sizes = [tile for tile, _, _ in settings]
         self._group_patch_sizes = [np.array(ps) for _, _, ps in settings]
+        # Whether the group's samples carry a fixed-input (token_pixels) modality.
+        self._group_has_fixed_input = [
+            any(
+                Modality.get(m).token_pixels is not None and m not in absent
+                for m in (training_modalities or [])
+            )
+            for _, absent, _ in settings
+        ]
         sizes = np.diff(self._group_ends, prepend=0)
         unweighted = [int(n) // self.global_batch_size for n in sizes]
         if self.sampling_group_fractions is None:
@@ -644,6 +684,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         sampled_hw_p: int,
         target_t: int | None = None,
         num_kept_modalities: int | None = None,
+        fine_factor: int = 1,
     ) -> tuple[int, OlmoEarthSample]:
         """Get a dataset item."""
         # With an encoder token budget or a kept-modality count the sampler's
@@ -663,6 +704,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
             target_t=target_t,
             budget_exclude_modalities=self.budget_exclude_modalities,
             num_kept_modalities=num_kept_modalities,
+            fine_factor=fine_factor,
         )
         item = self.dataset[args]
         return item
@@ -947,12 +989,14 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         patch_size_list: list[int],
         hw_p_to_sample: list[int],
         rank_batch_size: int,
-    ) -> Iterator[tuple[int, int, int, int, int | None, int | None, int | None]]:
-        """Yield ``(idx, patch_size, sampled_hw_p, target_t, location_query_patch_size, num_visible, num_kept)`` per instance.
+    ) -> Iterator[tuple[int, int, int, int, int | None, int | None, int | None, int]]:
+        """Yield ``(idx, patch_size, sampled_hw_p, target_t, location_query_patch_size, num_visible, num_kept, fine_factor)`` per instance.
 
         ``num_visible`` is the rank batch's visible band-set count when the loader has an
         ``encoder_token_budget`` (see __init__), else None. ``num_kept`` is the rank batch's
         kept-modality count ``k`` when it has ``num_kept_modalities_choices``, else None.
+        ``fine_factor`` is the rank batch's fine factor ``m`` (1 without
+        ``fine_factor_choices`` or for a sub-dataset without fixed-input modalities).
 
         See the OlmoEarthDataLoader.__init__ docstring for a description
         of the subsetting behaviour.
@@ -981,6 +1025,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         encoder_budget_half_t = dl.encoder_budget_half_t
         num_kept_choices = dl.num_kept_modalities_choices
         num_kept: int | None = None
+        fine_factor = 1
 
         def rates() -> tuple[int, int, int, int]:
             """(space-time, space-only, static, time-only) band sets charged to the budget.
@@ -1094,6 +1139,20 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 grids = hw_p_to_sample_array[
                     (hw_p_to_sample_array > 0) & (hw_p_to_sample_array <= grid_cap)
                 ]
+                fine_factor = 1
+                if (
+                    dl.fine_factor_choices is not None
+                    and dl._group_has_fixed_input[group]
+                ):
+                    fine_factor = int(
+                        rng.choice(dl.fine_factor_choices, p=dl.fine_factor_probs)
+                    )
+                    if dl.max_fine_grid is not None:
+                        fine_grids = grids[grids * fine_factor <= dl.max_fine_grid]
+                        if len(fine_grids) == 0:
+                            fine_factor = 1
+                        else:
+                            grids = fine_grids
                 # A grid is a candidate only if some timestep count satisfies both
                 # the budget ceiling and the token floor: min_t_for <= max_t_for.
                 if num_visible is not None:
@@ -1157,6 +1216,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 location_query_patch_size,
                 num_visible,
                 num_kept,
+                fine_factor,
             )
             instances_processed += 1
 
@@ -1191,7 +1251,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         instance_iterator = (
             (
                 self.data_loader._get_dataset_item(
-                    int(idx), patch_size, sampled_hw_p, target_t, num_kept
+                    int(idx), patch_size, sampled_hw_p, target_t, num_kept, fine_factor
                 ),
                 location_query_patch_size,
                 num_visible,
@@ -1204,6 +1264,7 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 location_query_patch_size,
                 num_visible,
                 num_kept,
+                fine_factor,
             ) in (
                 self._get_batch_item_params_iterator(
                     indices,
@@ -1277,6 +1338,10 @@ class OlmoEarthDataLoaderConfig(Config):
     batch_per_sub_dataset: bool = False
     # Batch share per sampling group (see OlmoEarthDataLoader).
     sampling_group_fractions: dict[str, float] | None = None
+    # Fine tokens of fixed-input modalities (see OlmoEarthDataLoader).
+    fine_factor_choices: list[int] | None = None
+    fine_factor_probs: list[float] | None = None
+    max_fine_grid: int | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1366,6 +1431,9 @@ class OlmoEarthDataLoaderConfig(Config):
             num_kept_modalities_choices=self.num_kept_modalities_choices,
             batch_per_sub_dataset=self.batch_per_sub_dataset,
             sampling_group_fractions=self.sampling_group_fractions,
+            fine_factor_choices=self.fine_factor_choices,
+            fine_factor_probs=self.fine_factor_probs,
+            max_fine_grid=self.max_fine_grid,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,

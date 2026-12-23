@@ -32,7 +32,8 @@ HIGHRES, HIGHRES_NIR = hc.HIGHRES, hc.HIGHRES_NIR
 # patch-discrimination loss; override with
 # --model.pixel_reconstruction_head_config.weight=...
 PIXEL_L1_WEIGHT = 8.0
-# highres' native 0.625 m pixels across one 10 m cell.
+# highres' native 0.625 m pixels across one 10 m cell. The v1_3_hr_c_l1 run stored 32 px
+# per token (native at patch size 2); with 8 px tokens this upsamples the stored pixels.
 HIGHRES_BLOCK_PIXELS = 16
 build_common_components = hc.build_common_components_fn([HIGHRES, HIGHRES_NIR])
 

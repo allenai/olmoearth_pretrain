@@ -8,6 +8,10 @@ visible highres token predicts its 2 x 2 teacher patch features and the decoder 
 of every predicted highres token the teacher feature at its query position (cosine).
 Nothing else changes: the patch-discrimination loss, the map supervision, the student
 distillation, the data and the 32 x 32 highres token input are hr_c's.
+
+The run was launched from favyen/20261223-highres-distill (81dd1de06). On later commits
+highres tokens are 8 x 8 (``Modality.HIGHRES.token_pixels``; see hr_c_fine.py), which
+changes what this script trains.
 """
 
 import sys

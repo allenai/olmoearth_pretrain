@@ -83,8 +83,8 @@ def test_finer_grid_modality_target_is_the_block() -> None:
 
 @pytest.mark.parametrize("patch_size", [1, 2, 3, 4, 8])
 def test_highres_target_is_the_drawn_cells_block(patch_size: int) -> None:
-    """16 x 16 samples across the drawn pixel's sub-square of the 32 x 32 token."""
-    h_p, k = 2, 16
+    """TP/2 x TP/2 samples across the drawn pixel's sub-square of the token."""
+    h_p, k = 2, TP // 2
     assert cell_pixels(HR, k) == k
     field = torch.randn(B, h_p * TP, h_p * TP, T, 3)
     field[1, :TP, :TP, 0, 1] = MISSING_VALUE  # one band of one token
@@ -103,8 +103,8 @@ def test_highres_target_is_the_drawn_cells_block(patch_size: int) -> None:
         assert (got[n][missing] == MISSING_VALUE).all()
         assert not (got[n][~missing] == MISSING_VALUE).any()
         if patch_size == 2:
-            # Native: the stored 16 x 16 pixels of the drawn quadrant.
-            want = token[:, r * 16 : (r + 1) * 16, c * 16 : (c + 1) * 16]
+            # Native: the stored k x k pixels of the drawn quadrant.
+            want = token[:, r * k : (r + 1) * k, c * k : (c + 1) * k]
         elif patch_size == 1:
             want = torch.nn.functional.avg_pool2d(token[None], 2)[0]
         else:
@@ -135,10 +135,10 @@ def _decoded(h_p: int, masks: dict[str, torch.Tensor]) -> TokensAndMasks:
 def test_loss_scores_only_decoder_tokens_and_valid_values() -> None:
     """Hand-computed L1: DECODER tokens only, missing values and bands dropped."""
     torch.manual_seed(0)
-    patch_size, h_p, k = 2, 2, 16
-    head = PixelReconstructionHeadConfig(modalities=[S2, HR], weight=0.5).build(
-        embedding_dim=D, tokenization_config=None
-    )
+    patch_size, h_p, k = 2, 2, TP // 2
+    head = PixelReconstructionHeadConfig(
+        modalities=[S2, HR], weight=0.5, block_pixels=k
+    ).build(embedding_dim=D, tokenization_config=None)
     assert head.weight == 0.5
     bandsets = Modality.SENTINEL2_L2A.bandsets_as_indices()
     assert set(head.heads) == {f"{S2}__{s}" for s in range(len(bandsets))} | {
@@ -182,7 +182,7 @@ def test_loss_scores_only_decoder_tokens_and_valid_values() -> None:
     want1 = (pred1 - s2[1, r1, c1, 0, bandsets[1]]).abs()[1:].mean()
     r, c = offsets[0, 1, 1].tolist()
     block = hr[0, TP:, TP:, 1].permute(2, 0, 1)[
-        :2, r * 16 : (r + 1) * 16, c * 16 : (c + 1) * 16
+        :2, r * k : (r + 1) * k, c * k : (c + 1) * k
     ]
     pred_hr = head.heads[f"{HR}__0"](decoded.highres[0, 1, 1, 1, 0]).reshape(3, k, k)
     want_hr = (pred_hr[:2] - block).abs().mean()

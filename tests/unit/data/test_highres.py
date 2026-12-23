@@ -149,6 +149,39 @@ def test_getitem_crops_and_resamples_highres(
                 assert np.allclose(hr[step // 2, :, t, 1], expected_cols)
 
 
+@pytest.mark.parametrize("fine", [2, 3, 4])
+@pytest.mark.parametrize("patch_size", [1, 2, 4])
+def test_getitem_fine_factor(
+    highres_dataset: OlmoEarthDataset, patch_size: int, fine: int
+) -> None:
+    """fine_factor m: m x m highres tokens per base token over the same ground crop."""
+    hw_p = TILE // patch_size // 2
+    args = GetItemArgs(
+        idx=0,
+        patch_size=patch_size,
+        sampled_hw_p=hw_p,
+        token_budget=100000,
+        fine_factor=fine,
+    )
+    _, sample = highres_dataset[args]
+    s2, hr, nir = sample.sentinel2_l2a, sample.highres, sample.highres_nir
+    assert hr is not None and nir is not None and s2 is not None
+    size = hw_p * fine * TP
+    assert s2.shape[:2] == (hw_p * patch_size,) * 2
+    assert hr.shape == (size, size, s2.shape[2], 3)
+    assert nir.shape == (size, size, s2.shape[2], 1)
+    present = [t for t in range(s2.shape[2]) if (hr[:, :, t] != MISSING_VALUE).any()]
+    assert present
+    t = present[0]
+    # Output pixel i covers S2 pixels start + [i, i + 1) * patch_size / (fine * TP):
+    # the first and last output rows lie in the crop's first and last S2 rows.
+    assert np.isclose(hr[0, 0, t, 0], s2[0, 0, t, 0])
+    assert np.isclose(hr[-1, 0, t, 0], s2[-1, 0, t, 0])
+    assert np.isclose(hr[0, -1, t, 1], s2[0, -1, t, 1])
+    # Monotone and spanning the crop.
+    assert (np.diff(hr[:, 0, t, 0]) >= 0).all()
+
+
 def test_getitem_without_highres_is_missing(tmp_path: Path) -> None:
     """A sample without highres gets all-MISSING highres at the crop's shape."""
     dataset = make_dataset(write_highres_h5_dir(tmp_path, 1, with_highres=False))

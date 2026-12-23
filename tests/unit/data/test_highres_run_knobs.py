@@ -4,7 +4,9 @@
 * ``sampling_group_fractions`` set each sampling group's share of an epoch's batches
   (split by size within a group), keeping the unweighted epoch length;
 * both work with run C's encoder-budget shape sampler (one visible count per rank
-  batch, the same shapes on every rank).
+  batch, the same shapes on every rank);
+* ``fine_factor_choices`` draw a fine factor per highres rank batch (same on every
+  rank), with the fine grid bounded by ``max_fine_grid``.
 """
 
 import functools
@@ -59,6 +61,7 @@ def _loader(
     global_batch_size: int = 2,
     encoder_budget: bool = False,
     dp_rank: int = 0,
+    **loader_kwargs: object,
 ) -> OlmoEarthDataLoader:
     datasets = [
         _SizedDataset(sizes[0], None, [HR, HR_NIR], sampling_group="osm"),
@@ -96,6 +99,7 @@ def _loader(
         ),
         masking_strategy=masking,
         **kwargs,  # type: ignore[arg-type]
+        **loader_kwargs,  # type: ignore[arg-type]
     )
 
 
@@ -211,12 +215,53 @@ def test_encoder_budget_shapes_with_groups(tmp_path: Path) -> None:
         encoder_budget=True,
     )
     for p0, p1 in zip(*per_rank, strict=True):
-        # (idx, patch_size, hw_p, t, location_query_patch_size, num_visible, num_kept)
+        # (idx, patch_size, hw_p, t, location_query_patch_size, num_visible, num_kept, fine_factor)
         assert p0[1:] == p1[1:]
-    for idx, patch_size, hw_p, t, _, num_visible, _ in per_rank[0]:
+    for idx, patch_size, hw_p, t, _, num_visible, _, _ in per_rank[0]:
         group = loader._group_of(int(idx))
         assert hw_p * patch_size <= loader._group_tile_sizes[group]
         if group:
             assert patch_size in (1, 2)
         assert 1 <= num_visible <= 4
         assert num_visible * hw_p**2 * t <= 2 * 512
+
+
+def test_fine_factor_draws(tmp_path: Path) -> None:
+    """Highres rank batches draw m with the given odds; set A and too-large grids use 1."""
+    kwargs = dict(
+        sizes=(4000, 3000, 2000),
+        global_batch_size=8,
+        encoder_budget=True,
+        fine_factor_choices=[1, 2, 3, 4],
+        fine_factor_probs=[0.2, 0.4, 0.2, 0.2],
+        max_fine_grid=40,
+    )
+    per_rank = [
+        _params(_loader(tmp_path / str(rank), dp_rank=rank, **kwargs), 4)  # type: ignore[arg-type]
+        for rank in (0, 1)
+    ]
+    for p0, p1 in zip(*per_rank, strict=True):
+        assert p0[1:] == p1[1:]
+    loader = _loader(tmp_path / "check", **kwargs)  # type: ignore[arg-type]
+    drawn: list[int] = []
+    for k, (idx, _patch_size, hw_p, *_rest, fine) in enumerate(per_rank[0]):
+        if loader._group_of(int(idx)) == 0:
+            assert fine == 1
+            continue
+        assert fine in (1, 2, 3, 4) and hw_p * fine <= 40
+        if k % 4 == 0:
+            drawn.append(fine)
+    # One value per rank batch.
+    params = per_rank[0]
+    for start in range(0, len(params) - 3, 4):
+        assert len({p[-1] for p in params[start : start + 4]}) == 1
+    share = np.bincount(drawn, minlength=5)[1:] / len(drawn)
+    assert np.allclose(share, [0.2, 0.4, 0.2, 0.2], atol=0.06), share
+
+
+def test_fine_factor_validation(tmp_path: Path) -> None:
+    """Probabilities must match the choices."""
+    with pytest.raises(ValueError, match="fine_factor_probs"):
+        _loader(tmp_path, fine_factor_choices=[1, 2], fine_factor_probs=[1.0])
+    with pytest.raises(ValueError, match="fine_factor_probs"):
+        _loader(tmp_path, fine_factor_probs=[1.0])
