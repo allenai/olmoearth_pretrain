@@ -818,6 +818,19 @@ def main() -> None:
         "region (default 1 each); pixel samples share the class-region part of each batch",
     )
     parser.add_argument(
+        "--pixel_dataset_weights",
+        default="",
+        help="'REGEX=W;REGEX=W': multiply the draw weight of pixel samples whose dataset name "
+        "matches REGEX (re.search; first match wins) by W; W=0 drops them from training",
+    )
+    parser.add_argument(
+        "--pixel_dataset_temperature",
+        type=float,
+        default=1.0,
+        help="within each --pixels file, scale each dataset's total draw weight from n_d to "
+        "n_d**T (T=1 proportional, T=0 equal per dataset)",
+    )
+    parser.add_argument(
         "--class_weight",
         type=float,
         default=1.0,
@@ -1197,7 +1210,30 @@ def main() -> None:
                     for s, d in zip(pixels["split"], pixels["dataset"])
                 ]
             source += ["pixel"] * n
-            weight += list(pixel_weights[file_index] * pixels["weight"])
+            w = pixel_weights[file_index] * pixels["weight"]
+            names, inverse = np.unique(pixels["dataset"], return_inverse=True)
+            mult = np.ones(len(names))
+            if args.pixel_dataset_temperature != 1.0:
+                mass = np.bincount(inverse, weights=w, minlength=len(names))
+                scale = np.where(mass > 0, mass ** args.pixel_dataset_temperature / np.maximum(mass, 1e-12), 0.0)
+                mult *= scale * mass.sum() / max((scale * mass).sum(), 1e-12)
+            ruled = np.zeros(len(names), bool)
+            for rule in filter(None, args.pixel_dataset_weights.split(";")):
+                pattern, value = rule.rsplit("=", 1)
+                hit = np.array([re.search(pattern, d) is not None for d in names]) & ~ruled
+                mult[hit] *= float(value)
+                ruled |= hit
+            if args.pixel_dataset_weights or args.pixel_dataset_temperature != 1.0:
+                before = np.bincount(inverse, weights=w, minlength=len(names))
+                after = before * mult
+                logger.info(
+                    f"pixel dataset weights {os.path.basename(pixels_path)}: "
+                    f"{(mult == 0).sum()} of {len(names)} datasets dropped, "
+                    f"draw share kept {after.sum() / max(before.sum(), 1e-12):.3f}; "
+                    + ", ".join(f"{d} {b / before.sum():.4f}->{a / max(after.sum(), 1e-12):.4f}"
+                                for d, b, a in zip(names, before, after) if abs(a / max(after.sum(), 1e-12) - b / before.sum()) > 0.002 or a == 0)
+                )
+            weight += list(w * mult[inverse])
             origin += [file_index] * n
             pixel_names.append(os.path.basename(pixels_path).removesuffix(".npz"))
             logger.info(f"pixel samples: {n} from {pixels_path}")
