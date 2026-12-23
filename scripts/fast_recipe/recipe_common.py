@@ -95,3 +95,83 @@ def build_dataset_config(common: CommonComponents):
     config.h5py_dir = H5_705
     config.read_crop_only = True
     return config
+
+
+class V13Recipe:
+    """The v1.3 stack with fast-recipe defaults, parameterized; a module binds one.
+
+    A recipe module does ``R = V13Recipe(MODULE_PATH, ...)`` and ``R.run()`` under
+    ``__main__``. Everything that changes the model's structure must be a constructor
+    argument (eval jobs rebuild the model from the module), not a CLI override.
+    """
+
+    def __init__(
+        self,
+        module_path: str,
+        *,
+        size_name: str = "base_shallow_decoder",
+        pooler_dim: int = 768,
+        batch: int = 64,
+        microbatch: int | None = None,
+        lr: float = 1e-4,
+        warmup: int = 2000,
+        alpha_f: float = 0.0,
+        supervision_base_weight: float = v13.SUPERVISION_BASE_WEIGHT,
+        num_workers: int = 18,
+        compile_model_forward: bool = True,
+    ) -> None:
+        """Bind the recipe's settings; see the class docstring."""
+        self.module_path = module_path
+        self.size_name = size_name
+        self.pooler_dim = pooler_dim
+        self.batch = batch
+        self.microbatch = microbatch or batch
+        self.lr = lr
+        self.warmup = warmup
+        self.alpha_f = alpha_f
+        self.supervision_base_weight = supervision_base_weight
+        self.num_workers = num_workers
+        self.compile_model_forward = compile_model_forward
+
+    def build_model_config(self, common: CommonComponents) -> LatentMIMConfig:
+        """v1.3 model at this size and supervision weight."""
+        config = build_v13_sized_model_config(common, self.size_name, self.pooler_dim)
+        config.supervision_head_config = v13.build_supervision_head_config(
+            base_weight=self.supervision_base_weight
+        )
+        return config
+
+    def build_train_module_config(self, common: CommonComponents):
+        """v1.3 train module with this batch, LR and the time-budget cosine."""
+        config = v13.build_train_module_config(common)
+        config.rank_microbatch_size = self.microbatch
+        config.optim_config.lr = self.lr
+        config.scheduler = time_budget_scheduler(self.warmup, self.alpha_f)
+        config.compile_model_forward = self.compile_model_forward
+        return config
+
+    def build_dataloader_config(self, common: CommonComponents):
+        """v1.3 sampler with this batch."""
+        config = v13.build_dataloader_config(common)
+        config.global_batch_size = self.batch
+        config.num_workers = self.num_workers
+        config.shared_batch_shapes = True
+        return config
+
+    def build_trainer_config(self, common: CommonComponents):
+        """Wall-clock budget, evals off, evals (when run) rebuild this module."""
+        return apply_fast_trainer(v13.build_trainer_config(common), self.module_path)
+
+    def run(self) -> None:
+        """Run the experiment."""
+        from olmoearth_pretrain.internal.experiment import main
+
+        main(
+            common_components_builder=v13.build_common_components,
+            model_config_builder=self.build_model_config,
+            train_module_config_builder=self.build_train_module_config,
+            dataset_config_builder=build_dataset_config,
+            dataloader_config_builder=self.build_dataloader_config,
+            trainer_config_builder=self.build_trainer_config,
+            visualize_config_builder=v13.build_visualize_config,
+        )
