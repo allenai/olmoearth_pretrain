@@ -113,7 +113,11 @@ def device_activities(prof: Any) -> list[tuple[str, float, float]]:
     acts = []
     try:
         for e in prof.profiler.kineto_results.events():
-            if e.device_type() == torch.autograd.DeviceType.CUDA:
+            if (
+                e.device_type() == torch.autograd.DeviceType.CUDA
+                and not e.is_user_annotation()
+                and not e.name().startswith(("Optimizer.", "R::", "ProfilerStep"))
+            ):
                 start = e.start_ns() / 1e3
                 acts.append((e.name(), start, start + e.duration_ns() / 1e3))
     except Exception as exc:  # pragma: no cover - profiler internals
