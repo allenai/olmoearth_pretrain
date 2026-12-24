@@ -186,6 +186,7 @@ def subset_sample_default(
     tokenization_config: TokenizationConfig | None = None,
     target_t: int | None = None,
     budget_exclude_modalities: frozenset[str] = frozenset(),
+    start_hw: tuple[int, int] | None = None,
 ) -> OlmoEarthSample:
     """Subset a OlmoEarthSample using default rectangular cropping.
 
@@ -205,6 +206,7 @@ def subset_sample_default(
             (the historical behaviour).
         budget_exclude_modalities: Modalities not counted against the token budget
             (e.g. decode-only maps that are never encoded).
+        start_hw: Optional (row, col) of the crop's top-left pixel; random if None.
 
     Returns:
         A subsetted OlmoEarthSample with rectangular cropping applied.
@@ -228,8 +230,11 @@ def subset_sample_default(
     new_data_dict: dict[str, ArrayTensor] = {}
 
     sampled_hw = sampled_hw_p * patch_size
-    start_h = np.random.choice(sample.height - sampled_hw + 1)
-    start_w = np.random.choice(sample.width - sampled_hw + 1)
+    if start_hw is None:
+        start_h = np.random.choice(sample.height - sampled_hw + 1)
+        start_w = np.random.choice(sample.width - sampled_hw + 1)
+    else:
+        start_h, start_w = start_hw
 
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
@@ -261,6 +266,110 @@ def subset_sample_default(
             new_data_dict[attribute] = modality
 
     return OlmoEarthSample(**new_data_dict)
+
+
+def point_crop_start(
+    size: int,
+    crop: int,
+    patch_size: int,
+    anchor: int | None,
+    real: tuple[int, int],
+) -> int:
+    """Start of a crop along one axis for a window labelled at one point (``point_label_crop``).
+
+    Among starts that keep the crop inside the window, prefer those whose crop contains ``anchor`` with the
+    anchor at a token's centre pixel (offset ``patch_size // 2``), and among those the ones that overlap the real
+    (unpadded) extent ``[real[0], real[1])`` the most: crops no larger than the real extent stay inside it, larger
+    crops cover all of it. Random among the best.
+    """
+    starts = np.arange(size - crop + 1)
+    if anchor is not None:
+        holds = (
+            (starts <= anchor)
+            & (anchor < starts + crop)
+            & ((anchor - starts) % patch_size == patch_size // 2)
+        )
+        if holds.any():
+            starts = starts[holds]
+    overlap = np.minimum(starts + crop, real[1]) - np.maximum(starts, real[0])
+    return int(np.random.choice(starts[overlap == overlap.max()]))
+
+
+def pad_spatial(
+    sample_dict: dict[str, Any], size: int
+) -> tuple[int, int, int, int] | None:
+    """Pad every spatial array in ``sample_dict`` to ``size`` x ``size``, centred, in place.
+
+    Imagery is mirrored (numpy ``reflect``); label rasters (text_label, text_emb, caption_cell) get MISSING_VALUE.
+    Returns the real extent (row0, row1, col0, col1) in the padded frame, or None when nothing needed padding.
+    """
+    shape = None
+    for name, data in sample_dict.items():
+        if name in ("timestamps", "latlon") or data is None:
+            continue
+        spec = Modality.get(name)
+        if not spec.is_spatial:
+            continue
+        if spec.image_tile_size_factor != 1:
+            raise ValueError(f"pad_to supports 10 m modalities only, not {name}")
+        if shape is None:
+            shape = data.shape[:2]
+        elif data.shape[:2] != shape:
+            raise ValueError(
+                f"spatial shapes differ: {name} {data.shape[:2]} vs {shape}"
+            )
+    if shape is None or (shape[0] >= size and shape[1] >= size):
+        return None
+    top, left = (size - shape[0]) // 2, (size - shape[1]) // 2
+    pads = ((top, size - shape[0] - top), (left, size - shape[1] - left))
+    labels = (
+        Modality.TEXT_LABEL.name,
+        Modality.TEXT_EMB.name,
+        Modality.CAPTION_CELL.name,
+    )
+    for name, data in list(sample_dict.items()):
+        if name in ("timestamps", "latlon") or data is None:
+            continue
+        if not Modality.get(name).is_spatial:
+            continue
+        width = (*pads, *[(0, 0)] * (data.ndim - 2))
+        if name in labels:
+            sample_dict[name] = np.pad(
+                data, width, mode="constant", constant_values=MISSING_VALUE
+            )
+        else:
+            sample_dict[name] = np.pad(data, width, mode="reflect")
+    return top, top + shape[0], left, left + shape[1]
+
+
+def label_anchor(text_label: np.ndarray | None) -> tuple[int, int] | None:
+    """The labelled pixel nearest the centroid of a [H, W, 1, C] label raster's labelled pixels, or None."""
+    if text_label is None:
+        return None
+    coords = np.argwhere((text_label[..., 0, :] != MISSING_VALUE).any(axis=-1))
+    if not len(coords):
+        return None
+    nearest = np.argmin(((coords - coords.mean(axis=0)) ** 2).sum(axis=1))
+    return int(coords[nearest][0]), int(coords[nearest][1])
+
+
+def point_token_label(
+    full: np.ndarray,
+    cropped: np.ndarray,
+    anchor: tuple[int, int] | None,
+    start_hw: tuple[int, int],
+    patch_size: int,
+) -> np.ndarray:
+    """[h, w, 1, C] crop of a point-labelled raster: the anchor's labels on its whole token, MISSING_VALUE elsewhere."""
+    out = np.full_like(cropped, MISSING_VALUE)
+    if anchor is None:
+        return out
+    row, col = anchor[0] - start_hw[0], anchor[1] - start_hw[1]
+    if not (0 <= row < cropped.shape[0] and 0 <= col < cropped.shape[1]):
+        return out
+    r0, c0 = row - row % patch_size, col - col % patch_size
+    out[r0 : r0 + patch_size, c0 : c0 + patch_size] = full[anchor[0], anchor[1]]
+    return out
 
 
 def subset_sample_cutmix(
@@ -418,6 +527,8 @@ class OlmoEarthDataset(Dataset):
         text_holdout_spec: str | None = None,
         text_emb_dir: str | None = None,
         osm_label_dir: str | None = None,
+        pad_to: int | None = None,
+        point_label_crop: bool = False,
     ):
         """Initialize the dataset.
 
@@ -457,6 +568,15 @@ class OlmoEarthDataset(Dataset):
             osm_label_dir: OsmLabelStore (data/osm_labels.py) for this h5py_dir: its
                 ClipEarth OSM categories are merged into text_label's OSM channel.
                 Without one, that channel comes from openstreetmap_raster alone.
+            pad_to: Pad windows smaller than this (e.g. 63 px point windows) to pad_to x
+                pad_to at load time, centred: imagery mirrored, label rasters MISSING_VALUE.
+                Lets small windows join batches whose crops reach the loader's tile_size.
+            point_label_crop: For windows labelled at one point (a small text_label block):
+                crops contain the labelled pixel nearest the labels' centroid at a token
+                centre and stay inside the unpadded extent when they fit (point_crop_start);
+                after the crop, text_label is that pixel's labels on its whole token and
+                MISSING_VALUE elsewhere, so the token at the point carries the label for every
+                location-query patch size. Windows without a label just stay in the real extent.
 
         Returns:
             None
@@ -536,6 +656,13 @@ class OlmoEarthDataset(Dataset):
                 f"{int((self._osm_label_table != MISSING_VALUE).sum())} of "
                 f"{len(self.osm_labels.names)} categories in the vocabulary"
             )
+
+        self.pad_to = pad_to
+        self.point_label_crop = point_label_crop
+        if point_label_crop and apply_cutmix:
+            raise ValueError("point_label_crop does not support apply_cutmix")
+        if point_label_crop and Modality.TEXT_EMB.name in training_modalities:
+            raise ValueError("point_label_crop does not support text_emb")
 
         self.text_emb: TextEmbeddingTable | None = None
         if Modality.TEXT_EMB.name in training_modalities:
@@ -1073,6 +1200,15 @@ class OlmoEarthDataset(Dataset):
             raster = self.text_emb.raster(sample_dict[Modality.TEXT_LABEL.name], rng)
             if raster is not None:
                 sample_dict[Modality.TEXT_EMB.name] = raster.astype(self.dtype)
+        real_box = None
+        if self.pad_to is not None:
+            real_box = pad_spatial(sample_dict, self.pad_to)
+        anchor = None
+        if self.point_label_crop:
+            anchor = label_anchor(sample_dict.get(Modality.TEXT_LABEL.name))
+            if real_box is None:
+                h, w, _ = self.extract_hwt_from_sample_dict(sample_dict)
+                real_box = (0, h, 0, w)
         sample_dict, current_length = self._pad_timestamps(sample_dict)
         # fill sample currently takes like .08 seconds which may bottleneck smaller models
         sample, missing_modalities = self.fill_sample_with_missing_values(
@@ -1092,6 +1228,26 @@ class OlmoEarthDataset(Dataset):
                 budget_exclude_modalities=args.budget_exclude_modalities,
             )
         else:
+            start_hw = None
+            if self.point_label_crop and args.token_budget is not None:
+                assert real_box is not None
+                crop = args.sampled_hw_p * args.patch_size
+                start_hw = (
+                    point_crop_start(
+                        sample.height,
+                        crop,
+                        args.patch_size,
+                        None if anchor is None else anchor[0],
+                        real_box[:2],
+                    ),
+                    point_crop_start(
+                        sample.width,
+                        crop,
+                        args.patch_size,
+                        None if anchor is None else anchor[1],
+                        real_box[2:],
+                    ),
+                )
             subset_sample = subset_sample_default(
                 sample,
                 patch_size=args.patch_size,
@@ -1102,9 +1258,23 @@ class OlmoEarthDataset(Dataset):
                 tokenization_config=args.tokenization_config,
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
+                start_hw=start_hw,
             )
 
         sample_dict = subset_sample.as_dict()
+        if (
+            self.point_label_crop
+            and start_hw is not None
+            and Modality.TEXT_LABEL.name in sample_dict
+            and Modality.TEXT_LABEL.name not in missing_modalities
+        ):
+            sample_dict[Modality.TEXT_LABEL.name] = point_token_label(
+                getattr(sample, Modality.TEXT_LABEL.name),
+                sample_dict[Modality.TEXT_LABEL.name],
+                anchor,
+                start_hw,
+                args.patch_size,
+            )
 
         # Compute NDVI from raw (un-normalized) S2 L2A bands if requested
         if (
@@ -1159,6 +1329,8 @@ class OlmoEarthDatasetConfig(Config):
     text_holdout_spec: str | None = None
     text_emb_dir: str | None = None
     osm_label_dir: str | None = None
+    pad_to: int | None = None
+    point_label_crop: bool = False
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
