@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from einops import rearrange
-from terratorch.registry import BACKBONE_REGISTRY
 from torch import nn
 
 from olmoearth_pretrain.config import Config
@@ -125,6 +124,10 @@ class Terramind(nn.Module):
         return set(modalities) == set(self.current_modalities)
 
     def _init_model(self, size: str, supported_modalities: list[str]) -> None:
+        # Imported here: terratorch (and the diffusers it pulls in) takes several
+        # seconds to import, which every training job paid through the eval imports.
+        from terratorch.registry import BACKBONE_REGISTRY
+
         modalities = [self.tm_modalities[m] for m in supported_modalities]
         if size == "base":
             self.model = BACKBONE_REGISTRY.build(

@@ -47,6 +47,17 @@ def time_budget_progress() -> float:
     return float(_STATE["progress"] or 0.0)
 
 
+def seconds_since_job_start(job_start_env: str = "FR_JOB_START") -> float | None:
+    """Seconds since the job start in ``job_start_env`` (epoch seconds); None if unset."""
+    value = os.environ.get(job_start_env)
+    if not value:
+        return None
+    try:
+        return time.time() - float(value)
+    except ValueError:
+        return None
+
+
 def _reset_state() -> None:
     _STATE["progress"] = 0.0
     _STATE["warmup_end_progress"] = None

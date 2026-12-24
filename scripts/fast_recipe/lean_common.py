@@ -15,6 +15,9 @@ budget, single final checkpoint, evals off) are the v1.3 fast-recipe ones from
 
 Environment overrides (read when the config is built):
 ``FR_LEAN_BUCKETS`` (preset), ``FR_LEAN_RAM_ROWS`` (0 = pread from Weka),
+``FR_LEAN_BG_LOAD`` / ``FR_LEAN_DIRECT_IO`` / ``FR_LEAN_LOAD_THREADS`` /
+``FR_LEAN_LOAD_CHUNK_MIB`` (how the RAM rows load, :func:`ram_load_settings`; by
+default in the background, so training starts before the load ends),
 ``FR_LEAN_IO_THREADS``, ``FR_LEAN_STATIC=1`` (also compile the whole forward per
 bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it with a
 warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh), and the
@@ -93,6 +96,24 @@ COMPACT_DIR_WIDE = os.environ.get(
 )
 
 
+def ram_load_settings() -> dict[str, Any]:
+    """How rows are loaded into RAM (``CompactSourceConfig`` fields), from the env.
+
+    Default: in background threads while the model is built and compiled (a row not
+    loaded yet is loaded when a batch first needs it), with ``O_DIRECT`` (no second
+    copy in the page cache), 64 concurrent 16 MiB reads. Every batch is the same as
+    with the original load-before-training, which ``FR_LEAN_BG_LOAD=0
+    FR_LEAN_DIRECT_IO=0 FR_LEAN_LOAD_THREADS=32 FR_LEAN_LOAD_CHUNK_MIB=0`` restores.
+    """
+    chunk_mib = float(os.environ.get("FR_LEAN_LOAD_CHUNK_MIB", 16))
+    return dict(
+        background_load=_env_flag("FR_LEAN_BG_LOAD", True),
+        direct_io=_env_flag("FR_LEAN_DIRECT_IO", True),
+        load_threads=int(os.environ.get("FR_LEAN_LOAD_THREADS", 64)),
+        load_chunk_mib=chunk_mib if chunk_mib > 0 else None,
+    )
+
+
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
     ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
@@ -101,6 +122,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         training_modalities=common.training_modalities,
         num_samples=ram_rows if ram_rows > 0 else None,
         in_memory=ram_rows > 0,
+        **ram_load_settings(),
     )
 
 
@@ -121,6 +143,7 @@ def build_extra_sources(
             training_modalities=common.training_modalities,
             num_samples=ram_rows if ram_rows > 0 else None,
             in_memory=ram_rows > 0,
+            **ram_load_settings(),
         )
     }
 

@@ -67,6 +67,7 @@ from olmoearth_pretrain.train.lean.buckets import (
 from olmoearth_pretrain.train.lean.gpu_batch import GpuBatchAssembler, build_layouts
 from olmoearth_pretrain.train.loss import ModalityPatchDiscriminationMaskedNegativesVec
 from olmoearth_pretrain.train.masking import RandomTimeWithDecodeMaskingStrategy
+from olmoearth_pretrain.train.time_budget import seconds_since_job_start
 from olmoearth_pretrain.train.train_module.latent_mim import (
     LatentMIMTrainModule,
     LatentMIMTrainModuleConfig,
@@ -246,6 +247,7 @@ class _BucketState:
     out: Tensor | None = None
     metric_names: list[str] = field(default_factory=list)
     graph: torch.cuda.CUDAGraph | None = None
+    mock_s: float = 0.0
     warmup_s: float = 0.0
     capture_s: float = 0.0
 
@@ -471,9 +473,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         """
         assert self._loader is not None
         start = time.monotonic()
-        for i in range(len(self._loader.buckets)):
-            if i not in self._states:
-                self._states[i] = self._warm_up(i)
+        pending = [i for i in range(len(self._loader.buckets)) if i not in self._states]
+        # The mock batches (the same values) are built in background threads while
+        # the first bucket compiles.
+        self._loader.prefetch_mock_batches(pending)
+        for i in pending:
+            self._states[i] = self._warm_up(i)
+        warmed = time.monotonic()
         if self.cuda_graphs:
             torch.cuda.empty_cache()
             for state in self._states.values():
@@ -481,14 +487,23 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                     self._capture(state)
         report = {
             str(state.bucket): {
+                "mock_s": state.mock_s,
                 "warmup_s": state.warmup_s,
                 "capture_s": state.capture_s,
             }
             for state in self._states.values()
         }
+        states = list(self._states.values())
+        since = seconds_since_job_start()
         logger.info(
-            f"lean: prepared {len(report)} buckets in {time.monotonic() - start:.0f}s: "
-            f"{report}"
+            f"lean: prepared {len(report)} buckets in {time.monotonic() - start:.0f}s "
+            f"(warm-ups {warmed - start:.0f}s, the first bucket's "
+            f"{states[0].warmup_s if states else 0.0:.0f}s; waiting for mock batches "
+            f"{sum(st.mock_s for st in states):.1f}s; captures "
+            f"{sum(st.capture_s for st in states):.1f}s); RAM "
+            f"{self._loader.dataset.ram_fraction():.0%} loaded"
+            + ("" if since is None else f"; {since:.0f} s after job start")
+            + f": {report}"
         )
         return report
 
@@ -505,15 +520,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         """Static inputs, bounds and eager warm-up steps (compiling) of one bucket."""
         assert self._loader is not None
         bucket = self._loader.buckets[bucket_index]
+        mock_start = time.monotonic()
         template = self._loader.get_mock_batch(bucket_index)
+        mock_s = time.monotonic() - mock_start
         inputs = {
             k: v.to(self.device, non_blocking=True).clone()
             for k, v in template.data.tensors().items()
         }
         state = _BucketState(
-            bucket=bucket, bounds=self.bounds_for(bucket), inputs=inputs
+            bucket=bucket, bounds=self.bounds_for(bucket), inputs=inputs, mock_s=mock_s
         )
-        logger.info(f"lean: bucket {bucket} bounds {state.bounds}")
+        logger.info(
+            f"lean: bucket {bucket} bounds {state.bounds} (mock batch {mock_s:.1f}s, "
+            f"inputs {time.monotonic() - mock_start - mock_s:.1f}s)"
+        )
         start = time.monotonic()
         if self.cuda_graphs:
             side = torch.cuda.Stream(device=self.device)
@@ -795,6 +815,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             reduce_type = ReduceType.mean if name.startswith("train/") else None
             self.trainer.record_metric(name, values[i], reduce_type)
         loader = self._loader
+        if loader is not None and loader.dataset.loading:
+            # Background RAM load still running: its progress (host value).
+            self.trainer.record_metric(
+                "lean/ram_loaded", float(loader.dataset.ram_fraction())
+            )
         if data.curriculum_progress is not None or (
             loader is not None and loader.extra_sources
         ):
