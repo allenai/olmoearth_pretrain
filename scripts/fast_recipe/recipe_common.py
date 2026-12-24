@@ -26,7 +26,15 @@ when the config is built (they override the module's choice):
   ``linear``), ``FR_WSD_ALPHA_F`` (default 0);
 * ``FR_EMA`` (:func:`weight_ema_callback`): an EMA of the weights becomes the final
   checkpoint's model, the raw weights go to ``<save_folder>/raw/step<N>``; ``0.999`` is
-  a per-step decay, ``600s`` a wall-clock half-life.
+  a per-step decay, ``600s`` a wall-clock half-life;
+* ``FR_STUDENT_LR_MULT=<m>`` (:func:`optim_config`): the detached student (the pooler's
+  student Linear + LayerNorm and the distillation back-projections) gets its own AdamW
+  group at ``m`` x the AdamW LR, same schedule shape (``MuonAdamWConfig.student_lr_mult``;
+  with the AdamW optimizer, a ``MuonAdamWConfig`` without Muon parameters);
+* ``FR_STUDENT_TAIL_S=<s>`` (:func:`student_tail_s`, :func:`apply_fast_trainer`): the
+  last ``s`` seconds before the deadline train only the student, at a constant LR of
+  its peak (``FR_STUDENT_LR_MULT`` x the AdamW peak, default 1 x); the main schedule
+  ends (reaches its final LR) at the tail's start. Logs ``time_budget/student_tail``.
 """
 
 import os
@@ -122,6 +130,26 @@ def time_budget_scheduler(
     raise ValueError(f"unknown schedule {schedule!r} (cos or wsd)")
 
 
+def student_tail_s() -> float:
+    """``FR_STUDENT_TAIL_S``: seconds at the end of the budget that train only the student."""
+    value = float(os.environ.get("FR_STUDENT_TAIL_S") or 0.0)
+    if value < 0:
+        raise ValueError(f"FR_STUDENT_TAIL_S must be >= 0, got {value}")
+    return value
+
+
+def student_lr_mult() -> float | None:
+    """``FR_STUDENT_LR_MULT``; 1.0 if only ``FR_STUDENT_TAIL_S`` is set; else None (off)."""
+    value = os.environ.get("FR_STUDENT_LR_MULT")
+    if value:
+        mult = float(value)
+        if mult <= 0:
+            raise ValueError(f"FR_STUDENT_LR_MULT must be > 0, got {mult}")
+        return mult
+    # The tail steps the student's param group alone, so it needs one.
+    return 1.0 if student_tail_s() > 0 else None
+
+
 def optim_config(base, optimizer: str = "adamw"):
     """The recipe's AdamW config ``base``, or Muon + ``base`` for the other parameters.
 
@@ -129,14 +157,23 @@ def optim_config(base, optimizer: str = "adamw"):
     2-D weights of every attention block (encoder, decoder, pooler), ``base``'s AdamW
     for every other parameter. The Muon peak LR is FR_MUON_LR, by default ``base``'s LR
     (Moonlight's update-RMS matching makes the AdamW LR and weight decay carry over).
+
+    FR_STUDENT_LR_MULT / FR_STUDENT_TAIL_S (:func:`student_lr_mult`): the student in its
+    own AdamW group; with ``optimizer="adamw"`` that is a ``MuonAdamWConfig`` with no
+    Muon parameters (``muon_params=[]``), whose AdamW groups step as torch's AdamW.
     """
     optimizer = os.environ.get("FR_OPTIM", optimizer)
+    mult = student_lr_mult()
     if optimizer == "adamw":
-        return base
+        if mult is None:
+            return base
+        return MuonAdamWConfig.from_adamw(base, muon_params=[], student_lr_mult=mult)
     if optimizer != "muon":
         raise ValueError(f"unknown optimizer {optimizer!r} (adamw or muon)")
     muon_lr = os.environ.get("FR_MUON_LR")
-    return MuonAdamWConfig.from_adamw(base, muon_lr=float(muon_lr) if muon_lr else None)
+    return MuonAdamWConfig.from_adamw(
+        base, muon_lr=float(muon_lr) if muon_lr else None, student_lr_mult=mult
+    )
 
 
 def weight_ema_callback(spec: str | None = None) -> WeightEMACallback | None:
@@ -166,7 +203,7 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     trainer_config.callbacks["downstream_evaluator"].enabled = False
     budget = float(os.environ.get("FR_BUDGET_S", DEFAULT_BUDGET_S))
     trainer_config.callbacks["time_budget"] = TimeBudgetCallback(
-        budget_s=budget, reserve_s=RESERVE_S
+        budget_s=budget, reserve_s=RESERVE_S, student_tail_s=student_tail_s()
     )
     # The budget callback ends training; max_duration only has to be out of reach.
     trainer_config.max_duration = Duration.steps(100_000_000)

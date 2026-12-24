@@ -19,6 +19,15 @@ before it anneals or run past the budget. Here:
   ``warmup`` steps, the initial LR until the last ``decay_fraction`` of the budget, then
   a ``1-sqrt`` or linear decay to ``alpha_f * lr`` at the deadline.
 
+**Student tail** (opt-in, ``TimeBudgetCallback.student_tail_s``): the last
+``student_tail_s`` seconds before the deadline train only the detached student. The
+published progress then reaches 1 at the tail's start (the main schedule ends there),
+and from the first step after it the train module trains only its optimizer's
+``student`` param groups, at their constant peak LR
+(:meth:`~olmoearth_pretrain.train.train_module.train_module.OlmoEarthTrainModule.start_student_tail`;
+the optimizer must be a ``MuonAdamWConfig`` with ``student_lr_mult``). Every step logs
+``time_budget/student_tail`` (1 for the steps that trained only the student).
+
 The progress lives in a module-level dict: both objects run in the same process (one
 trainer per rank), and every rank computes its own value from its own clock.
 """
@@ -160,18 +169,25 @@ class TimeBudgetWSD(Scheduler):
 
 @dataclass
 class TimeBudgetCallback(Callback):
-    """End training at ``job_start + budget_s - reserve_s`` and publish the progress."""
+    """End training at ``job_start + budget_s - reserve_s`` and publish the progress.
+
+    ``student_tail_s > 0``: the last ``student_tail_s`` seconds before the deadline train
+    only the student (see the module docstring); the progress reaches 1 at their start.
+    """
 
     budget_s: float = 4 * 3600.0
     reserve_s: float = 300.0
     job_start_env: str = "FR_JOB_START"
+    student_tail_s: float = 0.0
 
     def pre_train(self) -> None:
-        """Fix the deadline."""
+        """Fix the deadline (and the student tail's start)."""
         _reset_state()
         env = os.environ.get(self.job_start_env)
         self._job_start = float(env) if env else time.time()
         self._deadline = self._job_start + self.budget_s - self.reserve_s
+        # The main schedule's end: the deadline, or the start of the student tail.
+        self._main_end = self._deadline - max(self.student_tail_s, 0.0)
         self._t0: float | None = None
         self._stopped = False
         log.info(
@@ -180,6 +196,14 @@ class TimeBudgetCallback(Callback):
             time.time() - self._job_start,
             self._deadline - time.time(),
         )
+        if self.student_tail_s > 0:
+            # Fail now, not hours in, if the train module cannot train the student alone.
+            self.trainer.train_module.student_tail_params()
+            log.info(
+                "time budget: student tail over the last %.0f s (starts in %.0f s)",
+                self.student_tail_s,
+                self._main_end - time.time(),
+            )
 
     def post_step(self) -> None:
         """Update the progress; stop at the deadline."""
@@ -190,13 +214,26 @@ class TimeBudgetCallback(Callback):
                 "time budget: first step done %.0f s after job start",
                 now - self._job_start,
             )
-        span = max(self._deadline - self._t0, 1e-6)
+        span = max(self._main_end - self._t0, 1e-6)
         progress = (now - self._t0) / span
         _STATE["progress"] = progress
         self.trainer.record_metric("time_budget/progress", progress)
         self.trainer.record_metric(
             "time_budget/elapsed_h", (now - self._job_start) / 3600.0
         )
+        if self.student_tail_s > 0:
+            train_module = self.trainer.train_module
+            # Whether this step trained only the student; then start the tail.
+            self.trainer.record_metric(
+                "time_budget/student_tail", float(train_module.student_tail)
+            )
+            if now >= self._main_end and not train_module.student_tail:
+                log.info(
+                    "time budget: student tail from step %d (%.0f s before the deadline)",
+                    self.trainer.global_step + 1,
+                    self._deadline - now,
+                )
+                train_module.start_student_tail()
         if now >= self._deadline and not self._stopped:
             self._stopped = True
             step = self.trainer.global_step

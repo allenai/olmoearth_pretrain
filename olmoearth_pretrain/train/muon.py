@@ -28,6 +28,15 @@ Jordan's scaling (``sqrt(max(1, A / B))``), which needs a Muon LR around 0.02 in
 (the wall-clock cosine and WSD included) set every group's LR from its own
 ``initial_lr``, so both groups follow the same curve, each from its own peak.
 
+**Student group** (opt-in, ``student_lr_mult``). The detached student (the
+AttentionPooler's ``student`` and the ``location_token_distillation_head``'s
+back-projections, :func:`student_param_names`) moves out of group 0 into a last AdamW
+group marked ``student=True``, with peak LR ``lr * student_lr_mult`` (same schedule
+shape). With ``muon_params=[]`` there is no Muon group, so the config is plain AdamW
+plus the student group. Setting :attr:`MuonAdamW.student_only` makes a step update the
+student groups only (the student tail of
+:class:`~olmoearth_pretrain.train.time_budget.TimeBudgetCallback`).
+
 **Training-stack contract.** The optimizer step is eager and reads ``p.grad`` without
 reassigning it, so it works on the lean module's persistent gradient buffers (CUDA
 graphs) and on cast-once gradient views. Clipping happens before it, as for AdamW. When
@@ -92,6 +101,27 @@ def block_weight_matrix_names(model: nn.Module) -> list[str]:
     ]
 
 
+def student_param_names(model: nn.Module) -> list[str]:
+    """FQNs of the trainable parameters of the detached student and its distillation head.
+
+    The ``student`` of every AttentionPooler (the per-cell Linear + LayerNorm) and every
+    :class:`~olmoearth_pretrain.nn.location_token_distillation_head.LocationTokenDistillationHead`
+    (the back-projections that train it). Only the distillation loss reaches them.
+    """
+    from olmoearth_pretrain.nn.flexi_vit import AttentionPooler
+    from olmoearth_pretrain.nn.location_token_distillation_head import (
+        LocationTokenDistillationHead,
+    )
+
+    ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, AttentionPooler) and module.student is not None:
+            ids.update(id(p) for p in module.student.parameters())
+        elif isinstance(module, LocationTokenDistillationHead):
+            ids.update(id(p) for p in module.parameters())
+    return [n for n, p in model.named_parameters() if p.requires_grad and id(p) in ids]
+
+
 def batched_newton_schulz(
     x: Tensor, coefficients: tuple[float, float, float], steps: int, eps: float
 ) -> Tensor:
@@ -135,7 +165,14 @@ class MuonAdamW(torch.optim.AdamW):
         muon_adjust_lr_fn: ``"match_rms_adamw"`` (Moonlight) or ``"original"`` (Keller
             Jordan); see the module docstring.
         muon_batched: Orthogonalize same-shape matrices together.
+
+    A group marked ``student=True`` is an AdamW group like the others, except that
+    :attr:`student_only` steps it alone.
     """
+
+    student_only: bool = False
+    """When True, :meth:`step` updates only the groups marked ``student`` (the others'
+    weights and optimizer state stay untouched). Not saved in the state dict."""
 
     def __init__(
         self,
@@ -224,7 +261,10 @@ class MuonAdamW(torch.optim.AdamW):
 
     @_use_grad_for_differentiable
     def step(self, closure: Any = None) -> Any:  # type: ignore[override]
-        """One step: Muon for the ``use_muon`` groups, torch's AdamW for the others."""
+        """One step: Muon for the ``use_muon`` groups, torch's AdamW for the others.
+
+        With :attr:`student_only`, only the ``student`` groups.
+        """
         self._cuda_graph_capture_health_check()
         loss = None
         if closure is not None:
@@ -233,6 +273,8 @@ class MuonAdamW(torch.optim.AdamW):
         grad_scale = getattr(self, "grad_scale", None)
         found_inf = getattr(self, "found_inf", None)
         for group in self.param_groups:
+            if self.student_only and not group.get("student", False):
+                continue
             if group["use_muon"]:
                 self._muon_group_step(group, found_inf)
             else:
@@ -411,7 +453,14 @@ class MuonAdamWConfig(AdamWConfig):
 
     muon_params: list[str] | None = None
     """FQN patterns (fnmatch) of the Muon parameters; only 2-D ones are taken. None: the
-    2-D weights of every attention ``Block`` (encoder, decoder, pooler)."""
+    2-D weights of every attention ``Block`` (encoder, decoder, pooler). ``[]``: no Muon
+    group (plain AdamW, plus the student group if ``student_lr_mult`` is set)."""
+
+    student_lr_mult: float | None = None
+    """None (default): the student is in group 0. A float: the student's parameters
+    (:func:`student_param_names`) form a last AdamW group marked ``student=True`` with
+    peak LR ``lr * student_lr_mult``, taken at build time (so it follows CLI ``lr``
+    overrides)."""
 
     @classmethod
     def optimizer(cls) -> type[MuonAdamW]:  # type: ignore[override]
@@ -445,26 +494,58 @@ class MuonAdamWConfig(AdamWConfig):
     def build_groups(  # type: ignore[override]
         self, model: nn.Module, strict: bool = True
     ) -> list[dict[str, Any]]:
-        """Group 0: AdamW (every trainable parameter Muon does not take); group 1: Muon."""
+        """Group 0: AdamW (every trainable parameter Muon does not take); group 1: Muon.
+
+        With ``student_lr_mult``, a last AdamW group of the student's parameters
+        (taken out of the other groups), marked ``student=True``, at ``lr * mult``.
+        """
         if self.group_overrides:
             raise OLMoConfigurationError(
                 "group_overrides are not supported with MuonAdamWConfig"
             )
         muon_names = set(self.muon_param_names(model, strict=strict))
+        student_names: set[str] = set()
+        if self.student_lr_mult is not None:
+            student_names = set(student_param_names(model))
+            if not student_names:
+                raise OLMoConfigurationError(
+                    "student_lr_mult is set but the model has no student parameters"
+                )
         adamw: list[Tensor] = []
         muon: list[Tensor] = []
+        student: list[Tensor] = []
         for name, p in model.named_parameters():
-            if p.requires_grad:
+            if not p.requires_grad:
+                continue
+            if name in student_names:
+                student.append(p)
+            else:
                 (muon if name in muon_names else adamw).append(p)
         groups: list[dict[str, Any]] = [{"params": adamw, "use_muon": False}]
         if muon:
             groups.append({"params": muon, "use_muon": True})
+        if student:
+            assert self.student_lr_mult is not None
+            groups.append(
+                {
+                    "params": student,
+                    "use_muon": False,
+                    "student": True,
+                    "lr": self.lr * self.student_lr_mult,
+                }
+            )
         return groups
 
     def build(self, model: nn.Module, strict: bool = True) -> MuonAdamW:  # type: ignore[override]
         """Build the optimizer, with ``OptimConfig.build``'s LR bookkeeping."""
         kwargs = self.as_dict()
-        for key in ("group_overrides", "compile", "fixed_fields", "muon_params"):
+        for key in (
+            "group_overrides",
+            "compile",
+            "fixed_fields",
+            "muon_params",
+            "student_lr_mult",
+        ):
             kwargs.pop(key)
         optim = MuonAdamW(self.build_groups(model, strict=strict), **kwargs)
 
@@ -481,8 +562,11 @@ class MuonAdamWConfig(AdamWConfig):
                     fixed_fields[k] = group[k]
         for g_idx, group in enumerate(optim.param_groups):
             numel = sum(p.numel() for p in group["params"])
+            kind = "Muon" if group["use_muon"] else "AdamW"
+            if group.get("student"):
+                kind = "AdamW, student"
             log.info(
-                f"MuonAdamW group {g_idx} ({'Muon' if group['use_muon'] else 'AdamW'}): "
+                f"MuonAdamW group {g_idx} ({kind}): "
                 f"{len(group['params'])} parameters, {numel:,d} values, "
                 f"lr {group[LR_FIELD]}, weight_decay {group['weight_decay']}"
             )

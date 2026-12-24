@@ -42,8 +42,19 @@ from olmoearth_pretrain.model_loader import patch_legacy_encoder_config
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection
 from olmoearth_pretrain.train.loss import LossConfig
+from olmoearth_pretrain.train.muon import MuonAdamW
 
 logger = getLogger(__name__)
+
+
+def _set_student_tail_lr(group: dict[str, Any]) -> float:
+    """The student tail's LR for a param group: its peak if ``student``, else 0."""
+    lr = float(group["initial_lr"]) if group.get("student", False) else 0.0
+    if isinstance(group["lr"], torch.Tensor):
+        group["lr"].fill_(lr)
+    else:
+        group["lr"] = lr
+    return lr
 
 
 def _strip_unknown_fields(d: Any) -> Any:
@@ -178,6 +189,10 @@ class OlmoEarthTrainModule(TrainModule):
         state_dict_save_opts: Override state dict options for saving.
         state_dict_load_opts: Override state dict options for loading.
     """
+
+    # The parameters the remaining steps train once start_student_tail() has run (the
+    # student tail of TimeBudgetCallback); None (default): every parameter.
+    _student_tail_params: list[nn.Parameter] | None = None
 
     def __init__(
         self,
@@ -456,7 +471,9 @@ class OlmoEarthTrainModule(TrainModule):
         # Skip the step when the gradients are non-finite, so one bad loss cannot
         # write NaN into the weights. The norm is taken after the gradient sync,
         # so a bad loss on any rank makes every rank skip together.
-        grad_norm = self._total_grad_norm()
+        # In the student tail (start_student_tail) only the student's gradients count.
+        params = self._student_tail_params or self._params
+        grad_norm = self._total_grad_norm(params)
         non_finite = ~torch.isfinite(grad_norm)
         # A fused torch optimizer skips its update inside the kernel when found_inf
         # is set (GradScaler's mechanism), so it needs no host sync to skip.
@@ -476,7 +493,7 @@ class OlmoEarthTrainModule(TrainModule):
 
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
-            nn.utils.clip_grads_with_norm_(self._params, self.max_grad_norm, grad_norm)
+            nn.utils.clip_grads_with_norm_(params, self.max_grad_norm, grad_norm)
             # NOTE: grad norm is already reduced over ranks, so we set `reduce_type` to `None`.
             self.trainer.record_metric(
                 "total grad norm", grad_norm, reduce_type=None, namespace="optim"
@@ -488,6 +505,8 @@ class OlmoEarthTrainModule(TrainModule):
         if self.scheduler is not None:
             for group_idx, group in enumerate(self.optimizer.param_groups):
                 new_lr = self.scheduler.set_lr(group, self.trainer)
+                if self._student_tail_params is not None:
+                    new_lr = _set_student_tail_lr(group)
                 self.trainer.record_metric(
                     f"LR (group {group_idx})", new_lr, namespace="optim"
                 )
@@ -498,6 +517,45 @@ class OlmoEarthTrainModule(TrainModule):
             self.trainer.record_metric(
                 "step skipped", self.optimizer.step_skipped, namespace="optim"
             )
+
+    @property
+    def student_tail(self) -> bool:
+        """Whether only the student trains (:meth:`start_student_tail` has run)."""
+        return self._student_tail_params is not None
+
+    def student_tail_params(self) -> list[nn.Parameter]:
+        """The parameters the student tail trains: the optimizer's ``student`` groups'.
+
+        Raises unless the optimizer can step them alone: a :class:`MuonAdamW` with a
+        ``student`` group (``MuonAdamWConfig.student_lr_mult`` set).
+        """
+        groups = [g for g in self.optimizer.param_groups if g.get("student", False)]
+        if not isinstance(self.optimizer, MuonAdamW) or not groups:
+            raise OLMoConfigurationError(
+                "the student tail needs a MuonAdamWConfig with student_lr_mult set "
+                f"(a 'student' param group); got {type(self.optimizer).__name__} "
+                f"with {len(groups)} student groups"
+            )
+        return [p for g in groups for p in g["params"]]
+
+    def start_student_tail(self) -> None:
+        """Train only the student (its ``student`` param groups) from the next step on.
+
+        The other parameters freeze: the optimizer skips their groups (weights and
+        optimizer state untouched; their LR is logged as 0), and the gradient norm, the
+        non-finite check and clipping see only the student's gradients. With a
+        scheduler, the student groups run at their constant peak LR (``initial_lr``).
+        The forward and backward are unchanged (the lean module's CUDA graphs still
+        compute every gradient; they are just not used).
+        """
+        params = self.student_tail_params()
+        self._student_tail_params = params
+        cast(MuonAdamW, self.optimizer).student_only = True
+        logger.info(
+            "student tail: from now on only %d student parameters (%s values) train",
+            len(params),
+            f"{sum(p.numel() for p in params):,d}",
+        )
 
     def _backward(self, loss: torch.Tensor, microbatch_idx: int) -> None:
         """Backpropagate a microbatch loss, forcing a skipped step if it is non-finite.
@@ -609,9 +667,13 @@ class OlmoEarthTrainModule(TrainModule):
             "optim": optim_state_dict,
         }
 
-    def _total_grad_norm(self) -> torch.Tensor:
-        """Get the norm of all gradients, reduced over ranks."""
-        grads = [p.grad for p in self._params if p.grad is not None]
+    def _total_grad_norm(
+        self, params: list[nn.Parameter] | None = None
+    ) -> torch.Tensor:
+        """Get the norm of all gradients (of ``params``, default all), reduced over ranks."""
+        if params is None:
+            params = self._params
+        grads = [p.grad for p in params if p.grad is not None]
         total_norm = nn.utils.get_total_norm(grads, error_if_nonfinite=False)
 
         # If total_norm is a DTensor, the placements must be `torch.distributed._tensor.ops.math_ops._NormPartial`.

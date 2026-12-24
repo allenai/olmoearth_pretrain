@@ -22,7 +22,8 @@ default in the background, so training starts before the load ends),
 bucket: ~20-25% faster steps, ~90-120 s of cold compile per bucket, so use it with a
 warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh), and the
 opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
-``FR_EMA``), also settable from a module through the builders' arguments.
+``FR_EMA``, ``FR_STUDENT_LR_MULT``, ``FR_STUDENT_TAIL_S``), the first three also
+settable from a module through the builders' arguments.
 
 Gradient accumulation (default off): ``FR_LEAN_ACCUM=<k>`` makes each optimizer step
 ``k`` microbatches of the recipe's batch size (one CUDA-graph replay each, same bucket):
