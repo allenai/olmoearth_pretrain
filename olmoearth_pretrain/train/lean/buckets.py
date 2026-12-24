@@ -286,9 +286,12 @@ WIDE_SOURCE = "wide"
 # counts and RoPE positions. Timesteps follow the v1.3 sampler's token budget on 128 px
 # tiles (grid^2 x T <~ 512: g16 t2, g12 t4, g8 t8) and location queries its 512-query cap
 # (q4; plus a q2 share at g16 with 1,024 queries). Each bucket takes a fraction of the
-# global batch so its step costs ~0.95-1.2x the ``v13_like`` mean (linear cost model
-# fitted on the ViT-S 256/step bench, ``ms ~ 10 + 0.305 enc + 0.104 dec + 0.098
-# queries``): the wide steps carry fewer samples, so samples/s is ~0.9x ``v13_like``'s.
+# global batch so its step costs about the ``v13_like`` mean (planned with a linear cost
+# model fitted on the ViT-S 256/step bench, ``ms ~ 10 + 0.305 enc + 0.104 dec + 0.098
+# queries``). Measured (lean ViT-S, Muon, exact flags, 256/step, 1 H100; W&B 822yc718):
+# 12.7% of the steps wide, 113.6 ms/step (1.04x ``v13_like``'s 109.5) and 2,063
+# samples/s (0.88x: the wide steps carry 64-128 samples), wide steps ~1.0-1.3x the mean
+# step (g16 q4 ~1.0x, the others ~1.2-1.3x), +2.2 GiB reserved GPU memory.
 V13_LIKE_WIDE: list[LeanBucket] = [
     *(dataclasses.replace(b) for b in V13_LIKE),
     LeanBucket(4, 16, 2, 4, weight=0.30, batch_fraction=0.25, source=WIDE_SOURCE),
