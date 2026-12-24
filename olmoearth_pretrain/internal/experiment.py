@@ -2,6 +2,7 @@
 
 import logging
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -38,6 +39,7 @@ from olmoearth_pretrain.internal.utils import (
     MockOlmoEarthDataLoader,
 )
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
+from olmoearth_pretrain.train.time_budget import seconds_since_job_start
 from olmoearth_pretrain.train.train_module.train_module import (
     OlmoEarthTrainModuleConfig,
 )
@@ -326,6 +328,22 @@ def _drop_async_checkpoint_duration_metric() -> None:
     Trainer.record_metric = record_metric  # type: ignore[method-assign]
 
 
+class _StartupPhases:
+    """Logs how long each build step of :func:`train` takes (startup profiling)."""
+
+    def __init__(self) -> None:
+        self._last = time.monotonic()
+
+    def done(self, name: str) -> None:
+        now = time.monotonic()
+        since = seconds_since_job_start()
+        logger.info(
+            f"startup: built the {name} in {now - self._last:.1f}s"
+            + ("" if since is None else f" ({since:.0f} s after job start)")
+        )
+        self._last = now
+
+
 def train(config: OlmoEarthExperimentConfig) -> None:
     """Train an experiment."""
     _drop_async_checkpoint_duration_metric()
@@ -335,16 +353,22 @@ def train(config: OlmoEarthExperimentConfig) -> None:
 
     # Build components.
     # TODO: Setup init device arg and allow the model to be inited on device of our choice rather than moved over allowing for meta
+    phase = _StartupPhases()
     model = config.model.build()
     device = get_default_device()
     model = model.to(device)
+    phase.done("model")
     train_module = config.train_module.build(model)
+    phase.done("train module")
     dataset = config.dataset.build()
+    phase.done("dataset")
     data_loader = config.data_loader.build(
         dataset,
         dp_process_group=train_module.dp_process_group,
     )
+    phase.done("data loader")
     trainer = config.trainer.build(train_module, data_loader)
+    phase.done("trainer")
 
     # Record the config to W&B/Comet and each checkpoint dir.
     config_dict = config.as_config_dict()
