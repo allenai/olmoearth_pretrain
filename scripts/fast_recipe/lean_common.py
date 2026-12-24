@@ -48,10 +48,12 @@ fresh gradients, owned by the bucket's CUDA graph: no zero fill, no accumulate),
 ``FR_LEAN_ASYNC_H2D=1`` (the batch's host-to-device copy on a side stream, overlapping the
 previous step), ``FR_LEAN_GLUE=1`` (with ``FR_LEAN_SKIP_UNUSED``: the encoder and the target
 projection share their input resize; the decoder's outputs placed with a pad),
-``FR_LEAN_COMPILE_GLUE=1`` (compile the glue around the block stacks with static shapes
-per bucket, the blocks kept as opaque per-block compiled calls and the random draws
-eager: same random numbers, same math; most of ``FR_LEAN_STATIC``'s gain at a fraction of
-its compile time; point ``FR_INDUCTOR_CACHE`` at a persistent dir to reuse it).
+``FR_LEAN_FAST_MOCK=1`` (start-up: tile the warm-up batches' random values instead of
+drawing each; they train nothing), ``FR_LEAN_COMPILE_GLUE=1`` (compile the glue around
+the block stacks with static shapes per bucket, the blocks kept as opaque per-block
+compiled calls and every random draw eager: the default path's random numbers and math,
+with most of ``FR_LEAN_STATIC``'s gain; it compiles per bucket too, so point
+``FR_INDUCTOR_CACHE`` at a persistent dir to reuse it).
 
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
@@ -228,6 +230,7 @@ def build_dataloader_config(
         crop_threshold=float(
             os.environ.get("FR_LEAN_CROP_THRESHOLD", DEFAULT_CROP_THRESHOLD)
         ),
+        fast_mock_batches=_env_flag("FR_LEAN_FAST_MOCK", False),
     )
 
 

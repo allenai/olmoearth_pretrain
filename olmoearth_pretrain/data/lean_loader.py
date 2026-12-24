@@ -941,6 +941,7 @@ class LeanDataLoader(DataLoaderBase):
         row_stats_path: str | None = None,
         crop_threshold: float = DEFAULT_CROP_THRESHOLD,
         grad_accum_steps: int = 1,
+        fast_mock_batches: bool = False,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -1015,6 +1016,7 @@ class LeanDataLoader(DataLoaderBase):
         self.max_timesteps = max(b.timesteps for b in self.buckets)
         self.num_io_threads = num_io_threads
         self.prefetch_batches = prefetch_batches
+        self.fast_mock_batches = fast_mock_batches
         self._pool: ThreadPoolExecutor | None = None
         self._perm: np.ndarray | None = None
         self._extra_perms: dict[str, np.ndarray] = {}
@@ -1439,12 +1441,19 @@ class LeanDataLoader(DataLoaderBase):
         raw = self._alloc_raw(bucket, b)
         for name, tensor in raw.items():
             arr = tensor.numpy()
+            # fast_mock_batches: a small block of the same draws, tiled (the values
+            # only feed the warm-up and capture steps, which train nothing).
+            size = min(arr.size, 1 << 16) if self.fast_mock_batches else arr.shape
             if tensor.dtype == torch.float16:
-                arr[...] = rng.normal(-12, 5, size=arr.shape).astype(np.float16)
+                values = rng.normal(-12, 5, size=size).astype(np.float16)
             elif tensor.dtype in (torch.uint8, torch.int8):
-                arr[...] = rng.integers(0, 2, size=arr.shape)
+                values = rng.integers(0, 2, size=size)
             else:
-                arr[...] = rng.integers(0, 3000, size=arr.shape)
+                values = rng.integers(0, 3000, size=size)
+            if self.fast_mock_batches:
+                arr.reshape(-1)[...] = np.resize(values, arr.size)
+            else:
+                arr[...] = values
         t = bucket.timesteps
         span = src.crop_px - bucket.pixels + 1
         plan = {
@@ -1510,6 +1519,11 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             grad_accum_steps`` samples (a bucket's own batch size applies to the
             microbatch), one replay of the bucket's CUDA graph. 1 (default): one
             microbatch per step, the loader as before the option existed.
+        fast_mock_batches: Build the synthetic batches the train module warms up and
+            captures each bucket with from a small block of random values, tiled,
+            instead of drawing every value: they train nothing (the warm-up steps take
+            no optimizer step and their random draws do not depend on the values), and
+            drawing all of them took minutes of the start-up with many buckets.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -1524,6 +1538,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     row_stats_path: str | None = None
     crop_threshold: float = DEFAULT_CROP_THRESHOLD
     grad_accum_steps: int = 1
+    fast_mock_batches: bool = False
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -1568,4 +1583,5 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             row_stats_path=self.row_stats_path,
             crop_threshold=self.crop_threshold,
             grad_accum_steps=self.grad_accum_steps,
+            fast_mock_batches=self.fast_mock_batches,
         )

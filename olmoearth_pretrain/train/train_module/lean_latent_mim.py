@@ -266,9 +266,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             decoder's block stacks as opaque calls that keep their own (per-block,
             dynamic) compiled code, and leave every random draw (the batch masking,
             band dropout, drop path) to the same code as without it: the same random
-            numbers and the same math, up to float rounding. Fuses most of the eager
-            glue as ``compile_static_forward`` does, at a fraction of its compile time
-            (the blocks are not recompiled per bucket).
+            numbers and the same math, up to float rounding (``compile_static_forward``
+            draws the masks, band dropout and target pixels with Inductor's generator
+            instead, and gives unused parameters zero gradients). Fuses most of the
+            eager glue as ``compile_static_forward`` does; it also compiles per bucket
+            (the glue dominates that time), so use a persistent Inductor cache.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's

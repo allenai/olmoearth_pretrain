@@ -254,3 +254,29 @@ def test_compile_glue_keeps_random_draws_and_math(
     assert len(grads_a) == len(grads_b)
     for a, b in zip(grads_a, grads_b):
         torch.testing.assert_close(b, a, rtol=2e-3, atol=2e-5)
+
+
+def test_fast_mock_batches_train_nothing(
+    compact_dir: Path,  # noqa: F811
+    highest_precision: None,  # noqa: F811
+) -> None:
+    """Tiled warm-up batches: same shapes, and the first real step is bitwise the same."""
+    bucket = LeanBucket(2, 2, 4, 1)
+    plain, fast, batch = lean_pair(compact_dir, bucket, "v13")
+    # lean_pair warmed both up with the default mock batch; warm `fast` up again with
+    # a tiled one (fresh states), then compare a real step.
+    loader = fast._loader
+    loader.fast_mock_batches = True
+    loader._mock_cache.clear()
+    tiled = loader.get_mock_batch(0).data.tensors()
+    default = plain._loader.get_mock_batch(0).data.tensors()
+    for key in default:
+        assert tiled[key].shape == default[key].shape, key
+        assert tiled[key].dtype == default[key].dtype, key
+    fast._states.clear()
+    fast._state(0)
+    out_a, grads_a = step(plain, batch)
+    out_b, grads_b = step(fast, batch)
+    torch.testing.assert_close(out_b, out_a, rtol=0, atol=0)
+    for a, b in zip(grads_a, grads_b):
+        torch.testing.assert_close(b, a, rtol=0, atol=0)
