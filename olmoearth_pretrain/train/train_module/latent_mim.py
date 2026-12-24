@@ -1073,6 +1073,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             # FSDP-param-cast and autocast (ddp) precision modes.
             with torch.autocast(torch.device(self.device).type, enabled=False):
                 loss = self.loss_fn(decoded, target_output)
+                if extra_metrics is None:
+                    extra_metrics = {}
+                # The SSL term alone (the train/ total also holds the heads).
+                extra_metrics["ssl_loss"] = loss.detach()
                 if ema_target is not None:
                     if aux_decoded is None:
                         raise ValueError(
