@@ -47,10 +47,13 @@ WHITENED = ("sentinel2_l2a", "sentinel1", "landsat")
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No option set unless a test sets it."""
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """No option set unless a test sets it; the recipe imports' matmul precision undone."""
     for name in ENV:
         monkeypatch.delenv(name, raising=False)
+    precision = torch.get_float32_matmul_precision()
+    yield
+    torch.set_float32_matmul_precision(precision)
 
 
 def build_tiny(seed: int = 0) -> Any:
