@@ -195,6 +195,22 @@ def test_gpu_flags_match_default_with_graphs(
         "async_input_copy": True,
         "glue_rewrites": True,
     }
+    # tests/conftest.py turns deterministic algorithms on; cuBLAS (and flash-attn's
+    # backward) are not, and training does not ask for them.
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(False)
+    try:
+        _compare_gpu_flags(compact_dir, buckets, flags, fast)
+    finally:
+        torch.use_deterministic_algorithms(deterministic)
+
+
+def _compare_gpu_flags(
+    compact_dir: Path,  # noqa: F811
+    buckets: list[LeanBucket],
+    flags: dict[str, Any],
+    fast: dict[str, Any],
+) -> None:
     plain, loader = _gpu_module(compact_dir, buckets, **flags)
     faster, _ = _gpu_module(compact_dir, buckets, **flags, **fast)
     it = iter(loader)

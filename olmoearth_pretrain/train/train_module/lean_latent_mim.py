@@ -257,7 +257,9 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             (band dropout applied after it instead of before: it zeroes whole
             channels, which commutes with the per-channel resize), and the decoder
             places its decoded-only outputs with a pad instead of in-place slice
-            writes (whose backward copies the gradient twice).
+            writes (whose backward copies the gradient twice); the encoder skips its
+            ``project_aggregated`` output, which no loss reads (without a view
+            contrast).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -389,8 +391,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.async_input_copy = async_input_copy and self.cuda_graphs
         self._copy_stream: Any = None
         self._shared_resize: dict[Any, Tensor] | None = None
-        if glue_rewrites:
-            self._enable_glue_rewrites()
         self._init_views(
             num_views,
             view_contrast,
@@ -401,6 +401,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             dense_projector,
             dense_same_sample_negatives,
         )
+        if glue_rewrites:
+            self._enable_glue_rewrites()
         if compile_static_forward:
             if self.compile_model_forward:
                 raise ValueError(
@@ -431,6 +433,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         decoder = self.model.decoder
         if hasattr(decoder, "pad_combine"):
             decoder.pad_combine = True
+        if hasattr(self.model.encoder, "skip_project_aggregated") and (
+            self.view_contrast == "none"
+        ):
+            self.model.encoder.skip_project_aggregated = True
 
     def _enable_flash_varlen_attention(self) -> None:
         """Turn on the encoder's padded varlen attention (see the config)."""
@@ -857,7 +863,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 raise RuntimeError(
                     f"bucket {bucket}: a parameter of the first bucket got no gradient"
                 )
-            state.grads = grads  # type: ignore[assignment]
+            # Kept only from the capture (the graph's own tensors): eager steps'
+            # gradients are p.grad until the next step and must not stay alive.
+            if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                state.grads = grads  # type: ignore[assignment]
         values = torch.stack([v.float().reshape(()) for v in metrics.values()])
         if state.out is None:
             state.out = torch.zeros_like(values)

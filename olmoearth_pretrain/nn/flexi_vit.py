@@ -2354,6 +2354,11 @@ class Encoder(FlexiVitBase):
         # segments instead of SDPA with a key-padding mask
         # (attention.padded_varlen_attention).
         self.padded_varlen_attn = False
+        # Exact speed-up, set by the lean train module (off by default): do not compute
+        # the "project_aggregated" output, which the latent-MIM losses never read (its
+        # parameters get no gradient either way in eager mode; a compiled step would
+        # give them zero gradients, and so weight decay).
+        self.skip_project_aggregated = False
         if self.has_register_tokens:
             self.register_tokens = nn.Parameter(
                 torch.zeros(num_register_tokens, embedding_size)
@@ -3097,7 +3102,7 @@ class Encoder(FlexiVitBase):
                     "student_location_tokens"
                 ]
 
-        if not fast_pass:
+        if not fast_pass and not self.skip_project_aggregated:
             if self.contrastive_from_location_tokens:
                 # The contrastive projection reads the register tokens (only) and is sized
                 # to pooler_dim. Location tokens are produced whenever attention runs (the
