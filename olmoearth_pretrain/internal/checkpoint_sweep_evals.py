@@ -23,6 +23,7 @@ Beaker launch:
 """
 
 import gc
+import json
 import logging
 import os
 import re
@@ -99,6 +100,33 @@ def discover_checkpoints(
     return step_dirs
 
 
+def check_content_query_config(step_path: str, model: torch.nn.Module) -> None:
+    """Refuse a checkpoint whose pooler content queries the rebuilt model lacks (or the reverse).
+
+    The distributed-checkpoint load ignores checkpoint keys the model does not have,
+    so a model rebuilt without ``attention_pooler_config.content_query`` would load a
+    content-query checkpoint silently and evaluate a different model. The step's
+    ``config.json`` says how it was trained; without one there is nothing to check.
+    """
+    path = os.path.join(step_path, "config.json")
+    if not os.path.isfile(path):
+        return
+    with open(path) as f:
+        model_config = json.load(f).get("model") or {}
+    encoder_config = model_config.get("encoder_config") or {}
+    pooler_config = encoder_config.get("attention_pooler_config") or {}
+    trained = bool(pooler_config.get("content_query", False))
+    pooler = getattr(getattr(model, "encoder", None), "attention_pooler", None)
+    built = getattr(pooler, "content_query", None) is not None
+    if trained != built:
+        raise ValueError(
+            f"{step_path} was trained with attention_pooler_config.content_query="
+            f"{trained}, but the rebuilt model has it {built}: pass "
+            f"--model.encoder_config.attention_pooler_config.content_query={str(trained).lower()}"
+            " (or FR_POOLER_CONTENT_Q for the fast-recipe modules)"
+        )
+
+
 def evaluate_checkpoints(
     config: OlmoEarthEvaluateConfig,
     checkpoint_dir: str,
@@ -159,6 +187,7 @@ def evaluate_checkpoints(
         # weights.pth that convert_legacy_checkpoint.py writes for older runs.
         train_module_dir = os.path.join(step_path, "model_and_optim")
         weights_path = os.path.join(step_path, "weights.pth")
+        check_content_query_config(step_path, model)
         if not os.path.isdir(train_module_dir) and os.path.isfile(weights_path):
             model.load_state_dict(
                 torch.load(weights_path, map_location="cpu", weights_only=True)

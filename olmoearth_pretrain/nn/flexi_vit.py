@@ -46,6 +46,10 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchEmbed,
     FlexiPatchReconstruction,
 )
+from olmoearth_pretrain.nn.pooler_content import (
+    CONTENT_QUERY_MODALITIES,
+    PixelContentQuery,
+)
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
@@ -1907,6 +1911,9 @@ class AttentionPooler(nn.Module):
             )
         self.learned_query = nn.Parameter(torch.empty(1, pooler_dim))
         nn.init.trunc_normal_(self.learned_query, std=0.02)
+        # Opt-in content-conditioned queries (AttentionPoolerConfig.content_query): set
+        # by the Encoder after its own init, since it holds the tokenization.
+        self.content_query: PixelContentQuery | None = None
         # The read + self-attention blocks run on small unpacked [B, N, D] tensors with an
         num_read_blocks = pooler_depth
         self.per_depth_read_proj = per_depth_read_proj and num_read_blocks > 1
@@ -2071,6 +2078,7 @@ class AttentionPooler(nn.Module):
         gsd_ratio: float,
         location_query_patch_size: int | None = None,
         visible_prefix: bool = False,
+        query_content: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         """Pool the (visible) patch tokens onto the location-query grid.
 
@@ -2094,6 +2102,10 @@ class AttentionPooler(nn.Module):
                 first, as the encoder's compacted tokens): run the reads as flash-attn
                 varlen segments instead of SDPA with the key mask (exact up to float
                 rounding; ``attention.padded_varlen_attention``).
+            query_content: ``[B, n_queries, pooler_dim]`` added to the location queries
+                (row-major over the query grid): the :attr:`content_query` term of
+                each query's visible pixel values. Required when the pooler has
+                content queries, None otherwise.
 
         Returns:
             location_tokens: ``[B, n_h, n_w, pooler_dim]`` (with ``location_query_patch_size``,
@@ -2135,6 +2147,18 @@ class AttentionPooler(nn.Module):
             .expand(batch_size, num_queries, -1)
             .contiguous()
         )
+        if query_content is not None:
+            if query_content.shape != location_queries.shape:
+                raise ValueError(
+                    f"query_content is {tuple(query_content.shape)}; the location "
+                    f"queries are {tuple(location_queries.shape)}"
+                )
+            location_queries = location_queries + query_content
+        elif self.content_query is not None:
+            raise ValueError(
+                "this AttentionPooler has content queries: its caller must pass "
+                "query_content (Encoder.apply_attn does)"
+            )
         location_query_positions = None
         if self.use_2d_rope:
             if patch_positions is None:
@@ -2228,6 +2252,18 @@ class AttentionPoolerConfig(Config):
             slice.
             The heads that distil the teacher into the student are configured
             separately (``LatentMIMConfig.location_token_distillation_head_config``).
+        content_query: Content-conditioned location queries (changes the model;
+            default False, off): add to each location query a zero-initialized MLP
+            of its cell's own encoder-visible Sentinel-2 / Sentinel-1 / Landsat values
+            in 12 calendar-month slots, plus visibility bits
+            (:class:`~olmoearth_pretrain.nn.pooler_content.PixelContentQuery`). Masked,
+            decoded and missing values never enter it. Zero-initialized, so the model
+            starts exactly as without it. A job that rebuilds the model (evals) needs
+            the same setting, e.g. the override
+            ``--model.encoder_config.attention_pooler_config.content_query=true``.
+        content_query_hidden: Hidden width of the content MLP.
+        content_query_dropout: Training only: probability, per sample, of dropping the
+            content term (so the pooler cannot rely on the raw spectra alone).
     """
 
     pooler_dim: int
@@ -2237,6 +2273,9 @@ class AttentionPoolerConfig(Config):
     attn_dim: int | None = None
     student_dims: list[int] | None = None
     student_output_norm: bool = False
+    content_query: bool = False
+    content_query_hidden: int = 256
+    content_query_dropout: float = 0.25
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2278,6 +2317,17 @@ class AttentionPoolerConfig(Config):
                     "student_dims must be a non-empty list of positive ints, got "
                     f"{self.student_dims}"
                 )
+        if self.content_query:
+            if self.content_query_hidden <= 0:
+                raise ValueError(
+                    "content_query_hidden must be positive, got "
+                    f"{self.content_query_hidden}"
+                )
+            if not 0.0 <= self.content_query_dropout < 1.0:
+                raise ValueError(
+                    "content_query_dropout must be in [0, 1), got "
+                    f"{self.content_query_dropout}"
+                )
 
     def build(
         self,
@@ -2305,6 +2355,25 @@ class AttentionPoolerConfig(Config):
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
             mlp_activation=mlp_activation,
+        )
+
+    def build_content_query(
+        self,
+        supported_modality_names: list[str],
+        tokenization_config: TokenizationConfig,
+    ) -> PixelContentQuery | None:
+        """The content-query MLP for an encoder of these modalities (None when off)."""
+        if not self.content_query:
+            return None
+        modalities = [
+            m for m in CONTENT_QUERY_MODALITIES if m in supported_modality_names
+        ]
+        return PixelContentQuery(
+            modalities,
+            tokenization_config,
+            pooler_dim=self.pooler_dim,
+            hidden_dim=self.content_query_hidden,
+            dropout=self.content_query_dropout,
         )
 
 
@@ -2555,6 +2624,20 @@ class Encoder(FlexiVitBase):
                 p.requires_grad = False
         if self.has_register_tokens:
             self._init_register_tokens()
+        if (
+            self.attention_pooler is not None
+            and attention_pooler_config is not None
+            and attention_pooler_config.content_query
+        ):
+            # Built last and from a forked RNG, so every other parameter, and the RNG
+            # state the modules built after the encoder start from, are exactly those
+            # of the model without content queries.
+            with torch.random.fork_rng(devices=[]):
+                self.attention_pooler.content_query = (
+                    attention_pooler_config.build_content_query(
+                        self.supported_modality_names, self.tokenization_config
+                    )
+                )
 
     def enable_band_dropout(self) -> None:
         """Enable band dropout using the configured rate.
@@ -2882,6 +2965,7 @@ class Encoder(FlexiVitBase):
         only_decode_modalities: list[str] = [],
         max_length: int | None = None,
         compact_pooler_read: bool = False,
+        content_sample: MaskedOlmoEarthSample | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
@@ -2890,10 +2974,21 @@ class Encoder(FlexiVitBase):
         attention under a sliding neighborhood (``nn/searchlight.py``).
         ``only_decode_modalities`` keep their (zero) tokens and get zero positions.
         ``max_length``, ``compact_pooler_read``: see :meth:`forward`.
+        ``content_sample``: the input sample, which the pooler's content queries
+        (``AttentionPoolerConfig.content_query``) read; required with them.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
                 "location_query_patch_size requires an encoder with an AttentionPooler"
+            )
+        content_query = (
+            self.attention_pooler.content_query
+            if self.attention_pooler is not None
+            else None
+        )
+        if content_query is not None and content_sample is None:
+            raise ValueError(
+                "the AttentionPooler's content queries need content_sample (the input)"
             )
         tokens_only_dict, original_masks_dict, layout = (
             self.split_tokens_masks_and_dims(x)
@@ -2953,6 +3048,11 @@ class Encoder(FlexiVitBase):
 
         if searchlight is not None:
             from olmoearth_pretrain.nn.searchlight import encoder_searchlight
+
+            if content_query is not None:
+                raise NotImplementedError(
+                    "Searchlight does not support the AttentionPooler's content queries"
+                )
 
             # Searchlight replaces batching with one large domain per forward: the
             # sample is a whole area ([1, H, W, T, C], H and W any multiple of the
@@ -3092,6 +3192,15 @@ class Encoder(FlexiVitBase):
                 if self.padded_varlen_attn:
                     # A prefix mask too: the reads as varlen segments.
                     pooler_kwargs["visible_prefix"] = True
+            if content_query is not None:
+                assert content_sample is not None
+                pooler_kwargs["query_content"] = content_query(
+                    content_sample,
+                    patch_size,
+                    spatial_grid,
+                    location_query_patch_size or patch_size,
+                    only_decode_modalities,
+                )
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
                     patch_tokens=pooler_tokens,
@@ -3164,6 +3273,10 @@ class Encoder(FlexiVitBase):
             compact_pooler_read: Training speed-up, exact: the AttentionPooler reads the
                 compacted visible tokens instead of every token under a key mask.
 
+        With content queries (``AttentionPoolerConfig.content_query``) the pooler also
+        reads ``x``'s encoder-visible S2/S1/Landsat values (``MaskValue.ONLINE_ENCODER``
+        only).
+
         Returns:
             TokensAndMasks containing the encoded representations and their masks
         """
@@ -3198,6 +3311,14 @@ class Encoder(FlexiVitBase):
         if token_exit_cfg is None or any(
             [exit_depth > 0 for exit_depth in token_exit_cfg.values()]
         ):
+            # Passed only with content queries, so apply_attn overrides without the
+            # argument keep working.
+            content_kwargs: dict[str, Any] = {}
+            if (
+                self.attention_pooler is not None
+                and self.attention_pooler.content_query is not None
+            ):
+                content_kwargs["content_sample"] = x
             patchified_tokens_and_masks, token_norm_stats, location_token_output = (
                 self.apply_attn(
                     x=patchified_tokens_and_masks,
@@ -3211,6 +3332,7 @@ class Encoder(FlexiVitBase):
                     only_decode_modalities=only_decode_modalities,
                     max_length=max_length,
                     compact_pooler_read=compact_pooler_read,
+                    **content_kwargs,
                 )
             )
         else:

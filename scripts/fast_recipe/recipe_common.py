@@ -38,8 +38,10 @@ when the config is built (they override the module's choice):
 
 Opt-in model options (all off by default; :func:`apply_model_options`, applied by
 :func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
-``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``). QK-norm and the activation
-change the model, so final-eval jobs need them too (see :func:`apply_model_options`).
+``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``),
+``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``).
+QK-norm, the activation and the content queries change the model, so final-eval jobs
+need them too (see :func:`apply_model_options`).
 """
 
 import os
@@ -113,13 +115,25 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     also whitens the frozen target projection (which changes the latent-MIM targets),
     ``FR_PATCH_WHITEN=target`` whitens only the target projection (whitened targets,
     the online encoder at its default init).
+    ``FR_POOLER_CONTENT_Q=1``: content-conditioned AttentionPooler location queries
+    (``AttentionPoolerConfig.content_query``): a zero-initialized MLP of each query
+    cell's encoder-visible S2/S1/Landsat values in 12 calendar-month slots is added to
+    its query; ``FR_POOLER_CONTENT_Q_HIDDEN`` (256) is the MLP's hidden width,
+    ``FR_POOLER_CONTENT_Q_DROP`` (0.25) the per-sample probability, in training, of
+    dropping the content term.
 
-    QK-norm and the activation change the model: a job that rebuilds it (final evals)
-    needs the same settings. The in-job eval (``train_eval_job.sh``) inherits the
-    environment; ``launch_final_evals.sh`` does not, so give it e.g.
-    ``EXTRA_OVERRIDES="--model.encoder_config.qk_norm=true
+    QK-norm, the activation and the content queries change the model: a job that
+    rebuilds it (final evals) needs the same settings. The in-job eval
+    (``train_eval_job.sh``) inherits the environment; ``launch_final_evals.sh`` does
+    not, so give it e.g. ``EXTRA_OVERRIDES="--model.encoder_config.qk_norm=true
     --model.decoder_config.qk_norm=true --model.encoder_config.mlp_activation=relu2
-    --model.decoder_config.mlp_activation=relu2"``. The two init options need nothing.
+    --model.decoder_config.mlp_activation=relu2"``; for the content queries
+    ``EXTRA_OVERRIDES="--model.encoder_config.attention_pooler_config.content_query=true"``
+    (plus ``...attention_pooler_config.content_query_hidden=<n>`` if
+    ``FR_POOLER_CONTENT_Q_HIDDEN`` was set; the dropout is training-only). The
+    checkpoint load would ignore the content-query weights of a model rebuilt without
+    them, so ``checkpoint_sweep_evals`` refuses that mismatch (from the step's
+    ``config.json``). The two init options need nothing.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -148,6 +162,17 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
             config.patch_whiten_k = int(os.environ["FR_PATCH_WHITEN_K"])
         if os.environ.get("FR_PATCH_WHITEN_EPS"):
             config.patch_whiten_eps = float(os.environ["FR_PATCH_WHITEN_EPS"])
+    if _env_on("FR_POOLER_CONTENT_Q"):
+        pooler = encoder.attention_pooler_config
+        if pooler is None:
+            raise ValueError(
+                "FR_POOLER_CONTENT_Q needs a model with an AttentionPooler"
+            )
+        pooler.content_query = True
+        if os.environ.get("FR_POOLER_CONTENT_Q_HIDDEN"):
+            pooler.content_query_hidden = int(os.environ["FR_POOLER_CONTENT_Q_HIDDEN"])
+        if os.environ.get("FR_POOLER_CONTENT_Q_DROP"):
+            pooler.content_query_dropout = float(os.environ["FR_POOLER_CONTENT_Q_DROP"])
     return config
 
 

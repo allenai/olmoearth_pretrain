@@ -295,7 +295,8 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             decoder's block stacks as opaque calls that keep their own (per-block,
             dynamic) compiled code; the batch assembly and masking and the
             distillation head are compiled too. Every random draw (the masking, band
-            dropout, the target pixels, the Gram subset, drop path) is left to the same
+            dropout, the target pixels, the Gram subset, drop path, the pooler's
+            content-query dropout) is left to the same
             code as without it: the same random numbers and the same math, up to float
             rounding (``compile_static_forward`` draws the masks, band dropout and
             target pixels with Inductor's generator instead, and gives unused
@@ -541,6 +542,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._draw_pixel_offsets = torch._dynamo.disable(  # type: ignore[method-assign]
             self._draw_pixel_offsets
         )
+        # The pooler's content-query dropout (AttentionPoolerConfig.content_query).
+        pooler = getattr(self.model.encoder, "attention_pooler", None)
+        content_query = getattr(pooler, "content_query", None)
+        if content_query is not None:
+            content_query._draw_keep = torch._dynamo.disable(content_query._draw_keep)
         embeddings = getattr(self.model.encoder, "patch_embeddings", None)
         if embeddings is not None and hasattr(embeddings, "_draw_band_dropout_masks"):
             embeddings.separate_band_dropout_draws = True
