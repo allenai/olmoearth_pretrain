@@ -2,7 +2,7 @@ r"""labels_bank_frozen_osm_clean.py plus joer's GEA-17 point labels (family A's 
 
 Family B: the frozen published v1.3 and only the text head trains (20k steps), on the clean split, the open-set bank
 and the pretraining windows with the OSM label store. Differs from labels_bank_frozen_qwen8_osm_clean (control, 2
-seeds) only by the GEA point windows (gea_labels.py: 617,680 samples with a label that survives the holdout) and the
+seeds) only by the GEA point windows (gea_labels.py: 614,633 samples with a label that survives the holdout) and the
 719 GEA names added to the vocabulary (old ids and vectors unchanged).
 
 python scripts/vnext/text_pretrain/labels_bank_frozen_osm_gea_clean.py launch labels_bank_frozen_qwen8_osm_gea_clean \

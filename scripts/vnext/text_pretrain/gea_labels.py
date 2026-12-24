@@ -6,8 +6,8 @@ calendar year), text_label = family A's GEA-17 category names on the centre 3x3 
 locations (GeoBench-2, PASTIS, PASTIS-R, PLANTEUR, Dynamic World test, TerraMesh tiles) are not in it.
 VOCAB_QWEN8_GEA / VOCAB_GEMMA_GEA: the OSM-tag vocabularies (3,397 names) plus the 719 new GEA legend names, old ids
 and vectors unchanged (held and generic names never added). Filter files (filter_idx_file) choose the samples:
-idx_text_usable (a label that survives the clean split's holdout) and idx_text_usable_public (also without the
-internal-only datasets gea-efg, gea-maldives, mozambique, mozambique-crops, nandi, baleares-seagrass).
+idx_text_usable (614,633 samples with a label that survives the clean split's holdout and is not a synonym of a
+held name) and idx_text_usable_public (also without the internal-only datasets gea-efg, gea-maldives, mozambique, mozambique-crops, nandi, baleares-seagrass; 563,147).
 """
 
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig
