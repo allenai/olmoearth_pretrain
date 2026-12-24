@@ -23,7 +23,9 @@
 #                     (completes screen2 next to an existing screen run). Times are at the
 #                     tasks' own loader workers; see EVAL_NUM_WORKERS. diag_teacher: the
 #                     student-vs-teacher readout diagnostic (module
-#                     scripts/fast_recipe/diag_teacher_readout.py; W&B group diag_evals).
+#                     scripts/fast_recipe/diag_teacher_readout.py, or
+#                     diag_teacher_readout_ref.py for base.py checkpoints such as the
+#                     reference; W&B group diag_evals).
 #   --only            launch only these bins (0-based indices into --bins, e.g. 0,1); names
 #                     keep their index (<prefix>_p<i>), so a set launched a few bins at a
 #                     time still scores as one arm (to cap the GPUs in use)

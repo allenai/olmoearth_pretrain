@@ -137,10 +137,12 @@ PASTIS_BINS: tuple[tuple[str, ...], ...] = (
 )
 
 # Diagnostic (not part of the 32): is the detached 128-d student a bottleneck? One job,
-# module scripts/fast_recipe/diag_teacher_readout.py (lean ViT-S): Africa ps1 and Canada
-# coarse ps4 under five readouts each (student[:128] with / without int8, teacher
-# location tokens with / without int8, teacher PCA-128) and PASTIS year-aligned ps4 on
-# the teacher without int8, each config embedded once (~50 min with 16 loader workers).
+# module scripts/fast_recipe/diag_teacher_readout.py (lean ViT-S) or
+# diag_teacher_readout_ref.py (base_final_evals, ViT-B): Africa ps1 and Canada coarse ps4
+# under five readouts each (student[:128] with / without int8, teacher location tokens
+# with / without int8, teacher PCA-128) and PASTIS year-aligned ps4 under three (student
+# and teacher without int8, teacher PCA-128), each config embedded once (~1-1.5 h with
+# 16 loader workers: three PASTIS probes).
 _DIAG_CONFIGS = (
     (
         "africa_crop_mask_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_knn",
@@ -164,7 +166,7 @@ _DIAG_CONFIGS = (
     ),
     (
         "pastis_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat",
-        ("diag_teacher_noq",),
+        ("diag_student128_noq", "diag_teacher_noq", "diag_teacher_pca128_noq"),
     ),
 )
 DIAG_TEACHER_BINS: tuple[tuple[str, ...], ...] = (

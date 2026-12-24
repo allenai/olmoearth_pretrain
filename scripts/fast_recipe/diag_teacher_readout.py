@@ -16,15 +16,19 @@ readouts:
   the train split (``DownstreamTaskConfig.embedding_dim``).
 
 Configs: africa_crop_mask ps1 and canada_crops_coarse ps4 (kNN, all five readouts) and
-PASTIS year-aligned ps4 (linear probe, teacher without int8 only: each PASTIS readout
-costs a ~15 min probe; compare with the checkpoint's official ``screen2`` PASTIS score).
-Every other setting (16x16 windows, per-pixel queries at ps4, centre pixel, kNN k=20,
-balanced trials, probe) is the official config's.
+PASTIS year-aligned ps4 (linear probe; student128_noq, teacher_noq and teacher_pca128_noq:
+each PASTIS readout costs a ~15 min probe; the int8 student is the checkpoint's official
+``screen2`` PASTIS score). Every other setting (16x16 windows, per-pixel queries at ps4,
+centre pixel, kNN k=20, balanced trials, probe) is the official config's.
 
 Each config is embedded ONCE: the readouts of a config share one encoder pass (cached
-for its train and val splits), so the job costs about one screen2 plus two probes.
-This is done by patching ``DownstreamEvaluator._get_embeddings`` when this module is
-loaded, for the diagnostic task names only; the official tasks take the normal path.
+for its train and val splits, one tensor per source), so the job costs about one
+screen2 plus the probes. This is done by patching ``DownstreamEvaluator._get_embeddings``
+when this module is loaded, for the diagnostic task names only; the official tasks take
+the normal path.
+
+Other recipes reuse this with :func:`add_diag_tasks` (``diag_teacher_readout_ref.py``:
+the reference's ``base_final_evals.py``, ViT-B, 768-d teacher).
 """
 
 import logging
@@ -81,7 +85,9 @@ CONFIGS: dict[str, tuple[str, ...]] = {
         READOUTS
     ),
     "pastis_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_proj128": (
+        "diag_student128_noq",
         "diag_teacher_noq",
+        "diag_teacher_pca128_noq",
     ),
 }
 
@@ -115,13 +121,17 @@ def diag_tasks() -> dict:
     return tasks
 
 
-def build_trainer_config(common: CommonComponents):
-    """lean_v13_small's trainer (32 official tasks, evals off) plus the diagnostic tasks."""
-    config = _recipe.build_trainer_config(common)
+def add_diag_tasks(config: Any, module_path: str) -> Any:
+    """A recipe's trainer config (with the 32 official tasks) plus the diagnostic tasks."""
     evaluator = config.callbacks["downstream_evaluator"]
     evaluator.tasks = {**evaluator.tasks, **diag_tasks()}
-    evaluator.beaker_eval_module_path = MODULE_PATH
+    evaluator.beaker_eval_module_path = module_path
     return config
+
+
+def build_trainer_config(common: CommonComponents):
+    """lean_v13_small's trainer (32 official tasks, evals off) plus the diagnostic tasks."""
+    return add_diag_tasks(_recipe.build_trainer_config(common), MODULE_PATH)
 
 
 class _ReadoutWrapper(OlmoEarthEvalWrapper):
@@ -147,8 +157,11 @@ class _ReadoutWrapper(OlmoEarthEvalWrapper):
         return reduce(grid, "b h w d -> b d", self.pooling_type)
 
 
-# (official config, split, weights) -> (embeddings of its sources, labels, teacher dim)
-_CACHE: dict[tuple[str, str, float], tuple[torch.Tensor, torch.Tensor, int]] = {}
+# (official config, split, weights) -> ({source: its embeddings}, labels). One tensor per
+# source, split once after the pass, so a readout takes its source as is: slicing it out
+# of the [teacher | student] pass per readout would copy it (on PASTIS at ViT-B the
+# 768-d teacher train split is ~73 GB of float32).
+_CACHE: dict[tuple[str, str, float], tuple[dict[str, torch.Tensor], torch.Tensor]] = {}
 _original_get_embeddings = DownstreamEvaluator._get_embeddings
 
 
@@ -206,13 +219,13 @@ def _diag_get_embeddings(
         emb, labels = get_embeddings(
             data_loader=data_loader, model=wrapper, is_train=is_train, quantize=False
         )
-        _CACHE[key] = (emb, labels, wrapper.teacher_dim)
-    emb, labels, teacher_dim = _CACHE[key]
-    if source == "teacher":
-        emb = emb[..., :teacher_dim]
-    else:
-        emb = emb[..., teacher_dim : teacher_dim + STUDENT_DIM]
-    emb = emb.contiguous()
+        td = wrapper.teacher_dim
+        bounds = {"teacher": (0, td), "student": (td, td + STUDENT_DIM)}
+        parts = {s: emb[..., slice(*bounds[s])].contiguous() for s in sources}
+        del emb  # the readouts never modify their embeddings in place
+        _CACHE[key] = (parts, labels)
+    parts, labels = _CACHE[key]
+    emb = parts[source]
     int8 = self.quantize_embeddings if quantize is None else quantize
     emb = normalize_and_quantize(emb, quantize=int8)
     if not int8 and (self.eval_mode == EvalMode.KNN or self.embedding_dim is not None):
