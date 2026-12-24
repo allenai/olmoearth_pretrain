@@ -275,3 +275,76 @@ def test_upcycle_state_dict_keys_and_noise() -> None:
     assert not torch.equal(a, b)
     rel = (a - dense["enc.blocks.0.mlp.fc1.weight"]).norm() / a.norm()
     assert 0.003 < rel < 0.03
+
+
+def _grads(m: nn.Module) -> dict[str, torch.Tensor]:
+    return {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
+
+
+def test_grouped_dispatch_matches_loop_under_bf16() -> None:
+    """The sync-free grouped-GEMM path == the loop path (bf16 autocast), padding too."""
+    torch.manual_seed(0)
+    base = MoEMlp(DIM, HIDDEN, num_experts=E, top_k=2, router_init_std=0.5)
+    base.train()
+    x = torch.randn(3, 10, DIM)
+    mask = torch.rand(3, 10) > 0.3
+    res = []
+    for dispatch in ("loop", "grouped"):
+        moe = copy.deepcopy(base)
+        moe.dispatch = dispatch
+        xi = x.clone().requires_grad_(True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out = moe(xi, token_mask=mask)
+        (out.float() * torch.linspace(-1, 1, DIM)).sum().backward()
+        res.append((out.detach().float(), xi.grad, _grads(moe), moe._stat_load.clone()))
+    (o0, gx0, g0, l0), (o1, gx1, g1, l1) = res
+    assert (o1[~mask] == 0).all()
+    torch.testing.assert_close(o1, o0, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(gx1, gx0, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(l1, l0)
+    assert g1.keys() == g0.keys()
+    for n in g0:
+        err = (g1[n].float() - g0[n].float()).norm() / g0[n].float().norm().clamp(
+            min=1e-12
+        )
+        assert err < 2e-2, f"{n}: {err:.2e}"
+
+
+def test_grouped_identical_experts_equal_dense_bf16() -> None:
+    """Grouped path, upcycled: equals the dense MLP up to bf16 rounding."""
+    torch.manual_seed(0)
+    dense = Mlp(DIM, HIDDEN)
+    moe = _upcycled(dense)
+    moe.dispatch = "grouped"
+    x = torch.randn(2, 9, DIM)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        want = dense(x).float()
+        got = moe(x).float()
+    torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+
+
+def test_grouped_cast_once_matches_plain_autocast() -> None:
+    """Grouped path: cast-once copies give exactly the plain-autocast gradients."""
+    torch.manual_seed(0)
+    base = MoEMlp(DIM, HIDDEN, num_experts=E, top_k=2, router_init_std=0.5)
+    base.dispatch = "grouped"
+    base.train()
+    x = torch.randn(3, 10, DIM)
+    results = []
+    for cast in (False, True):
+        moe = copy.deepcopy(base)
+        caster = LinearWeightCaster(moe) if cast else None
+        if caster is not None:
+            caster.begin_step()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            out = moe(x)
+        out.float().square().sum().backward()
+        if caster is not None:
+            caster.collect_grads()
+            caster.end_step()
+        results.append((out.detach(), {n: p.grad for n, p in moe.named_parameters()}))
+    (o0, g0), (o1, g1) = results
+    torch.testing.assert_close(o1, o0, rtol=0, atol=0)
+    for n in g0:
+        assert g1[n] is not None, n
+        torch.testing.assert_close(g1[n], g0[n], rtol=0, atol=0, msg=n)

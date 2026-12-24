@@ -929,12 +929,16 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         encoder_input = restrict_modalities(unmasked, self.open_set_unmasked_modalities)
         encoder = self.model.encoder
 
-        def run(x: MaskedOlmoEarthSample) -> tuple[torch.Tensor, torch.Tensor | None]:
-            out = encoder(
-                x,
-                patch_size=patch_size,
-                location_query_patch_size=location_query_patch_size,
-            )
+        def run(
+            x: MaskedOlmoEarthSample, aux_factor: float = 1.0
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            # MoE aux losses of a chunk count aux_factor = 1 / num_chunks.
+            with moe_aux_scale(aux_factor):
+                out = encoder(
+                    x,
+                    patch_size=patch_size,
+                    location_query_patch_size=location_query_patch_size,
+                )
             return out["location_tokens"], out.get("student_location_tokens")
 
         with self._model_forward_context():
@@ -950,7 +954,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     f"Chunked unmasked forward: {len(chunks)} chunks of <= {chunk_size}"
                 )
                 tokens, student_tokens = chunked_forward(
-                    lambda i: run(chunks[i]),
+                    lambda i: run(chunks[i], 1.0 / len(chunks)),
                     len(chunks),
                     torch.device(self.device),
                     after_chunk_backward=(
