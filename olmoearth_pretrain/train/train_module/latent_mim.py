@@ -631,6 +631,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 extra_metrics["subpatch_offset_loss"] = offset_loss.detach()
         return loss, extra_metrics
 
+    def _draw_pixel_offsets(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> torch.Tensor:
+        """Pixel targets: the drawn pixel of each token cell (``sample_pixel_offsets``).
+
+        One method, so a compiled caller can leave the random draw to eager code.
+        """
+        return sample_pixel_offsets(
+            batch.batch_size,
+            spatial_token_grid(batch, patch_size),
+            patch_size,
+            device=self.device,
+        )
+
     def _unused_token_skips(
         self, batch: MaskedOlmoEarthSample, patch_size: int
     ) -> tuple[
@@ -673,12 +687,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         pixel_offsets = None
         query_pixel_shift = None
         if self.pixel_targets and patch_size > 1:
-            pixel_offsets = sample_pixel_offsets(
-                batch.batch_size,
-                spatial_token_grid(batch, patch_size),
-                patch_size,
-                device=self.device,
-            )
+            pixel_offsets = self._draw_pixel_offsets(batch, patch_size)
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
         encoder_select, target_select, skip_outputs = self._unused_token_skips(
             batch, patch_size

@@ -47,7 +47,11 @@ segments instead of masked SDPA), ``FR_LEAN_GRAPH_GRADS=1`` (each step's backwar
 fresh gradients, owned by the bucket's CUDA graph: no zero fill, no accumulate),
 ``FR_LEAN_ASYNC_H2D=1`` (the batch's host-to-device copy on a side stream, overlapping the
 previous step), ``FR_LEAN_GLUE=1`` (with ``FR_LEAN_SKIP_UNUSED``: the encoder and the target
-projection share their input resize; the decoder's outputs placed with a pad).
+projection share their input resize; the decoder's outputs placed with a pad),
+``FR_LEAN_COMPILE_GLUE=1`` (compile the glue around the block stacks with static shapes
+per bucket, the blocks kept as opaque per-block compiled calls and the random draws
+eager: same random numbers, same math; most of ``FR_LEAN_STATIC``'s gain at a fraction of
+its compile time; point ``FR_INDUCTOR_CACHE`` at a persistent dir to reuse it).
 
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
@@ -308,6 +312,7 @@ def build_train_module_config(
         graph_owned_grads=_env_flag("FR_LEAN_GRAPH_GRADS", False),
         async_input_copy=_env_flag("FR_LEAN_ASYNC_H2D", False),
         glue_rewrites=_env_flag("FR_LEAN_GLUE", False),
+        compile_glue=_env_flag("FR_LEAN_COMPILE_GLUE", False),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr

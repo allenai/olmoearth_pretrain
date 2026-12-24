@@ -368,6 +368,9 @@ class MultiModalPatchEmbeddings(nn.Module):
         # which the selected-token path keeps each band set's resize for reuse
         # (_embed_selected_shared).
         self.shared_resize: dict[tuple[Any, ...], Tensor] | None = None
+        # Set by the lean train module's compile_glue: band dropout's random draws go
+        # through _draw_band_dropout, which the compiled step leaves to eager code.
+        self.separate_band_dropout_draws = False
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
 
@@ -519,7 +522,18 @@ class MultiModalPatchEmbeddings(nn.Module):
             if self.training and apply_dropout and self.band_dropout_rate > 0.0:
                 num_bands = inp_data.shape[-1]
                 # Only apply band dropout if there are more than 1 band
-                if num_bands > 1:
+                if num_bands > 1 and (share or self.separate_band_dropout_draws):
+                    # The same draws, from one method (see separate_band_dropout_draws).
+                    keep = self._draw_band_dropout(
+                        inp_data.shape[0], num_bands, inp_data.device
+                    )
+                    if not share:
+                        view_shape = [inp_data.shape[0]] + [1] * (inp_data.dim() - 2)
+                        inp_data = inp_data * keep.view(*view_shape, num_bands).to(
+                            inp_data.dtype
+                        )
+                        keep = None
+                elif num_bands > 1:
                     rate: float | Tensor
                     if self.random_band_dropout:
                         # Kept on device to avoid a host sync.
@@ -529,10 +543,7 @@ class MultiModalPatchEmbeddings(nn.Module):
                         )
                     else:
                         rate = self.band_dropout_rate
-                    if share:
-                        keep = self._band_dropout_keep(inp_data, rate)
-                    else:
-                        inp_data = self._apply_band_dropout(inp_data, rate)
+                    inp_data = self._apply_band_dropout(inp_data, rate)
 
             embedding_module = self.per_modality_embeddings[modality][
                 self._get_embedding_module_name(modality, idx)
@@ -632,14 +643,20 @@ class MultiModalPatchEmbeddings(nn.Module):
         out = out.scatter(1, index.unsqueeze(-1).expand_as(embedded), embedded)
         return out.view(flat.shape[0], *grid, embedded.shape[-1])
 
-    @staticmethod
-    def _band_dropout_keep(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
-        """The ``[B, num_bands]`` bool keep mask of :meth:`_apply_band_dropout`."""
-        num_bands = patchified_data.shape[-1]
-        batch_size = patchified_data.shape[0]
-        keep_mask = (
-            torch.rand(batch_size, num_bands, device=patchified_data.device) >= rate
-        )
+    def _draw_band_dropout(
+        self, batch_size: int, num_bands: int, device: torch.device
+    ) -> Tensor:
+        """The ``[B, num_bands]`` bool keep mask of a band set's band dropout.
+
+        The random draws of :meth:`apply_embedding_to_modality`'s band dropout, in the
+        same order (the random rate, then :meth:`_apply_band_dropout`'s), in one method
+        so a compiled caller can leave them to eager code.
+        """
+        rate: float | Tensor = self.band_dropout_rate
+        if self.random_band_dropout:
+            # Kept on device to avoid a host sync.
+            rate = torch.rand(1, device=device) * self.band_dropout_rate
+        keep_mask = torch.rand(batch_size, num_bands, device=device) >= rate
         # If no bands are kept, randomly select one band to keep
         no_bands_kept = ~keep_mask.any(dim=1)
         # Drawn for every sample (no host sync on no_bands_kept.any() under compile),
@@ -1908,6 +1925,40 @@ class AttentionPooler(nn.Module):
                 student_layers.append(nn.LayerNorm(student_dim))
             self.student = nn.Sequential(*student_layers)
 
+    def _apply_layers(
+        self,
+        location_queries: Tensor,
+        patch_tokens: Tensor,
+        shared_kv: Tensor | None,
+        location_query_positions: Tensor | None,
+        patch_positions: Tensor | None,
+        read_kwargs: dict[str, Any],
+    ) -> Tensor:
+        """The ``[read -> self-attend]`` layers of :meth:`forward`.
+
+        One method, so a compiled caller can run it as one opaque call (the lean train
+        module's ``compile_glue``: the blocks keep their own compiled code).
+        """
+        for i, read_blk in enumerate(self.read_blocks):
+            kv = (
+                shared_kv
+                if shared_kv is not None
+                else self.kv_projs[i](self.input_norms[i](patch_tokens))
+            )
+            location_queries = read_blk(
+                x=location_queries,
+                y=kv,
+                rope_positions=location_query_positions,
+                rope_positions_y=patch_positions,
+                **read_kwargs,
+            )
+            del kv
+            location_queries = self.self_attn_blocks[i](
+                x=location_queries,
+                rope_positions=location_query_positions,
+            )
+        return location_queries
+
     @staticmethod
     def build_location_query_positions(
         batch_size: int,
@@ -2042,29 +2093,14 @@ class AttentionPooler(nn.Module):
                 read_attn_mask.shape[1],
             )
             read_kwargs = {"varlen_segments": segments}
-
-        def read(queries: Tensor, i: int, blk: nn.Module, kv: Tensor) -> Tensor:
-            out = blk(
-                x=queries,
-                y=kv,
-                rope_positions=location_query_positions,
-                rope_positions_y=patch_positions,
-                **read_kwargs,
-            )
-            return out
-
-        for i, read_blk in enumerate(self.read_blocks):
-            kv = (
-                shared_kv
-                if shared_kv is not None
-                else self.kv_projs[i](self.input_norms[i](patch_tokens))
-            )
-            location_queries = read(location_queries, i, read_blk, kv)
-            del kv
-            location_queries = self.self_attn_blocks[i](
-                x=location_queries,
-                rope_positions=location_query_positions,
-            )
+        location_queries = self._apply_layers(
+            location_queries,
+            patch_tokens,
+            shared_kv,
+            location_query_positions,
+            patch_positions,
+            read_kwargs,
+        )
         # After every read + self-attention layer and the final norm, the location
         # queries are the location tokens.
         location_tokens = rearrange(
@@ -2718,6 +2754,52 @@ class Encoder(FlexiVitBase):
             tokens, _ = self.add_removed_tokens(tokens, indices, mask)
         return tokens
 
+    def _apply_blocks(
+        self,
+        tokens: Tensor,
+        exited_tokens: Tensor | None,
+        exit_ids_seq: Tensor | None,
+        cu_seqlens: Tensor | None,
+        max_seqlen: Any,
+        attn_mask: Tensor | None,
+        positions: Tensor | None,
+        block_kwargs: dict[str, Any],
+    ) -> tuple[Tensor, Tensor | None, int]:
+        """The transformer blocks of :meth:`apply_attn`, with the token exits.
+
+        One method, so a compiled caller can run it as one opaque call (the lean train
+        module's ``compile_glue``: the blocks keep their own compiled code). Returns the
+        tokens, the exited tokens and the last block's index.
+        """
+        i_blk = -1
+        for i_blk, blk in enumerate(self.blocks):
+            # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
+            if (exit_ids_seq is not None) and (i_blk > 0):
+                # this should only ever be called by the target encoder,
+                # in a torch.no_grad context
+                assert exited_tokens is not None
+                # If a token should exit, then we update the exit token with the current token at the same position
+                exited_tokens = torch.where(
+                    condition=(exit_ids_seq == i_blk),
+                    input=tokens,
+                    other=exited_tokens,
+                )
+            # we take the inverse of the mask because a value
+            # of True indicates the value *should* take part in
+            # attention
+            # WARNING: THIS MAY CHANGE DEPENDING ON THE ATTENTION IMPLEMENTATION
+
+            tokens = blk(
+                x=tokens,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                # we will have to specify k and q lens for cross attention
+                attn_mask=attn_mask,
+                rope_positions=positions,
+                **block_kwargs,
+            )
+        return tokens, exited_tokens, i_blk
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -2878,32 +2960,16 @@ class Encoder(FlexiVitBase):
                 positions = self.add_register_positions(positions)
 
         # Apply attn with varying encoder depths
-        for i_blk, blk in enumerate(self.blocks):
-            # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
-            if (exit_ids_seq is not None) and (i_blk > 0):
-                # this should only ever be called by the target encoder,
-                # in a torch.no_grad context
-                assert exited_tokens is not None
-                # If a token should exit, then we update the exit token with the current token at the same position
-                exited_tokens = torch.where(
-                    condition=(exit_ids_seq == i_blk),
-                    input=tokens,
-                    other=exited_tokens,
-                )
-            # we take the inverse of the mask because a value
-            # of True indicates the value *should* take part in
-            # attention
-            # WARNING: THIS MAY CHANGE DEPENDING ON THE ATTENTION IMPLEMENTATION
-
-            tokens = blk(
-                x=tokens,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                # we will have to specify k and q lens for cross attention
-                attn_mask=attn_mask,
-                rope_positions=positions,
-                **block_kwargs,
-            )
+        tokens, exited_tokens, i_blk = self._apply_blocks(
+            tokens,
+            exited_tokens,
+            exit_ids_seq,
+            cu_seqlens,
+            max_seqlen,
+            attn_mask,
+            positions,
+            block_kwargs,
+        )
 
         if self.has_register_tokens:
             tokens, register_tokens = self.pop_register_tokens(tokens)
@@ -3464,6 +3530,39 @@ class Predictor(PredictorBase):
 
     cross_attn = True
 
+    def _apply_blocks(
+        self,
+        tokens_to_decode: Tensor,
+        context: Tensor,
+        context_attn_mask: Tensor | None,
+        cu_seqlens_q: Tensor | None,
+        cu_seqlens_k: Tensor | None,
+        max_seqlen_q: Any,
+        max_seqlen_k: Any,
+        positions_to_decode: Tensor | None,
+        context_positions: Tensor | None,
+    ) -> Tensor:
+        """The decoder blocks of :meth:`apply_attn`.
+
+        One method, so a compiled caller can run it as one opaque call (the lean train
+        module's ``compile_glue``: the blocks keep their own compiled code).
+        """
+        for blk in self.blocks:
+            # note that we are not taking the inverse of the mask, since split_x_y gives us
+            # true values for values we want to take part in attention
+            tokens_to_decode = blk(
+                x=tokens_to_decode,
+                y=context,
+                attn_mask=context_attn_mask,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                rope_positions=positions_to_decode,
+                rope_positions_y=context_positions,
+            )
+        return tokens_to_decode
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -3595,20 +3694,17 @@ class Predictor(PredictorBase):
                 unmasked_tokens_mask.bool() if not self.use_flash_attn else None
             )
 
-        for blk in self.blocks:
-            # note that we are not taking the inverse of the mask, since split_x_y gives us
-            # true values for values we want to take part in attention
-            tokens_to_decode = blk(
-                x=tokens_to_decode,
-                y=context,
-                attn_mask=context_attn_mask,
-                cu_seqlens_q=cu_seqlens_tokens_to_decode,
-                cu_seqlens_k=cu_seqlens_context,
-                max_seqlen_q=max_length_of_tokens_to_decode,
-                max_seqlen_k=max_length_of_context,
-                rope_positions=positions_to_decode,
-                rope_positions_y=context_positions,
-            )
+        tokens_to_decode = self._apply_blocks(
+            tokens_to_decode,
+            context,
+            context_attn_mask,
+            cu_seqlens_tokens_to_decode,
+            cu_seqlens_context,
+            max_length_of_tokens_to_decode,
+            max_length_of_context,
+            positions_to_decode,
+            context_positions,
+        )
 
         if self.use_flash_attn:
             tokens_to_decode = self.unpack_tokens(

@@ -177,12 +177,15 @@ def _gpu_module(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+@pytest.mark.parametrize("compile_glue", [False, True])
 def test_gpu_flags_match_default_with_graphs(
     compact_dir: Path,  # noqa: F811
+    compile_glue: bool,
 ) -> None:
     """CUDA graphs, two buckets in turn: the default's losses and gradients.
 
-    bf16 tolerance (flash vs memory-efficient attention).
+    bf16 tolerance (flash vs memory-efficient attention, compiled vs eager glue); the
+    random draws are the same.
     """
     buckets = [LeanBucket(2, 2, 4, 1), LeanBucket(4, 2, 3, 4)]
     flags = {
@@ -194,6 +197,7 @@ def test_gpu_flags_match_default_with_graphs(
         "graph_owned_grads": True,
         "async_input_copy": True,
         "glue_rewrites": True,
+        "compile_glue": compile_glue,
     }
     # tests/conftest.py turns deterministic algorithms on; cuBLAS (and flash-attn's
     # backward) are not, and training does not ask for them.
@@ -227,3 +231,26 @@ def _compare_gpu_flags(
         num = sum(((a - b) ** 2).sum() for a, b in zip(grads_a, grads_b))
         den = sum((a**2).sum() for a in grads_a)
         assert float(num / den) ** 0.5 < 3e-2, float(num / den) ** 0.5
+
+
+def test_compile_glue_keeps_random_draws_and_math(
+    compact_dir: Path,  # noqa: F811
+    highest_precision: None,  # noqa: F811
+) -> None:
+    """compile_glue (Inductor on the CPU) vs eager: same draws, same math (rounding).
+
+    Band dropout, drop path, the masking and the pixel targets' pixels are all drawn
+    (with their default rates), so this fails if the compiled glue draws any of them.
+    """
+    bucket = LeanBucket(2, 2, 4, 1)
+    flags = {"skip_unused_tokens": True, "supervision_direct": True}
+    plain, compiled, batch = lean_pair(
+        compact_dir, bucket, "v13", **flags, compile_glue=True
+    )
+    _, plain, _ = lean_pair(compact_dir, bucket, "v13", **flags)
+    out_a, grads_a = step(plain, batch)
+    out_b, grads_b = step(compiled, batch)
+    torch.testing.assert_close(out_b, out_a, rtol=1e-5, atol=1e-5)
+    assert len(grads_a) == len(grads_b)
+    for a, b in zip(grads_a, grads_b):
+        torch.testing.assert_close(b, a, rtol=2e-3, atol=2e-5)

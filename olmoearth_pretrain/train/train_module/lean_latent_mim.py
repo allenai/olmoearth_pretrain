@@ -260,6 +260,15 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             writes (whose backward copies the gradient twice); the encoder skips its
             ``project_aggregated`` output, which no loss reads (without a view
             contrast).
+        compile_glue: Compile the glue around the transformer blocks, with static
+            shapes per bucket (``torch.compile(dynamic=False)`` of
+            ``_forward_and_losses``), but run the encoder's, the pooler's and the
+            decoder's block stacks as opaque calls that keep their own (per-block,
+            dynamic) compiled code, and leave every random draw (the batch masking,
+            band dropout, drop path) to the same code as without it: the same random
+            numbers and the same math, up to float rounding. Fuses most of the eager
+            glue as ``compile_static_forward`` does, at a fraction of its compile time
+            (the blocks are not recompiled per bucket).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -286,6 +295,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     graph_owned_grads: bool = False
     async_input_copy: bool = False
     glue_rewrites: bool = False
+    compile_glue: bool = False
 
     def build(
         self,
@@ -343,6 +353,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         graph_owned_grads: bool = False,
         async_input_copy: bool = False,
         glue_rewrites: bool = False,
+        compile_glue: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -403,6 +414,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         )
         if glue_rewrites:
             self._enable_glue_rewrites()
+        self.compile_glue = compile_glue
+        if compile_glue:
+            if compile_static_forward or self.compile_model_forward:
+                raise ValueError(
+                    "compile_glue replaces compile_static_forward and "
+                    "compile_model_forward; set one"
+                )
+            self._enable_compile_glue()
         if compile_static_forward:
             if self.compile_model_forward:
                 raise ValueError(
@@ -421,6 +440,43 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
 
     # ------------------------------------------------------------------ setup
+
+    def _enable_compile_glue(self) -> None:
+        """``compile_glue``: opaque block stacks and eager draws, then compile the rest."""
+        opaque = 0
+        for module in self.model.modules():
+            for name in ("_apply_blocks", "_apply_layers"):
+                method = getattr(module, name, None)
+                if method is not None and callable(method):
+                    # An instance attribute: the compiled caller graph-breaks around
+                    # it, and the blocks inside run their own compiled code.
+                    setattr(module, name, torch._dynamo.disable(method))
+                    opaque += 1
+        if opaque == 0:
+            raise ValueError(
+                "compile_glue: the model has no block stacks to keep opaque"
+            )
+        # The pixel targets' random pixels, drawn by eager code as without it.
+        self._draw_pixel_offsets = torch._dynamo.disable(  # type: ignore[method-assign]
+            self._draw_pixel_offsets
+        )
+        embeddings = getattr(self.model.encoder, "patch_embeddings", None)
+        if embeddings is not None and hasattr(embeddings, "_draw_band_dropout"):
+            embeddings.separate_band_dropout_draws = True
+            embeddings._draw_band_dropout = torch._dynamo.disable(
+                embeddings._draw_band_dropout
+            )
+        # One graph per bucket and per code object, as compile_static_forward.
+        torch._dynamo.config.recompile_limit = max(
+            torch._dynamo.config.recompile_limit, 256
+        )
+        torch._dynamo.config.accumulated_recompile_limit = max(
+            torch._dynamo.config.accumulated_recompile_limit, 4096
+        )
+        torch._dynamo.config.automatic_dynamic_shapes = False
+        self._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+            self._forward_and_losses, dynamic=False
+        )
 
     def _enable_glue_rewrites(self) -> None:
         """Turn on the exact glue rewrites (see the config)."""
