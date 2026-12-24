@@ -28,6 +28,15 @@ often, from the set's precomputed per-row map statistics.
 The RAM copy can load in the background (``CompactSourceConfig.background_load``) while
 the model is built, compiled and captured, with ``O_DIRECT`` reads; a row a batch needs
 before the load reaches it is loaded on first use. Batches are the same either way.
+
+Gradient accumulation (``grad_accum_steps = k``, default 1): ``global_batch_size`` stays
+the samples per optimizer step; a step's batch holds ``k`` microbatches of one bucket,
+``k`` times the bucket's microbatch rows (its batch size under ``global_batch_size /
+k``), drawn, planned and read exactly as one batch of that many rows. The train module
+replays the bucket's step once per microbatch (row slices,
+:meth:`LeanRawBatch.microbatches`). So the same seed, ``global_batch_size`` and step
+give the same rows and windows for every ``k`` (for buckets without their own batch
+size).
 """
 
 from __future__ import annotations
@@ -827,11 +836,27 @@ class LeanRawBatch:
     # and the share of rows at or above the cropland threshold (None: not known).
     crop_frac: float | None = None
     crop_rows: float | None = None
+    # Gradient accumulation: equal consecutive row blocks, one per microbatch.
+    num_microbatches: int = 1
 
     @property
     def batch_size(self) -> int:
-        """Samples in the batch."""
+        """Samples in the batch (all its microbatches)."""
         return int(self.col0.shape[0])
+
+    def microbatches(self) -> list[dict[str, torch.Tensor]]:
+        """Each microbatch's tensors, keyed as :meth:`tensors` (row slices, no copy)."""
+        k = self.num_microbatches
+        if self.batch_size % k:
+            raise ValueError(
+                f"{self.batch_size} rows do not split into {k} microbatches"
+            )
+        rows = self.batch_size // k
+        tensors = self.tensors()
+        return [
+            {key: t[i * rows : (i + 1) * rows] for key, t in tensors.items()}
+            for i in range(k)
+        ]
 
     def tensors(self) -> dict[str, torch.Tensor]:
         """Every tensor, keyed as the train module's static inputs."""
@@ -887,6 +912,9 @@ class LeanDataLoader(DataLoaderBase):
     is cropland at ``crop_frac >= crop_threshold``). The scheme sets each epoch's row
     order (a function of seed and epoch, so resumable); each step then records its
     rows' cropland fraction. Buckets that read an extra source are not reweighted.
+
+    ``grad_accum_steps`` (default 1): microbatches per step (see the module docstring);
+    ``global_batch_size`` must be a multiple of it.
     """
 
     def __init__(
@@ -912,6 +940,7 @@ class LeanDataLoader(DataLoaderBase):
         row_weights: str | None = None,
         row_stats_path: str | None = None,
         crop_threshold: float = DEFAULT_CROP_THRESHOLD,
+        grad_accum_steps: int = 1,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -925,6 +954,15 @@ class LeanDataLoader(DataLoaderBase):
             raise ValueError("the lean loader is single-GPU (dp_world_size must be 1)")
         if not buckets:
             raise ValueError("the lean loader needs at least one bucket")
+        if grad_accum_steps < 1 or global_batch_size % grad_accum_steps:
+            raise ValueError(
+                f"grad_accum_steps ({grad_accum_steps}) must be >= 1 and divide "
+                f"global_batch_size ({global_batch_size})"
+            )
+        self.grad_accum_steps = grad_accum_steps
+        # Samples per microbatch (one replay of a bucket's step); buckets' own batch
+        # sizes apply to it.
+        self.microbatch_size = global_batch_size // grad_accum_steps
         self.dataset = source
         self.extra_sources: dict[str, CompactSource] = dict(extra_sources or {})
         for name, extra in self.extra_sources.items():
@@ -939,7 +977,7 @@ class LeanDataLoader(DataLoaderBase):
             if bucket.timesteps > MAX_SEQUENCE_LENGTH:
                 raise ValueError(f"bucket {bucket} has more than 12 timesteps")
             # At most the global batch, and at most the rows of an extra source.
-            rows = bucket.resolved_batch_size(global_batch_size)
+            rows = self.step_batch_size(bucket)
             if bucket.source is not None and rows > len(bucket_source):
                 raise ValueError(
                     f"bucket {bucket} takes {rows} rows per step, source "
@@ -1089,7 +1127,10 @@ class LeanDataLoader(DataLoaderBase):
         }
 
     def get_mock_batch(self, bucket_index: int = 0) -> LeanBatch:
-        """A synthetic batch of one bucket: every modality and timestep present."""
+        """A synthetic batch of one bucket: every modality and timestep present.
+
+        One microbatch (the shape of the bucket's CUDA graph inputs).
+        """
         if bucket_index not in self._mock_cache:
             future = self._mock_futures.pop(bucket_index, None)
             self._mock_cache[bucket_index] = (
@@ -1182,15 +1223,24 @@ class LeanDataLoader(DataLoaderBase):
             )
         return extra
 
+    def microbatch_rows(self, bucket: LeanBucket) -> int:
+        """Samples per microbatch of a bucket: its CUDA graph's static batch."""
+        return bucket.resolved_batch_size(self.microbatch_size)
+
+    def step_batch_size(self, bucket: LeanBucket) -> int:
+        """Samples per step of a bucket: ``grad_accum_steps`` microbatches."""
+        return self.grad_accum_steps * self.microbatch_rows(bucket)
+
     def step_rows(self, bucket: LeanBucket, step: int) -> np.ndarray:
         """A step's rows (indices into its bucket's source's prepared rows).
 
-        Main source: the first ``batch`` of the step's ``global_batch_size`` slot of the
-        epoch order. Extra source: ``batch`` rows of its epoch permutation from position
-        ``step * global_batch_size``, wrapping around.
+        Main source: the first ``batch`` (:meth:`step_batch_size`) of the step's
+        ``global_batch_size`` slot of the epoch order. Extra source: ``batch`` rows of
+        its epoch permutation from position ``step * global_batch_size``, wrapping
+        around.
         """
         assert self._perm is not None
-        b = bucket.resolved_batch_size(self.global_batch_size)
+        b = self.step_batch_size(bucket)
         start = step * self.global_batch_size
         if bucket.source is None:
             return self._perm[start : start + b]
@@ -1311,6 +1361,7 @@ class LeanDataLoader(DataLoaderBase):
         plan: dict[str, np.ndarray],
         rows: np.ndarray,
         curriculum_progress: float | None = None,
+        num_microbatches: int = 1,
     ) -> LeanBatch:
         pin = torch.cuda.is_available()
 
@@ -1331,6 +1382,7 @@ class LeanDataLoader(DataLoaderBase):
             timestamps=pinned(plan["timestamps"], torch.int32),
             rows=rows,
             curriculum_progress=curriculum_progress,
+            num_microbatches=num_microbatches,
         )
         return LeanBatch(bucket.patch_size, data, bucket.query_patch_size)
 
@@ -1341,6 +1393,7 @@ class LeanDataLoader(DataLoaderBase):
         bucket = self.buckets[bucket_index]
         # A bucket with its own (smaller) batch size takes the first rows of the step's
         # global_batch_size rows, so every step keeps its place in the epoch's order.
+        # With gradient accumulation the batch holds every microbatch's rows.
         rows = self.step_rows(bucket, step)
         b = len(rows)
         plan = self.plan(bucket, rows, rng)
@@ -1368,7 +1421,9 @@ class LeanDataLoader(DataLoaderBase):
                 )
 
         list(self._executor().map(fill, range(b)))
-        batch = self._to_batch(bucket_index, raw, plan, stored_rows, progress)
+        batch = self._to_batch(
+            bucket_index, raw, plan, stored_rows, progress, self.grad_accum_steps
+        )
         if self.row_sampler is not None and bucket.source is None:
             batch.data.crop_frac, batch.data.crop_rows = self.row_sampler.batch_stats(
                 rows
@@ -1376,10 +1431,10 @@ class LeanDataLoader(DataLoaderBase):
         return batch
 
     def _synthetic_batch(self, bucket_index: int) -> LeanBatch:
-        """Random raw values, every modality and timestep present."""
+        """Random raw values, every modality and timestep present; one microbatch."""
         bucket = self.buckets[bucket_index]
         src = self.source_of(bucket)
-        b = bucket.resolved_batch_size(self.global_batch_size)
+        b = self.microbatch_rows(bucket)
         rng = np.random.default_rng([self.seed, 7, bucket_index])
         raw = self._alloc_raw(bucket, b)
         for name, tensor in raw.items():
@@ -1449,6 +1504,12 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             (``scripts/fast_recipe/compact_row_stats.py``). None:
             ``<compact_dir>/stats/row_stats.npz``.
         crop_threshold: A row with ``crop_frac >= crop_threshold`` is a cropland row.
+        grad_accum_steps: Gradient accumulation: microbatches per optimizer step
+            (recipes: ``FR_LEAN_ACCUM``). ``global_batch_size`` stays the samples per
+            step and must be a multiple; each microbatch is ``global_batch_size /
+            grad_accum_steps`` samples (a bucket's own batch size applies to the
+            microbatch), one replay of the bucket's CUDA graph. 1 (default): one
+            microbatch per step, the loader as before the option existed.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -1462,6 +1523,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     row_weights: str | None = None
     row_stats_path: str | None = None
     crop_threshold: float = DEFAULT_CROP_THRESHOLD
+    grad_accum_steps: int = 1
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -1505,4 +1567,5 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             row_weights=self.row_weights,
             row_stats_path=self.row_stats_path,
             crop_threshold=self.crop_threshold,
+            grad_accum_steps=self.grad_accum_steps,
         )

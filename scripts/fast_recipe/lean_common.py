@@ -24,6 +24,13 @@ warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh),
 opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
 ``FR_EMA``), also settable from a module through the builders' arguments.
 
+Gradient accumulation (default off): ``FR_LEAN_ACCUM=<k>`` makes each optimizer step
+``k`` microbatches of the recipe's batch size (one CUDA-graph replay each, same bucket):
+``global_batch_size = k x batch``, ``rank_microbatch_size = batch``. With ``FR_ARGS``
+batch overrides, set both: e.g. ``FR_LEAN_ACCUM=2 FR_ARGS="--data_loader.global_batch_size=512
+--train_module.rank_microbatch_size=256"`` is 2 x 256 (the module refuses a mismatch).
+Warmup and other step counts stay in optimizer steps.
+
 Speed-ups (default off; ``research/factorized_encoder.md``, Part F):
 ``FR_LEAN_SKIP_UNUSED=1`` (exact: embed only visible tokens, project targets only for
 decoded tokens, compact pooler read, decoder output only for decoded tokens),
@@ -158,15 +165,28 @@ def build_extra_sources(
     }
 
 
+def grad_accum_steps() -> int:
+    """``FR_LEAN_ACCUM``: microbatches per optimizer step (default 1)."""
+    k = int(os.environ.get("FR_LEAN_ACCUM", 1))
+    if k < 1:
+        raise ValueError(f"FR_LEAN_ACCUM must be >= 1, got {k}")
+    return k
+
+
 def build_dataloader_config(
     common: CommonComponents, batch_size: int
 ) -> LeanDataLoaderConfig:
-    """v1.3's loader settings (masking, seed, patch sizes) on the lean loader."""
+    """v1.3's loader settings (masking, seed, patch sizes) on the lean loader.
+
+    ``batch_size`` samples per microbatch; ``FR_LEAN_ACCUM`` microbatches per step.
+    """
     base = v13.build_dataloader_config(common)
     preset = os.environ.get("FR_LEAN_BUCKETS", "v13_like")
+    accum = grad_accum_steps()
     return LeanDataLoaderConfig(
         work_dir=base.work_dir,
-        global_batch_size=batch_size,
+        global_batch_size=batch_size * accum,
+        grad_accum_steps=accum,
         min_patch_size=base.min_patch_size,
         max_patch_size=base.max_patch_size,
         sampled_hw_p_list=base.sampled_hw_p_list,
@@ -247,7 +267,8 @@ def build_train_module_config(
 ) -> LeanLatentMIMTrainModuleConfig:
     """v1.3's train module (losses, AdamW, clipping, bf16) as the lean module.
 
-    One microbatch per step, per-block compile, wall-clock cosine to 0; no cast-once
+    ``batch_size`` samples per microbatch (one per step unless ``FR_LEAN_ACCUM``; see
+    :func:`build_dataloader_config`), per-block compile, wall-clock cosine to 0; no cast-once
     (the autocast casts run inside the CUDA graph). ``optimizer="muon"`` and
     ``schedule="wsd"`` select the opt-in options (``recipe_common.optim_config``,
     ``recipe_common.time_budget_scheduler``; FR_OPTIM / FR_SCHEDULE override them).
