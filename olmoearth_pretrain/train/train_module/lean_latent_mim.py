@@ -26,7 +26,11 @@ static inputs and a graph of that many rows; every bucket shares the gradient bu
 Which bucket a step replays is the loader's (host-side) choice, fixed weights or a
 progress-dependent curriculum (``lean.curriculum``); with a curriculum the step also
 logs ``lean/curriculum_progress``, ``lean/patch_size``, ``lean/timesteps`` and
-``lean/batch_size`` (host values).
+``lean/batch_size`` (host values). Buckets may read another compact set than the
+loader's main one (``LeanBucket.source``, e.g. 64 px crops for larger grids): their
+static inputs have that set's crop width. With such extra sets the step logs the
+bucket fields above plus ``lean/pixels``, ``lean/query_patch_size`` and
+``lean/extra_source``.
 
 Opt-in two-view mode (``num_views=2``, default off): each sample is masked twice
 independently inside the same graph and both views run as one ``2B`` batch (static
@@ -790,15 +794,29 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         for i, name in enumerate(state.metric_names):
             reduce_type = ReduceType.mean if name.startswith("train/") else None
             self.trainer.record_metric(name, values[i], reduce_type)
-        if data.curriculum_progress is not None:
-            # Host values the loader already has: what the bucket curriculum drew.
+        loader = self._loader
+        if data.curriculum_progress is not None or (
+            loader is not None and loader.extra_sources
+        ):
+            # Host values the loader already has: what the bucket curriculum drew (and,
+            # with extra sources, the step's crop extent and source).
             bucket = data.bucket
-            for name, value in (
-                ("lean/curriculum_progress", data.curriculum_progress),
+            bucket_values: list[tuple[str, float]] = [
                 ("lean/patch_size", bucket.patch_size),
                 ("lean/timesteps", bucket.timesteps),
                 ("lean/batch_size", data.batch_size),
-            ):
+            ]
+            if data.curriculum_progress is not None:
+                bucket_values.insert(
+                    0, ("lean/curriculum_progress", data.curriculum_progress)
+                )
+            if loader is not None and loader.extra_sources:
+                bucket_values += [
+                    ("lean/pixels", bucket.pixels),
+                    ("lean/query_patch_size", bucket.query_patch_size),
+                    ("lean/extra_source", float(bucket.source is not None)),
+                ]
+            for name, value in bucket_values:
                 self.trainer.record_metric(name, float(value))
 
     def zero_grads(self) -> None:
