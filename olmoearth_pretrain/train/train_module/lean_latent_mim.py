@@ -30,7 +30,9 @@ logs ``lean/curriculum_progress``, ``lean/patch_size``, ``lean/timesteps`` and
 loader's main one (``LeanBucket.source``, e.g. 64 px crops for larger grids): their
 static inputs have that set's crop width. With such extra sets the step logs the
 bucket fields above plus ``lean/pixels``, ``lean/query_patch_size`` and
-``lean/extra_source``.
+``lean/extra_source``. With per-row sampling weights on the loader (``row_weights``)
+the step logs its rows' mean cropland pixel fraction ``lean/crop_frac`` and the share
+of cropland rows ``lean/crop_rows``.
 
 Opt-in two-view mode (``num_views=2``, default off): each sample is masked twice
 independently inside the same graph and both views run as one ``2B`` batch (static
@@ -820,6 +822,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self.trainer.record_metric(
                 "lean/ram_loaded", float(loader.dataset.ram_fraction())
             )
+        if data.crop_frac is not None:
+            # Row weights on: the step's rows' cropland fraction (host values).
+            self.trainer.record_metric("lean/crop_frac", data.crop_frac)
+            if data.crop_rows is not None:
+                self.trainer.record_metric("lean/crop_rows", data.crop_rows)
         if data.curriculum_progress is not None or (
             loader is not None and loader.extra_sources
         ):

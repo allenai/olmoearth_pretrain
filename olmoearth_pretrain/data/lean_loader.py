@@ -20,6 +20,11 @@ from the files) in background threads. Normalization, the column crop, the times
 gather, missing-value fill and masking all happen on the GPU in the train module
 (:mod:`olmoearth_pretrain.train.lean.gpu_batch`).
 
+The epoch's row order is a seeded uniform permutation of the main set's rows, or, with
+opt-in per-row sampling weights (``LeanDataLoaderConfig.row_weights``,
+:mod:`olmoearth_pretrain.data.row_weights`), an order that draws cropland rows more
+often, from the set's precomputed per-row map statistics.
+
 The RAM copy can load in the background (``CompactSourceConfig.background_load``) while
 the model is built, compiled and captured, with ``O_DIRECT`` reads; a row a batch needs
 before the load reaches it is loaded on first use. Batches are the same either way.
@@ -53,6 +58,13 @@ from upath import UPath
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.data.constants import MAX_SEQUENCE_LENGTH, Modality
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
+from olmoearth_pretrain.data.row_weights import (
+    DEFAULT_CROP_THRESHOLD,
+    RowSampler,
+    default_row_stats_path,
+    load_crop_frac,
+    parse_row_weights,
+)
 from olmoearth_pretrain.train.lean.buckets import (
     BUCKET_PRESETS,
     LeanBucket,
@@ -811,6 +823,10 @@ class LeanRawBatch:
     # The training progress the loader's curriculum drew the bucket at (None: no
     # curriculum).
     curriculum_progress: float | None = None
+    # With row weights (statistics loaded): mean cropland pixel fraction of the rows,
+    # and the share of rows at or above the cropland threshold (None: not known).
+    crop_frac: float | None = None
+    crop_rows: float | None = None
 
     @property
     def batch_size(self) -> int:
@@ -862,6 +878,15 @@ class LeanDataLoader(DataLoaderBase):
     ``source``'s; an extra set's rows for step ``s`` are the next rows of a per-epoch
     permutation of that set from position ``s * global_batch_size`` (wrapping), so each
     step's rows depend only on the seed, epoch and step, as for the main set.
+
+    ``row_weights`` (default None: the uniform permutation of the main set's rows, the
+    loader's original order) names a per-row sampling scheme of
+    :mod:`olmoearth_pretrain.data.row_weights` (``uniform``, ``crop<k>``,
+    ``cropmix[<pct>]``) over the main set's rows, from the set's per-row cropland
+    fractions (``row_stats_path``, default ``<compact_dir>/stats/row_stats.npz``; a row
+    is cropland at ``crop_frac >= crop_threshold``). The scheme sets each epoch's row
+    order (a function of seed and epoch, so resumable); each step then records its
+    rows' cropland fraction. Buckets that read an extra source are not reweighted.
     """
 
     def __init__(
@@ -884,6 +909,9 @@ class LeanDataLoader(DataLoaderBase):
         curriculum_steps: int | None = None,
         progress_fn: Callable[[], float] | None = None,
         extra_sources: dict[str, CompactSource] | None = None,
+        row_weights: str | None = None,
+        row_stats_path: str | None = None,
+        crop_threshold: float = DEFAULT_CROP_THRESHOLD,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -952,6 +980,24 @@ class LeanDataLoader(DataLoaderBase):
         self._pool: ThreadPoolExecutor | None = None
         self._perm: np.ndarray | None = None
         self._extra_perms: dict[str, np.ndarray] = {}
+        self.row_sampler: RowSampler | None = None
+        scheme = parse_row_weights(row_weights)
+        if scheme is not None:
+            source.prepare()  # no-op when prepared
+            assert source.sample_indices is not None
+            stats_path = row_stats_path or default_row_stats_path(source.compact_dir)
+            crop_frac = load_crop_frac(
+                stats_path, source.num_rows, source.meta.get("build_id")
+            )
+            self.row_sampler = RowSampler(
+                scheme,
+                crop_frac[source.sample_indices],
+                threshold=crop_threshold,
+                batch_size=global_batch_size,
+            )
+            logger.info(
+                f"lean loader: {self.row_sampler.describe()} (statistics: {stats_path})"
+            )
         self._mock_cache: dict[int, LeanBatch] = {}
         self._mock_futures: dict[int, Future[LeanBatch]] = {}
         for name, extra in self.extra_sources.items():
@@ -967,6 +1013,8 @@ class LeanDataLoader(DataLoaderBase):
     @property
     def total_batches(self) -> int:
         """Batches per epoch."""
+        if self.row_sampler is not None:
+            return self.row_sampler.epoch_rows // self.global_batch_size
         return len(self.dataset) // self.global_batch_size
 
     def state_dict(self) -> dict[str, Any]:
@@ -988,6 +1036,14 @@ class LeanDataLoader(DataLoaderBase):
                 if self.extra_sources
                 else {}
             ),
+            **(
+                {
+                    "row_weights": self.row_sampler.scheme.name,
+                    "crop_threshold": self.row_sampler.threshold,
+                }
+                if self.row_sampler is not None
+                else {}
+            ),
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -997,6 +1053,17 @@ class LeanDataLoader(DataLoaderBase):
         extra = {name: src.fingerprint for name, src in self.extra_sources.items()}
         if state_dict.get("extra_source_fingerprints", {}) != extra:
             logger.warning("Restoring lean loader state with different extra sources")
+        sampler = self.row_sampler
+        if state_dict.get("row_weights") != (sampler and sampler.scheme.name) or (
+            sampler is not None
+            and state_dict.get("crop_threshold") != sampler.threshold
+        ):
+            logger.warning(
+                "Restoring lean loader state with different row weights: saved "
+                f"{state_dict.get('row_weights')!r} (threshold "
+                f"{state_dict.get('crop_threshold')}), now "
+                f"{sampler and sampler.scheme.name!r}"
+            )
         self.seed = state_dict["seed"]
         self.batches_processed = state_dict["batches_processed"]
         if state_dict["epoch"] is not None:
@@ -1008,9 +1075,12 @@ class LeanDataLoader(DataLoaderBase):
         if epoch is None:
             epoch = 1 if self._epoch is None else self._epoch + 1
         self._epoch = epoch
-        self._perm = np.random.default_rng([self.seed, epoch]).permutation(
-            len(self.dataset)
-        )
+        if self.row_sampler is not None:
+            self._perm = self.row_sampler.epoch_order(self.seed, epoch)
+        else:
+            self._perm = np.random.default_rng([self.seed, epoch]).permutation(
+                len(self.dataset)
+            )
         self._extra_perms = {
             name: np.random.default_rng(
                 [self.seed, epoch, 2, zlib.crc32(name.encode())]
@@ -1298,7 +1368,12 @@ class LeanDataLoader(DataLoaderBase):
                 )
 
         list(self._executor().map(fill, range(b)))
-        return self._to_batch(bucket_index, raw, plan, stored_rows, progress)
+        batch = self._to_batch(bucket_index, raw, plan, stored_rows, progress)
+        if self.row_sampler is not None and bucket.source is None:
+            batch.data.crop_frac, batch.data.crop_rows = self.row_sampler.batch_stats(
+                rows
+            )
+        return batch
 
     def _synthetic_batch(self, bucket_index: int) -> LeanBatch:
         """Random raw values, every modality and timestep present."""
@@ -1364,6 +1439,16 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
         extra_sources: Further compact crop sets by name, for buckets whose ``source``
             names them (e.g. ``{"wide": <64 px set>}`` for the ``v13_like_wide`` preset).
             Same modalities as the main set. None: the main set only.
+        row_weights: Per-row sampling scheme over the main set's rows
+            (``olmoearth_pretrain.data.row_weights``): ``uniform`` (original order, logs
+            the cropland fraction), ``crop<k>`` (cropland rows k times as often, e.g.
+            ``crop2``), ``cropmix`` / ``cropmix<pct>`` (half / pct% of each step from
+            cropland rows). None (default) or ``"none"``: the original uniform order,
+            no statistics read.
+        row_stats_path: The set's per-row statistics
+            (``scripts/fast_recipe/compact_row_stats.py``). None:
+            ``<compact_dir>/stats/row_stats.npz``.
+        crop_threshold: A row with ``crop_frac >= crop_threshold`` is a cropland row.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -1374,6 +1459,9 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     curriculum: str | None = None
     curriculum_steps: int | None = None
     extra_sources: dict[str, CompactSourceConfig] | None = None
+    row_weights: str | None = None
+    row_stats_path: str | None = None
+    crop_threshold: float = DEFAULT_CROP_THRESHOLD
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -1414,4 +1502,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             curriculum=get_curriculum(self.curriculum),
             curriculum_steps=self.curriculum_steps,
             extra_sources=extra_sources,
+            row_weights=self.row_weights,
+            row_stats_path=self.row_stats_path,
+            crop_threshold=self.crop_threshold,
         )

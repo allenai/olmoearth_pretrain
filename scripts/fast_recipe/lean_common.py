@@ -46,6 +46,15 @@ crops, ``FR_LEAN_COMPACT_DIR_WIDE`` (default ``.../datasets/fr_c64``), by ``prea
 its files (``FR_LEAN_WIDE_RAM_ROWS=<k>``: its first k rows in RAM instead, ~2.6 MB
 each). The main set stays as above; a preset without wide buckets never opens it.
 
+Cropland row reweighting (default off; :mod:`olmoearth_pretrain.data.row_weights`):
+``FR_LEAN_ROW_WEIGHTS=<scheme>`` samples the main set's rows by their precomputed
+cropland pixel fraction (``<set>/stats/row_stats.npz``, from
+``compact_row_stats.py``; ``FR_LEAN_ROW_STATS`` overrides the path): ``crop2`` /
+``crop3`` (rows with ``crop_frac >= FR_LEAN_CROP_THRESHOLD``, default 0.1, drawn 2x / 3x
+as often), ``cropmix`` (half of every step from those rows, half uniform),
+``uniform`` (the default order, but log ``lean/crop_frac``). Unset: the original
+uniform order.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -69,6 +78,7 @@ from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     CompactSourceConfig,
     LeanDataLoaderConfig,
 )
+from olmoearth_pretrain.data.row_weights import DEFAULT_CROP_THRESHOLD  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
 from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     BUCKET_PRESETS,
@@ -178,6 +188,11 @@ def build_dataloader_config(
             else None
         ),
         extra_sources=build_extra_sources(common, BUCKET_PRESETS[preset]),
+        row_weights=os.environ.get("FR_LEAN_ROW_WEIGHTS") or None,
+        row_stats_path=os.environ.get("FR_LEAN_ROW_STATS") or None,
+        crop_threshold=float(
+            os.environ.get("FR_LEAN_CROP_THRESHOLD", DEFAULT_CROP_THRESHOLD)
+        ),
     )
 
 
