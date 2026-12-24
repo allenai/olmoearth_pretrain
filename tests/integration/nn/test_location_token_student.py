@@ -260,7 +260,10 @@ def test_attention_pooler_config_rejects_empty_student_dims() -> None:
 def _compiled_train_module(
     tmp_path: Path, h5py_dir: Path, model: LatentMIM, **train_module_kwargs: Any
 ) -> tuple[LatentMIMTrainModule, OlmoEarthDataLoader]:
-    """A ``compile_model_forward`` train module on the CPU, with its data loader."""
+    """A ``compile_model_forward`` train module on the CPU, with its data loader.
+
+    ``compile_model_forward=False`` in ``train_module_kwargs`` builds it uncompiled.
+    """
     dataset = OlmoEarthDataset(
         h5py_dir=h5py_dir,
         training_modalities=[Modality.SENTINEL2_L2A.name, Modality.WORLDCOVER.name],
@@ -292,13 +295,42 @@ def _compiled_train_module(
         rank_microbatch_size=4,
         masking_config=masking_config,
         token_exit_cfg={modality: 0 for modality in Modality.names()},
-        compile_model_forward=True,
+        compile_model_forward=train_module_kwargs.pop("compile_model_forward", True),
         **train_module_kwargs,
     ).build(model, device=torch.device("cpu"))
     trainer = MagicMock(training_complete=False, data_loader=data_loader)
     train_module.on_attach = MagicMock(return_value=None)  # type: ignore[method-assign]
     train_module._attach_trainer(trainer)
     return train_module, data_loader
+
+
+def test_model_forward_outputs_other_than_the_loss_carry_no_autograd_history(
+    tmp_path: Path, setup_h5py_dir: Path
+) -> None:
+    """Only the loss (and the location tokens) of the forward are differentiable.
+
+    Under compile_model_forward, each differentiable output that the loss does not
+    use would get a zero-filled gradient in every backward.
+    """
+    model = _latent_mim_config(True, with_supervision=True).build()
+    train_module, data_loader = _compiled_train_module(
+        tmp_path, setup_h5py_dir, model, compile_model_forward=False
+    )
+    patch_size, batch, location_query_patch_size = data_loader.get_mock_batch(2, 2, 2)
+    loss, latent, decoded, target_output, extra_metrics = train_module.model_forward(
+        batch,
+        patch_size,
+        train_module.token_exit_cfg,
+        location_query_patch_size=location_query_patch_size,
+    )
+    assert loss.requires_grad
+    assert extra_metrics is not None and any(
+        k.startswith("supervision/") for k in extra_metrics
+    )
+    outputs = [*latent, *decoded, *target_output, *extra_metrics.values()]
+    tensors = [t for t in outputs if isinstance(t, torch.Tensor)]
+    assert tensors
+    assert not any(t.requires_grad for t in tensors)
 
 
 @pytest.fixture
