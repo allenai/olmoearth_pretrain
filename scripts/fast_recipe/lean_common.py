@@ -79,6 +79,13 @@ as often), ``cropmix`` (half of every step from those rows, half uniform),
 ``uniform`` (the default order, but log ``lean/crop_frac``). Unset: the original
 uniform order.
 
+S2-only encoder dropout (default off; ``LeanLatentMIMTrainModuleConfig.s2_only_prob``):
+``FR_LEAN_S2ONLY_P=<p>`` (e.g. 0.25) gives the online encoder only Sentinel-2 in a
+fraction ``p`` of the samples (those with Sentinel-2 data), as the S2-only evals
+(``pastis``, ``m-eurosat``) feed it; Sentinel-1 and Landsat are not encoded there but
+still decoded when they draw the decode role, the maps and supervision as usual. Same
+buckets, bounds and graphs; the step logs ``lean/encoder_s2_only``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -316,6 +323,7 @@ def build_train_module_config(
         async_input_copy=_env_flag("FR_LEAN_ASYNC_H2D", False),
         glue_rewrites=_env_flag("FR_LEAN_GLUE", False),
         compile_glue=_env_flag("FR_LEAN_COMPILE_GLUE", False),
+        s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr

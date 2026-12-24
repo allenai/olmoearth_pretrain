@@ -13,11 +13,16 @@ space and band sets, which is what lets the masking below follow
 :class:`~olmoearth_pretrain.train.masking.RandomTimeWithDecodeMaskingStrategy` rule for
 rule with batched tensor ops (it draws from the same distributions, from a different
 random stream).
+
+Opt-in encoder modality dropout (``encoder_subset_prob``, default 0): with that
+probability per sample, the online encoder sees only the ``encoder_subset`` modalities
+(e.g. Sentinel-2 alone, the input of the S2-only evals); see :meth:`GpuBatchAssembler.token_masks`.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +38,8 @@ ENC = MaskValue.ONLINE_ENCODER.value
 TGT = MaskValue.TARGET_ENCODER_ONLY.value
 DEC = MaskValue.DECODER.value
 MIS = MaskValue.MISSING.value
+# The modality the S2-only encoder dropout keeps (``encoder_subset``'s default).
+SENTINEL2 = Modality.SENTINEL2_L2A.name
 
 
 def normalization_bounds(modality: str) -> tuple[np.ndarray, np.ndarray]:
@@ -109,6 +116,17 @@ class GpuBatchAssembler(torch.nn.Module):
 
     Holds the per-band normalization constants as buffers. Not part of the model: it
     has no parameters and is never saved.
+
+    Args:
+        layouts: The training modalities' layouts.
+        encode_ratio: The masking strategy's encode ratio.
+        decode_ratio: The masking strategy's decode ratio.
+        random_ratio: The masking strategy's random-fill probability.
+        encoder_subset_prob: Probability, per sample, that the online encoder sees only
+            the ``encoder_subset`` modalities (see :meth:`token_masks`). 0 (default):
+            off, the masks and random draws exactly as without the option.
+        encoder_subset: The encodable modalities such a sample keeps (default
+            Sentinel-2 only).
     """
 
     def __init__(
@@ -117,6 +135,8 @@ class GpuBatchAssembler(torch.nn.Module):
         encode_ratio: float,
         decode_ratio: float,
         random_ratio: float,
+        encoder_subset_prob: float = 0.0,
+        encoder_subset: Sequence[str] = (SENTINEL2,),
     ) -> None:
         """Build the assembler for these modality layouts and masking ratios."""
         super().__init__()
@@ -124,6 +144,12 @@ class GpuBatchAssembler(torch.nn.Module):
         self.encode_ratio = float(encode_ratio)
         self.decode_ratio = float(decode_ratio)
         self.random_ratio = float(random_ratio)
+        self.encoder_subset_prob = float(encoder_subset_prob)
+        self.encoder_subset = tuple(encoder_subset)
+        if not 0.0 <= self.encoder_subset_prob <= 1.0:
+            raise ValueError(
+                f"encoder_subset_prob must be in [0, 1], got {encoder_subset_prob}"
+            )
         if not any(m.decode_only for m in layouts):
             # RandomTimeWithDecodeMaskingStrategy has a special case for a sample with a
             # single encodable band set and no decode-only modality in the batch; it is
@@ -143,6 +169,26 @@ class GpuBatchAssembler(torch.nn.Module):
         self.register_buffer(
             "_unit_mt", torch.tensor(units_mt, dtype=torch.bool), persistent=False
         )
+        if self.encoder_subset_prob > 0:
+            encodable = {m.name for m in layouts if not m.decode_only}
+            unknown = set(self.encoder_subset) - encodable
+            if unknown or not self.encoder_subset:
+                raise ValueError(
+                    f"encoder_subset {list(self.encoder_subset)} must be encodable "
+                    f"training modalities ({sorted(encodable)})"
+                )
+            # [U] whether each encodable band set belongs to a kept modality.
+            units_kept = [
+                m.name in self.encoder_subset
+                for m in layouts
+                if not m.decode_only
+                for _ in range(m.num_bandsets)
+            ]
+            self.register_buffer(
+                "_unit_kept",
+                torch.tensor(units_kept, dtype=torch.bool),
+                persistent=False,
+            )
         for m in layouts:
             lo, hi = normalization_bounds(m.name)
             self.register_buffer(
@@ -231,18 +277,24 @@ class GpuBatchAssembler(torch.nn.Module):
         num_units: int,
         num_tokens: int,
         device: torch.device,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        encoder_subset: bool = False,
+    ) -> tuple[Tensor, ...]:
         """The uniform draws of :meth:`token_masks`, in its order.
 
-        Per sample (random fill or not), per timestep, per band set and per token. One
-        method, so a compiled caller can leave the draws to eager code.
+        Per sample (random fill or not), per timestep, per band set and per token, then,
+        with ``encoder_subset``, per sample (encoder subset or not): drawn last, so the
+        first four are the same numbers as without it. One method, so a compiled caller
+        can leave the draws to eager code.
         """
-        return (
+        draws: tuple[Tensor, ...] = (
             torch.rand(batch, device=device),
             torch.rand(batch, timesteps, device=device),
             torch.rand(batch, num_units, device=device),
             torch.rand(batch, num_units, num_tokens, device=device),
         )
+        if encoder_subset:
+            draws += (torch.rand(batch, device=device),)
+        return draws
 
     def token_masks(
         self, valid: dict[str, Tensor], grid: int, timesteps: int
@@ -263,6 +315,20 @@ class GpuBatchAssembler(torch.nn.Module):
            gives its role to its valid tokens at its role's timesteps (random fill if it
            has no data there; single-timestep band sets are always random-filled).
         4. Missing tokens are MISSING.
+
+        With ``encoder_subset_prob > 0`` (S2-only encoder dropout): a sample is an
+        encoder-subset sample with that probability if it has data in an
+        ``encoder_subset`` band set (otherwise its encoder would see nothing). In such a
+        sample the kept band sets take the encode roles first (step 2's shuffle puts
+        them ahead of the others; the number of encode and decode roles is unchanged),
+        then every ONLINE_ENCODER token of the other encodable modalities becomes
+        TARGET_ENCODER_ONLY: the encoder sees only the kept modalities, whose tokens
+        follow steps 3-4 as usual. The decode roles, the decoder targets and the
+        decode-only modalities are as without the option: the other modalities'
+        decode-role band sets are still decoded (predicted from the kept modalities
+        alone). Every such mask is one the rules above can produce with some encode
+        tokens turned TARGET_ENCODER_ONLY, so :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds`
+        still bounds it.
         """
         enc_layouts = [m for m in self.layouts if not m.decode_only]
         units: list[tuple[ModalityLayout, int]] = [
@@ -274,9 +340,16 @@ class GpuBatchAssembler(torch.nn.Module):
         num_units = len(units)
 
         # Every random draw up front, in the order the rules below use them.
-        draw_sample, draw_time, draw_unit, draw_token = self._draw_mask_randoms(
-            batch, timesteps, num_units, timesteps * cells, device
+        subset_on = self.encoder_subset_prob > 0
+        draws = self._draw_mask_randoms(
+            batch,
+            timesteps,
+            num_units,
+            timesteps * cells,
+            device,
+            encoder_subset=subset_on,
         )
+        draw_sample, draw_time, draw_unit, draw_token = draws[:4]
         # [B, U, T] token validity per timestep (single-timestep units use t = 0).
         unit_valid = torch.zeros(
             (batch, num_units, timesteps), dtype=torch.bool, device=device
@@ -300,7 +373,18 @@ class GpuBatchAssembler(torch.nn.Module):
         decode_t = time_present & ~encode_t
 
         # Band-set roles.
-        unit_rank = self._ranks(torch.where(unit_present, draw_unit, 2.0))
+        unit_keys = draw_unit
+        if subset_on:
+            unit_kept = self._unit_kept
+            # [B] encoder-subset samples: drawn, with data in a kept band set.
+            subset = (draws[4] < self.encoder_subset_prob) & (
+                unit_present & unit_kept
+            ).any(-1)
+            # Their kept band sets shuffle ahead of the others (keys in [-1, 0)).
+            unit_keys = torch.where(
+                subset[:, None] & unit_kept, draw_unit - 1.0, draw_unit
+            )
+        unit_rank = self._ranks(torch.where(unit_present, unit_keys, 2.0))
         n_present = unit_present.sum(-1)
         num_encode_units = torch.ceil(n_present.double() * self.encode_ratio).long()
         encode_role = unit_present & (unit_rank < num_encode_units[:, None])
@@ -344,6 +428,10 @@ class GpuBatchAssembler(torch.nn.Module):
             .reshape(batch, num_units, timesteps * cells)
         )
         value = torch.where(time_mode[..., None], time_value, random_value)
+        if subset_on:
+            # The other modalities' encoder tokens: seen by the target encoder only.
+            dropped = (subset[:, None] & ~unit_kept)[..., None] & (value == ENC)
+            value = torch.where(dropped, TGT, value)
         value = torch.where(token_valid, value, MIS).to(torch.uint8)
         # [B, U, T, grid, grid] -> per modality [B, grid, grid, T_m, band sets].
         value = value.view(batch, num_units, timesteps, grid, grid)

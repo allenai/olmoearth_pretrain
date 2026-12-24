@@ -62,6 +62,16 @@ supervision losses are means over the batch's valid pixels and the binary heads'
 two-view contrast's negatives are the microbatch's samples. Random draws (masks, band
 dropout, pixel offsets) are per microbatch. With ``k = 1`` the step is exactly the one
 before the option existed (bitwise on CPU).
+
+Opt-in S2-only encoder dropout (``s2_only_prob = p``, default 0; recipes:
+``FR_LEAN_S2ONLY_P``): with probability ``p`` per sample (one with Sentinel-2 data), the
+GPU masking gives the online encoder only that sample's Sentinel-2 tokens, as the
+S2-only evals (``pastis``, ``m-eurosat``) feed it; Sentinel-1 and Landsat are still
+decoded when they draw the decode role (see
+:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`). The
+bucket bounds, shapes and graphs are unchanged. The step then logs
+``lean/encoder_s2_only``, the share of its samples whose encoder sees Sentinel-2 and
+no other modality. With ``p = 0`` the step is exactly the one before the option existed.
 """
 
 from __future__ import annotations
@@ -88,7 +98,11 @@ from olmoearth_pretrain.train.lean.buckets import (
     TokenBounds,
     token_bounds,
 )
-from olmoearth_pretrain.train.lean.gpu_batch import GpuBatchAssembler, build_layouts
+from olmoearth_pretrain.train.lean.gpu_batch import (
+    SENTINEL2,
+    GpuBatchAssembler,
+    build_layouts,
+)
 from olmoearth_pretrain.train.loss import ModalityPatchDiscriminationMaskedNegativesVec
 from olmoearth_pretrain.train.masking import RandomTimeWithDecodeMaskingStrategy
 from olmoearth_pretrain.train.time_budget import seconds_since_job_start
@@ -273,6 +287,15 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             parameters zero gradients). Fuses most of the eager glue as
             ``compile_static_forward`` does; it also compiles per bucket (the glue
             dominates that time), so use a persistent Inductor cache.
+        s2_only_prob: S2-only encoder dropout (changes training; default 0, off): the
+            probability, per sample with Sentinel-2 data, that the online encoder sees
+            only its Sentinel-2 tokens. Sentinel-2 then takes an encode role, and its
+            tokens follow the ``random_time_with_decode`` rules; Sentinel-1's and
+            Landsat's encoder tokens become TARGET_ENCODER_ONLY (not encoded, not
+            decoded), while their decode-role band sets are still decoded (the
+            decoder predicts them from Sentinel-2 alone), as are the decode-only maps
+            and the supervision targets. Drawn on the GPU with the masks (eager under
+            ``compile_glue``). Same token bounds, so the same buckets and graphs.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -300,6 +323,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     async_input_copy: bool = False
     glue_rewrites: bool = False
     compile_glue: bool = False
+    s2_only_prob: float = 0.0
 
     def build(
         self,
@@ -358,6 +382,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         async_input_copy: bool = False,
         glue_rewrites: bool = False,
         compile_glue: bool = False,
+        s2_only_prob: float = 0.0,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -406,6 +431,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.async_input_copy = async_input_copy and self.cuda_graphs
         self._copy_stream: Any = None
         self._shared_resize: dict[Any, Tensor] | None = None
+        if not 0.0 <= s2_only_prob <= 1.0:
+            raise ValueError(f"s2_only_prob must be in [0, 1], got {s2_only_prob}")
+        self.s2_only_prob = float(s2_only_prob)
         self._init_views(
             num_views,
             view_contrast,
@@ -598,6 +626,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             encode_ratio=strategy.encode_ratio,
             decode_ratio=strategy.decode_ratio,
             random_ratio=strategy.random_ratio,
+            encoder_subset_prob=self.s2_only_prob,
+            encoder_subset=(SENTINEL2,),
         ).to(self.device)
         if self.compile_static_forward:
             assembler.compile(dynamic=False)
@@ -885,6 +915,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             grid=bucket.grid,
             **views,
         )
+        s2_only = (
+            self._encoder_s2_only_fraction(sample) if self.s2_only_prob > 0 else None
+        )
         self._active_bounds = state.bounds
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
@@ -927,6 +960,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                         metrics[f"{key}/{sub_key}"] = sub_value.detach()
             elif isinstance(value, Tensor):
                 metrics[key] = value.detach()
+        if s2_only is not None:
+            metrics["lean/encoder_s2_only"] = s2_only
         if self.grad_accum_steps > 1:
             # The mean over the step's microbatches (metrics stay per microbatch).
             loss = loss / self.grad_accum_steps
@@ -948,6 +983,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             state.out = torch.zeros_like(values)
             state.metric_names = list(metrics)
         state.out.copy_(values)
+
+    def _encoder_s2_only_fraction(self, sample: MaskedOlmoEarthSample) -> Tensor:
+        """Share of the samples whose online encoder sees S2 and no other modality."""
+
+        def encoded(name: str) -> Tensor:
+            """[B] whether any of the modality's tokens is ONLINE_ENCODER."""
+            mask = getattr(sample, MaskedOlmoEarthSample.get_masked_modality_name(name))
+            return (mask == MaskValue.ONLINE_ENCODER.value).flatten(1).any(1)
+
+        only = encoded(SENTINEL2)
+        for unit in self._encodable:
+            if unit.modality != SENTINEL2 and unit.bandset == 0:
+                only = only & ~encoded(unit.modality)
+        return only.float().mean()
 
     def _views_forward(
         self, sample: MaskedOlmoEarthSample, state: _BucketState
