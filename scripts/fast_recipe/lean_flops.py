@@ -139,6 +139,8 @@ def main() -> None:
     p.add_argument("--preset", default="v13_like")
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--compact-dir", default=lean_bench.COMPACT)
+    p.add_argument("--wide-dir", default=lean_bench.COMPACT_WIDE)
+    p.add_argument("--wide-rows", type=int, default=None)
     p.add_argument("--skip-unused", action="store_true", help="skip_unused_tokens")
     p.add_argument("--sup-direct", action="store_true", help="supervision_direct")
     p.add_argument("--max-queries", type=int, default=None, help="query cap")
@@ -160,6 +162,7 @@ def main() -> None:
     dl = rc.v13.build_dataloader_config(common)
     loader = LeanDataLoader(
         source=source,
+        extra_sources=lean_bench.wide_sources(args, common, buckets),
         work_dir=UPath(os.path.join(tempfile.gettempdir(), "lean_flops")),
         global_batch_size=args.batch,
         buckets=buckets,

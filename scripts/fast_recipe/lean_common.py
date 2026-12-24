@@ -36,6 +36,13 @@ of the wall-clock training progress (host-side draw; the same buckets and CUDA g
 v13_like_eval`` adds the 16x16 px eval geometries at patch sizes 1 and 2 (per-pixel
 queries) at reduced per-bucket batch sizes.
 
+Larger spatial extent (set ``fr_c64`` in ``datasets/README.md``): ``FR_LEAN_BUCKETS=
+v13_like_wide`` adds 48-64 px buckets (ps4 12x12 and 16x16 grids, ps8 8x8; ~12% of the
+steps, at reduced per-bucket batch fractions) read from a second compact set of 64x64
+crops, ``FR_LEAN_COMPACT_DIR_WIDE`` (default ``.../datasets/fr_c64``), by ``pread`` from
+its files (``FR_LEAN_WIDE_RAM_ROWS=<k>``: its first k rows in RAM instead, ~2.6 MB
+each). The main set stays as above; a preset without wide buckets never opens it.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -60,6 +67,11 @@ from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     LeanDataLoaderConfig,
 )
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
+from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
+    BUCKET_PRESETS,
+    WIDE_SOURCE,
+    LeanBucket,
+)
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
 )
@@ -74,6 +86,11 @@ COMPACT_DIR = os.environ.get(
 )
 # Rows kept in RAM by default: ~655 KB each, so 200k rows is ~131 GB of the job's 230 GB.
 DEFAULT_RAM_ROWS = 200_000
+# The 64x64 crop set for buckets larger than 32 px (source "wide"): 2.6 MB per row,
+# read by pread unless FR_LEAN_WIDE_RAM_ROWS > 0.
+COMPACT_DIR_WIDE = os.environ.get(
+    "FR_LEAN_COMPACT_DIR_WIDE", "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c64"
+)
 
 
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
@@ -87,11 +104,33 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     )
 
 
+def build_extra_sources(
+    common: CommonComponents, buckets: list[LeanBucket]
+) -> dict[str, CompactSourceConfig] | None:
+    """The extra compact sets the buckets read (None if they read only the main set)."""
+    names = {b.source for b in buckets if b.source is not None}
+    unknown = names - {WIDE_SOURCE}
+    if unknown:
+        raise ValueError(f"no compact set configured for bucket sources {unknown}")
+    if not names:
+        return None
+    ram_rows = int(os.environ.get("FR_LEAN_WIDE_RAM_ROWS", 0))
+    return {
+        WIDE_SOURCE: CompactSourceConfig(
+            compact_dir=COMPACT_DIR_WIDE,
+            training_modalities=common.training_modalities,
+            num_samples=ram_rows if ram_rows > 0 else None,
+            in_memory=ram_rows > 0,
+        )
+    }
+
+
 def build_dataloader_config(
     common: CommonComponents, batch_size: int
 ) -> LeanDataLoaderConfig:
     """v1.3's loader settings (masking, seed, patch sizes) on the lean loader."""
     base = v13.build_dataloader_config(common)
+    preset = os.environ.get("FR_LEAN_BUCKETS", "v13_like")
     return LeanDataLoaderConfig(
         work_dir=base.work_dir,
         global_batch_size=batch_size,
@@ -102,7 +141,7 @@ def build_dataloader_config(
         token_budget=base.token_budget,
         masking_config=base.masking_config,
         tokenization_config=base.tokenization_config,
-        bucket_preset=os.environ.get("FR_LEAN_BUCKETS", "v13_like"),
+        bucket_preset=preset,
         num_io_threads=int(os.environ.get("FR_LEAN_IO_THREADS", 16)),
         bucket_max_location_queries=(
             int(os.environ["FR_LEAN_MAX_QUERIES"])
@@ -115,6 +154,7 @@ def build_dataloader_config(
             if os.environ.get("FR_LEAN_CURRICULUM_STEPS")
             else None
         ),
+        extra_sources=build_extra_sources(common, BUCKET_PRESETS[preset]),
     )
 
 

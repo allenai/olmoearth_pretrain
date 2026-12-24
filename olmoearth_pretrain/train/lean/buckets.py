@@ -41,6 +41,13 @@ class LeanBucket(Config):
             a much larger shape (e.g. the 16x16 px eval geometry at patch size 1) fit
             in memory next to the others. The step's loss is a mean over its samples,
             as for any batch size, so these steps carry fewer samples, not less weight.
+        batch_fraction: Instead of ``batch_size``: this fraction of the loader's
+            ``global_batch_size`` (rounded, at least 1), so a preset keeps its per-step
+            cost balance at any global batch.
+        source: Name of the compact crop set the bucket's samples come from: None
+            (default) = the loader's main set; otherwise one of the loader's
+            ``extra_sources`` (e.g. ``"wide"``, a set of larger crops for grids that do
+            not fit the main set's crops).
     """
 
     patch_size: int
@@ -49,6 +56,8 @@ class LeanBucket(Config):
     location_query_patch_size: int | None = None
     weight: float = 1.0
     batch_size: int | None = None
+    batch_fraction: float | None = None
+    source: str | None = None
 
     @property
     def pixels(self) -> int:
@@ -94,9 +103,18 @@ class LeanBucket(Config):
             raise ValueError(f"bucket weight must be positive, got {self.weight}")
         if self.batch_size is not None and self.batch_size < 1:
             raise ValueError(f"bucket batch_size must be >= 1, got {self.batch_size}")
+        if self.batch_fraction is not None:
+            if self.batch_size is not None:
+                raise ValueError("set batch_size or batch_fraction, not both")
+            if not 0 < self.batch_fraction <= 1:
+                raise ValueError(
+                    f"bucket batch_fraction must be in (0, 1], got {self.batch_fraction}"
+                )
 
     def resolved_batch_size(self, global_batch_size: int) -> int:
         """Samples in this bucket's steps under a loader's ``global_batch_size``."""
+        if self.batch_fraction is not None:
+            return max(1, round(global_batch_size * self.batch_fraction))
         if self.batch_size is None:
             return global_batch_size
         if self.batch_size > global_batch_size:
@@ -107,9 +125,19 @@ class LeanBucket(Config):
         return self.batch_size
 
     def __str__(self) -> str:
-        """Short name, e.g. ``ps2_g8_t12_q1`` (``_b16`` appended with a batch size)."""
+        """Short name, e.g. ``ps2_g8_t12_q1``.
+
+        ``_b16`` is appended with a batch size, ``_f0.5`` with a batch fraction and
+        ``@wide`` with a source other than the main one.
+        """
         name = f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
-        return name if self.batch_size is None else f"{name}_b{self.batch_size}"
+        if self.batch_size is not None:
+            name += f"_b{self.batch_size}"
+        if self.batch_fraction is not None:
+            name += f"_f{self.batch_fraction:g}"
+        if self.source is not None:
+            name += f"@{self.source}"
+        return name
 
 
 def _buckets(rows: list[tuple[int, int, int, int, float]]) -> list[LeanBucket]:
@@ -247,6 +275,32 @@ EVAL_PS124: list[LeanBucket] = _eval_ps124(0.23, 0.04, 0.04)
 # the samples/s of ``v13_like``).
 EVAL_PS124_HEAVY: list[LeanBucket] = _eval_ps124(0.45, 0.22, 0.27)
 
+# Name of the compact crop set of larger crops (64x64 px, ``fr_c64``) that buckets over
+# the main set's 32 px read (``LeanDataLoaderConfig.extra_sources``).
+WIDE_SOURCE = "wide"
+
+# ``v13_like`` plus ~12% of the steps at a larger spatial extent, read from the 64 px
+# set: ps4 16x16 tokens (64 px; PASTIS / m-eurosat tile at the eval patch size) and 12x12
+# (48 px), ps8 8x8 (64 px, the same extent at a quarter of the tokens). ``v13_like``
+# never exceeds 32 px (8x8 tokens at ps4), so 64 px evals see out-of-distribution token
+# counts and RoPE positions. Timesteps follow the v1.3 sampler's token budget on 128 px
+# tiles (grid^2 x T <~ 512: g16 t2, g12 t4, g8 t8) and location queries its 512-query cap
+# (q4; plus a q2 share at g16 with 1,024 queries). Each bucket takes a fraction of the
+# global batch so its step costs about the ``v13_like`` mean (planned with a linear cost
+# model fitted on the ViT-S 256/step bench, ``ms ~ 10 + 0.305 enc + 0.104 dec + 0.098
+# queries``). Measured (lean ViT-S, Muon, exact flags, 256/step, 1 H100; W&B 822yc718):
+# 12.7% of the steps wide, 113.6 ms/step (1.04x ``v13_like``'s 109.5) and 2,063
+# samples/s (0.88x: the wide steps carry 64-128 samples), wide steps ~1.0-1.3x the mean
+# step (g16 q4 ~1.0x, the others ~1.2-1.3x), +2.2 GiB reserved GPU memory.
+V13_LIKE_WIDE: list[LeanBucket] = [
+    *(dataclasses.replace(b) for b in V13_LIKE),
+    LeanBucket(4, 16, 2, 4, weight=0.30, batch_fraction=0.25, source=WIDE_SOURCE),
+    LeanBucket(4, 16, 2, 2, weight=0.20, batch_fraction=0.25, source=WIDE_SOURCE),
+    LeanBucket(4, 12, 4, 4, weight=0.30, batch_fraction=0.375, source=WIDE_SOURCE),
+    LeanBucket(8, 8, 8, 4, weight=0.15, batch_fraction=0.375, source=WIDE_SOURCE),
+    LeanBucket(8, 8, 8, 8, weight=0.15, batch_fraction=0.5, source=WIDE_SOURCE),
+]
+
 BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like": V13_LIKE,
     "v13_small": V13_SMALL,
@@ -254,6 +308,7 @@ BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like_eval": V13_LIKE_EVAL,
     "eval_ps124": EVAL_PS124,
     "eval_ps124_heavy": EVAL_PS124_HEAVY,
+    "v13_like_wide": V13_LIKE_WIDE,
 }
 
 
@@ -395,12 +450,15 @@ def cap_location_queries(
     A bucket over the cap gets the smallest location-query patch size that divides its
     patch size, is at least its current one and keeps it under the cap (the patch size
     itself, one query per token, if none does). Buckets that become identical are merged,
-    their weights summed (buckets with different batch sizes are kept apart). None returns
-    the buckets unchanged.
+    their weights summed (buckets with different batch sizes or sources are kept apart).
+    None returns the buckets unchanged.
     """
     if max_queries is None:
         return list(buckets)
-    merged: dict[tuple[tuple[int, int, int, int], int | None], LeanBucket] = {}
+    merged: dict[
+        tuple[tuple[int, int, int, int], int | None, float | None, str | None],
+        LeanBucket,
+    ] = {}
     for bucket in buckets:
         q = bucket.query_patch_size
         if bucket.num_location_queries > max_queries:
@@ -411,15 +469,8 @@ def cap_location_queries(
                 and (bucket.pixels // d) ** 2 <= max_queries
             ]
             q = choices[0] if choices else bucket.patch_size
-        new = LeanBucket(
-            patch_size=bucket.patch_size,
-            grid=bucket.grid,
-            timesteps=bucket.timesteps,
-            location_query_patch_size=q,
-            weight=bucket.weight,
-            batch_size=bucket.batch_size,
-        )
-        key = (new.key, new.batch_size)
+        new = dataclasses.replace(bucket, location_query_patch_size=q)
+        key = (new.key, new.batch_size, new.batch_fraction, new.source)
         if key in merged:
             merged[key].weight += new.weight
         else:

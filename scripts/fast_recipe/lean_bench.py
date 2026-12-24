@@ -44,6 +44,7 @@ from v1_2.base import _tokenization_config  # noqa: E402
 from v1_3 import base as v13  # noqa: E402
 
 from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
+    CompactSource,
     CompactSourceConfig,
     LeanDataLoader,
 )
@@ -51,6 +52,7 @@ from olmoearth_pretrain.datatypes import MaskValue  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
 from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     BUCKET_PRESETS,
+    WIDE_SOURCE,
     LeanBucket,
     cap_location_queries,
 )
@@ -70,6 +72,8 @@ SIZES = {
 }
 H100_BF16_DENSE = 989e12
 COMPACT = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
+# The 64 px set that buckets with source "wide" read (e.g. preset v13_like_wide).
+COMPACT_WIDE = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c64"
 
 
 class StubTrainer:
@@ -153,6 +157,21 @@ def parse_buckets(args: argparse.Namespace) -> list[LeanBucket]:
             )
         return out
     return list(BUCKET_PRESETS[args.preset])
+
+
+def wide_sources(
+    args: argparse.Namespace, common: Any, buckets: list[LeanBucket]
+) -> dict[str, CompactSource]:
+    """The wide set (``args.wide_dir``, pread) if any bucket reads it."""
+    if not any(b.source == WIDE_SOURCE for b in buckets):
+        return {}
+    wide = CompactSourceConfig(
+        compact_dir=args.wide_dir,
+        training_modalities=common.training_modalities,
+        num_samples=args.wide_rows,
+    ).build()
+    wide.prepare()
+    return {WIDE_SOURCE: wide}
 
 
 def sync(device: torch.device) -> None:
@@ -325,6 +344,14 @@ def main() -> None:
     p.add_argument("--num-samples", type=int, default=20000)
     p.add_argument("--in-memory", action="store_true")
     p.add_argument("--compact-dir", default=COMPACT)
+    p.add_argument(
+        "--wide-dir",
+        default=COMPACT_WIDE,
+        help="64 px set for buckets with source 'wide' (opened only if one is used)",
+    )
+    p.add_argument(
+        "--wide-rows", type=int, default=None, help="rows of the wide set (pread)"
+    )
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--no-graphs", action="store_true")
     p.add_argument("--base-forward-compile", action="store_true")
@@ -413,6 +440,7 @@ def main() -> None:
     dl_config = v13.build_dataloader_config(common)
     loader = LeanDataLoader(
         source=source,
+        extra_sources=wide_sources(args, common, buckets),
         work_dir=UPath(os.path.join(tempfile.gettempdir(), "lean_bench")),
         global_batch_size=args.batch,
         buckets=buckets,

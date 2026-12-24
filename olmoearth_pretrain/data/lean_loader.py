@@ -7,7 +7,9 @@ written by the fr-data branch's ``build_compact_crops.py``). This module only re
 Per step the loader draws one :class:`~olmoearth_pretrain.train.lean.buckets.LeanBucket`
 (with the bucket weights, or with progress-dependent probabilities from an opt-in
 :class:`~olmoearth_pretrain.train.lean.curriculum.BucketCurriculum`) and
-``global_batch_size`` rows (the bucket's own ``batch_size``, if set, of the step's rows),
+``global_batch_size`` rows (the bucket's own ``batch_size``, if set, of the step's rows;
+from the bucket's ``source`` when it names one of the loader's extra sets, e.g. a set of
+64x64 crops for grids larger than the main set's 32 px),
 then on the CPU only chooses each sample's crop window and
 timestep window from the index arrays, with the same rules as
 ``CompactCropDataset.__getitem__`` (and so ``OlmoEarthDataset``): the cropped timeline
@@ -28,6 +30,7 @@ import os
 import queue
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -337,6 +340,24 @@ class CompactSource:
             raise OSError(f"short read of {name} row {row}")
 
 
+def _check_compatible(main: CompactSource, extra: CompactSource, name: str) -> None:
+    """An extra source must ship the main source's modalities in the same layout."""
+    if extra.training_modalities != main.training_modalities:
+        raise ValueError(
+            f"extra source {name!r} has training modalities {extra.training_modalities}, "
+            f"the main source {main.training_modalities}"
+        )
+    for modality in main.training_modalities:
+        if extra.storage_dtype[modality] != main.storage_dtype[modality] or (
+            extra.row_shape(modality)[2:] != main.row_shape(modality)[2:]
+        ):
+            raise ValueError(
+                f"extra source {name!r} stores {modality} as "
+                f"{extra.storage_dtype[modality]} {extra.row_shape(modality)}, the main "
+                f"source as {main.storage_dtype[modality]} {main.row_shape(modality)}"
+            )
+
+
 @dataclass
 class LeanRawBatch:
     """One lean step's batch: pinned raw crops and the per-sample windows.
@@ -401,6 +422,13 @@ class LeanDataLoader(DataLoaderBase):
     the step's seeded generator, as without a curriculum: the same seed and progress
     give the same bucket and windows, and progress values that give the same
     probabilities give exactly the batches the fixed-weight loader gives.
+
+    ``extra_sources`` (default none) are further compact crop sets, by name, with the
+    same modalities and storage dtypes as ``source``; a bucket whose ``source`` names
+    one reads its rows from it (e.g. 64x64 crops for 48-64 px buckets). The epoch is
+    ``source``'s; an extra set's rows for step ``s`` are the next rows of a per-epoch
+    permutation of that set from position ``s * global_batch_size`` (wrapping), so each
+    step's rows depend only on the seed, epoch and step, as for the main set.
     """
 
     def __init__(
@@ -422,6 +450,7 @@ class LeanDataLoader(DataLoaderBase):
         curriculum: BucketCurriculum | None = None,
         curriculum_steps: int | None = None,
         progress_fn: Callable[[], float] | None = None,
+        extra_sources: dict[str, CompactSource] | None = None,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -436,12 +465,25 @@ class LeanDataLoader(DataLoaderBase):
         if not buckets:
             raise ValueError("the lean loader needs at least one bucket")
         self.dataset = source
+        self.extra_sources: dict[str, CompactSource] = dict(extra_sources or {})
+        for name, extra in self.extra_sources.items():
+            _check_compatible(source, extra, name)
+            extra.prepare()  # no-op when prepared
         self.buckets = list(buckets)
         for bucket in self.buckets:
-            bucket.validate(crop_px=source.crop_px, max_patch_size=max_patch_size)
+            bucket_source = self.source_of(bucket)
+            bucket.validate(
+                crop_px=bucket_source.crop_px, max_patch_size=max_patch_size
+            )
             if bucket.timesteps > MAX_SEQUENCE_LENGTH:
                 raise ValueError(f"bucket {bucket} has more than 12 timesteps")
-            bucket.resolved_batch_size(global_batch_size)  # at most the global batch
+            # At most the global batch, and at most the rows of an extra source.
+            rows = bucket.resolved_batch_size(global_batch_size)
+            if bucket.source is not None and rows > len(bucket_source):
+                raise ValueError(
+                    f"bucket {bucket} takes {rows} rows per step, source "
+                    f"{bucket.source!r} has {len(bucket_source)}"
+                )
         weights = np.array([b.weight for b in self.buckets], dtype=np.float64)
         self.bucket_probs = weights / weights.sum()
         if curriculum_steps is not None and curriculum_steps < 1:
@@ -476,7 +518,15 @@ class LeanDataLoader(DataLoaderBase):
         self.prefetch_batches = prefetch_batches
         self._pool: ThreadPoolExecutor | None = None
         self._perm: np.ndarray | None = None
+        self._extra_perms: dict[str, np.ndarray] = {}
         self._mock_cache: dict[int, LeanBatch] = {}
+        for name, extra in self.extra_sources.items():
+            used = [str(b) for b in self.buckets if b.source == name]
+            logger.info(
+                f"lean loader: extra source {name!r} ({extra.compact_dir}, "
+                f"{extra.crop_px} px, {len(extra)} rows, "
+                f"{'in RAM' if extra.in_memory else 'pread'}) for {used}"
+            )
 
     # ------------------------------------------------------------ DataLoaderBase
 
@@ -494,12 +544,25 @@ class LeanDataLoader(DataLoaderBase):
             "seed": self.seed,
             # None before the first reshuffle (the Trainer saves a step-0 checkpoint).
             "epoch": getattr(self, "_epoch", None),
+            **(
+                {
+                    "extra_source_fingerprints": {
+                        name: extra.fingerprint
+                        for name, extra in self.extra_sources.items()
+                    }
+                }
+                if self.extra_sources
+                else {}
+            ),
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Resume from :meth:`state_dict`."""
         if state_dict.get("dataset_fingerprint") != self.dataset.fingerprint:
             logger.warning("Restoring lean loader state from a different data source")
+        extra = {name: src.fingerprint for name, src in self.extra_sources.items()}
+        if state_dict.get("extra_source_fingerprints", {}) != extra:
+            logger.warning("Restoring lean loader state with different extra sources")
         self.seed = state_dict["seed"]
         self.batches_processed = state_dict["batches_processed"]
         if state_dict["epoch"] is not None:
@@ -514,6 +577,12 @@ class LeanDataLoader(DataLoaderBase):
         self._perm = np.random.default_rng([self.seed, epoch]).permutation(
             len(self.dataset)
         )
+        self._extra_perms = {
+            name: np.random.default_rng(
+                [self.seed, epoch, 2, zlib.crc32(name.encode())]
+            ).permutation(len(extra))
+            for name, extra in self.extra_sources.items()
+        }
 
     def get_mock_batch(self, bucket_index: int = 0) -> LeanBatch:
         """A synthetic batch of one bucket: every modality and timestep present."""
@@ -567,6 +636,34 @@ class LeanDataLoader(DataLoaderBase):
             )
         return self._pool
 
+    def source_of(self, bucket: LeanBucket) -> CompactSource:
+        """The compact crop set a bucket reads."""
+        if bucket.source is None:
+            return self.dataset
+        extra = self.extra_sources.get(bucket.source)
+        if extra is None:
+            raise ValueError(
+                f"bucket {bucket} reads source {bucket.source!r}, which the loader does "
+                f"not have (extra sources: {sorted(self.extra_sources)}); set "
+                "LeanDataLoaderConfig.extra_sources (recipes: FR_LEAN_COMPACT_DIR_WIDE)"
+            )
+        return extra
+
+    def step_rows(self, bucket: LeanBucket, step: int) -> np.ndarray:
+        """A step's rows (indices into its bucket's source's prepared rows).
+
+        Main source: the first ``batch`` of the step's ``global_batch_size`` slot of the
+        epoch order. Extra source: ``batch`` rows of its epoch permutation from position
+        ``step * global_batch_size``, wrapping around.
+        """
+        assert self._perm is not None
+        b = bucket.resolved_batch_size(self.global_batch_size)
+        start = step * self.global_batch_size
+        if bucket.source is None:
+            return self._perm[start : start + b]
+        perm = self._extra_perms[bucket.source]
+        return perm[(start + np.arange(b)) % len(perm)]
+
     def step_rng(self, step: int) -> np.random.Generator:
         """The generator of a step's bucket and windows (resumable, order-free)."""
         return np.random.default_rng([self.seed, self.epoch, step, 1])
@@ -617,7 +714,7 @@ class LeanDataLoader(DataLoaderBase):
         modality with a missing-timestep mask is valid only if it is in range and
         holds data; an absent modality is missing everywhere.
         """
-        src = self.dataset
+        src = self.source_of(bucket)
         b = len(rows)
         t = bucket.timesteps
         span = src.crop_px - bucket.pixels + 1
@@ -662,7 +759,7 @@ class LeanDataLoader(DataLoaderBase):
         }
 
     def _alloc_raw(self, bucket: LeanBucket, batch: int) -> dict[str, torch.Tensor]:
-        src = self.dataset
+        src = self.source_of(bucket)
         pin = torch.cuda.is_available()
         raw = {}
         for name in src.training_modalities:
@@ -711,12 +808,11 @@ class LeanDataLoader(DataLoaderBase):
         bucket = self.buckets[bucket_index]
         # A bucket with its own (smaller) batch size takes the first rows of the step's
         # global_batch_size rows, so every step keeps its place in the epoch's order.
-        b = bucket.resolved_batch_size(self.global_batch_size)
-        start = step * self.global_batch_size
-        rows = self._perm[start : start + b]
+        rows = self.step_rows(bucket, step)
+        b = len(rows)
         plan = self.plan(bucket, rows, rng)
         raw = self._alloc_raw(bucket, b)
-        src = self.dataset
+        src = self.source_of(bucket)
         assert src.sample_indices is not None
         stored_rows = src.sample_indices[rows]
         mt_index = {m: i for i, m in enumerate(src.multitemporal)}
@@ -744,7 +840,7 @@ class LeanDataLoader(DataLoaderBase):
     def _synthetic_batch(self, bucket_index: int) -> LeanBatch:
         """Random raw values, every modality and timestep present."""
         bucket = self.buckets[bucket_index]
-        src = self.dataset
+        src = self.source_of(bucket)
         b = bucket.resolved_batch_size(self.global_batch_size)
         rng = np.random.default_rng([self.seed, 7, bucket_index])
         raw = self._alloc_raw(bucket, b)
@@ -802,6 +898,9 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             None (default) or ``"none"``: fixed probabilities = the bucket weights.
         curriculum_steps: Drive the curriculum by ``global step / curriculum_steps``
             instead of the wall-clock time-budget progress (seed-only bucket sequence).
+        extra_sources: Further compact crop sets by name, for buckets whose ``source``
+            names them (e.g. ``{"wide": <64 px set>}`` for the ``v13_like_wide`` preset).
+            Same modalities as the main set. None: the main set only.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -811,6 +910,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     bucket_max_location_queries: int | None = None
     curriculum: str | None = None
     curriculum_steps: int | None = None
+    extra_sources: dict[str, CompactSourceConfig] | None = None
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -830,6 +930,10 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
         self.validate()
         dataset.prepare()
         assert self.masking_config is not None
+        extra_sources = {}
+        for name, config in (self.extra_sources or {}).items():
+            extra_sources[name] = config.build()
+            extra_sources[name].prepare()
         return LeanDataLoader(
             source=dataset,
             work_dir=self.work_dir_upath,
@@ -846,4 +950,5 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             dp_rank=get_rank(dp_process_group),
             curriculum=get_curriculum(self.curriculum),
             curriculum_steps=self.curriculum_steps,
+            extra_sources=extra_sources,
         )

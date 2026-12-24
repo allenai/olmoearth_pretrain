@@ -83,36 +83,36 @@ def masking_config() -> MaskingConfig:
     )
 
 
-@pytest.fixture(scope="module")
-def compact_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A small compact crop set with varied missing data."""
-    root = tmp_path_factory.mktemp("compact")
-    rng = np.random.default_rng(0)
-    (root / "index").mkdir()
-    present = np.ones((ROWS, len(MODALITIES)), dtype=bool)
-    present[:, 1:] = rng.random((ROWS, len(MODALITIES) - 1)) > 0.15
-    has_mask = rng.random((ROWS, 3)) > 0.1
-    masks = rng.random((ROWS, 3, 12)) > 0.3
+def write_compact_set(
+    root: Path, crop: int = CROP, rows: int = ROWS, seed: int = 0
+) -> Path:
+    """Write a small compact crop set with varied missing data to ``root``."""
+    rng = np.random.default_rng(seed)
+    (root / "index").mkdir(parents=True)
+    present = np.ones((rows, len(MODALITIES)), dtype=bool)
+    present[:, 1:] = rng.random((rows, len(MODALITIES) - 1)) > 0.15
+    has_mask = rng.random((rows, 3)) > 0.1
+    masks = rng.random((rows, 3, 12)) > 0.3
     masks[3] = False  # a sample whose masked modalities have no data
     masks[4, :, :5] = False  # a short timeline
     masks[4, :, 9:] = False
     has_mask[5] = False  # no masks at all
     filled = np.where(has_mask[..., None], masks, True)
-    timestamps = np.zeros((ROWS, 12, 3), dtype=np.int32)
+    timestamps = np.zeros((rows, 12, 3), dtype=np.int32)
     timestamps[..., 0] = 1
     timestamps[..., 1] = np.arange(12) % 12
-    timestamps[..., 2] = 2020 + rng.integers(0, 3, size=(ROWS, 1))
+    timestamps[..., 2] = 2020 + rng.integers(0, 3, size=(rows, 1))
     index = {
         "present": present,
         "timestamps": timestamps,
-        "num_timestamps": np.full(ROWS, 12, dtype=np.int8),
+        "num_timestamps": np.full(rows, 12, dtype=np.int8),
         "has_mask": has_mask,
         "masks": masks,
         "filled": filled,
-        "latlon": np.zeros((ROWS, 2), dtype=np.float32),
-        "source_index": np.arange(ROWS),
-        "crop_hw": np.zeros((ROWS, 2), dtype=np.int16),
-        "valid": np.ones(ROWS, dtype=bool),
+        "latlon": np.zeros((rows, 2), dtype=np.float32),
+        "source_index": np.arange(rows),
+        "crop_hw": np.zeros((rows, 2), dtype=np.int16),
+        "valid": np.ones(rows, dtype=bool),
     }
     for name, arr in index.items():
         np.save(root / "index" / f"{name}.npy", arr)
@@ -122,7 +122,7 @@ def compact_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         c = Modality.get(name).num_bands
         dtype = np.dtype(STORAGE[name])
         arr = np.lib.format.open_memmap(
-            root / f"{name}.npy", mode="w+", dtype=dtype, shape=(ROWS, CROP, CROP, t, c)
+            root / f"{name}.npy", mode="w+", dtype=dtype, shape=(rows, crop, crop, t, c)
         )
         if dtype.kind == "f":
             arr[...] = rng.normal(-12, 4, size=arr.shape).astype(dtype)
@@ -136,14 +136,20 @@ def compact_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         meta_modalities.append({"name": name, "storage_dtype": dtype.name})
     meta = {
         "format_version": 1,
-        "build_id": "test",
-        "crop_px": CROP,
-        "num_rows": ROWS,
+        "build_id": f"test-{crop}-{rows}-{seed}",
+        "crop_px": crop,
+        "num_rows": rows,
         "modalities": meta_modalities,
         "multitemporal_modalities": MT,
     }
     (root / "meta.json").write_text(json.dumps(meta))
     return root
+
+
+@pytest.fixture(scope="module")
+def compact_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A small compact crop set with varied missing data."""
+    return write_compact_set(tmp_path_factory.mktemp("compact"))
 
 
 def make_loader(
@@ -492,10 +498,11 @@ def test_token_bounds_are_tight_on_full_data() -> None:
 
 
 def test_presets_validate() -> None:
-    """Every preset bucket fits 32 px crops and the model's patch sizes."""
+    """Every preset bucket fits its set's crops (32 px; wide: 64 px) and patch sizes."""
     for buckets in BUCKET_PRESETS.values():
         for bucket in buckets:
-            bucket.validate(crop_px=32, max_patch_size=8)
+            crop_px = 32 if bucket.source is None else 64
+            bucket.validate(crop_px=crop_px, max_patch_size=8)
 
 
 def test_loss_truncation_is_exact() -> None:
