@@ -232,6 +232,13 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             supervision heads predict at the target resolution directly instead of
             ``max_patch_size^2`` sub-pixels per location token that are then bilinearly
             resized (``SupervisionHead._direct_prediction``).
+        flash_varlen_attention: Exact speed-up (same losses and gradients up to float
+            rounding): the encoder's padded self-attention, and with
+            ``skip_unused_tokens`` the AttentionPooler's read of the compacted tokens,
+            run as flash-attn varlen segments (each sample's valid tokens, then its
+            padding; ``attention.padded_varlen_attention``) instead of SDPA with a
+            key-padding mask, which takes the slower memory-efficient kernel. Needs
+            flash-attn on CUDA (CPU: an equivalent masked reference, for tests).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -254,6 +261,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     dense_same_sample_negatives: bool = True
     skip_unused_tokens: bool = False
     supervision_direct: bool = False
+    flash_varlen_attention: bool = False
 
     def build(
         self,
@@ -302,6 +310,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         dense_same_sample_negatives: bool = True,
         skip_unused_tokens: bool = False,
         supervision_direct: bool = False,
+        flash_varlen_attention: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -343,6 +352,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if head is None:
                 raise ValueError("supervision_direct needs supervision heads")
             head.direct_resolution = True
+        self.flash_varlen_attention = flash_varlen_attention
+        if flash_varlen_attention:
+            self._enable_flash_varlen_attention()
         self._init_views(
             num_views,
             view_contrast,
@@ -371,6 +383,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
 
     # ------------------------------------------------------------------ setup
+
+    def _enable_flash_varlen_attention(self) -> None:
+        """Turn on the encoder's padded varlen attention (see the config)."""
+        from olmoearth_pretrain.nn import attention
+
+        encoder = self.model.encoder
+        if not hasattr(encoder, "padded_varlen_attn"):
+            raise ValueError(
+                f"flash_varlen_attention: {type(encoder).__name__} has no padded "
+                "varlen attention"
+            )
+        if self.device.type == "cuda" and attention.flash_attn is None:
+            raise ValueError("flash_varlen_attention needs flash-attn installed")
+        encoder.padded_varlen_attn = True
 
     def _init_views(
         self,

@@ -270,7 +270,7 @@ def annotate_model(module: Any) -> RangeAnnotator:
     return ann
 
 
-def attribute(prof: Any) -> dict[str, float]:
+def attribute(prof: Any, detail: dict[str, Any] | None = None) -> dict[str, float]:
     """GPU kernel ms per component (forward by range, backward by sequence number).
 
     A kernel launched inside an ``autograd::engine::evaluate_function`` event is
@@ -329,6 +329,7 @@ def attribute(prof: Any) -> dict[str, float]:
         ):
             seq_to_label[seq] = innermost(e.time_range.start)
     out: dict[str, float] = defaultdict(float)
+    ops: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     # CPU smoke tests have no kernels: attribute the ops' own CPU time instead.
     use_cpu = not any(e.kernels for e in events)
     for e in events:
@@ -336,15 +337,26 @@ def attribute(prof: Any) -> dict[str, float]:
             if e.name.startswith(("R::", "autograd::engine")):
                 continue
             ms = e.self_cpu_time_total / 1e3
+            cats = [("cpu", ms)]
         elif not e.kernels:
             continue
         else:
-            ms = sum(k.duration for k in e.kernels) / 1e3
+            cats = [(kernel_category(k.name), k.duration / 1e3) for k in e.kernels]
+            ms = sum(c[1] for c in cats)
         ev = enclosing_eval(e)
         if ev is not None:
-            out[seq_to_label.get(ev.sequence_nr, "unmapped") + ".bwd"] += ms
+            label = seq_to_label.get(ev.sequence_nr, "unmapped") + ".bwd"
+            op = ev.name.split(": ")[-1]
         else:
-            out[innermost(e.time_range.start) + ".fwd"] += ms
+            label = innermost(e.time_range.start) + ".fwd"
+            parent = e.cpu_parent.name if e.cpu_parent is not None else ""
+            op = f"{parent} > {e.name}" if parent else e.name
+        out[label] += ms
+        for cat, cms in cats:
+            ops[label][f"{op} [{cat}]"] += cms
+    if detail is not None:
+        for label, d in ops.items():
+            detail[label] = dict(sorted(d.items(), key=lambda kv: -kv[1])[:20])
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
@@ -377,6 +389,9 @@ def main() -> None:
         "--cpu", action="store_true", help="smoke test: CPU, eager, fp32, no graphs"
     )
     p.add_argument("--max-buckets", type=int, default=None, help="first n buckets")
+    p.add_argument(
+        "--only-buckets", default=None, help="comma-separated bucket indices to keep"
+    )
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cuda = not args.cpu
@@ -391,6 +406,9 @@ def main() -> None:
     torch.manual_seed(args.seed)
     preset = args.preset or os.environ.get("FR_LEAN_BUCKETS", "v13_like")
     buckets = list(BUCKET_PRESETS[preset])[: args.max_buckets]
+    if args.only_buckets:
+        keep = {int(i) for i in args.only_buckets.split(",")}
+        buckets = [b for i, b in enumerate(buckets) if i in keep]
     weights = np.array([b.weight for b in buckets], dtype=np.float64)
     weights /= weights.sum()
     results: dict[str, Any] = {
@@ -532,7 +550,13 @@ def main() -> None:
                     ) as prof:
                         module._step(state)
                         sync()
-                    entry["attrib_ms"] = attribute(prof)
+                    detail: dict[str, Any] = {}
+                    entry["attrib_ms"] = attribute(prof, detail)
+                    entry["attrib_ops"] = detail
+                    if i == args.trace_bucket:
+                        prof.export_chrome_trace(
+                            os.path.join(out_dir, f"trace_eager_{bucket}.json")
+                        )
                     entry["attrib_total_ms"] = sum(entry["attrib_ms"].values())
                     acts = device_activities(prof)
                     entry["eager_kernels"] = summarize_kernels(acts, 1)

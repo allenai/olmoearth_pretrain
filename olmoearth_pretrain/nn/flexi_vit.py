@@ -27,7 +27,10 @@ from olmoearth_pretrain.datatypes import (
 )
 from olmoearth_pretrain.nn.attention import (
     Block,
+    VarlenSegments,
+    full_segments,
     mlp_act_layer,
+    padded_segments,
     zero_init_residual_branches,
 )
 from olmoearth_pretrain.nn.encodings import (
@@ -1860,6 +1863,7 @@ class AttentionPooler(nn.Module):
         patch_size: int,
         gsd_ratio: float,
         location_query_patch_size: int | None = None,
+        visible_prefix: bool = False,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         """Pool the (visible) patch tokens onto the location-query grid.
 
@@ -1879,6 +1883,10 @@ class AttentionPooler(nn.Module):
                 (:meth:`build_location_query_positions`), so ``s = 1`` gives one query per
                 pixel. The reads are global, so only the grid and its positions
                 change. None = ``p``, one query per token.
+            visible_prefix: ``visible_mask`` is a prefix mask (each row's valid tokens
+                first, as the encoder's compacted tokens): run the reads as flash-attn
+                varlen segments instead of SDPA with the key mask (exact up to float
+                rounding; ``attention.padded_varlen_attention``).
 
         Returns:
             location_tokens: ``[B, n_h, n_w, pooler_dim]`` (with ``location_query_patch_size``,
@@ -1938,14 +1946,23 @@ class AttentionPooler(nn.Module):
         read_attn_mask: Tensor | None = (
             visible_mask.bool() if visible_mask is not None else None
         )
+        read_kwargs: dict[str, Any] = {"attn_mask": read_attn_mask}
+        if visible_prefix and read_attn_mask is not None:
+            segments: VarlenSegments = (
+                full_segments(batch_size, num_queries, reference_tokens.device),
+                padded_segments(read_attn_mask),
+                num_queries,
+                read_attn_mask.shape[1],
+            )
+            read_kwargs = {"varlen_segments": segments}
 
         def read(queries: Tensor, i: int, blk: nn.Module, kv: Tensor) -> Tensor:
             out = blk(
                 x=queries,
                 y=kv,
-                attn_mask=read_attn_mask,
                 rope_positions=location_query_positions,
                 rope_positions_y=patch_positions,
+                **read_kwargs,
             )
             return out
 
@@ -2245,6 +2262,11 @@ class Encoder(FlexiVitBase):
         self.num_register_tokens = num_register_tokens
         self.has_register_tokens = num_register_tokens > 0
         self.log_token_norm_stats = log_token_norm_stats
+        # Exact speed-up, set by the lean train module (off by default): the padded
+        # self-attention (and the AttentionPooler's compact read) as flash-attn varlen
+        # segments instead of SDPA with a key-padding mask
+        # (attention.padded_varlen_attention).
+        self.padded_varlen_attn = False
         if self.has_register_tokens:
             self.register_tokens = nn.Parameter(
                 torch.zeros(num_register_tokens, embedding_size)
@@ -2739,6 +2761,25 @@ class Encoder(FlexiVitBase):
             fast_pass=fast_pass,
         )
 
+        # Keyword only when on, so the blocks are called exactly as before otherwise.
+        block_kwargs: dict[str, Any] = {}
+        if (
+            self.padded_varlen_attn
+            and attn_mask is not None
+            and not self.use_flash_attn
+            and not self.has_register_tokens
+        ):
+            # remove_masked_tokens sorts each row's visible tokens first, so new_mask
+            # is a prefix mask: the rows split into valid and padding segments.
+            segments = padded_segments(new_mask.bool())
+            block_kwargs["varlen_segments"] = (
+                segments,
+                segments,
+                new_mask.shape[1],
+                new_mask.shape[1],
+            )
+            attn_mask = None
+
         if self.has_register_tokens:
             tokens, attn_mask = self.add_register_tokens_and_masks(tokens, attn_mask)
             if positions is not None:
@@ -2769,6 +2810,7 @@ class Encoder(FlexiVitBase):
                 # we will have to specify k and q lens for cross attention
                 attn_mask=attn_mask,
                 rope_positions=positions,
+                **block_kwargs,
             )
 
         if self.has_register_tokens:
@@ -2807,6 +2849,7 @@ class Encoder(FlexiVitBase):
         if self.attention_pooler is not None:
             spatial_grid = self._patch_grid_hw(tokens_only_dict)
             pooler_tokens, pooler_mask = tokens, bool_mask
+            pooler_kwargs: dict[str, Any] = {}
             if (
                 compact_pooler_read
                 and bool_mask is not None
@@ -2819,6 +2862,9 @@ class Encoder(FlexiVitBase):
                 pooler_kv_positions = self.gather_unmasked(
                     pooler_kv_positions, indices, new_mask
                 )
+                if self.padded_varlen_attn:
+                    # A prefix mask too: the reads as varlen segments.
+                    pooler_kwargs["visible_prefix"] = True
             location_tokens, location_query_positions, student_location_tokens = (
                 self.attention_pooler(
                     patch_tokens=pooler_tokens,
@@ -2831,6 +2877,7 @@ class Encoder(FlexiVitBase):
                     )
                     * self.rope_coordinate_scale,
                     location_query_patch_size=location_query_patch_size,
+                    **pooler_kwargs,
                 )
             )
             location_token_output = {

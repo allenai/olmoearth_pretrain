@@ -97,6 +97,122 @@ def dispatch_flash_attn(
         )
 
 
+# (cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k) of padded_varlen_attention.
+VarlenSegments = tuple[torch.Tensor, torch.Tensor, int, int]
+
+
+def padded_segments(mask: torch.Tensor) -> torch.Tensor:
+    """Flash-attn varlen offsets for padded rows whose valid tokens come first.
+
+    ``mask``: bool ``[B, N]``, each row a prefix of True (valid) then False (padding),
+    as the encoder's sorted token masks are. The ``B * N`` flattened rows are cut into
+    ``2B`` segments: row ``i``'s valid prefix, then its padding (either may be empty).
+
+    Returns:
+        int32 ``[2B + 1]`` cumulative offsets.
+    """
+    b, n = mask.shape
+    lengths = mask.sum(-1, dtype=torch.int32)
+    starts = torch.arange(b, device=mask.device, dtype=torch.int32) * n
+    offsets = torch.stack([starts, starts + lengths], dim=1).reshape(-1)
+    return torch.cat([offsets, offsets.new_full((1,), b * n)])
+
+
+def full_segments(b: int, n: int, device: torch.device) -> torch.Tensor:
+    """Offsets for ``B`` unpadded rows of ``n`` tokens in :func:`padded_segments`' layout.
+
+    Row ``i`` is segment ``2i``; segment ``2i + 1`` is empty, so these pair with
+    :func:`padded_segments` of the other side of a cross-attention.
+    """
+    starts = torch.arange(b, device=device, dtype=torch.int32) * n
+    offsets = torch.stack([starts, starts + n], dim=1).reshape(-1)
+    return torch.cat([offsets, offsets.new_full((1,), b * n)])
+
+
+def padded_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    dropout_p: float = 0.0,
+) -> torch.Tensor:
+    """Attention over padded ``[B, H, N, d]`` tensors, run as flash-attn varlen segments.
+
+    The rows are flattened to ``[B * N, H, d]`` and attend within the segments that
+    ``cu_seqlens_q`` / ``cu_seqlens_k`` delimit (:func:`padded_segments`,
+    :func:`full_segments`), so no mask is needed: with padding segments of their own,
+    the padded rows attend only to each other. For a valid row that is exactly what a
+    key-padding mask gives it (up to float rounding); a padded row's output differs
+    from the masked one, which is harmless when, as in the encoder, padded rows never
+    reach a valid row or a loss (then they get zero gradient either way, and pass none
+    on). Under autocast the inputs are cast to the autocast dtype, as SDPA's are.
+
+    Returns:
+        ``[B, H, Nq, d]`` (a transposed view of a ``[B, Nq, H, d]`` tensor).
+    """
+    b, h, nq, d = q.shape
+    nk = k.shape[2]
+    if not q.is_cuda:
+        return _segment_masked_attention(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, dropout_p
+        )
+    if flash_attn is None:
+        raise RuntimeError("padded varlen attention needs flash-attn")
+    dtype = q.dtype
+    if torch.is_autocast_enabled(q.device.type):
+        dtype = torch.get_autocast_dtype(q.device.type)
+
+    def flat(t: torch.Tensor, n: int) -> torch.Tensor:
+        return t.transpose(1, 2).reshape(b * n, h, d).to(dtype)
+
+    out = flash_attn.flash_attn_varlen_func(
+        flat(q, nq),
+        flat(k, nk),
+        flat(v, nk),
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p=dropout_p,
+        softmax_scale=softmax_scale,
+        causal=False,
+    )
+    return out.view(b, nq, h, d).transpose(1, 2)
+
+
+def _segment_masked_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    softmax_scale: float,
+    dropout_p: float,
+) -> torch.Tensor:
+    """:func:`padded_varlen_attention`'s result with SDPA and a segment mask (CPU tests).
+
+    A query row attends to the key rows of its own segment. Rows of an empty-keyed
+    segment get zeros, as flash-attn gives them.
+    """
+    b, _, nq, _ = q.shape
+    nk = k.shape[2]
+    rows_q = torch.arange(b * nq, device=q.device)
+    rows_k = torch.arange(b * nk, device=k.device)
+    seg_q = torch.searchsorted(cu_seqlens_q.long(), rows_q, right=True).view(b, nq)
+    seg_k = torch.searchsorted(cu_seqlens_k.long(), rows_k, right=True).view(b, nk)
+    mask = seg_q[:, None, :, None] == seg_k[:, None, None, :]
+    scores = (q @ k.transpose(-2, -1)) * softmax_scale
+    # A finite fill keeps empty rows finite (then zeroed), forward and backward.
+    scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+    probs = F.dropout(scores.softmax(dim=-1), p=dropout_p)
+    out = probs @ v
+    return torch.where(mask.any(-1, keepdim=True), out, torch.zeros_like(out))
+
+
 class Attention(nn.Module):
     """Multi-head attention module with optional cross-attention support.
 
@@ -238,6 +354,7 @@ class Attention(nn.Module):
         max_seqlen_q: int | None = None,
         max_seqlen_k: int | None = None,
         attn_mask: torch.Tensor | None = None,
+        varlen_segments: VarlenSegments | None = None,
     ) -> torch.Tensor:
         """Compute scaled dot product attention.
 
@@ -253,11 +370,25 @@ class Attention(nn.Module):
             max_seqlen: Optional maximum sequence length for the input tensor, needed for varlen flash attention
             max_seqlen_q: Optional maximum sequence length for the query tensor, needed for cross varlen flash attention
             max_seqlen_k: Optional maximum sequence length for the key tensor, needed for cross varlen flash attention
+            varlen_segments: Instead of ``attn_mask``, padded rows as flash-attn varlen
+                segments ``(cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)``
+                (see :func:`padded_varlen_attention`).
 
         Returns:
             Output tensor of shape (B, H, N, D)
         """
-        if self.use_flash_attn:
+        if varlen_segments is not None:
+            # Padded [B, H, N, d] rows cut into flash-attn varlen segments instead of
+            # a key-padding mask (see padded_varlen_attention).
+            x = padded_varlen_attention(
+                q,
+                k,
+                v,
+                *varlen_segments,
+                softmax_scale=self.scale,
+                dropout_p=self.attn_drop.p if self.training else 0.0,
+            )
+        elif self.use_flash_attn:
             x = dispatch_flash_attn(
                 q,
                 k,
@@ -319,6 +450,7 @@ class Attention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         rope_positions: torch.Tensor | None = None,
         rope_positions_y: torch.Tensor | None = None,
+        varlen_segments: VarlenSegments | None = None,
     ) -> torch.Tensor:
         """Forward pass.
 
@@ -336,6 +468,8 @@ class Attention(nn.Module):
                 ``(row, col)`` for 2D modes or ``(t, row, col)`` for 3D modes
             rope_positions_y: Optional RoPE coordinates for y/key tokens:
                 ``(row, col)`` for 2D modes or ``(t, row, col)`` for 3D modes
+            varlen_segments: Padded rows as flash-attn varlen segments, instead of
+                ``attn_mask`` (see :func:`padded_varlen_attention`).
 
         Returns:
             Output tensor of shape (B, N, C) or (B* N , C) if packed
@@ -419,6 +553,7 @@ class Attention(nn.Module):
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             attn_mask=attn_mask,
+            varlen_segments=varlen_segments,
         )
         # The attention output is at the internal attention width (== the input width
         # unless attn_dim decouples them); proj maps it back to the input width.
@@ -754,6 +889,7 @@ class Block(nn.Module):
         attn_mask: torch.Tensor | None = None,
         rope_positions: torch.Tensor | None = None,
         rope_positions_y: torch.Tensor | None = None,
+        varlen_segments: VarlenSegments | None = None,
     ) -> torch.Tensor:
         """Forward pass.
 
@@ -771,6 +907,8 @@ class Block(nn.Module):
                 ``(row, col)`` for 2D modes or ``(t, row, col)`` for 3D modes
             rope_positions_y: Optional RoPE coordinates for y/key tokens:
                 ``(row, col)`` for 2D modes or ``(t, row, col)`` for 3D modes
+            varlen_segments: Padded rows as flash-attn varlen segments, instead of
+                ``attn_mask`` (see :func:`padded_varlen_attention`).
 
         Returns:
             Output tensor of shape (B, N, C)
@@ -789,6 +927,7 @@ class Block(nn.Module):
                     attn_mask=attn_mask,
                     rope_positions=rope_positions,
                     rope_positions_y=rope_positions_y,
+                    varlen_segments=varlen_segments,
                 )
             )
         )

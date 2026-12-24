@@ -41,6 +41,10 @@ decoded tokens, compact pooler read, decoder output only for decoded tokens),
 directly), ``FR_LEAN_MAX_QUERIES=<n>`` (changes training: buckets with more than ``n``
 location queries per sample get coarser query patch sizes).
 
+More exact speed-ups (default off; ``research/fr_speed.md``): ``FR_LEAN_FLASH_VARLEN=1``
+(the encoder's padded self-attention and the pooler's compact read as flash-attn varlen
+segments instead of masked SDPA).
+
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
 :mod:`olmoearth_pretrain.train.lean.curriculum`) makes the bucket probabilities a function
@@ -296,6 +300,7 @@ def build_train_module_config(
         compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1",
         skip_unused_tokens=_env_flag("FR_LEAN_SKIP_UNUSED", False),
         supervision_direct=_env_flag("FR_LEAN_SUP_DIRECT", False),
+        flash_varlen_attention=_env_flag("FR_LEAN_FLASH_VARLEN", False),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr
