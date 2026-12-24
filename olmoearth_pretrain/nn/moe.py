@@ -228,13 +228,14 @@ class MoEMlp(nn.Module):
             return False
         if self.dispatch == "grouped":
             return True
-        # auto: grouped bf16 GEMMs on GPU under bf16 autocast (or bf16 input).
+        # auto: grouped bf16 GEMMs on Hopper+ GPUs under bf16 autocast (or bf16 input);
+        # the per-expert loop elsewhere (CPU, fp32 evals, A100).
         dev = x.device.type
         bf16 = x.dtype == torch.bfloat16 or (
             torch.is_autocast_enabled(dev)
             and torch.get_autocast_dtype(dev) == torch.bfloat16
         )
-        return x.is_cuda and bf16
+        return x.is_cuda and bf16 and torch.cuda.get_device_capability(x.device)[0] >= 9
 
     def _stacked_expert_weights(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """``(w1 [E,H,C], b1 [E,H], w2 [E,C,H], b2 [E,C])`` in bf16.
