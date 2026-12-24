@@ -14,7 +14,7 @@ from olmo_core.train.common import ReduceType
 
 from olmoearth_pretrain.data.constants import Modality
 from olmoearth_pretrain.data.transform import TransformConfig
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import (
     AUX_DECODED_KEY,
@@ -120,6 +120,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         max_forward_unmasked_location_queries / max_forward_unmasked_spatial_tokens:
             The chunking rules of the unmasked view's encoder forward (as
             ``max_forward_*``; None = never chunk).
+        max_forward_unmasked_tokens: Also chunk so that each chunk encodes at most
+            this many non-missing tokens (patch x timestep x band set); None = off.
         open_set_student_weight: Relative weight of the model's
             ``open_set_student_head`` (on the AttentionPooler student's first
             ``open_set_student_dim`` channels), applied on every view with the
@@ -162,6 +164,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     open_set_unmasked_modalities: list[str] | None = None
     max_forward_unmasked_location_queries: int | None = None
     max_forward_unmasked_spatial_tokens: int | None = None
+    max_forward_unmasked_tokens: int | None = None
     open_set_student_weight: float = 1.0
     open_set_student_coupled: bool = False
 
@@ -213,6 +216,24 @@ def token_grid(
     return tokens.reshape(
         tokens.shape[0], h_p * per_token, w_p * per_token, tokens.shape[-1]
     )
+
+
+def unmasked_encoder_tokens(batch: MaskedOlmoEarthSample, patch_size: int) -> int:
+    """Non-missing encoder tokens of ``batch``'s spatial modalities at ``patch_size``.
+
+    Counts one token per (patch, timestep, band set) whose mask is not MISSING; masks
+    are constant within a patch, so the top-left pixel of each patch stands for it.
+    """
+    total = 0
+    for name in batch.modalities:
+        if not Modality.get(name).is_spatial:
+            continue
+        mask = getattr(batch, batch.get_masked_modality_name(name), None)
+        if mask is None:
+            continue
+        grid = mask[:, ::patch_size, ::patch_size]
+        total += int((grid != MaskValue.MISSING.value).sum())
+    return total
 
 
 def restrict_modalities(
@@ -296,6 +317,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         open_set_unmasked_modalities: list[str] | None = None,
         max_forward_unmasked_location_queries: int | None = None,
         max_forward_unmasked_spatial_tokens: int | None = None,
+        max_forward_unmasked_tokens: int | None = None,
         open_set_student_weight: float = 1.0,
         open_set_student_coupled: bool = False,
         init_weights_path: str | None = None,
@@ -355,6 +377,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             open_set_unmasked_modalities: Modalities the unmasked view encodes.
             max_forward_unmasked_location_queries: Unmasked-view chunking rule.
             max_forward_unmasked_spatial_tokens: Unmasked-view chunking rule.
+            max_forward_unmasked_tokens: Unmasked-view chunking rule (encoder tokens).
             open_set_student_weight: Relative weight of the student open-set head.
             open_set_student_coupled: Student head gradient reaches the encoder.
             init_weights_path: Optional ``weights.pth`` to initialize the model from.
@@ -414,6 +437,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             max_forward_unmasked_location_queries
         )
         self.max_forward_unmasked_spatial_tokens = max_forward_unmasked_spatial_tokens
+        self.max_forward_unmasked_tokens = max_forward_unmasked_tokens
         self.open_set_student_weight = open_set_student_weight
         self.open_set_student_coupled = open_set_student_coupled
         if open_set_unmasked_weight > 0:
@@ -899,6 +923,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             chunks = max(
                 chunks, -(-spatial // self.max_forward_unmasked_spatial_tokens)
             )
+        if self.max_forward_unmasked_tokens is not None:
+            tokens = unmasked_encoder_tokens(batch, patch_size)
+            chunks = max(chunks, -(-tokens // self.max_forward_unmasked_tokens))
         return max(1, min(chunks, batch.batch_size))
 
     def unmasked_open_set_forward(
@@ -930,7 +957,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
 
         with self._model_forward_context():
             num_chunks = self.num_unmasked_forward_chunks(
-                batch, patch_size, location_query_patch_size
+                encoder_input, patch_size, location_query_patch_size
             )
             if num_chunks == 1:
                 tokens, student_tokens = run(encoder_input)
@@ -958,6 +985,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
         metrics["open_set_unmasked/chunks"] = torch.tensor(
             float(num_chunks), device=self.device
+        )
+        metrics["open_set_unmasked/tokens"] = torch.tensor(
+            float(unmasked_encoder_tokens(encoder_input, patch_size)),
+            device=self.device,
         )
         return loss, metrics
 
