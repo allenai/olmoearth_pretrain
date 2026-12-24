@@ -89,22 +89,118 @@ def _seed_worker(worker_id: int, base_seed: int) -> None:
 
 
 def few_label_subset(
-    keep: np.ndarray, fraction: float, seed: int, group_size: int = 1
+    keep: np.ndarray,
+    fraction: float | None,
+    seed: int,
+    group_size: int = 1,
+    count: int | None = None,
 ) -> np.ndarray:
     """Deterministic group-wise train subset (see DownstreamTaskConfig.fast_train_fraction).
 
     keep: sorted kept pack indices. Groups are index // group_size; they are ordered by a
     permutation seeded with ``seed`` and the first round(fraction * n_groups) (at least
-    one) are kept, so the subset depends only on (keep, fraction, seed, group_size) and a
-    smaller fraction is a subset of a larger one with the same seed.
+    one) are kept, or the first ``count`` groups (fast_train_count; all if there are fewer),
+    so the subset depends only on (keep, fraction or count, seed, group_size) and a
+    smaller fraction / count is a subset of a larger one with the same seed.
     """
-    if not 0 < fraction <= 1:
-        raise ValueError(f"fast_train_fraction must be in (0, 1], got {fraction}")
+    if (fraction is None) == (count is None):
+        raise ValueError("give exactly one of fraction and count")
     groups = np.unique(keep // group_size)
     order = np.random.default_rng(seed).permutation(len(groups))
-    n = max(1, int(round(fraction * len(groups))))
+    if fraction is not None:
+        if not 0 < fraction <= 1:
+            raise ValueError(f"fast_train_fraction must be in (0, 1], got {fraction}")
+        n = max(1, int(round(fraction * len(groups))))
+    else:
+        assert count is not None
+        if count < 1:
+            raise ValueError(f"fast_train_count must be >= 1, got {count}")
+        n = min(count, len(groups))
     chosen = groups[np.sort(order[:n])]
     return keep[np.isin(keep // group_size, chosen)]
+
+
+def _class_quotas(
+    counts: dict[int, int], total: int, rng: np.random.Generator
+) -> dict[int, int]:
+    """Split ``total`` pixels evenly over classes, capped at each class's count.
+
+    Water-filling: a class with fewer pixels than its share gives all of them and the
+    rest is re-split over the other classes; a remainder smaller than the number of
+    open classes goes one pixel each to classes in a seeded random order.
+    """
+    quota = {c: 0 for c in counts}
+    active = sorted(counts)
+    remaining = total
+    while remaining > 0 and active:
+        share, rem = divmod(remaining, len(active))
+        if share == 0:
+            for j in rng.permutation(len(active))[:rem]:
+                quota[active[j]] += 1
+            break
+        still = []
+        for c in active:
+            add = min(share, counts[c] - quota[c])
+            quota[c] += add
+            remaining -= add
+            if quota[c] < counts[c]:
+                still.append(c)
+        active = still
+    return quota
+
+
+def draw_label_pixels(
+    labels: np.ndarray,
+    total: int | None = None,
+    per_class: int | None = None,
+    seed: int = 0,
+) -> dict[int, np.ndarray]:
+    """Class-stratified, seeded draw of labeled pixels (fast_train_label_pixels).
+
+    labels: (n, *spatial) integer labels of the candidate samples (negative = ignore).
+    per_class: keep up to this many pixels of every class present (PLANTEUR "X per
+    class"); total: keep this many pixels split evenly over the classes present
+    (_class_quotas). Within a class the pixels are ordered by a permutation seeded with
+    (seed, class) and the first quota are kept, so the draw is deterministic, independent
+    of the model, and nested across budgets for a fixed seed (per_class mode).
+    Returns {row in labels: sorted flat pixel positions kept}; rows with no kept pixel
+    are absent.
+    """
+    if (total is None) == (per_class is None):
+        raise ValueError("give exactly one of total and per_class")
+    if labels.ndim < 2:
+        raise ValueError(
+            "label-pixel subsets need dense labels (n, H, W); got shape "
+            f"{labels.shape} (use fast_train_count for point/classification tasks)"
+        )
+    flat = labels.reshape(len(labels), -1)
+    classes, counts = np.unique(flat[flat >= 0], return_counts=True)
+    count_of = {int(c): int(k) for c, k in zip(classes, counts)}
+    if per_class is not None:
+        quota = {c: min(per_class, k) for c, k in count_of.items()}
+    else:
+        assert total is not None
+        quota = _class_quotas(count_of, total, np.random.default_rng(seed))
+    rows_out: list[np.ndarray] = []
+    pos_out: list[np.ndarray] = []
+    for c in sorted(count_of):
+        if quota[c] == 0:
+            continue
+        rows, pos = np.nonzero(flat == c)
+        perm = np.random.default_rng([seed, c]).permutation(len(rows))[: quota[c]]
+        rows_out.append(rows[perm])
+        pos_out.append(pos[perm])
+    keep: dict[int, np.ndarray] = {}
+    if not rows_out:
+        return keep
+    rows_all = np.concatenate(rows_out)
+    pos_all = np.concatenate(pos_out)
+    order = np.lexsort((pos_all, rows_all))
+    rows_all, pos_all = rows_all[order], pos_all[order]
+    bounds = np.flatnonzero(np.diff(rows_all)) + 1
+    for r, p in zip(np.split(rows_all, bounds), np.split(pos_all, bounds)):
+        keep[int(r[0])] = p.astype(np.int64)
+    return keep
 
 
 class CyclingPermutationSampler(torch.utils.data.Sampler[int]):
@@ -274,6 +370,23 @@ class DownstreamTaskConfig:
     # An extra test evaluation on these pack test indices (.npy), logged as
     # "test_clean score: ..." and in extra_test_results["<task>_testclean"].
     fast_extra_test_indices: str | None = None
+    # Few-shot budgets (2026-12-24, many-dataset FT evals), all with fast_pack_dir:
+    # fast_train_count: train on N (kept) train groups instead of a fraction (point tasks:
+    # N labeled windows), same seeded nested draw as fast_train_fraction.
+    fast_train_count: int | None = None
+    # Dense tasks: keep a class-stratified, seeded draw of labeled train pixels
+    # (draw_label_pixels, seed fast_subset_seed): fast_train_label_pixels in total, split
+    # evenly over the classes present, or fast_label_pixels_per_class of every class.
+    # Every other label pixel becomes ignore (-1) and train samples with no kept pixel are
+    # dropped. Drawn after fast_keep_dir / fast_train_fraction / fast_train_count.
+    fast_train_label_pixels: int | None = None
+    fast_label_pixels_per_class: int | None = None
+    # Capped val for few-shot model selection (dense tasks): the same draw of this many
+    # val pixels in total (seed fast_val_subset_seed, fixed across train seeds by
+    # default); val samples with no kept pixel are dropped. For point tasks cap the val
+    # windows with fast_val_max_samples instead (applied before this draw).
+    fast_val_label_pixels: int | None = None
+    fast_val_subset_seed: int = 0
     # For registry (rslearn) segmentation datasets with a single labeled pixel
     # per sample (the AEF supplemental sets): emit the labeled pixel's class as
     # a scalar label and run the task as classification, so only the token that
@@ -408,6 +521,20 @@ class DownstreamEvaluator:
         self.fast_subset_group_size = task.fast_subset_group_size
         self.fast_min_train_samples_per_epoch = task.fast_min_train_samples_per_epoch
         self.fast_extra_test_indices = task.fast_extra_test_indices
+        self.fast_train_count = task.fast_train_count
+        self.fast_train_label_pixels = task.fast_train_label_pixels
+        self.fast_label_pixels_per_class = task.fast_label_pixels_per_class
+        self.fast_val_label_pixels = task.fast_val_label_pixels
+        self.fast_val_subset_seed = task.fast_val_subset_seed
+        if self.fast_train_fraction is not None and self.fast_train_count is not None:
+            raise ValueError("fast_train_fraction and fast_train_count are exclusive")
+        if (
+            self.fast_train_label_pixels is not None
+            and self.fast_label_pixels_per_class is not None
+        ):
+            raise ValueError(
+                "fast_train_label_pixels and fast_label_pixels_per_class are exclusive"
+            )
         if self.dense_pack_dir and not self._is_registry_dataset:
             raise ValueError("dense_pack_dir is only supported for registry datasets")
         if self.tile_samples:
@@ -744,6 +871,7 @@ class DownstreamEvaluator:
         split_dir = "valid" if split in ("val", "valid") else split
         local = localize_pack(os.path.join(self.fast_pack_dir, split_dir))
         indices = None
+        label_keep: dict[int, np.ndarray] | None = None
         if indices_override is not None:
             indices = sorted(indices_override)
         else:
@@ -759,7 +887,11 @@ class DownstreamEvaluator:
                 indices = sorted(
                     (pool[i] for i in pick.tolist()) if pool is not None else pick.tolist()
                 )
-        eval_ds = PackedEvalDataset(local, indices=indices)
+        if indices_override is None:
+            indices, label_keep = self._packed_label_pixel_subset(
+                local, split_dir, indices
+            )
+        eval_ds = PackedEvalDataset(local, indices=indices, label_keep=label_keep)
         logger.info(f"Packed {split} loader for {self.dataset}: {local} ({len(eval_ds)})")
         generator = None
         worker_init_fn: Any = _worker_ignore_sigterm
@@ -815,18 +947,66 @@ class DownstreamEvaluator:
             if os.path.exists(path):
                 keep = np.sort(np.load(path).astype(np.int64))
                 logger.info(f"fast_keep_dir: keeping {len(keep)}/{n} {split_dir} samples")
-        if split_dir == "train" and self.fast_train_fraction is not None:
+        if split_dir == "train" and (
+            self.fast_train_fraction is not None or self.fast_train_count is not None
+        ):
             keep = few_label_subset(
                 np.arange(n) if keep is None else keep,
                 self.fast_train_fraction,
                 self.fast_subset_seed,
                 self.fast_subset_group_size,
+                count=self.fast_train_count,
             )
             logger.info(
-                f"fast_train_fraction {self.fast_train_fraction}: {len(keep)} train samples "
+                f"fast_train_fraction {self.fast_train_fraction} / fast_train_count "
+                f"{self.fast_train_count}: {len(keep)} train samples "
                 f"(seed {self.fast_subset_seed}, group {self.fast_subset_group_size})"
             )
         return None if keep is None else keep.tolist()
+
+    def _packed_label_pixel_subset(
+        self, local: str, split_dir: str, indices: list[int] | None
+    ) -> tuple[list[int] | None, dict[int, np.ndarray] | None]:
+        """Apply the few-shot labeled-pixel draw (train or capped val), if configured.
+
+        Returns the samples that keep >= 1 labeled pixel and their kept flat positions
+        ({pack index: positions}), or the inputs unchanged (label_keep None).
+        """
+        total: int | None = None
+        per_class: int | None = None
+        seed = 0
+        if split_dir == "train":
+            total = self.fast_train_label_pixels
+            per_class = self.fast_label_pixels_per_class
+            seed = self.fast_subset_seed
+        elif split_dir == "valid":
+            total = self.fast_val_label_pixels
+            seed = self.fast_val_subset_seed
+        if total is None and per_class is None:
+            return indices, None
+        labels_mm = np.load(os.path.join(local, "label.npy"), mmap_mode="r")
+        cand = (
+            np.arange(labels_mm.shape[0])
+            if indices is None
+            else np.asarray(indices, dtype=np.int64)
+        )
+        labels = np.asarray(labels_mm[cand])
+        drawn = draw_label_pixels(labels, total=total, per_class=per_class, seed=seed)
+        rows = sorted(drawn)
+        label_keep = {int(cand[r]): drawn[r] for r in rows}
+        kept_px = sum(len(v) for v in drawn.values())
+        kept_lab = np.concatenate(
+            [labels[r].reshape(-1)[drawn[r]] for r in rows]
+        ) if rows else np.zeros(0, dtype=np.int64)
+        cls, cnt = np.unique(kept_lab, return_counts=True)
+        logger.info(
+            f"label-pixel subset ({split_dir}, total={total}, per_class={per_class}, "
+            f"seed={seed}): {kept_px} labeled px in {len(rows)}/{len(cand)} samples; "
+            f"per class {dict(zip(cls.tolist(), cnt.tolist()))}"
+        )
+        if not rows:
+            raise ValueError(f"label-pixel subset of {split_dir} kept no pixel")
+        return [int(cand[r]) for r in rows], label_keep
 
     def _resolve_normalizer(self) -> EmbeddingNormalizer | None:
         """The configured (stateless) embedding normalization, or None for NONE."""

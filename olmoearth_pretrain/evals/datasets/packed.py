@@ -320,9 +320,20 @@ def localize_pack(src_dir: str, local_root: str | None = None) -> str:
 class PackedEvalDataset(Dataset):
     """Map-style dataset over a pack split directory (see ``build_pack``)."""
 
-    def __init__(self, pack_dir: str, indices: list[int] | None = None) -> None:
-        """Open the pack metadata; arrays are memory-mapped lazily per worker."""
+    def __init__(
+        self,
+        pack_dir: str,
+        indices: list[int] | None = None,
+        label_keep: dict[int, np.ndarray] | None = None,
+    ) -> None:
+        """Open the pack metadata; arrays are memory-mapped lazily per worker.
+
+        label_keep: optional {pack index: flat label-pixel positions to keep}. Every other
+        label pixel of that sample is set to -1 (ignore); used for few-shot "N labeled
+        pixels" subsets (evaluator_callback.draw_label_pixels).
+        """
         self.pack_dir = pack_dir
+        self.label_keep = label_keep
         with open(os.path.join(pack_dir, "meta.json")) as fh:
             self.meta = json.load(fh)
         if self.meta["version"] != PACK_FORMAT_VERSION:
@@ -361,7 +372,11 @@ class PackedEvalDataset(Dataset):
             # np.array copies out of the read-only memmap (torch wants writable memory).
             d[k] = torch.from_numpy(np.array(a)).to(getattr(torch, f["orig_dtype"]))
         f = self.fields["label"]
-        label = torch.from_numpy(np.array(arrays["label"][i])).to(
-            getattr(torch, f["orig_dtype"])
-        )
+        lab = np.array(arrays["label"][i])
+        if self.label_keep is not None:
+            keep = self.label_keep[i]
+            masked = np.full(lab.shape, -1, dtype=lab.dtype)
+            masked.reshape(-1)[keep] = lab.reshape(-1)[keep]
+            lab = masked
+        label = torch.from_numpy(lab).to(getattr(torch, f["orig_dtype"]))
         return MaskedOlmoEarthSample.from_dict(d), label
