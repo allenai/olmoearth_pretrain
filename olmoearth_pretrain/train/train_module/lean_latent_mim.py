@@ -789,7 +789,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 for p in with_grad:
                     p.grad = torch.zeros_like(p, memory_format=torch.contiguous_format)
             self._grad_params = with_grad
-            self._grads = [p.grad for p in with_grad]  # type: ignore[misc]
+            # graph_owned_grads: no persistent buffers (an empty list keeps zero_grads
+            # a no-op without holding the warm-up's gradients).
+            self._grads = (
+                [] if self.graph_owned_grads else [p.grad for p in with_grad]  # type: ignore[misc]
+            )
             return
         known = {id(p) for p in self._grad_params}
         got = {id(p) for p in with_grad}
