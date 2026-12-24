@@ -34,7 +34,7 @@
 # Environment (defaults):
 #   REPO=<repo holding this script>  checkout to launch from: must be clean, and HEAD pushed
 #                                    (gantry checks out the pushed commit)
-#   PY=$REPO/.venv/bin/python   PRIORITY=high   CLUSTERS=[ai2/jupiter]
+#   PY=$REPO/.venv/bin/python   PRIORITY=urgent   CLUSTERS=[ai2/jupiter]
 #   WANDB_PROJECT=josiahs_fast_recipe   WANDB_GROUP=final_evals (screen*: screen_evals)
 #   LOG_DIR=/weka/dfive-default/josiah/fast_recipe/runs/evals/<name_prefix>
 #   EXTRA_OVERRIDES=""  extra CLI overrides for every job (e.g.
@@ -69,7 +69,7 @@ while [ $# -gt 0 ]; do
 done
 case $BINS in all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x, screen3, pastis or diag_teacher"; exit 2 ;; esac
 
-PRIORITY=${PRIORITY:-high}
+PRIORITY=${PRIORITY:-urgent}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
 CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
 WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
