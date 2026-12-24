@@ -547,15 +547,43 @@ class LayerScale(nn.Module):
         return x.mul_(self.gamma) if self.inplace else x * self.gamma
 
 
-def zero_init_residual_branches(module: nn.Module) -> int:
-    """:meth:`Block.zero_init_residual_branches` on every ``Block`` in ``module``.
+# ``zero_init_proj`` modes (see :func:`zero_init_residual_branches`).
+ZERO_INIT_PROJ_MODES = ("none", "self_attn", "all")
 
-    Returns the number of blocks changed.
+
+def resolve_zero_init_proj(mode: str | bool) -> str:
+    """A ``zero_init_proj`` value as a mode name (a bool: ``True`` is ``"all"``)."""
+    if isinstance(mode, bool):
+        return "all" if mode else "none"
+    if mode not in ZERO_INIT_PROJ_MODES:
+        raise ValueError(
+            f"unknown zero_init_proj {mode!r}, expected one of {ZERO_INIT_PROJ_MODES}"
+        )
+    return mode
+
+
+def zero_init_residual_branches(module: nn.Module, mode: str | bool = "all") -> int:
+    """Zero-init the residual branches' last linears of every ``Block`` in ``module``.
+
+    ``"self_attn"``: every block's MLP ``fc2``, and the attention output projection of
+    the self-attention blocks; a cross-attention block keeps its ``attn.proj`` init,
+    because cross-attention is how a stream that starts without the sample's content
+    (the AttentionPooler's location queries, the decoder's mask tokens) reads it: zeroed,
+    the stream would carry no content at init (identical location tokens, and no
+    gradient into the encoder on the first step). ``"all"``: every block's
+    ``attn.proj`` too, so every block starts as the identity. ``"none"``: nothing.
+
+    Returns the number of linears zeroed.
     """
-    blocks = [m for m in module.modules() if isinstance(m, Block)]
-    for block in blocks:
-        block.zero_init_residual_branches()
-    return len(blocks)
+    mode = resolve_zero_init_proj(mode)
+    if mode == "none":
+        return 0
+    count = 0
+    for block in (m for m in module.modules() if isinstance(m, Block)):
+        attn = mode == "all" or not block.attn.cross_attn
+        block.zero_init_residual_branches(attn=attn)
+        count += 2 if attn else 1
+    return count
 
 
 class DropPath(nn.Module):
@@ -769,14 +797,15 @@ class Block(nn.Module):
         return x
 
     @torch.no_grad()
-    def zero_init_residual_branches(self) -> None:
-        """Zero the attention output projection and the MLP's second linear.
+    def zero_init_residual_branches(self, attn: bool = True) -> None:
+        """Zero the MLP's second linear and (``attn``) the attention output projection.
 
-        Both residual branches then output zero, so the block starts as the identity
-        (modded-nanogpt's zero-init projections). The other weights still get
-        gradients once these two have moved off zero.
+        A zeroed branch outputs zero, so with both the block starts as the identity
+        (modded-nanogpt's zero-init projections). The weights behind a zeroed linear
+        get gradients once it has moved off zero.
         """
-        for linear in (self.attn.proj, self.mlp.fc2):
+        linears = (self.attn.proj, self.mlp.fc2) if attn else (self.mlp.fc2,)
+        for linear in linears:
             linear.weight.zero_()
             if linear.bias is not None:
                 linear.bias.zero_()

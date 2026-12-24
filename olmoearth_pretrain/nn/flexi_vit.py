@@ -2143,7 +2143,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         mlp_activation: str = "gelu",
-        zero_init_proj: bool = False,
+        zero_init_proj: str | bool = "none",
     ):
         """Initialize the encoder.
 
@@ -2211,9 +2211,12 @@ class Encoder(FlexiVitBase):
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
             mlp_activation: MLP activation of every block (the ViT blocks and the
                 AttentionPooler's): ``"gelu"`` (default) or ``"relu2"``.
-            zero_init_proj: Zero-init the attention output projection and the MLP's
-                second linear of every block (the ViT blocks and the AttentionPooler's
-                read and self-attention blocks), so each block starts as the identity.
+            zero_init_proj: ``"self_attn"``: zero-init the MLP's second linear of every
+                block (the ViT blocks and the AttentionPooler's read and self-attention
+                blocks) and the self-attention blocks' attention output projection,
+                so they start as the identity (the read keeps its cross-attention
+                projection); ``"all"``: the read's projection too; ``"none"``
+                (default). See :func:`~olmoearth_pretrain.nn.attention.zero_init_residual_branches`.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2326,8 +2329,7 @@ class Encoder(FlexiVitBase):
         self._warned_searchlight_without_rope = False
 
         self.apply(self._init_weights)
-        if zero_init_proj:
-            zero_init_residual_branches(self)
+        zero_init_residual_branches(self, zero_init_proj)
 
         if frozen_patch_embeddings:
             for p in self.patch_embeddings.parameters():
@@ -3031,7 +3033,7 @@ class PredictorBase(FlexiVitBase):
         use_attention_pooler: bool = False,
         pooler_dim: int | None = None,
         mlp_activation: str = "gelu",
-        zero_init_proj: bool = False,
+        zero_init_proj: str | bool = "none",
     ):
         """Initialize the predictor.
 
@@ -3069,8 +3071,10 @@ class PredictorBase(FlexiVitBase):
             pooler_dim: Width of the location-token grid; required when use_attention_pooler.
             mlp_activation: MLP activation of every block: ``"gelu"`` (default) or
                 ``"relu2"``.
-            zero_init_proj: Zero-init every block's attention output projection and
-                MLP second linear (each block starts as the identity).
+            zero_init_proj: ``"self_attn"``: zero-init every block's MLP second linear
+                (the decoder's blocks cross-attend, so they keep their attention output
+                projection); ``"all"``: the attention output projections too;
+                ``"none"`` (default).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -3126,8 +3130,7 @@ class PredictorBase(FlexiVitBase):
             )
 
         self.apply(self._init_weights)
-        if zero_init_proj:
-            zero_init_residual_branches(self)
+        zero_init_residual_branches(self, zero_init_proj)
 
     def add_masks(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
         """Replace tokens that should be decoded (MaskValue.DECODER_ONLY) with the learnable mask token.
@@ -3629,8 +3632,9 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # MLP activation of every block (ViT + AttentionPooler): "gelu" or "relu2".
     mlp_activation: str = "gelu"
-    # Zero-init every block's attention output projection and MLP fc2 (identity blocks).
-    zero_init_proj: bool = False
+    # Zero-init the blocks' residual-branch outputs: "self_attn" (every MLP fc2 and the
+    # self-attention output projections), "all" (cross-attention's too) or "none".
+    zero_init_proj: str = "none"
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
@@ -3759,8 +3763,9 @@ class PredictorConfig(Config):
     pooler_dim: int | None = None
     # MLP activation of every block: "gelu" or "relu2".
     mlp_activation: str = "gelu"
-    # Zero-init every block's attention output projection and MLP fc2 (identity blocks).
-    zero_init_proj: bool = False
+    # Zero-init the blocks' residual-branch outputs: "self_attn" (every MLP fc2 and the
+    # self-attention output projections), "all" (cross-attention's too) or "none".
+    zero_init_proj: str = "none"
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""

@@ -37,8 +37,8 @@ when the config is built (they override the module's choice):
   ends (reaches its final LR) at the tail's start. Logs ``time_budget/student_tail``.
 
 Opt-in model options (all off by default; :func:`apply_model_options`, applied by
-:func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1``,
-``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``). QK-norm and the activation
+:func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
+``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``). QK-norm and the activation
 change the model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
@@ -98,8 +98,13 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
 
     ``FR_QK_NORM=1``: QK-norm (LayerNorm over each head's q and k) in every attention
     block (encoder, AttentionPooler, decoder).
-    ``FR_ZERO_INIT_PROJ=1``: zero-init the attention output projection and the MLP fc2 of
-    every block (encoder, AttentionPooler, decoder), so each block starts as the identity.
+    ``FR_ZERO_INIT_PROJ=1``: zero-init the MLP fc2 of every block (encoder,
+    AttentionPooler, decoder) and the attention output projection of the self-attention
+    blocks (encoder, the pooler's self-attention), so those start as the identity; the
+    cross-attentions (the pooler's read, the decoder) keep theirs, or the location
+    tokens would start identical (the sub-patch offset loss divides by their variance:
+    ~1e15 gradient norms) with no gradient into the encoder on the first step.
+    ``FR_ZERO_INIT_PROJ=all``: those projections too (every block the identity).
     ``FR_MLP_ACT=relu2``: squared-ReLU MLPs in every block (``gelu``: the default).
     ``FR_PATCH_WHITEN=1``: PCA patch-whitening init of the online encoder's S2/S1/Landsat
     patch embeddings from ``FR_PATCH_WHITEN_STATS`` (default :data:`PATCH_WHITEN_STATS`,
@@ -117,8 +122,12 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
         encoder.qk_norm = decoder.qk_norm = True
-    if _env_on("FR_ZERO_INIT_PROJ"):
-        encoder.zero_init_proj = decoder.zero_init_proj = True
+    zero_init = os.environ.get("FR_ZERO_INIT_PROJ", "")
+    if zero_init not in ("", "0"):
+        if zero_init not in ("1", "all"):
+            raise ValueError(f"FR_ZERO_INIT_PROJ must be 1 or all, got {zero_init!r}")
+        mode = "all" if zero_init == "all" else "self_attn"
+        encoder.zero_init_proj = decoder.zero_init_proj = mode
     activation = os.environ.get("FR_MLP_ACT")
     if activation:
         encoder.mlp_activation = decoder.mlp_activation = activation

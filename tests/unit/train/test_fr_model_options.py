@@ -103,14 +103,22 @@ def test_options_off_leave_the_model_unchanged(monkeypatch: pytest.MonkeyPatch) 
         lean_bench.common_components("t"), "tiny_shallow_decoder", 192
     )
     for c in (config.encoder_config, config.decoder_config):
-        assert not c.qk_norm and not c.zero_init_proj and c.mlp_activation == "gelu"
+        assert (
+            not c.qk_norm and c.zero_init_proj == "none" and c.mlp_activation == "gelu"
+        )
     assert config.patch_whiten_stats is None
 
 
-def test_zero_init_proj_gives_identity_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every block's attn.proj and mlp.fc2 are zero, so a block returns its input."""
+@pytest.mark.parametrize("mode", ["1", "all"])
+def test_zero_init_proj_gives_identity_blocks(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Every MLP fc2 and self-attention attn.proj is zero ("all": cross-attention's too).
+
+    So the encoder blocks (and the pooler's self-attention) return their input.
+    """
     default = build_tiny()
-    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "1")
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", mode)
     model = build_tiny()
     all_blocks = blocks(model)
     enc = model.encoder
@@ -120,20 +128,33 @@ def test_zero_init_proj_gives_identity_blocks(monkeypatch: pytest.MonkeyPatch) -
         + len(enc.attention_pooler.self_attn_blocks)
         + len(model.decoder.blocks)
     )
-    for blk in all_blocks:
-        for linear in (blk.attn.proj, blk.mlp.fc2):
+    zeroed = set()
+    for name, blk in model.named_modules():
+        if not isinstance(blk, Block):
+            continue
+        linears = {"mlp.fc2": blk.mlp.fc2}
+        if mode == "all" or not blk.attn.cross_attn:
+            linears["attn.proj"] = blk.attn.proj
+        else:
+            # Cross-attention (pooler read, decoder) keeps its projection's init.
+            assert blk.attn.proj.weight.abs().sum() > 0
+        for suffix, linear in linears.items():
             assert torch.count_nonzero(linear.weight) == 0
             assert torch.count_nonzero(linear.bias) == 0
-    # Only those weights changed: the rest of the init (and the RNG stream) is the same.
-    assert differing(default, model) == {
-        name
-        for name, _ in model.named_parameters()
-        if name.endswith(("attn.proj.weight", "mlp.fc2.weight"))
-    }
+            zeroed.add(f"{name}.{suffix}.weight")
+    assert any(".read_blocks." in n and "attn.proj" in n for n in zeroed) == (
+        mode == "all"
+    )
+    # Only those weights changed (their biases init at zero anyway): the rest of the
+    # init (and the RNG stream) is the same.
+    assert differing(default, model) == zeroed
     blk = model.encoder.blocks[0].eval()
     x = torch.randn(2, 5, 192)
     positions = torch.randn(2, 5, 3)
     assert torch.equal(blk(x, rope_positions=positions), x)
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "yes")
+    with pytest.raises(ValueError, match="FR_ZERO_INIT_PROJ"):
+        build_tiny()
 
 
 def test_relu2_mlps(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,33 +366,37 @@ def test_real_stats_whiten_the_small_model() -> None:
 # ------------------------------------------------------------------ lean step
 
 
+@pytest.mark.parametrize("zero_init", ["1", "all"])
 def test_lean_steps_with_all_options(
     compact_dir: Path,  # noqa: F811
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restore_matmul_precision: None,  # noqa: F811
+    zero_init: str,
 ) -> None:
     """All four on, Muon, the lean step's exact flags: finite loss, the zero init unwinds.
 
-    Every block starts as the identity, the AttentionPooler's read included, and that
-    cross-attention is the encoder's only path to the losses: step 0 moves the read's
-    (and the decoder's) zeroed projections but gives the encoder no gradient; step 1
-    moves the encoder's zeroed matrices; step 2 the matrices behind them (fc1). Muon's
-    update of an all-zero gradient is zero (no division by a weight norm), so until then
-    a matrix only decays.
+    ``FR_ZERO_INIT_PROJ=1``: the pooler's read keeps its cross-attention projection,
+    so the encoder's zeroed matrices move at step 0 and the ones behind them (fc1) at
+    step 1. ``all``: the read is zeroed too, and it is the encoder's only path to the
+    losses: step 0 moves the read's projection but gives the encoder no gradient, and
+    the location tokens are all the same (the sub-patch offset loss divides by their
+    variance, so the gradient norm explodes); step 1 moves the encoder's zeroed
+    matrices, step 2 fc1. Muon's update of an all-zero gradient is zero (no division by
+    a weight norm), so until then a matrix only decays.
     """
     monkeypatch.setenv("FR_QK_NORM", "1")
-    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "1")
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", zero_init)
     monkeypatch.setenv("FR_MLP_ACT", "relu2")
     monkeypatch.setenv("FR_PATCH_WHITEN", "1")
     monkeypatch.setenv(
         "FR_PATCH_WHITEN_STATS", str(fake_stats_file(tmp_path / "s.npz"))
     )
+    # Location queries finer than the patches: the sub-patch offset loss is on.
     loader = accum_loader(compact_dir, [LeanBucket(2, 2, 4, 1)], batch=4, accum=1)
     module = tiny_module(loader, microbatch=4, max_grad_norm=1.0, muon=True)
     model = module.model
     read_proj = model.encoder.attention_pooler.read_blocks[0].attn.proj.weight
-    decoder_proj = model.decoder.blocks[0].attn.proj.weight
     fc2 = model.encoder.blocks[0].mlp.fc2.weight
     fc1 = model.encoder.blocks[0].mlp.fc1.weight
     group = next(
@@ -379,18 +404,21 @@ def test_lean_steps_with_all_options(
     )
     decay = 1.0 - float(group["lr"]) * group["weight_decay"]
     fc1_start = fc1.detach().clone()
+    lag = 1 if zero_init == "all" else 0  # steps before the encoder gets a gradient
     batches = iter(loader)
+    grad_norms = []
     for step in range(3):
         loss = module.run_lean_step(next(batches))
         assert torch.isfinite(loss).all()
         module.optim_step()
-        if step == 0:
-            assert torch.count_nonzero(read_proj) > 0
-            assert torch.count_nonzero(decoder_proj) > 0
-            assert torch.count_nonzero(fc2) == 0
-        if step == 1:
-            assert torch.count_nonzero(fc2) > 0
-        if step < 2:
+        grad_norms.append(float(module.trainer.metrics["total grad norm"]))
+        assert torch.count_nonzero(read_proj) > 0
+        assert (torch.count_nonzero(fc2) > 0) == (step >= lag)
+        if step <= lag:
             torch.testing.assert_close(fc1, fc1_start * decay ** (step + 1))
     assert not torch.allclose(fc1, fc1_start * decay**3)
     assert all(torch.isfinite(p).all() for p in model.parameters())
+    if zero_init == "1":
+        assert grad_norms[0] < 1e3, grad_norms
+    else:
+        assert grad_norms[0] > 1e6, grad_norms
