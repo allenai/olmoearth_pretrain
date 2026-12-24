@@ -42,7 +42,7 @@ CONTEXT = f"{REF_PROJECT}:final_refv2"
 GROUPS = ("final_evals", "screen_evals")
 SEED_GAP = 1.4  # points
 # Run-name suffixes of one arm's eval jobs (launch_final_evals.sh --bins ...).
-RUN_KINDS = r"p\d+|one|pixel|screen|screen2|screen2x"
+RUN_KINDS = r"p\d+|one|pixel|screen|screen2|screen2x|screen3|pastis"
 FAMILY_LABELS = {
     "ethiopia_crops": "Ethiopia crops",
     "m-eurosat": "EuroSAT",

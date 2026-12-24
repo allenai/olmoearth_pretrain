@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/fast_recipe/launch_final_evals.sh <checkpoint_dir> <step> <module_path> <name_prefix> \
-#       [--test] [--bins all|one|pixel|screen|screen2|screen2x|diag_teacher] [--only I,J,...] [--dry]
+#       [--test] [--bins all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher] [--only I,J,...] [--dry]
 #
 #   <checkpoint_dir>  run folder holding step<step>/ (model_and_optim/ or weights.pth)
 #   <module_path>     repo-relative recipe module the eval job rebuilds the model from; its
@@ -65,14 +65,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|one|pixel|screen|screen2|screen2x|diag_teacher) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x or diag_teacher"; exit 2 ;; esac
+case $BINS in all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x, screen3, pastis or diag_teacher"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-high}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
 CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
 WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
 case $BINS in
-  screen*) WANDB_GROUP=${WANDB_GROUP:-screen_evals} ;;
+  screen*|pastis) WANDB_GROUP=${WANDB_GROUP:-screen_evals} ;;
   diag*) WANDB_GROUP=${WANDB_GROUP:-diag_evals} ;;
   *) WANDB_GROUP=${WANDB_GROUP:-final_evals} ;;
 esac

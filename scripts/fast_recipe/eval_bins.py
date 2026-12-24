@@ -12,7 +12,7 @@ so it is likely bound by reading the eval data, not by the model).
 35 min of eval time on the reference model. ``SCREEN2_BINS`` swaps its catalog PASTIS for
 year-aligned PASTIS (about 48 min), for models trained on small crops.
 
-    python scripts/fast_recipe/eval_bins.py all|one|pixel|screen|screen2|screen2x|diag_teacher
+    python scripts/fast_recipe/eval_bins.py all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher
 """
 
 import sys
@@ -127,6 +127,14 @@ SCREEN2_FIT: tuple[float, float] = (3.521, 0.7836)
 SCREEN2X_BINS: tuple[tuple[str, ...], ...] = (
     tuple(name for name in SCREEN2_TASKS if name not in SCREEN_TASKS),
 )
+# screen2 plus catalog PASTIS (one job, ~1 h): the screen2 prediction of the 32-config
+# mean, and the two PASTIS configs furthest apart (catalog 64x64 linear probe on the
+# location tokens; year-aligned ps4 on the 128-d student) for the PASTIS pass bar.
+SCREEN3_BINS: tuple[tuple[str, ...], ...] = ((*SCREEN2_TASKS, "pastis"),)
+# All five PASTIS configs of the final set (one job).
+PASTIS_BINS: tuple[tuple[str, ...], ...] = (
+    tuple(name for name in FINAL_TASKS if name.startswith("pastis")),
+)
 
 # Diagnostic (not part of the 32): is the detached 128-d student a bottleneck? One job,
 # module scripts/fast_recipe/diag_teacher_readout.py (lean ViT-S): Africa ps1 and Canada
@@ -183,6 +191,8 @@ BIN_SETS = {
     "pixel": PIXEL_BIN,
     "screen": SCREEN_BINS,
     "screen2": SCREEN2_BINS,
+    "screen3": SCREEN3_BINS,
+    "pastis": PASTIS_BINS,
     "screen2x": SCREEN2X_BINS,
     "diag_teacher": DIAG_TEACHER_BINS,
 }
