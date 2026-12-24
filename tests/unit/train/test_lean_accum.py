@@ -131,12 +131,14 @@ def tiny_module(
     model.encoder.blocks = model.encoder.blocks[:2]
     if per_sample_objective:
         make_per_sample(model)
+    device = device or torch.device("cpu")
+    model = model.to(device)  # as lean_bench: the module does not move every buffer
     module = LeanLatentMIMTrainModuleConfig(
         **fields,
         cuda_graphs=True,  # only on a GPU
         skip_unused_tokens=True,
         supervision_direct=True,
-    ).build(model, device=device or torch.device("cpu"))
+    ).build(model, device=device)
     assert isinstance(module.optimizer, MuonAdamW) == muon
     module._trainer = RecordingTrainer(loader)
     module.attach_lean_loader(loader)
