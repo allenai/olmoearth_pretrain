@@ -11,7 +11,10 @@ The AttentionPooler, location tokens, student and all heads stay dense.
 Chunking: the MoE layers hold ~2.7x the activations of a dense MLP (top-2 plus the
 fp32 router input and gated combine), so the chunk limits of both views are scaled by
 ``CHUNK_SCALE``. At 0.7 the 400-step smoke peaked at 76.9 GiB active (p99 74.5, R1: 58.4)
-on an 80 GB H100, too close to OOM for 150k steps, hence 0.5.
+on an 80 GB H100, too close to OOM for 150k steps, hence 0.5. At 0.5 the peak was still
+68.6 GiB, from single-chunk unmasked views of time-heavy samples (~80k encoder tokens; the
+spatial rules ignore timesteps), so R7 also caps the unmasked chunk at
+``MAX_FORWARD_UNMASKED_TOKENS`` encoder tokens (R1 leaves it unset).
 
 Launch::
 
@@ -39,6 +42,7 @@ MOE = MoEConfig(
 # --num-experts 8 --top-k 2 --layers 6,7,8,9,10,11 (seed 0, no noise).
 INIT_MOE = "/weka/dfive-default/favyen/ftmodel/md_moe_init/release_v13_step667200_e8k2_last6/weights.pth"
 CHUNK_SCALE = 0.5
+MAX_FORWARD_UNMASKED_TOKENS = 48 * 1024
 
 C.INIT_WEIGHTS["release_moe_e8k2_last6"] = INIT_MOE
 C.ARMS["r7"] = C.Arm(**{**C.CONTINUATION, "init": "release_moe_e8k2_last6"})
@@ -66,6 +70,7 @@ def build_train_module_config(common):  # type: ignore[no-untyped-def]
         value = getattr(config, name)
         if value is not None:
             setattr(config, name, int(value * CHUNK_SCALE))
+    config.max_forward_unmasked_tokens = MAX_FORWARD_UNMASKED_TOKENS
     return config
 
 
