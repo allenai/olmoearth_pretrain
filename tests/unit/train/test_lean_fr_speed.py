@@ -88,9 +88,14 @@ def test_padded_varlen_attention_matches_masked_sdpa(
             "supervision_direct": True,
             "flash_varlen_attention": True,
         },
+        {
+            "skip_unused_tokens": True,
+            "supervision_direct": True,
+            "glue_rewrites": True,
+        },
     ],
 )
-def test_flash_varlen_keeps_losses_and_gradients(
+def test_exact_flags_keep_losses_and_gradients(
     compact_dir: Path,  # noqa: F811
     bucket: LeanBucket,
     fast: dict[str, Any],
@@ -99,9 +104,15 @@ def test_flash_varlen_keeps_losses_and_gradients(
     """Same batch and seed, flag off vs on: every metric and gradient equal (rounding).
 
     On the CPU the varlen segments run as the masked reference, so this checks the
-    segment layout and that padded rows never reach a loss or a valid gradient.
+    segment layout and that padded rows never reach a loss or a valid gradient. The
+    glue rewrites (shared resize with band dropout after it, padded decoder outputs)
+    are compared against the same exact flags without them.
     """
-    base = {k: v for k, v in fast.items() if k != "flash_varlen_attention"}
+    base = {
+        k: v
+        for k, v in fast.items()
+        if k not in ("flash_varlen_attention", "glue_rewrites")
+    }
     plain, faster, batch = lean_pair(compact_dir, bucket, "v13", **fast)
     if base:
         # Compare against the same exact flags without the varlen attention.
@@ -115,3 +126,88 @@ def test_flash_varlen_keeps_losses_and_gradients(
     assert len(grads_a) == len(grads_b)
     for a, b in zip(grads_a, grads_b):
         torch.testing.assert_close(b, a, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("bucket", [LeanBucket(2, 2, 4, 1), LeanBucket(4, 2, 3, 4)])
+def test_graph_owned_grads_are_bitwise_equal(
+    compact_dir: Path,  # noqa: F811
+    bucket: LeanBucket,
+    highest_precision: None,  # noqa: F811
+) -> None:
+    """Fresh gradients each step instead of zero + accumulate: the same bits."""
+    plain, faster, batch = lean_pair(compact_dir, bucket, "v13", graph_owned_grads=True)
+    for _ in range(2):
+        out_a, grads_a = step(plain, batch)
+        out_b, grads_b = step(faster, batch)
+        torch.testing.assert_close(out_b, out_a, rtol=0, atol=0)
+        for a, b in zip(grads_a, grads_b):
+            torch.testing.assert_close(b, a, rtol=0, atol=0)
+
+
+def _gpu_module(
+    compact_dir: Path,  # noqa: F811
+    buckets: list[LeanBucket],
+    **flags: Any,
+) -> Any:
+    """The tiny v1.3 model on the lean module, CUDA graphs, bf16 autocast."""
+    import copy
+
+    import lean_bench
+    import recipe_common as rc
+
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        LeanLatentMIMTrainModuleConfig,
+    )
+    from tests.unit.train.test_lean import make_loader
+
+    common = lean_bench.common_components("fr_speed_gpu_test")
+    fields = lean_bench.train_module_fields(common)
+    fields.update(cast_linear_weights_once=False, compile_model=False)
+    torch.manual_seed(0)
+    model = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+    model.encoder.blocks = model.encoder.blocks[:2]
+    loader = make_loader(compact_dir, buckets, batch=8)
+    module = LeanLatentMIMTrainModuleConfig(**fields, cuda_graphs=True, **flags).build(
+        copy.deepcopy(model).cuda(), device=torch.device("cuda")
+    )
+    module._trainer = lean_bench.StubTrainer(loader)
+    module.attach_lean_loader(loader)
+    module.prepare_all_buckets()
+    return module, loader
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+def test_gpu_flags_match_default_with_graphs(
+    compact_dir: Path,  # noqa: F811
+) -> None:
+    """CUDA graphs, two buckets in turn: the default's losses and gradients.
+
+    bf16 tolerance (flash vs memory-efficient attention).
+    """
+    buckets = [LeanBucket(2, 2, 4, 1), LeanBucket(4, 2, 3, 4)]
+    flags = {
+        "skip_unused_tokens": True,
+        "supervision_direct": True,
+    }
+    fast = {
+        "flash_varlen_attention": True,
+        "graph_owned_grads": True,
+        "async_input_copy": True,
+        "glue_rewrites": True,
+    }
+    plain, loader = _gpu_module(compact_dir, buckets, **flags)
+    faster, _ = _gpu_module(compact_dir, buckets, **flags, **fast)
+    it = iter(loader)
+    for _ in range(4):
+        batch = next(it)
+        torch.manual_seed(7)
+        out_a = plain.run_lean_step(batch)
+        grads_a = [p.grad.float().clone() for p in plain._grad_params]
+        torch.manual_seed(7)
+        out_b = faster.run_lean_step(batch)
+        grads_b = [p.grad.float().clone() for p in faster._grad_params]
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_b, out_a, rtol=3e-2, atol=3e-2)
+        num = sum(((a - b) ** 2).sum() for a, b in zip(grads_a, grads_b))
+        den = sum((a**2).sum() for a in grads_a)
+        assert float(num / den) ** 0.5 < 3e-2, float(num / den) ** 0.5

@@ -363,6 +363,11 @@ class MultiModalPatchEmbeddings(nn.Module):
         self.patch_embed_hidden_sizes = patch_embed_hidden_sizes
         self.post_proj_hidden_sizes = post_proj_hidden_sizes
         self.per_patch_resize = per_patch_resize
+        # Exact speed-up, set by the lean train module (off by default): a dict, shared
+        # with the target projection's copy of this module and emptied every step, in
+        # which the selected-token path keeps each band set's resize for reuse
+        # (_embed_selected_shared).
+        self.shared_resize: dict[tuple[Any, ...], Tensor] | None = None
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
 
@@ -497,6 +502,14 @@ class MultiModalPatchEmbeddings(nn.Module):
 
             buffer_name = self._get_buffer_name(modality, idx)
             inp_data = torch.index_select(modality_data, -1, getattr(self, buffer_name))
+            # shared_resize: the resize is shared, so the dropout is applied after it.
+            share = (
+                self.shared_resize is not None
+                and select is not None
+                and modality_spec.is_spatial
+            )
+            undropped = inp_data
+            keep: Tensor | None = None
 
             # Check if we should apply band dropout for this bandset
             apply_dropout = (
@@ -516,12 +529,26 @@ class MultiModalPatchEmbeddings(nn.Module):
                         )
                     else:
                         rate = self.band_dropout_rate
-                    inp_data = self._apply_band_dropout(inp_data, rate)
+                    if share:
+                        keep = self._band_dropout_keep(inp_data, rate)
+                    else:
+                        inp_data = self._apply_band_dropout(inp_data, rate)
 
             embedding_module = self.per_modality_embeddings[modality][
                 self._get_embedding_module_name(modality, idx)
             ]
-            if select is not None and modality_spec.is_spatial:
+            if share:
+                assert select is not None and self.shared_resize is not None
+                patchified_data = self._embed_selected_shared(
+                    embedding_module,
+                    undropped,
+                    (modality, idx, patch_size),
+                    keep,
+                    patch_size,
+                    select[0][..., idx],
+                    select[1],
+                )
+            elif select is not None and modality_spec.is_spatial:
                 patchified_data = self._embed_selected(
                     embedding_module,
                     inp_data,
@@ -561,6 +588,66 @@ class MultiModalPatchEmbeddings(nn.Module):
         out = embedded.new_zeros(flat.shape[0], num_tokens, embedded.shape[-1])
         out = out.scatter(1, index.unsqueeze(-1).expand_as(embedded), embedded)
         return out.view(flat.shape[0], *grid, embedded.shape[-1])
+
+    def _embed_selected_shared(
+        self,
+        embedding_module: nn.Module,
+        inp_data: Tensor,
+        key: tuple[Any, ...],
+        keep: Tensor | None,
+        patch_size: int,
+        selected: Tensor,
+        k: int,
+    ) -> Tensor:
+        """:meth:`_embed_selected` with the resize shared through ``shared_resize``.
+
+        ``inp_data`` is the band set before band dropout; ``keep`` (``[B, C]``, None
+        without dropout) is applied to the resized image instead. The resize acts on
+        each channel alone and the dropout multiplies whole channels by 0 or 1, so the
+        result is the same (up to the sign of zeros). The encoder and the frozen target
+        projection embed the same images, so the second one reuses the first's resize.
+        """
+        assert self.shared_resize is not None
+        grid = selected.shape[1:]
+        batch_size = inp_data.shape[0]
+        num_timesteps = inp_data.shape[3] if inp_data.dim() == 5 else 1
+        resized = self.shared_resize.get(key)
+        if resized is None:
+            resized = embedding_module.resize_to_base(inp_data, patch_size)
+            self.shared_resize[key] = resized
+        if keep is not None:
+            # [B, C] -> [(B T), C, 1, 1], as the resize's leading (b t) dimension.
+            mask = keep.to(resized.dtype).repeat_interleave(num_timesteps, dim=0)
+            resized = resized * mask[:, :, None, None]
+        flat = selected.reshape(selected.shape[0], -1)
+        num_tokens = flat.shape[1]
+        k = min(k, num_tokens)
+        order, index = torch.sort(flat.int(), dim=1, descending=True, stable=True)
+        index, keep_tokens = index[:, :k], order[:, :k]
+        embedded = embedding_module.forward_selected_resized(
+            resized, batch_size, num_timesteps, index
+        )
+        embedded = embedded * keep_tokens.unsqueeze(-1).to(embedded.dtype)
+        out = embedded.new_zeros(flat.shape[0], num_tokens, embedded.shape[-1])
+        out = out.scatter(1, index.unsqueeze(-1).expand_as(embedded), embedded)
+        return out.view(flat.shape[0], *grid, embedded.shape[-1])
+
+    @staticmethod
+    def _band_dropout_keep(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
+        """The ``[B, num_bands]`` bool keep mask of :meth:`_apply_band_dropout`."""
+        num_bands = patchified_data.shape[-1]
+        batch_size = patchified_data.shape[0]
+        keep_mask = (
+            torch.rand(batch_size, num_bands, device=patchified_data.device) >= rate
+        )
+        # If no bands are kept, randomly select one band to keep
+        no_bands_kept = ~keep_mask.any(dim=1)
+        # Drawn for every sample (no host sync on no_bands_kept.any() under compile),
+        # so this consumes different random numbers than drawing only for those rows.
+        rand_idx = torch.randint(num_bands, (batch_size,), device=keep_mask.device)
+        return keep_mask | (
+            no_bands_kept[:, None] & F.one_hot(rand_idx, num_bands).bool()
+        )
 
     @staticmethod
     def _apply_band_dropout(patchified_data: Tensor, rate: float | Tensor) -> Tensor:
@@ -3166,6 +3253,9 @@ class PredictorBase(FlexiVitBase):
         self.norm = nn.LayerNorm(decoder_embedding_size)
 
         self.use_attention_pooler = use_attention_pooler
+        # Exact speed-up, set by the lean train module (off by default): with
+        # decoded-only outputs, combine them with a pad (combine_decoded_only).
+        self.pad_combine = False
         self.location_tokens_to_decoder_embed: nn.Linear | None = None
         if use_attention_pooler:
             if pooler_dim is None:
@@ -3337,6 +3427,22 @@ class PredictorBase(FlexiVitBase):
         )
         tokens = tokens.scatter(1, indices[:, :, None].expand_as(tokens), tokens)
         return tokens
+
+    @staticmethod
+    def combine_decoded_only(
+        decoded: Tensor, decoded_mask: Tensor, indices: Tensor
+    ) -> Tensor:
+        """:meth:`combine_x_y` of ``decoded`` and all-zero unmasked tokens, out of place.
+
+        The same values (up to the sign of zeros), built with a pad instead of
+        in-place slice writes into a zero tensor, whose backward copies the whole
+        gradient twice (``CopySlices``); the pad's backward is a slice.
+        """
+        x = F.pad(
+            decoded * decoded_mask.unsqueeze(-1),
+            (0, 0, 0, indices.shape[1] - decoded.shape[1]),
+        )
+        return x.scatter(1, indices[:, :, None].expand_as(x), x)
 
     def is_any_data_to_be_decoded(self, modality_mask: Tensor) -> bool:
         """Check if any data is to be decoded for a given modality."""
@@ -3513,15 +3619,18 @@ class Predictor(PredictorBase):
             # The output norm and projection act on each token alone; the loss reads only
             # the decoded tokens, so the others are left zero.
             decoded = self.to_output_embed(self.norm(tokens_to_decode))
-            x = self.combine_x_y(
-                tokens_to_decode=decoded,
-                unmasked_tokens=decoded.new_zeros(
-                    (*unmasked_tokens.shape[:-1], decoded.shape[-1])
-                ),
-                tokens_to_decode_mask=tokens_to_decode_mask,
-                unmasked_tokens_mask=unmasked_tokens_mask,
-                indices=indices,
-            )
+            if self.pad_combine:
+                x = self.combine_decoded_only(decoded, tokens_to_decode_mask, indices)
+            else:
+                x = self.combine_x_y(
+                    tokens_to_decode=decoded,
+                    unmasked_tokens=decoded.new_zeros(
+                        (*unmasked_tokens.shape[:-1], decoded.shape[-1])
+                    ),
+                    tokens_to_decode_mask=tokens_to_decode_mask,
+                    unmasked_tokens_mask=unmasked_tokens_mask,
+                    indices=indices,
+                )
         else:
             x = self.combine_x_y(
                 tokens_to_decode=tokens_to_decode,

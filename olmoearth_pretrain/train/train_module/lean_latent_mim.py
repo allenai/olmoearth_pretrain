@@ -239,6 +239,25 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             padding; ``attention.padded_varlen_attention``) instead of SDPA with a
             key-padding mask, which takes the slower memory-efficient kernel. Needs
             flash-attn on CUDA (CPU: an equivalent masked reference, for tests).
+        graph_owned_grads: Exact speed-up (bitwise the same gradients): instead of
+            zeroing persistent gradient buffers and accumulating into them, each step
+            starts from ``grad=None``, so the backward writes the gradients directly
+            (no zero fill, no add); with CUDA graphs each bucket's graph owns its
+            gradient tensors (in the shared pool; ~4 bytes per trained parameter per
+            bucket) and a replay points every ``p.grad`` at its graph's. One
+            microbatch per step only.
+        async_input_copy: Exact speed-up (the same inputs): copy each step's batch to
+            its bucket's static inputs on a side CUDA stream, so the host-to-device
+            copy overlaps the previous step's kernels instead of running between
+            steps; the copy waits for the bucket's previous replay, the replay for the
+            copy. CUDA graphs only.
+        glue_rewrites: Exact speed-ups of the glue around the blocks (same values up to
+            the sign of zeros): with ``skip_unused_tokens``, the encoder and the frozen
+            target projection share each band set's resize to the base patch size
+            (band dropout applied after it instead of before: it zeroes whole
+            channels, which commutes with the per-channel resize), and the decoder
+            places its decoded-only outputs with a pad instead of in-place slice
+            writes (whose backward copies the gradient twice).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -262,6 +281,9 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     skip_unused_tokens: bool = False
     supervision_direct: bool = False
     flash_varlen_attention: bool = False
+    graph_owned_grads: bool = False
+    async_input_copy: bool = False
+    glue_rewrites: bool = False
 
     def build(
         self,
@@ -283,6 +305,11 @@ class _BucketState:
     out: Tensor | None = None
     metric_names: list[str] = field(default_factory=list)
     graph: torch.cuda.CUDAGraph | None = None
+    # graph_owned_grads: the gradients the step's backward produced (the graph's own).
+    grads: list[Tensor] | None = None
+    # async_input_copy: inputs copied (side stream) / last replay done (main stream).
+    inputs_ready: Any = None
+    replayed: Any = None
     mock_s: float = 0.0
     warmup_s: float = 0.0
     capture_s: float = 0.0
@@ -311,6 +338,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         skip_unused_tokens: bool = False,
         supervision_direct: bool = False,
         flash_varlen_attention: bool = False,
+        graph_owned_grads: bool = False,
+        async_input_copy: bool = False,
+        glue_rewrites: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -355,6 +385,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.flash_varlen_attention = flash_varlen_attention
         if flash_varlen_attention:
             self._enable_flash_varlen_attention()
+        self.graph_owned_grads = graph_owned_grads
+        self.async_input_copy = async_input_copy and self.cuda_graphs
+        self._copy_stream: Any = None
+        self._shared_resize: dict[Any, Tensor] | None = None
+        if glue_rewrites:
+            self._enable_glue_rewrites()
         self._init_views(
             num_views,
             view_contrast,
@@ -383,6 +419,18 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
 
     # ------------------------------------------------------------------ setup
+
+    def _enable_glue_rewrites(self) -> None:
+        """Turn on the exact glue rewrites (see the config)."""
+        shared: dict[Any, Tensor] = {}
+        for module in (self.model.encoder, self.model.target_encoder):
+            embeddings = getattr(module, "patch_embeddings", None)
+            if embeddings is not None and hasattr(embeddings, "shared_resize"):
+                embeddings.shared_resize = shared
+        self._shared_resize = shared
+        decoder = self.model.decoder
+        if hasattr(decoder, "pad_combine"):
+            decoder.pad_combine = True
 
     def _enable_flash_varlen_attention(self) -> None:
         """Turn on the encoder's padded varlen attention (see the config)."""
@@ -498,6 +546,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
     def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
         """Take the loader's microbatches per step (fixed once a step is captured)."""
         k = loader.grad_accum_steps
+        if k > 1 and self.graph_owned_grads:
+            raise ValueError("graph_owned_grads supports one microbatch per step only")
         if self._states and k != self.grad_accum_steps:
             raise RuntimeError(
                 f"the bucket steps were built for {self.grad_accum_steps} microbatches "
@@ -655,9 +705,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         with_grad = [p for p in params if p.grad is not None]
         if self._grad_params is None:
             # Fresh contiguous buffers outside any graph pool (the warm-up's gradients
-            # may be views into buffers allocated on the side stream).
-            for p in with_grad:
-                p.grad = torch.zeros_like(p, memory_format=torch.contiguous_format)
+            # may be views into buffers allocated on the side stream). With
+            # graph_owned_grads every step makes its own (the list only records them).
+            if not self.graph_owned_grads:
+                for p in with_grad:
+                    p.grad = torch.zeros_like(p, memory_format=torch.contiguous_format)
             self._grad_params = with_grad
             self._grads = [p.grad for p in with_grad]  # type: ignore[misc]
             return
@@ -726,7 +778,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         train step zeroes them before the first microbatch).
         """
         assert self._assembler is not None
-        if self._grads and self.grad_accum_steps == 1:
+        if self._shared_resize is not None:
+            # Shared within one step only.
+            self._shared_resize.clear()
+        if self.graph_owned_grads:
+            # The backward writes fresh gradients (no zero fill, no accumulate).
+            for p in self._grad_params or []:
+                p.grad = None
+        elif self._grads and self.grad_accum_steps == 1:
             torch._foreach_zero_(self._grads)
         bucket = state.bucket
         inputs = state.inputs
@@ -790,6 +849,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # The mean over the step's microbatches (metrics stay per microbatch).
             loss = loss / self.grad_accum_steps
         self._backward(loss, 0)
+        if self._shared_resize is not None:
+            self._shared_resize.clear()
+        if self.graph_owned_grads and self._grad_params is not None:
+            grads = [p.grad for p in self._grad_params]
+            if any(g is None for g in grads):
+                raise RuntimeError(
+                    f"bucket {bucket}: a parameter of the first bucket got no gradient"
+                )
+            state.grads = grads  # type: ignore[assignment]
         values = torch.stack([v.float().reshape(()) for v in metrics.values()])
         if state.out is None:
             state.out = torch.zeros_like(values)
@@ -947,12 +1015,45 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
 
     def _replay(self, state: _BucketState, tensors: dict[str, Tensor]) -> None:
         """Copy one microbatch into the bucket's static inputs and run its step."""
-        for key, tensor in tensors.items():
-            state.inputs[key].copy_(tensor, non_blocking=True)
+        if self.async_input_copy and state.graph is not None:
+            self._copy_inputs_async(state, tensors)
+        else:
+            for key, tensor in tensors.items():
+                state.inputs[key].copy_(tensor, non_blocking=True)
         if state.graph is not None:
             state.graph.replay()
+            if self.async_input_copy:
+                state.replayed.record(torch.cuda.current_stream(self.device))
+            if self.graph_owned_grads:
+                assert self._grad_params is not None and state.grads is not None
+                for p, g in zip(self._grad_params, state.grads):
+                    p.grad = g
         else:
             self._step(state)
+
+    def _copy_inputs_async(
+        self, state: _BucketState, tensors: dict[str, Tensor]
+    ) -> None:
+        """``async_input_copy``: the host-to-device copy on a side stream.
+
+        It waits for the bucket's previous replay (which reads the same static inputs);
+        the current stream waits for it before the replay.
+        """
+        main = torch.cuda.current_stream(self.device)
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(device=self.device)
+        if state.inputs_ready is None:
+            state.inputs_ready = torch.cuda.Event()
+            state.replayed = torch.cuda.Event()
+            # The inputs were last written on the current stream (capture).
+            state.replayed.record(main)
+        copy = self._copy_stream
+        copy.wait_event(state.replayed)
+        with torch.cuda.stream(copy):
+            for key, tensor in tensors.items():
+                state.inputs[key].copy_(tensor, non_blocking=True)
+            state.inputs_ready.record(copy)
+        main.wait_event(state.inputs_ready)
 
     def _run_batch(
         self, data: LeanRawBatch, dry_run: bool = False

@@ -156,15 +156,16 @@ def padded_varlen_attention(
     """
     b, h, nq, d = q.shape
     nk = k.shape[2]
-    if not q.is_cuda:
+    dtype = q.dtype
+    if torch.is_autocast_enabled(q.device.type):
+        dtype = torch.get_autocast_dtype(q.device.type)
+    if not q.is_cuda or dtype not in (torch.float16, torch.bfloat16):
+        # flash-attn runs fp16/bf16 on CUDA only: the masked reference elsewhere.
         return _segment_masked_attention(
             q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, dropout_p
         )
     if flash_attn is None:
         raise RuntimeError("padded varlen attention needs flash-attn")
-    dtype = q.dtype
-    if torch.is_autocast_enabled(q.device.type):
-        dtype = torch.get_autocast_dtype(q.device.type)
 
     def flat(t: torch.Tensor, n: int) -> torch.Tensor:
         return t.transpose(1, 2).reshape(b * n, h, d).to(dtype)

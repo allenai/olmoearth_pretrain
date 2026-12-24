@@ -303,6 +303,31 @@ class FlexiPatchEmbed(nn.Module):
         batch_size = x.shape[0]
         num_timesteps = x.shape[3] if len(x.shape) == 5 else 1
         x = self._to_base_patch_size(x, patch_size)
+        return self.forward_selected_resized(x, batch_size, num_timesteps, index)
+
+    def resize_to_base(
+        self, x: Tensor, patch_size: int | tuple[int, int] | None
+    ) -> Tensor:
+        """``[b, h, w, (t), c]`` -> ``[(b t), c, H, W]`` at the base patch size.
+
+        The first half of :meth:`forward_selected`; it reads no parameter, so modules
+        with the same base patch size and interpolation give the same result.
+        """
+        return self._to_base_patch_size(x, patch_size)
+
+    def forward_selected_resized(
+        self, x: Tensor, batch_size: int, num_timesteps: int, index: Tensor
+    ) -> Tensor:
+        """:meth:`forward_selected` from :meth:`resize_to_base`'s output.
+
+        Args:
+            x: ``[(b t), c, H, W]``.
+            batch_size: ``b``.
+            num_timesteps: ``t`` (1 without a time dimension).
+            index: As for :meth:`forward_selected`.
+        """
+        if not self.use_linear_patch_embed:
+            raise NotImplementedError("forward_selected needs use_linear_patch_embed")
         p_h, p_w = self.base_patch_size
         patches = rearrange(
             x,

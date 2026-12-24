@@ -43,7 +43,11 @@ location queries per sample get coarser query patch sizes).
 
 More exact speed-ups (default off; ``research/fr_speed.md``): ``FR_LEAN_FLASH_VARLEN=1``
 (the encoder's padded self-attention and the pooler's compact read as flash-attn varlen
-segments instead of masked SDPA).
+segments instead of masked SDPA), ``FR_LEAN_GRAPH_GRADS=1`` (each step's backward writes
+fresh gradients, owned by the bucket's CUDA graph: no zero fill, no accumulate),
+``FR_LEAN_ASYNC_H2D=1`` (the batch's host-to-device copy on a side stream, overlapping the
+previous step), ``FR_LEAN_GLUE=1`` (with ``FR_LEAN_SKIP_UNUSED``: the encoder and the target
+projection share their input resize; the decoder's outputs placed with a pad).
 
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
@@ -301,6 +305,9 @@ def build_train_module_config(
         skip_unused_tokens=_env_flag("FR_LEAN_SKIP_UNUSED", False),
         supervision_direct=_env_flag("FR_LEAN_SUP_DIRECT", False),
         flash_varlen_attention=_env_flag("FR_LEAN_FLASH_VARLEN", False),
+        graph_owned_grads=_env_flag("FR_LEAN_GRAPH_GRADS", False),
+        async_input_copy=_env_flag("FR_LEAN_ASYNC_H2D", False),
+        glue_rewrites=_env_flag("FR_LEAN_GLUE", False),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr
