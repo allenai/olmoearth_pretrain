@@ -4,6 +4,9 @@ OSM_LABEL_DIR: OsmLabelStore for the v1.2 osm_sampling windows (ClipEarth's OSM 
 clean-split held-out classes left out). VOCAB_QWEN8 / VOCAB_GEMMA: the text-pretrain label vocabulary (3,067 names) plus
 the 330 new OSM names, old ids and vectors unchanged, embedded with Qwen3-Embedding-8B ("query") / EmbeddingGemma-300m
 ("document").
+VOCAB_QWEN8_DESC: VOCAB_QWEN8's names in the same order (same ids), each vector the unit mix
+0.5 * name + 0.5 * mean of its Gemini visual descriptions (Qwen3-Embedding-8B, "query"); names without descriptions keep
+the name vector (familyb/osm_labels/vocab_qwen8_desc/meta.json).
 """
 
 from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig
@@ -12,6 +15,7 @@ _DIR = "/weka/dfive-default/agent/favyen/2026-12-23-favyen-piper-text-work/famil
 OSM_LABEL_DIR = f"{_DIR}/osm_labels/store"
 VOCAB_QWEN8 = f"{_DIR}/osm_labels/vocab_qwen8"
 VOCAB_GEMMA = f"{_DIR}/osm_labels/vocab_gemma"
+VOCAB_QWEN8_DESC = f"{_DIR}/osm_labels/vocab_qwen8_desc"
 QWEN8_NO_CAPTIONS = f"{_DIR}/qwen8/no_captions"
 QWEN8_DIM = 4096
 PRETRAIN_H5PY_DIR = (
