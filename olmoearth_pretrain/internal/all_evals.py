@@ -2111,6 +2111,7 @@ FT_EVAL_TASKS["nigeria_settlement_fast_ft"] = replace(
 MD_PACK_ROOT = "/weka/dfive-default/favyen/ftmodel/md_packs"
 FT_EVAL_TASKS["m_cashew_plant_fast_ft"] = replace(
     FT_EVAL_TASKS["m_cashew_plant"],
+    eval_mode=EvalMode.FINETUNE,
     fast_pack_dir=f"{MD_PACK_ROOT}/m_cashew_plant_t64",
     num_workers=FAST_FT_NUM_WORKERS,
     ft_batch_size=16,
