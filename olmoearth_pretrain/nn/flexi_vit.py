@@ -25,7 +25,11 @@ from olmoearth_pretrain.datatypes import (
     TokensAndMasks,
     _modalities,
 )
-from olmoearth_pretrain.nn.attention import Block
+from olmoearth_pretrain.nn.attention import (
+    Block,
+    mlp_act_layer,
+    zero_init_residual_branches,
+)
 from olmoearth_pretrain.nn.encodings import (
     PositionEncoding,
     axial_3d_dim_split,
@@ -1137,8 +1141,13 @@ class FlexiVitBase(nn.Module):
         rope_temporal_base: float | None = None,
         rope_temporal_coordinate_scale: float = 1.0,
         spatial_pos_encoding: str | None = None,
+        mlp_activation: str = "gelu",
     ) -> None:
-        """Initialize the FlexiVitBase class."""
+        """Initialize the FlexiVitBase class.
+
+        ``mlp_activation``: the blocks' MLP activation (``"gelu"`` or ``"relu2"``, see
+        :data:`~olmoearth_pretrain.nn.attention.MLP_ACTIVATIONS`).
+        """
         super().__init__()
         position_encoding = resolve_position_encoding(
             position_encoding, spatial_pos_encoding
@@ -1205,6 +1214,7 @@ class FlexiVitBase(nn.Module):
                     rope_mixed_base=self.rope_mixed_base,
                     temporal_rope_dim_frac=self.temporal_rope_dim_frac,
                     rope_temporal_base=self.rope_temporal_base,
+                    act_layer=mlp_act_layer(mlp_activation),
                 )
                 for _ in range(depth)
             ]
@@ -1662,6 +1672,7 @@ class AttentionPooler(nn.Module):
         attn_dim: int | None = None,
         student_dims: list[int] | None = None,
         student_output_norm: bool = False,
+        mlp_activation: str = "gelu",
     ) -> None:
         """Initialize the AttentionPooler.
 
@@ -1705,6 +1716,8 @@ class AttentionPooler(nn.Module):
                 self-attention blocks or the encoder.
             student_output_norm: Put a ``LayerNorm`` on the student's output (at the
                 full student width; a prefix is then a slice of a normalized vector).
+            mlp_activation: The read and self-attention blocks' MLP activation (the
+                encoder's).
         """
         super().__init__()
         self.pooler_dim = pooler_dim
@@ -1764,6 +1777,7 @@ class AttentionPooler(nn.Module):
                     kv_in_dim=(
                         encoder_embedding_size if attn_dim is not None else None
                     ),
+                    act_layer=mlp_act_layer(mlp_activation),
                 )
                 for i in range(num_read_blocks)
             ]
@@ -1785,6 +1799,7 @@ class AttentionPooler(nn.Module):
                     ),
                     rope_base=rope_base,
                     attn_dim=attn_dim,
+                    act_layer=mlp_act_layer(mlp_activation),
                 )
                 for _ in range(pooler_depth)
             ]
@@ -2064,6 +2079,7 @@ class AttentionPoolerConfig(Config):
         position_encoding: str,
         rope_base: float,
         qk_norm: bool,
+        mlp_activation: str = "gelu",
     ) -> "AttentionPooler":
         """Build the bottleneck module for an encoder with these settings."""
         return AttentionPooler(
@@ -2079,6 +2095,7 @@ class AttentionPoolerConfig(Config):
             attn_dim=self.attn_dim,
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
+            mlp_activation=mlp_activation,
         )
 
 
@@ -2125,6 +2142,8 @@ class Encoder(FlexiVitBase):
         rope_temporal_coordinate_scale: float = 1.0,
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
+        mlp_activation: str = "gelu",
+        zero_init_proj: bool = False,
     ):
         """Initialize the encoder.
 
@@ -2190,6 +2209,11 @@ class Encoder(FlexiVitBase):
             attention_pooler_config: If set, add an AttentionPooler: a dense spatial attention-pooling
                 bottleneck (and optionally its detached student readout); see
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
+            mlp_activation: MLP activation of every block (the ViT blocks and the
+                AttentionPooler's): ``"gelu"`` (default) or ``"relu2"``.
+            zero_init_proj: Zero-init the attention output projection and the MLP's
+                second linear of every block (the ViT blocks and the AttentionPooler's
+                read and self-attention blocks), so each block starts as the identity.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2213,6 +2237,7 @@ class Encoder(FlexiVitBase):
             temporal_rope_dim_frac=temporal_rope_dim_frac,
             rope_temporal_base=rope_temporal_base,
             rope_temporal_coordinate_scale=rope_temporal_coordinate_scale,
+            mlp_activation=mlp_activation,
         )
         self.num_register_tokens = num_register_tokens
         self.has_register_tokens = num_register_tokens > 0
@@ -2278,6 +2303,7 @@ class Encoder(FlexiVitBase):
                 position_encoding=self.position_encoding,
                 rope_base=rope_base,
                 qk_norm=qk_norm,
+                mlp_activation=mlp_activation,
             )
 
         # With a bottleneck the contrastive head projects from the location-token grid;
@@ -2300,6 +2326,8 @@ class Encoder(FlexiVitBase):
         self._warned_searchlight_without_rope = False
 
         self.apply(self._init_weights)
+        if zero_init_proj:
+            zero_init_residual_branches(self)
 
         if frozen_patch_embeddings:
             for p in self.patch_embeddings.parameters():
@@ -3002,6 +3030,8 @@ class PredictorBase(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         use_attention_pooler: bool = False,
         pooler_dim: int | None = None,
+        mlp_activation: str = "gelu",
+        zero_init_proj: bool = False,
     ):
         """Initialize the predictor.
 
@@ -3037,6 +3067,10 @@ class PredictorBase(FlexiVitBase):
             use_attention_pooler: If True, the decoder cross-attends to the encoder
                 location-token grid instead of the visible patch tokens.
             pooler_dim: Width of the location-token grid; required when use_attention_pooler.
+            mlp_activation: MLP activation of every block: ``"gelu"`` (default) or
+                ``"relu2"``.
+            zero_init_proj: Zero-init every block's attention output projection and
+                MLP second linear (each block starts as the identity).
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -3060,6 +3094,7 @@ class PredictorBase(FlexiVitBase):
             temporal_rope_dim_frac=temporal_rope_dim_frac,
             rope_temporal_base=rope_temporal_base,
             rope_temporal_coordinate_scale=rope_temporal_coordinate_scale,
+            mlp_activation=mlp_activation,
         )
         self.learnable_channel_embeddings = learnable_channel_embeddings
         self.random_channel_embeddings = random_channel_embeddings
@@ -3091,6 +3126,8 @@ class PredictorBase(FlexiVitBase):
             )
 
         self.apply(self._init_weights)
+        if zero_init_proj:
+            zero_init_residual_branches(self)
 
     def add_masks(self, x: dict[str, Tensor]) -> dict[str, Tensor]:
         """Replace tokens that should be decoded (MaskValue.DECODER_ONLY) with the learnable mask token.
@@ -3590,6 +3627,10 @@ class EncoderConfig(Config):
     spatial_pos_encoding: str | None = None
     # Dense spatial attention pooler (see AttentionPoolerConfig); None -> plain encoder.
     attention_pooler_config: AttentionPoolerConfig | None = None
+    # MLP activation of every block (ViT + AttentionPooler): "gelu" or "relu2".
+    mlp_activation: str = "gelu"
+    # Zero-init every block's attention output projection and MLP fc2 (identity blocks).
+    zero_init_proj: bool = False
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
@@ -3716,6 +3757,10 @@ class PredictorConfig(Config):
     # encoder location-token grid (of width pooler_dim) instead of the visible patch tokens.
     use_attention_pooler: bool = False
     pooler_dim: int | None = None
+    # MLP activation of every block: "gelu" or "relu2".
+    mlp_activation: str = "gelu"
+    # Zero-init every block's attention output projection and MLP fc2 (identity blocks).
+    zero_init_proj: bool = False
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to TokenizationConfig for old checkpoint compatibility."""

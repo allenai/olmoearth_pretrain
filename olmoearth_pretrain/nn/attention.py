@@ -488,6 +488,30 @@ class Mlp(nn.Module):
         return x
 
 
+class ReLUSquared(nn.Module):
+    """Squared ReLU, ``relu(x) ** 2`` (So et al. 2021, *Primer*; modded-nanogpt's MLP)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the activation."""
+        return torch.relu(x).square()
+
+
+# Transformer-MLP activations by config name; "gelu" is the default everywhere.
+MLP_ACTIVATIONS: dict[str, type[nn.Module]] = {
+    "gelu": nn.GELU,
+    "relu2": ReLUSquared,
+}
+
+
+def mlp_act_layer(name: str) -> type[nn.Module]:
+    """The activation class for a ``mlp_activation`` config value."""
+    if name not in MLP_ACTIVATIONS:
+        raise ValueError(
+            f"unknown mlp_activation {name!r}, expected one of {sorted(MLP_ACTIVATIONS)}"
+        )
+    return MLP_ACTIVATIONS[name]
+
+
 class LayerScale(nn.Module):
     """Learnable scaling layer.
 
@@ -521,6 +545,17 @@ class LayerScale(nn.Module):
             Scaled output tensor
         """
         return x.mul_(self.gamma) if self.inplace else x * self.gamma
+
+
+def zero_init_residual_branches(module: nn.Module) -> int:
+    """:meth:`Block.zero_init_residual_branches` on every ``Block`` in ``module``.
+
+    Returns the number of blocks changed.
+    """
+    blocks = [m for m in module.modules() if isinstance(m, Block)]
+    for block in blocks:
+        block.zero_init_residual_branches()
+    return len(blocks)
 
 
 class DropPath(nn.Module):
@@ -732,6 +767,19 @@ class Block(nn.Module):
 
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
         return x
+
+    @torch.no_grad()
+    def zero_init_residual_branches(self) -> None:
+        """Zero the attention output projection and the MLP's second linear.
+
+        Both residual branches then output zero, so the block starts as the identity
+        (modded-nanogpt's zero-init projections). The other weights still get
+        gradients once these two have moved off zero.
+        """
+        for linear in (self.attn.proj, self.mlp.fc2):
+            linear.weight.zero_()
+            if linear.bias is not None:
+                linear.bias.zero_()
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
         """Apply FSDP to the model."""

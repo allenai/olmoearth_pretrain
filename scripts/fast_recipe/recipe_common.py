@@ -35,6 +35,11 @@ when the config is built (they override the module's choice):
   last ``s`` seconds before the deadline train only the student, at a constant LR of
   its peak (``FR_STUDENT_LR_MULT`` x the AdamW peak, default 1 x); the main schedule
   ends (reaches its final LR) at the tail's start. Logs ``time_budget/student_tail``.
+
+Opt-in model options (all off by default; :func:`apply_model_options`, applied by
+:func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1``,
+``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``). QK-norm and the activation
+change the model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
 import os
@@ -73,6 +78,9 @@ H5_705 = (
 # random order, so the first N rows are a uniform random subset.
 COMPACT_C32 = "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c32"
 COMPACT_CROP_PX = 32
+# Patch-whitening statistics of the lean training data (FR_PATCH_WHITEN; built by
+# patch_whiten_stats.py with the v13_like_wide buckets).
+PATCH_WHITEN_STATS = f"{COMPACT_C32}/stats/patch_whiten.npz"
 
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
@@ -81,10 +89,61 @@ DEFAULT_BUDGET_S = 4 * 3600 - 420
 RESERVE_S = 240
 
 
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "") not in ("", "0", "false", "False")
+
+
+def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
+    """The opt-in architecture / init options from the environment (all off by default).
+
+    ``FR_QK_NORM=1``: QK-norm (LayerNorm over each head's q and k) in every attention
+    block (encoder, AttentionPooler, decoder).
+    ``FR_ZERO_INIT_PROJ=1``: zero-init the attention output projection and the MLP fc2 of
+    every block (encoder, AttentionPooler, decoder), so each block starts as the identity.
+    ``FR_MLP_ACT=relu2``: squared-ReLU MLPs in every block (``gelu``: the default).
+    ``FR_PATCH_WHITEN=1``: PCA patch-whitening init of the online encoder's S2/S1/Landsat
+    patch embeddings from ``FR_PATCH_WHITEN_STATS`` (default :data:`PATCH_WHITEN_STATS`,
+    built by ``patch_whiten_stats.py``), ``FR_PATCH_WHITEN_K`` (128) directions per band
+    set, ``FR_PATCH_WHITEN_EPS`` (0.1 x the mean eigenvalue); ``FR_PATCH_WHITEN=both``
+    also whitens the frozen target projection (which changes the latent-MIM targets).
+
+    QK-norm and the activation change the model: a job that rebuilds it (final evals)
+    needs the same settings. The in-job eval (``train_eval_job.sh``) inherits the
+    environment; ``launch_final_evals.sh`` does not, so give it e.g.
+    ``EXTRA_OVERRIDES="--model.encoder_config.qk_norm=true
+    --model.decoder_config.qk_norm=true --model.encoder_config.mlp_activation=relu2
+    --model.decoder_config.mlp_activation=relu2"``. The two init options need nothing.
+    """
+    encoder, decoder = config.encoder_config, config.decoder_config
+    if _env_on("FR_QK_NORM"):
+        encoder.qk_norm = decoder.qk_norm = True
+    if _env_on("FR_ZERO_INIT_PROJ"):
+        encoder.zero_init_proj = decoder.zero_init_proj = True
+    activation = os.environ.get("FR_MLP_ACT")
+    if activation:
+        encoder.mlp_activation = decoder.mlp_activation = activation
+    whiten = os.environ.get("FR_PATCH_WHITEN", "")
+    if whiten not in ("", "0"):
+        if whiten not in ("1", "both"):
+            raise ValueError(f"FR_PATCH_WHITEN must be 1 or both, got {whiten!r}")
+        config.patch_whiten_stats = os.environ.get(
+            "FR_PATCH_WHITEN_STATS", PATCH_WHITEN_STATS
+        )
+        config.patch_whiten_target = whiten == "both"
+        if os.environ.get("FR_PATCH_WHITEN_K"):
+            config.patch_whiten_k = int(os.environ["FR_PATCH_WHITEN_K"])
+        if os.environ.get("FR_PATCH_WHITEN_EPS"):
+            config.patch_whiten_eps = float(os.environ["FR_PATCH_WHITEN_EPS"])
+    return config
+
+
 def build_v13_sized_model_config(
     common: CommonComponents, size_name: str, pooler_dim: int
 ) -> LatentMIMConfig:
-    """The v1.3 model (pooler + supervision heads + [128, 64] student) at another size."""
+    """The v1.3 model (pooler + supervision heads + [128, 64] student) at another size.
+
+    With the environment's opt-in model options (:func:`apply_model_options`).
+    """
     config = v13.build_attention_pooler_model_config(
         common, pooler_dim=pooler_dim, size_name=size_name
     )
@@ -98,7 +157,7 @@ def build_v13_sized_model_config(
             back_projection_hidden=v13.BACK_PROJECTION_HIDDEN
         )
     )
-    return config
+    return apply_model_options(config)
 
 
 def time_budget_scheduler(

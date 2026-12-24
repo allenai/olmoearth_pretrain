@@ -347,6 +347,18 @@ class LatentMIMConfig(Config):
         LocationTokenDistillationHeadConfig | None
     ) = None
     projection_only_target: bool = False
+    # PCA patch-whitening init of the online encoder's patch embeddings
+    # (nn/patch_whitening.py): the statistics .npz, None = off (default init). Applied
+    # after the target encoder copies the encoder, so the frozen target keeps its
+    # default init unless patch_whiten_target. Init only: a checkpoint load overwrites it.
+    patch_whiten_stats: str | None = None
+    # Patch principal directions whitened per band set.
+    patch_whiten_k: int = 128
+    # Eigenvalue regularization, relative to the mean eigenvalue.
+    patch_whiten_eps: float = 0.1
+    # Also whiten the target encoder's patch embeddings (its frozen projection is the
+    # latent-MIM target when projection_only_target).
+    patch_whiten_target: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -438,7 +450,7 @@ class LatentMIMConfig(Config):
                     student_dims=attention_pooler_config.sorted_student_dims,
                 )
             )
-        return LatentMIM(
+        model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
             reconstructor=reconstructor,
@@ -446,3 +458,17 @@ class LatentMIMConfig(Config):
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
         )
+        if self.patch_whiten_stats is not None:
+            from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings
+
+            embeddings = [model.encoder.patch_embeddings]
+            if self.patch_whiten_target:
+                embeddings.append(model.target_encoder.patch_embeddings)
+            for patch_embeddings in embeddings:
+                whiten_patch_embeddings(
+                    patch_embeddings,
+                    self.patch_whiten_stats,
+                    k=self.patch_whiten_k,
+                    eps=self.patch_whiten_eps,
+                )
+        return model

@@ -1,0 +1,393 @@
+"""The fast recipe's opt-in model options (``recipe_common.apply_model_options``).
+
+``FR_QK_NORM``, ``FR_ZERO_INIT_PROJ``, ``FR_MLP_ACT`` and ``FR_PATCH_WHITEN``: off, the
+model and its init are unchanged; on, each does what it says, and the lean step (eager,
+CPU, Muon) trains with all four.
+"""
+
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from einops import rearrange
+from torch import nn
+
+from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.nn.attention import Attention, Block, ReLUSquared
+from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchEmbed
+from olmoearth_pretrain.nn.patch_whitening import (
+    BandSetStats,
+    load_stats,
+    patch_stats,
+    random_frames,
+    save_stats,
+    whiten_patch_embed,
+)
+from olmoearth_pretrain.train.lean.buckets import LeanBucket
+from tests.unit.train.test_lean import (  # noqa: F401  (fixtures)
+    compact_dir,
+    restore_matmul_precision,
+)
+from tests.unit.train.test_lean_accum import accum_loader, tiny_module
+
+FAST_RECIPE = Path(__file__).resolve().parents[3] / "scripts" / "fast_recipe"
+ENV = (
+    "FR_QK_NORM",
+    "FR_ZERO_INIT_PROJ",
+    "FR_MLP_ACT",
+    "FR_PATCH_WHITEN",
+    "FR_PATCH_WHITEN_STATS",
+    "FR_PATCH_WHITEN_K",
+    "FR_PATCH_WHITEN_EPS",
+)
+WHITENED = ("sentinel2_l2a", "sentinel1", "landsat")
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No option set unless a test sets it."""
+    for name in ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def build_tiny(seed: int = 0) -> Any:
+    """The tiny v1.3 model through the recipe builder (reads the FR_* options)."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import recipe_common as rc
+
+    common = lean_bench.common_components("fr_model_options_test")
+    torch.manual_seed(seed)
+    return rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192).build()
+
+
+def blocks(model: nn.Module) -> list[Block]:
+    """Every transformer block (encoder, AttentionPooler, decoder)."""
+    return [m for m in model.modules() if isinstance(m, Block)]
+
+
+def differing(a: nn.Module, b: nn.Module) -> set[str]:
+    """Names of the state entries that differ between two models of the same shape."""
+    sa, sb = a.state_dict(), b.state_dict()
+    assert set(sa) == set(sb)
+    return {k for k in sa if not torch.equal(sa[k], sb[k])}
+
+
+def test_options_off_leave_the_model_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset or "0": default fields, GELU, no QK-norm, and the same init bit for bit."""
+    model = build_tiny()
+    for name in ("FR_QK_NORM", "FR_ZERO_INIT_PROJ", "FR_PATCH_WHITEN"):
+        monkeypatch.setenv(name, "0")
+    monkeypatch.setenv("FR_MLP_ACT", "")
+    again = build_tiny()
+    assert differing(model, again) == set()
+    assert (
+        model.target_encoder.state_dict().keys()
+        == again.target_encoder.state_dict().keys()
+    )
+    for blk in blocks(model):
+        assert type(blk.mlp.act) is nn.GELU
+        assert isinstance(blk.attn.q_norm, nn.Identity)
+        assert blk.attn.proj.weight.abs().sum() > 0
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import recipe_common as rc
+
+    config = rc.build_v13_sized_model_config(
+        lean_bench.common_components("t"), "tiny_shallow_decoder", 192
+    )
+    for c in (config.encoder_config, config.decoder_config):
+        assert not c.qk_norm and not c.zero_init_proj and c.mlp_activation == "gelu"
+    assert config.patch_whiten_stats is None
+
+
+def test_zero_init_proj_gives_identity_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every block's attn.proj and mlp.fc2 are zero, so a block returns its input."""
+    default = build_tiny()
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "1")
+    model = build_tiny()
+    all_blocks = blocks(model)
+    enc = model.encoder
+    assert len(all_blocks) == (
+        len(enc.blocks)
+        + len(enc.attention_pooler.read_blocks)
+        + len(enc.attention_pooler.self_attn_blocks)
+        + len(model.decoder.blocks)
+    )
+    for blk in all_blocks:
+        for linear in (blk.attn.proj, blk.mlp.fc2):
+            assert torch.count_nonzero(linear.weight) == 0
+            assert torch.count_nonzero(linear.bias) == 0
+    # Only those weights changed: the rest of the init (and the RNG stream) is the same.
+    assert differing(default, model) == {
+        name
+        for name, _ in model.named_parameters()
+        if name.endswith(("attn.proj.weight", "mlp.fc2.weight"))
+    }
+    blk = model.encoder.blocks[0].eval()
+    x = torch.randn(2, 5, 192)
+    positions = torch.randn(2, 5, 3)
+    assert torch.equal(blk(x, rope_positions=positions), x)
+
+
+def test_relu2_mlps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR_MLP_ACT=relu2: squared ReLU in every block's MLP; same parameters and init."""
+    default = build_tiny()
+    monkeypatch.setenv("FR_MLP_ACT", "relu2")
+    model = build_tiny()
+    assert differing(default, model) == set()
+    for blk in blocks(model):
+        assert isinstance(blk.mlp.act, ReLUSquared)
+    mlp = model.encoder.blocks[0].mlp
+    x = torch.randn(4, 192)
+    expected = mlp.fc2(torch.relu(mlp.fc1(x)) ** 2)
+    torch.testing.assert_close(mlp(x), expected)
+    monkeypatch.setenv("FR_MLP_ACT", "swish")
+    with pytest.raises(ValueError, match="mlp_activation"):
+        build_tiny()
+
+
+def test_qk_norm_everywhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR_QK_NORM=1: a LayerNorm on q and k in every attention (encoder, pooler, decoder)."""
+    monkeypatch.setenv("FR_QK_NORM", "1")
+    model = build_tiny()
+    attentions = [m for m in model.modules() if isinstance(m, Attention)]
+    assert attentions and len(attentions) == len(blocks(model))
+    for attn in attentions:
+        assert isinstance(attn.q_norm, nn.LayerNorm)
+        assert isinstance(attn.k_norm, nn.LayerNorm)
+        assert attn.q_norm.normalized_shape == (attn.head_dim,)
+
+
+# ------------------------------------------------------------------ patch whitening
+
+
+def correlated_images(n: int, side: int, channels: int, seed: int) -> torch.Tensor:
+    """Smooth, channel-correlated synthetic images ``[n, side, side, channels]``."""
+    g = torch.Generator().manual_seed(seed)
+    mix = torch.randn(channels, channels, generator=g)
+    x = torch.randn(n, channels, side // 2, side // 2, generator=g)
+    x = nn.functional.interpolate(x, size=(side, side), mode="bilinear")
+    x = x + 0.3 * torch.randn(n, channels, side, side, generator=g)
+    x = torch.einsum("nchw,dc->nhwd", x, mix)
+    return 0.5 + 0.1 * x
+
+
+def base_patches(images: torch.Tensor, p: int) -> torch.Tensor:
+    """``[n, side, side, C]`` -> base-size patches ``[N, p * p * C]`` (``(p1, p2, c)``)."""
+    return rearrange(images, "n (h p1) (w p2) c -> (n h w) (p1 p2 c)", p1=p, p2=p)
+
+
+@pytest.mark.parametrize("hidden", [[16], None])
+def test_whitening_decorrelates_patch_embeddings(hidden: list[int] | None) -> None:
+    """The whitened embedding of sample patches has identity covariance in its frame."""
+    p, c, dim, k = 4, 3, 64, 20
+    torch.manual_seed(0)
+    module = FlexiPatchEmbed(
+        Modality.SENTINEL2_L2A,
+        p,
+        in_chans=c,
+        embedding_size=dim,
+        patch_embed_hidden_sizes=hidden,
+    ).double()
+    images = correlated_images(256, 16, c, seed=1).double()
+    patches = base_patches(images, p)
+    stats = patch_stats(patches.reshape(-1, c), patches, p)
+    (frame,) = random_frames(dim, [k], torch.Generator().manual_seed(0))
+    whiten_patch_embed(module, stats, frame, eps=0.0, rest_scale=0.0)
+    with torch.no_grad():
+        out = module(images).reshape(-1, dim)  # base patch size: no resize
+    coords = out @ frame  # the whitened coordinates
+    torch.testing.assert_close(
+        coords.mean(0), torch.zeros(k, dtype=torch.float64), atol=1e-8, rtol=0
+    )
+    torch.testing.assert_close(
+        torch.cov(coords.T), torch.eye(k, dtype=torch.float64), atol=1e-6, rtol=0
+    )
+    # Nothing outside the frame (rest_scale=0).
+    torch.testing.assert_close(out, coords @ frame.T, atol=1e-8, rtol=0)
+    # The top-k principal directions: their variance is the patches' first k eigenvalues.
+    proj = (patches - patches.mean(0)) @ torch.from_numpy(stats.patch_evecs[:, :k])
+    torch.testing.assert_close(
+        proj.var(0).numpy(), stats.patch_evals[:k], rtol=1e-6, atol=1e-10
+    )
+
+
+def test_whitening_with_eps_and_rest_scale_stays_close() -> None:
+    """Default eps damps the low directions (variance <= 1); rest_scale adds a little."""
+    p, c, dim = 4, 3, 64
+    torch.manual_seed(0)
+    module = FlexiPatchEmbed(
+        Modality.SENTINEL2_L2A,
+        p,
+        in_chans=c,
+        embedding_size=dim,
+        patch_embed_hidden_sizes=[16],
+    )
+    images = correlated_images(256, 16, c, seed=2)
+    patches = base_patches(images, p)
+    stats = patch_stats(patches.reshape(-1, c), patches, p)
+    (frame,) = random_frames(dim, [32], torch.Generator().manual_seed(0))
+    info = whiten_patch_embed(module, stats, frame.float())
+    with torch.no_grad():
+        coords = module(images).reshape(-1, dim).double() @ frame
+    var = coords.var(0)
+    assert var.max() < 1.05 and var[:4].min() > 0.8
+    assert info["whitened_variance"] == pytest.approx(var.sum().item(), rel=0.05)
+
+
+def test_stats_round_trip(tmp_path: Path) -> None:
+    """save_stats / load_stats keep every field."""
+    images = correlated_images(32, 8, 2, seed=3)
+    patches = base_patches(images, 4)
+    stats = patch_stats(patches.reshape(-1, 2), patches, 4)
+    path = tmp_path / "s.npz"
+    save_stats(path, {"sentinel1__0": stats}, {"note": "test"})
+    loaded = load_stats(path)["sentinel1__0"]
+    assert loaded.patch_size == 4
+    for name in (
+        "pixel_mean",
+        "pixel_evals",
+        "patch_mean",
+        "patch_evals",
+        "patch_evecs",
+    ):
+        np.testing.assert_allclose(
+            getattr(loaded, name), getattr(stats, name), rtol=1e-6, atol=1e-7
+        )
+
+
+def fake_stats_file(path: Path) -> Path:
+    """Stats of random correlated data for the v1.3 encodable band sets (8 px patches)."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+
+    tokenization = lean_bench.common_components("t").tokenization_config
+    stats: dict[str, BandSetStats] = {}
+    for i, name in enumerate(WHITENED):
+        c = len(tokenization.get_bandset_indices(name)[0])
+        images = correlated_images(64, 16, c, seed=10 + i)
+        patches = base_patches(images, 8)
+        stats[f"{name}__0"] = patch_stats(patches.reshape(-1, c), patches, 8)
+    save_stats(path, stats)
+    return path
+
+
+@pytest.mark.parametrize("mode", ["1", "both"])
+def test_patch_whiten_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """FR_PATCH_WHITEN: only the S2/S1/Landsat patch embeddings change (target: "both")."""
+    default = build_tiny()
+    monkeypatch.setenv("FR_PATCH_WHITEN", mode)
+    monkeypatch.setenv(
+        "FR_PATCH_WHITEN_STATS", str(fake_stats_file(tmp_path / "s.npz"))
+    )
+    monkeypatch.setenv("FR_PATCH_WHITEN_K", "48")
+    model = build_tiny()
+    changed = differing(default, model)
+    online = {n for n in changed if n.startswith("encoder.")}
+    target = {n for n in changed if n.startswith("target_encoder.")}
+    assert changed == online | target
+    expected = {
+        f"encoder.patch_embeddings.per_modality_embeddings.{m}.{m}__0.{part}"
+        for m in WHITENED
+        for part in (
+            "pixel_proj.0.weight",
+            "pixel_proj.0.bias",
+            "proj.weight",
+            "proj.bias",
+        )
+    }
+    assert online == expected
+    if mode == "both":
+        assert target == {n.replace("encoder.", "target_encoder.", 1) for n in expected}
+        for name in expected:
+            other = name.replace("encoder.", "target_encoder.", 1)
+            assert torch.equal(model.state_dict()[name], model.state_dict()[other])
+    else:
+        assert target == set()
+    monkeypatch.setenv("FR_PATCH_WHITEN", "yes")
+    with pytest.raises(ValueError, match="FR_PATCH_WHITEN"):
+        build_tiny()
+
+
+def test_real_stats_whiten_the_small_model() -> None:
+    """The stats file on Weka loads and whitens the ViT-S model (skipped without it)."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    if not Path(rc.PATCH_WHITEN_STATS).exists():
+        pytest.skip("no patch-whitening stats on this machine")
+    import lean_bench
+
+    from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings
+
+    common = lean_bench.common_components("t")
+    torch.manual_seed(0)
+    model = rc.build_v13_sized_model_config(
+        common, "small_shallow_decoder", 384
+    ).build()
+    info = whiten_patch_embeddings(
+        model.encoder.patch_embeddings, rc.PATCH_WHITEN_STATS
+    )
+    assert set(info) == {f"{m}__0" for m in WHITENED}
+    for summary in info.values():
+        assert summary["k"] == 128 and 5 < summary["whitened_variance"] <= 128
+
+
+# ------------------------------------------------------------------ lean step
+
+
+def test_lean_steps_with_all_options(
+    compact_dir: Path,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_matmul_precision: None,  # noqa: F811
+) -> None:
+    """All four on, Muon, the lean step's exact flags: finite loss, the zero init unwinds.
+
+    Every block starts as the identity, the AttentionPooler's read included, and that
+    cross-attention is the encoder's only path to the losses: step 0 moves the read's
+    (and the decoder's) zeroed projections but gives the encoder no gradient; step 1
+    moves the encoder's zeroed matrices; step 2 the matrices behind them (fc1). Muon's
+    update of an all-zero gradient is zero (no division by a weight norm), so until then
+    a matrix only decays.
+    """
+    monkeypatch.setenv("FR_QK_NORM", "1")
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "1")
+    monkeypatch.setenv("FR_MLP_ACT", "relu2")
+    monkeypatch.setenv("FR_PATCH_WHITEN", "1")
+    monkeypatch.setenv(
+        "FR_PATCH_WHITEN_STATS", str(fake_stats_file(tmp_path / "s.npz"))
+    )
+    loader = accum_loader(compact_dir, [LeanBucket(2, 2, 4, 1)], batch=4, accum=1)
+    module = tiny_module(loader, microbatch=4, max_grad_norm=1.0, muon=True)
+    model = module.model
+    read_proj = model.encoder.attention_pooler.read_blocks[0].attn.proj.weight
+    decoder_proj = model.decoder.blocks[0].attn.proj.weight
+    fc2 = model.encoder.blocks[0].mlp.fc2.weight
+    fc1 = model.encoder.blocks[0].mlp.fc1.weight
+    group = next(
+        g for g in module.optimizer.param_groups if any(p is fc1 for p in g["params"])
+    )
+    decay = 1.0 - float(group["lr"]) * group["weight_decay"]
+    fc1_start = fc1.detach().clone()
+    batches = iter(loader)
+    for step in range(3):
+        loss = module.run_lean_step(next(batches))
+        assert torch.isfinite(loss).all()
+        module.optim_step()
+        if step == 0:
+            assert torch.count_nonzero(read_proj) > 0
+            assert torch.count_nonzero(decoder_proj) > 0
+            assert torch.count_nonzero(fc2) == 0
+        if step == 1:
+            assert torch.count_nonzero(fc2) > 0
+        if step < 2:
+            torch.testing.assert_close(fc1, fc1_start * decay ** (step + 1))
+    assert not torch.allclose(fc1, fc1_start * decay**3)
+    assert all(torch.isfinite(p).all() for p in model.parameters())
