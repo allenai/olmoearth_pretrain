@@ -38,7 +38,7 @@ when the config is built (they override the module's choice):
 
 Opt-in model options (all off by default; :func:`apply_model_options`, applied by
 :func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
-``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``). QK-norm and the activation
+``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``). QK-norm and the activation
 change the model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
@@ -110,7 +110,9 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     patch embeddings from ``FR_PATCH_WHITEN_STATS`` (default :data:`PATCH_WHITEN_STATS`,
     built by ``patch_whiten_stats.py``), ``FR_PATCH_WHITEN_K`` (128) directions per band
     set, ``FR_PATCH_WHITEN_EPS`` (0.1 x the mean eigenvalue); ``FR_PATCH_WHITEN=both``
-    also whitens the frozen target projection (which changes the latent-MIM targets).
+    also whitens the frozen target projection (which changes the latent-MIM targets),
+    ``FR_PATCH_WHITEN=target`` whitens only the target projection (whitened targets,
+    the online encoder at its default init).
 
     QK-norm and the activation change the model: a job that rebuilds it (final evals)
     needs the same settings. The in-job eval (``train_eval_job.sh``) inherits the
@@ -133,12 +135,15 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         encoder.mlp_activation = decoder.mlp_activation = activation
     whiten = os.environ.get("FR_PATCH_WHITEN", "")
     if whiten not in ("", "0"):
-        if whiten not in ("1", "both"):
-            raise ValueError(f"FR_PATCH_WHITEN must be 1 or both, got {whiten!r}")
+        if whiten not in ("1", "both", "target"):
+            raise ValueError(
+                f"FR_PATCH_WHITEN must be 1, both or target, got {whiten!r}"
+            )
         config.patch_whiten_stats = os.environ.get(
             "FR_PATCH_WHITEN_STATS", PATCH_WHITEN_STATS
         )
-        config.patch_whiten_target = whiten == "both"
+        config.patch_whiten_online = whiten != "target"
+        config.patch_whiten_target = whiten in ("both", "target")
         if os.environ.get("FR_PATCH_WHITEN_K"):
             config.patch_whiten_k = int(os.environ["FR_PATCH_WHITEN_K"])
         if os.environ.get("FR_PATCH_WHITEN_EPS"):

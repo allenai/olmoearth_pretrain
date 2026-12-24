@@ -17,6 +17,10 @@ random stream).
 Opt-in encoder modality dropout (``encoder_subset_prob``, default 0): with that
 probability per sample, the online encoder sees only the ``encoder_subset`` modalities
 (e.g. Sentinel-2 alone, the input of the S2-only evals); see :meth:`GpuBatchAssembler.token_masks`.
+
+Opt-in season-block time masking (``time_block = k``, default 0): in time mode the
+decoded timesteps are alternating blocks of ``k`` consecutive months instead of a random
+half; see :meth:`GpuBatchAssembler._time_block_keys`.
 """
 
 from __future__ import annotations
@@ -127,6 +131,11 @@ class GpuBatchAssembler(torch.nn.Module):
             off, the masks and random draws exactly as without the option.
         encoder_subset: The encodable modalities such a sample keeps (default
             Sentinel-2 only).
+        time_block: Season-block time masking (see :meth:`_time_block_keys`): in
+            time mode, decode alternating blocks of ``time_block`` consecutive
+            timesteps (months) with a random phase instead of a random subset, with
+            the same numbers of encoded and decoded timesteps. 0 (default): off, the
+            masks and random draws exactly as without the option.
     """
 
     def __init__(
@@ -137,6 +146,7 @@ class GpuBatchAssembler(torch.nn.Module):
         random_ratio: float,
         encoder_subset_prob: float = 0.0,
         encoder_subset: Sequence[str] = (SENTINEL2,),
+        time_block: int = 0,
     ) -> None:
         """Build the assembler for these modality layouts and masking ratios."""
         super().__init__()
@@ -150,6 +160,9 @@ class GpuBatchAssembler(torch.nn.Module):
             raise ValueError(
                 f"encoder_subset_prob must be in [0, 1], got {encoder_subset_prob}"
             )
+        self.time_block = int(time_block)
+        if self.time_block < 0:
+            raise ValueError(f"time_block must be >= 0, got {time_block}")
         if not any(m.decode_only for m in layouts):
             # RandomTimeWithDecodeMaskingStrategy has a special case for a sample with a
             # single encodable band set and no decode-only modality in the batch; it is
@@ -278,13 +291,15 @@ class GpuBatchAssembler(torch.nn.Module):
         num_tokens: int,
         device: torch.device,
         encoder_subset: bool = False,
+        time_block: bool = False,
     ) -> tuple[Tensor, ...]:
         """The uniform draws of :meth:`token_masks`, in its order.
 
         Per sample (random fill or not), per timestep, per band set and per token, then,
-        with ``encoder_subset``, per sample (encoder subset or not): drawn last, so the
-        first four are the same numbers as without it. One method, so a compiled caller
-        can leave the draws to eager code.
+        with ``encoder_subset``, per sample (encoder subset or not), then, with
+        ``time_block``, per sample (the block phase). The optional ones are drawn last,
+        so the draws before them are the same numbers as without them. One method, so a
+        compiled caller can leave the draws to eager code.
         """
         draws: tuple[Tensor, ...] = (
             torch.rand(batch, device=device),
@@ -294,7 +309,43 @@ class GpuBatchAssembler(torch.nn.Module):
         )
         if encoder_subset:
             draws += (torch.rand(batch, device=device),)
+        if time_block:
+            draws += (torch.rand(batch, device=device),)
         return draws
+
+    @staticmethod
+    def _time_block_keys(draw_time: Tensor, draw_phase: Tensor, k: int) -> Tensor:
+        """``[B, T]`` sort keys in ``[0, 1)`` that decode alternating ``k``-month blocks.
+
+        :meth:`token_masks` encodes the ``ceil(n_t * encode_ratio)`` timesteps with data
+        that have the lowest keys and decodes the rest. Each sample draws a phase
+        ``off`` uniform in ``{0, ..., 2k - 1}`` (from ``draw_phase``, ``[B]``), and
+        timestep ``t`` has phase ``(t + off) mod 2k``: phases ``k .. 2k - 1`` form the
+        decode blocks, ``0 .. k - 1`` the encode blocks between them. Every key of a
+        decode block is above every key of an encode block, so when the decode blocks
+        hold exactly the timesteps to decode (e.g. 12 timesteps with data and ``2k``
+        dividing 12, as for ``k`` = 1, 2, 3 or 6 at encode ratio 0.5), they are the
+        decoded ones. Otherwise (missing months, other window lengths) the counts still
+        rule: if the blocks hold too many, a block gives up its last month(s) first; if
+        too few, the month right after a decode block is decoded first (extending it),
+        then the next. Ties go by ``draw_time`` (``[B, T]``, uniform). So the decoded
+        months stay runs of consecutive months (missing months aside) of about ``k``,
+        with visible months between them.
+
+        The timesteps are consecutive months of the sample's window (the lean loader's
+        ``T``-month window of its timeline), so blocks are clipped at the window's ends,
+        not wrapped: its first and last months are up to 11 months apart. A window's
+        first or last block can be shorter than ``k``.
+        """
+        timesteps = draw_time.shape[-1]
+        t = torch.arange(timesteps, device=draw_time.device)
+        # floor(u * 2k) can round to 2k in float32 for u just below 1.
+        off = (draw_phase * (2 * k)).long().clamp(max=2 * k - 1)
+        phase = (t[None, :] + off[:, None]) % (2 * k)
+        decode_block = phase >= k
+        position = torch.where(decode_block, phase - k, phase)
+        within = (k - 1 - position + draw_time) / k  # [0, 1): by position, then draw
+        return (decode_block.to(draw_time.dtype) + within) / 2
 
     def token_masks(
         self, valid: dict[str, Tensor], grid: int, timesteps: int
@@ -329,6 +380,12 @@ class GpuBatchAssembler(torch.nn.Module):
         alone). Every such mask is one the rules above can produce with some encode
         tokens turned TARGET_ENCODER_ONLY, so :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds`
         still bounds it.
+
+        With ``time_block = k > 0`` (season-block time masking): step 3's timestep
+        shuffle uses :meth:`_time_block_keys` instead of uniform keys, so the decoded
+        timesteps are alternating blocks of ``k`` consecutive months; the numbers of
+        encoded and decoded timesteps (and so every token count and bound) are
+        unchanged. Random-fill samples are unaffected.
         """
         enc_layouts = [m for m in self.layouts if not m.decode_only]
         units: list[tuple[ModalityLayout, int]] = [
@@ -341,6 +398,7 @@ class GpuBatchAssembler(torch.nn.Module):
 
         # Every random draw up front, in the order the rules below use them.
         subset_on = self.encoder_subset_prob > 0
+        block_on = self.time_block > 0
         draws = self._draw_mask_randoms(
             batch,
             timesteps,
@@ -348,8 +406,12 @@ class GpuBatchAssembler(torch.nn.Module):
             timesteps * cells,
             device,
             encoder_subset=subset_on,
+            time_block=block_on,
         )
         draw_sample, draw_time, draw_unit, draw_token = draws[:4]
+        time_keys = draw_time
+        if block_on:
+            time_keys = self._time_block_keys(draw_time, draws[-1], self.time_block)
         # [B, U, T] token validity per timestep (single-timestep units use t = 0).
         unit_valid = torch.zeros(
             (batch, num_units, timesteps), dtype=torch.bool, device=device
@@ -367,7 +429,7 @@ class GpuBatchAssembler(torch.nn.Module):
         )  # [B, T]
         n_t = time_present.sum(-1)
         use_random = (n_t <= 1) | (draw_sample < self.random_ratio)
-        time_rank = self._ranks(torch.where(time_present, draw_time, 2.0))
+        time_rank = self._ranks(torch.where(time_present, time_keys, 2.0))
         num_encode_t = torch.ceil(n_t.double() * self.encode_ratio).long()
         encode_t = time_present & (time_rank < num_encode_t[:, None])
         decode_t = time_present & ~encode_t

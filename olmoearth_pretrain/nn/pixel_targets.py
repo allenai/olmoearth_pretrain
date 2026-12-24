@@ -13,12 +13,16 @@ The draw is per (sample, token cell) and shared across modalities, timesteps and
 band sets, so all queries of a cell predict the same pixel. The decoder has no
 self-attention between queries, so decoding this subset is exact for the drawn
 pixels: only which pixel each masked token is scored on changes.
+
+:func:`multilook_db` is another target-side transform: the speckle-reduced Sentinel-1
+that the lean module's opt-in ``target_s1_multilook`` gives the target projection.
 """
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
-from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, _modalities
 
 
@@ -119,3 +123,47 @@ def gather_pixels(
             updates[mask_name] = mask[batch_index, rows, cols]
     # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
     return type(sample)(**{**sample._asdict(), **updates})
+
+
+def multilook_db(x: Tensor, k: int, lo: Tensor, hi: Tensor) -> Tensor:
+    """``k x k`` spatial mean (multilook) of normalized dB values, in linear power.
+
+    For denoised Sentinel-1 targets: speckle is multiplicative noise on the backscatter
+    power, so the look average is taken over linear power, not over dB (whose mean is
+    a geometric mean of the power, biased low).
+
+    Args:
+        x: ``[B, H, W, T, C]`` normalized values ``(dB - lo) / (hi - lo)`` per band
+            (the normalization of the pretraining data), ``MISSING_VALUE`` where
+            missing.
+        k: Odd window side (``k = 1`` returns ``x``).
+        lo: ``[C]`` the normalization's lower bound per band, in dB.
+        hi: ``[C]`` its upper bound per band, in dB.
+
+    Returns:
+        The same shape: each valid value replaced by the normalized dB of the mean
+        linear power over the valid values of its ``k x k`` window (the image edge
+        replicated, so every window has ``k * k`` values), missing values unchanged.
+        Computed in float32.
+    """
+    if k < 1 or k % 2 == 0:
+        raise ValueError(f"multilook window must be odd and >= 1, got {k}")
+    if k == 1:
+        return x
+    b, h, w, t, c = x.shape
+    x = x.float()
+    valid = x != MISSING_VALUE
+    span = (hi - lo).to(x)
+    power = torch.pow(10.0, (x * span + lo.to(x)) / 10.0)
+    power = torch.where(valid, power, 0.0)
+    r = k // 2
+
+    def box_mean(v: Tensor) -> Tensor:
+        """``[B, H, W, T, C]`` -> the ``k x k`` mean, edge-replicated, same shape."""
+        v = v.permute(0, 3, 4, 1, 2).reshape(b, t * c, h, w)
+        v = F.avg_pool2d(F.pad(v, (r, r, r, r), mode="replicate"), k, stride=1)
+        return v.reshape(b, t, c, h, w).permute(0, 3, 4, 1, 2)
+
+    mean_power = box_mean(power) / box_mean(valid.float()).clamp_min(1e-6)
+    db = 10.0 * torch.log10(mean_power.clamp_min(1e-10))
+    return torch.where(valid, (db - lo.to(x)) / span, x)

@@ -86,6 +86,18 @@ fraction ``p`` of the samples (those with Sentinel-2 data), as the S2-only evals
 still decoded when they draw the decode role, the maps and supervision as usual. Same
 buckets, bounds and graphs; the step logs ``lean/encoder_s2_only``.
 
+Season-block time masking (default off; ``LeanLatentMIMTrainModuleConfig.time_block``):
+``FR_LEAN_TIME_BLOCK=<k>`` (e.g. 3) decodes, in the samples masked by whole timesteps,
+alternating blocks of ``k`` consecutive months (random phase, clipped at the window's
+ends) instead of a random half of the months; same numbers of encoded and decoded
+months, so the same buckets, bounds and graphs.
+
+Denoised Sentinel-1 targets (default off; ``LeanLatentMIMTrainModuleConfig.target_s1_multilook``):
+``FR_TARGET_S1_MULTILOOK=<k>`` (odd, e.g. 3) gives the frozen target projection
+Sentinel-1 after a ``k x k`` spatial mean of its linear power (multilook); the online
+encoder sees the raw values. Target-only patch whitening is ``FR_PATCH_WHITEN=target``
+(a model option, above).
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -324,6 +336,8 @@ def build_train_module_config(
         glue_rewrites=_env_flag("FR_LEAN_GLUE", False),
         compile_glue=_env_flag("FR_LEAN_COMPILE_GLUE", False),
         s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
+        time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),
+        target_s1_multilook=int(os.environ.get("FR_TARGET_S1_MULTILOOK") or 1),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr

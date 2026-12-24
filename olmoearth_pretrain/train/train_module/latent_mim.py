@@ -645,6 +645,13 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             device=self.device,
         )
 
+    def _target_input(self, batch: MaskedOlmoEarthSample) -> MaskedOlmoEarthSample:
+        """The target encoder's input: the batch with every present token visible.
+
+        One method, so a subclass can change what only the target branch sees.
+        """
+        return batch.unmask()
+
     def _unused_token_skips(
         self, batch: MaskedOlmoEarthSample, patch_size: int
     ) -> tuple[
@@ -729,7 +736,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
 
             with torch.no_grad():
-                target_input = batch.unmask()
+                target_input = self._target_input(batch)
                 target_patch_size = patch_size
                 if pixel_offsets is not None:
                     # Keep only the drawn pixel of each cell and project it alone: one

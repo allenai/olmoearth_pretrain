@@ -300,16 +300,20 @@ def fake_stats_file(path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("mode", ["1", "both"])
+@pytest.mark.parametrize("mode", ["1", "both", "target"])
 def test_patch_whiten_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """FR_PATCH_WHITEN: only the S2/S1/Landsat patch embeddings change (target: "both")."""
+    """FR_PATCH_WHITEN: only the S2/S1/Landsat patch embeddings change.
+
+    ``1``: the online encoder's; ``both``: also the target copy's; ``target``: only the
+    target copy's, the same values as with ``both`` (the online encoder bitwise at its
+    default init).
+    """
     default = build_tiny()
     monkeypatch.setenv("FR_PATCH_WHITEN", mode)
-    monkeypatch.setenv(
-        "FR_PATCH_WHITEN_STATS", str(fake_stats_file(tmp_path / "s.npz"))
-    )
+    stats = str(fake_stats_file(tmp_path / "s.npz"))
+    monkeypatch.setenv("FR_PATCH_WHITEN_STATS", stats)
     monkeypatch.setenv("FR_PATCH_WHITEN_K", "48")
     model = build_tiny()
     changed = differing(default, model)
@@ -326,14 +330,19 @@ def test_patch_whiten_option(
             "proj.bias",
         )
     }
-    assert online == expected
+    expected_target = {n.replace("encoder.", "target_encoder.", 1) for n in expected}
+    assert online == (set() if mode == "target" else expected)
+    assert target == (set() if mode == "1" else expected_target)
     if mode == "both":
-        assert target == {n.replace("encoder.", "target_encoder.", 1) for n in expected}
         for name in expected:
             other = name.replace("encoder.", "target_encoder.", 1)
             assert torch.equal(model.state_dict()[name], model.state_dict()[other])
-    else:
-        assert target == set()
+    if mode == "target":
+        monkeypatch.setenv("FR_PATCH_WHITEN", "both")
+        both = build_tiny().state_dict()
+        state = model.state_dict()
+        for name in expected_target:
+            assert torch.equal(state[name], both[name]), name
     monkeypatch.setenv("FR_PATCH_WHITEN", "yes")
     with pytest.raises(ValueError, match="FR_PATCH_WHITEN"):
         build_tiny()

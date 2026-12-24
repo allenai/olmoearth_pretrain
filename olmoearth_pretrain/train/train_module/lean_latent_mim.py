@@ -72,6 +72,18 @@ decoded when they draw the decode role (see
 bucket bounds, shapes and graphs are unchanged. The step then logs
 ``lean/encoder_s2_only``, the share of its samples whose encoder sees Sentinel-2 and
 no other modality. With ``p = 0`` the step is exactly the one before the option existed.
+
+Opt-in season-block time masking (``time_block = k``, default 0; recipes:
+``FR_LEAN_TIME_BLOCK``): in the samples masked by whole timesteps, the decoded months are
+alternating blocks of ``k`` consecutive months (random phase) instead of a random half,
+with the same numbers of encoded and decoded months (see
+:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler._time_block_keys`).
+Same bounds, shapes and graphs; with ``k = 0`` the step is exactly the one before.
+
+Opt-in denoised Sentinel-1 targets (``target_s1_multilook = k``, default 1; recipes:
+``FR_TARGET_S1_MULTILOOK``): the target projection sees Sentinel-1 after a ``k x k``
+spatial mean in linear power (multilook; :func:`~olmoearth_pretrain.nn.pixel_targets.multilook_db`),
+the online encoder the raw values. With ``k = 1`` the step is exactly the one before.
 """
 
 from __future__ import annotations
@@ -92,6 +104,7 @@ from olmoearth_pretrain.data.lean_loader import LeanBatch, LeanDataLoader, LeanR
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
+from olmoearth_pretrain.nn.pixel_targets import multilook_db
 from olmoearth_pretrain.train.lean.buckets import (
     EncodableUnit,
     LeanBucket,
@@ -102,6 +115,7 @@ from olmoearth_pretrain.train.lean.gpu_batch import (
     SENTINEL2,
     GpuBatchAssembler,
     build_layouts,
+    normalization_bounds,
 )
 from olmoearth_pretrain.train.loss import ModalityPatchDiscriminationMaskedNegativesVec
 from olmoearth_pretrain.train.masking import RandomTimeWithDecodeMaskingStrategy
@@ -115,6 +129,7 @@ from olmoearth_pretrain.train.train_module.train_module import OlmoEarthTrainMod
 logger = logging.getLogger(__name__)
 
 VIEW_CONTRASTS = ("none", "instance", "dense")
+SENTINEL1 = "sentinel1"
 
 
 def info_nce(
@@ -296,6 +311,21 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             decoder predicts them from Sentinel-2 alone), as are the decode-only maps
             and the supervision targets. Drawn on the GPU with the masks (eager under
             ``compile_glue``). Same token bounds, so the same buckets and graphs.
+        time_block: Season-block time masking (changes training; default 0, off): in
+            the samples masked by whole timesteps, decode alternating blocks of
+            ``time_block`` consecutive months (random phase per sample, clipped at the
+            window's ends) instead of a random half of the months, with the same
+            numbers of encoded and decoded months
+            (:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler._time_block_keys`).
+            The phase is one more mask draw on the GPU, after the others (eager under
+            ``compile_glue``). Same token bounds, so the same buckets and graphs.
+        target_s1_multilook: Denoised Sentinel-1 targets (changes training; default
+            1, off): an odd ``k > 1`` gives the target projection Sentinel-1 after a
+            ``k x k`` spatial mean (multilook) of the linear backscatter power (the
+            data hold normalized dB; :func:`~olmoearth_pretrain.nn.pixel_targets.multilook_db`),
+            the crop's edge replicated, same shape. The online encoder, the decoder
+            and every other loss see the raw values. With ``glue_rewrites``,
+            Sentinel-1 is then not in the encoder/target shared resize.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -324,6 +354,8 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     glue_rewrites: bool = False
     compile_glue: bool = False
     s2_only_prob: float = 0.0
+    time_block: int = 0
+    target_s1_multilook: int = 1
 
     def build(
         self,
@@ -383,6 +415,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         glue_rewrites: bool = False,
         compile_glue: bool = False,
         s2_only_prob: float = 0.0,
+        time_block: int = 0,
+        target_s1_multilook: int = 1,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -434,6 +468,21 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if not 0.0 <= s2_only_prob <= 1.0:
             raise ValueError(f"s2_only_prob must be in [0, 1], got {s2_only_prob}")
         self.s2_only_prob = float(s2_only_prob)
+        if time_block < 0:
+            raise ValueError(f"time_block must be >= 0, got {time_block}")
+        self.time_block = int(time_block)
+        if target_s1_multilook < 1 or target_s1_multilook % 2 == 0:
+            raise ValueError(
+                f"target_s1_multilook must be odd and >= 1, got {target_s1_multilook}"
+            )
+        self.target_s1_multilook = int(target_s1_multilook)
+        self._s1_db_bounds: tuple[Tensor, Tensor] | None = None
+        if self.target_s1_multilook > 1:
+            lo, hi = normalization_bounds(SENTINEL1)
+            self._s1_db_bounds = (
+                torch.tensor(lo, dtype=torch.float32, device=self.device),
+                torch.tensor(hi, dtype=torch.float32, device=self.device),
+            )
         self._init_views(
             num_views,
             view_contrast,
@@ -524,6 +573,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if embeddings is not None and hasattr(embeddings, "shared_resize"):
                 embeddings.shared_resize = shared
         self._shared_resize = shared
+        if self.target_s1_multilook > 1:
+            # The target projection embeds the multilooked Sentinel-1, not the
+            # encoder's: its resize is its own.
+            target = getattr(self.model.target_encoder, "patch_embeddings", None)
+            if target is not None and hasattr(target, "unshared_resize_modalities"):
+                target.unshared_resize_modalities = frozenset({SENTINEL1})
         decoder = self.model.decoder
         if hasattr(decoder, "pad_combine"):
             decoder.pad_combine = True
@@ -628,6 +683,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             random_ratio=strategy.random_ratio,
             encoder_subset_prob=self.s2_only_prob,
             encoder_subset=(SENTINEL2,),
+            time_block=self.time_block,
         ).to(self.device)
         if self.compile_static_forward:
             assembler.compile(dynamic=False)
@@ -866,6 +922,18 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if name not in only_decode
         }
         return encoder_select, target_select, True
+
+    def _target_input(self, batch: MaskedOlmoEarthSample) -> MaskedOlmoEarthSample:
+        """The base target input; with ``target_s1_multilook``, its S1 multilooked."""
+        target = super()._target_input(batch)
+        s1 = getattr(target, SENTINEL1, None)
+        if self._s1_db_bounds is None or s1 is None:
+            return target
+        lo, hi = self._s1_db_bounds
+        with torch.autocast(self.device.type, enabled=False):
+            s1 = multilook_db(s1, self.target_s1_multilook, lo, hi)
+        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+        return type(target)(**{**target._asdict(), SENTINEL1: s1})
 
     def loss_fn(self, pred: Any, targets: Any) -> Tensor:
         """The base loss, scored over each modality's decode bound when enabled."""

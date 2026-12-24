@@ -352,6 +352,9 @@ class LatentMIMConfig(Config):
     # after the target encoder copies the encoder, so the frozen target keeps its
     # default init unless patch_whiten_target. Init only: a checkpoint load overwrites it.
     patch_whiten_stats: str | None = None
+    # Whiten the online encoder's patch embeddings (False with patch_whiten_target:
+    # only the target's).
+    patch_whiten_online: bool = True
     # Patch principal directions whitened per band set.
     patch_whiten_k: int = 128
     # Eigenvalue regularization, relative to the mean eigenvalue.
@@ -461,9 +464,16 @@ class LatentMIMConfig(Config):
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings
 
-            embeddings = [model.encoder.patch_embeddings]
+            embeddings = []
+            if self.patch_whiten_online:
+                embeddings.append(model.encoder.patch_embeddings)
             if self.patch_whiten_target:
                 embeddings.append(model.target_encoder.patch_embeddings)
+            if not embeddings:
+                raise ValueError(
+                    "patch_whiten_stats is set but neither patch_whiten_online nor "
+                    "patch_whiten_target"
+                )
             for patch_embeddings in embeddings:
                 whiten_patch_embeddings(
                     patch_embeddings,
