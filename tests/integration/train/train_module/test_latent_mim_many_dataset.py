@@ -26,6 +26,7 @@ from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.train_module.latent_mim import (
     LatentMIMTrainModuleConfig,
     restrict_modalities,
+    unmasked_encoder_tokens,
 )
 from olmoearth_pretrain.train.train_module.train_module import load_init_weights
 
@@ -237,6 +238,26 @@ def test_unmasked_view_chunked_matches_unchunked(
     assert results[0][2] == 1 and results[1][2] == 4
     torch.testing.assert_close(results[0][0], results[1][0])
     torch.testing.assert_close(results[0][1], results[1][1], rtol=1e-4, atol=1e-6)
+
+
+def test_unmasked_view_token_chunk_rule(tmp_path: Path, set_random_seeds: None) -> None:
+    """The encoder-token rule chunks by non-missing tokens and logs the token count."""
+    model = _model_config(tmp_path).build()
+    model.eval()
+    batch = _batch()
+    tokens = unmasked_encoder_tokens(
+        restrict_modalities(batch.unmask(), MODALITIES), patch_size=2
+    )
+    assert tokens > 0
+    tm = _train_module(
+        model,
+        open_set_masked_weight=0.0,
+        open_set_unmasked_weight=1.0,
+        max_forward_unmasked_tokens=-(-tokens // 2),
+    )
+    _, metrics = tm.unmasked_open_set_forward(batch, 2, 1)
+    assert float(metrics["open_set_unmasked/chunks"]) == 2
+    assert float(metrics["open_set_unmasked/tokens"]) == tokens
 
 
 @pytest.mark.parametrize("coupled", [False, True])

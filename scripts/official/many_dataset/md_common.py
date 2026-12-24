@@ -177,6 +177,11 @@ UNMASKED_MODALITIES = [
 # tokens) but has no decoder; chunk above half of O's masked-view rules.
 MAX_FORWARD_UNMASKED_LOCATION_QUERIES = 64 * 1024
 MAX_FORWARD_UNMASKED_SPATIAL_TOKENS = 32 * 12 * 12
+# Large (R3): the spatial rules ignore timesteps, so a microbatch of 32 with few spatial
+# tokens but 12 timesteps x 3 modalities ran one full Large forward and OOMed (smoke
+# 01MAN42S8FJYR5VJ6DRMVDFR43). Also cap the non-missing encoder tokens per chunk
+# (~0.8 MB/token of saved bf16 activations at 1024 x 24 -> ~19 GiB per chunk).
+LARGE_MAX_FORWARD_UNMASKED_TOKENS = 24 * 1024
 
 
 def _arm() -> Arm:
@@ -274,6 +279,7 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config.scheduler = CosWithWarmup(warmup=arm.warmup, alpha_f=0.1)
     if arm.large:
         config.rank_microbatch_size = LARGE_RANK_MICROBATCH
+        config.max_forward_unmasked_tokens = LARGE_MAX_FORWARD_UNMASKED_TOKENS
     if arm.init is not None:
         config.init_weights_path = INIT_WEIGHTS[arm.init]
         allow = list(NEW_HEAD_PREFIXES)
