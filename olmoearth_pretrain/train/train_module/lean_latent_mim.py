@@ -38,6 +38,28 @@ shapes), with every v1.3 loss on both views and an optional contrastive term bet
 them (``view_contrast``: ``"instance"``, v1.2's pooled InfoNCE, or ``"dense"``,
 per-location InfoNCE on the location tokens). With one view the step runs exactly the
 operations it ran before the option existed.
+
+Opt-in gradient accumulation (the loader's ``grad_accum_steps = k``, default 1;
+recipes: ``FR_LEAN_ACCUM``): each step's batch holds ``k`` microbatches of ONE bucket
+(the loader draws the bucket once per step), and the step replays that bucket's graph
+once per microbatch, so the graphs keep their static per-microbatch shapes and memory.
+With ``k > 1`` the captured step does not zero the gradient buffers (the train step
+zeroes them eagerly before the first microbatch) and backpropagates ``loss / k``, so the
+buffers end up with the gradient of the mean loss over the step's ``k * B`` samples;
+the optimizer step (grad norm, clipping, Muon/AdamW) runs once on it, and every count
+the Trainer keeps (steps, LR schedule, time budget, samples/s) is per optimizer step.
+The logged metrics are the means over the microbatches. This equals one batch of
+``k * B`` up to float rounding for every term that is a mean of per-sample terms (tested).
+Terms that pool statistics over the batch are taken per microbatch, each with weight
+``1/k``, as the v1.3 module's own microbatching does: the patch-discrimination loss
+of a modality is a mean over the samples that decode it (v1.3 masking decodes one
+multitemporal modality per sample, so these counts differ between microbatches), the
+supervision losses are means over the batch's valid pixels and the binary heads'
+``pos_weight`` is a batch frequency, the student's Gram distillation relates the
+(micro)batch's location tokens (``gram_max_tokens`` of them per microbatch), and the
+two-view contrast's negatives are the microbatch's samples. Random draws (masks, band
+dropout, pixel offsets) are per microbatch. With ``k = 1`` the step is exactly the one
+before the option existed (bitwise on CPU).
 """
 
 from __future__ import annotations
@@ -208,6 +230,10 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             supervision heads predict at the target resolution directly instead of
             ``max_patch_size^2`` sub-pixels per location token that are then bilinearly
             resized (``SupervisionHead._direct_prediction``).
+
+    Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
+    see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
+    ``global_batch_size / grad_accum_steps``.
     """
 
     cuda_graphs: bool = True
@@ -299,6 +325,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._states: dict[int, _BucketState] = {}
         self._grads: list[Tensor] | None = None
         self._grad_params: list[torch.nn.Parameter] | None = None
+        # Microbatches per optimizer step: the attached loader's grad_accum_steps.
+        self.grad_accum_steps = 1
         self._pool: Any = None
         self._active_bounds: TokenBounds | None = None
         self.compile_static_forward = compile_static_forward
@@ -402,6 +430,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
 
     def attach_lean_loader(self, loader: LeanDataLoader) -> None:
         """Build the GPU batch assembler and the per-bucket token bounds."""
+        self._set_grad_accum_steps(loader)
         strategy = self.masking_strategy
         assert isinstance(strategy, RandomTimeWithDecodeMaskingStrategy)
         source = loader.dataset
@@ -437,6 +466,32 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             m.name: (m.multitemporal, m.num_bandsets) for m in layouts if m.decode_only
         }
         self._loader = loader
+
+    def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
+        """Take the loader's microbatches per step (fixed once a step is captured)."""
+        k = loader.grad_accum_steps
+        if self._states and k != self.grad_accum_steps:
+            raise RuntimeError(
+                f"the bucket steps were built for {self.grad_accum_steps} microbatches "
+                f"per step; the new loader has {k}"
+            )
+        if k > 1 and self.rank_microbatch_size != loader.microbatch_size:
+            # The lean module ignores rank_microbatch_size otherwise; with accumulation
+            # a mismatch means the batch sizes were not set as intended.
+            raise ValueError(
+                f"grad_accum_steps={k}: the loader's global_batch_size "
+                f"({loader.global_batch_size}) is the samples per optimizer step, so "
+                f"each microbatch has {loader.microbatch_size}, but "
+                f"rank_microbatch_size is {self.rank_microbatch_size}; set "
+                f"global_batch_size = {k} x rank_microbatch_size"
+            )
+        self.grad_accum_steps = k
+        if k > 1:
+            logger.info(
+                f"lean: gradient accumulation, {k} microbatches of "
+                f"{loader.microbatch_size} samples per optimizer step "
+                f"({loader.global_batch_size} samples)"
+            )
 
     def bounds_for(self, bucket: LeanBucket) -> TokenBounds:
         """Static token bounds of a bucket."""
@@ -636,9 +691,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         return super().loss_fn(pred, targets)
 
     def _step(self, state: _BucketState) -> None:
-        """Forward + backward of one bucket batch from its static inputs (captured)."""
+        """Forward + backward of one bucket batch from its static inputs (captured).
+
+        One microbatch per step: zeroes the gradient buffers first. With gradient
+        accumulation it adds the gradient of ``loss / grad_accum_steps`` to them (the
+        train step zeroes them before the first microbatch).
+        """
         assert self._assembler is not None
-        if self._grads:
+        if self._grads and self.grad_accum_steps == 1:
             torch._foreach_zero_(self._grads)
         bucket = state.bucket
         inputs = state.inputs
@@ -698,6 +758,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                         metrics[f"{key}/{sub_key}"] = sub_value.detach()
             elif isinstance(value, Tensor):
                 metrics[key] = value.detach()
+        if self.grad_accum_steps > 1:
+            # The mean over the step's microbatches (metrics stay per microbatch).
+            loss = loss / self.grad_accum_steps
         self._backward(loss, 0)
         values = torch.stack([v.float().reshape(()) for v in metrics.values()])
         if state.out is None:
@@ -800,17 +863,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if not dry_run:
             self.update_target_encoder()
         self.model.train()
-        state = self._state(data.bucket_index)
-        for key, tensor in data.tensors().items():
-            state.inputs[key].copy_(tensor, non_blocking=True)
-        if state.graph is not None:
-            state.graph.replay()
-        else:
-            self._step(state)
+        state, values = self._run_batch(data, dry_run)
         if dry_run:
             return
-        assert state.out is not None
-        values = state.out.clone()
+        assert values is not None
         for i, name in enumerate(state.metric_names):
             reduce_type = ReduceType.mean if name.startswith("train/") else None
             self.trainer.record_metric(name, values[i], reduce_type)
@@ -851,14 +907,53 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
 
     def run_lean_step(self, batch: LeanBatch) -> Tensor:
         """Train one batch without a Trainer (benchmarks): returns the metric vector."""
-        data = batch.data
         self.model.train()
-        state = self._state(data.bucket_index)
-        for key, tensor in data.tensors().items():
+        _, values = self._run_batch(batch.data)
+        assert values is not None
+        return values
+
+    def _replay(self, state: _BucketState, tensors: dict[str, Tensor]) -> None:
+        """Copy one microbatch into the bucket's static inputs and run its step."""
+        for key, tensor in tensors.items():
             state.inputs[key].copy_(tensor, non_blocking=True)
         if state.graph is not None:
             state.graph.replay()
         else:
             self._step(state)
-        assert state.out is not None
-        return state.out.clone()
+
+    def _run_batch(
+        self, data: LeanRawBatch, dry_run: bool = False
+    ) -> tuple[_BucketState, Tensor | None]:
+        """Forward + backward of a step's batch; its metric vector (None on a dry run).
+
+        One microbatch per step: one replay, as before accumulation existed. With
+        ``grad_accum_steps = k``: zero the gradient buffers, then one replay per
+        microbatch (each adds its ``1/k``-scaled gradients); the metrics are the means
+        over the microbatches. A dry run (the Trainer's mock batch, one microbatch)
+        may hold fewer microbatches.
+        """
+        k = self.grad_accum_steps
+        if data.num_microbatches != k and not (dry_run and k > 1):
+            raise ValueError(
+                f"the batch holds {data.num_microbatches} microbatches, the train module "
+                f"steps {k} per optimizer step"
+            )
+        state = self._state(data.bucket_index)
+        if k == 1:
+            self._replay(state, data.tensors())
+            if dry_run:
+                return state, None
+            assert state.out is not None
+            return state, state.out.clone()
+        assert self._grads is not None
+        torch._foreach_zero_(self._grads)
+        total: Tensor | None = None
+        for tensors in data.microbatches():
+            self._replay(state, tensors)
+            if dry_run:
+                continue
+            assert state.out is not None
+            total = state.out.clone() if total is None else total.add_(state.out)
+        if total is not None:
+            total.div_(data.num_microbatches)
+        return state, total
