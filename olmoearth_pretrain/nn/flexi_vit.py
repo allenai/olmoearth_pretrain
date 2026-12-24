@@ -368,8 +368,10 @@ class MultiModalPatchEmbeddings(nn.Module):
         # which the selected-token path keeps each band set's resize for reuse
         # (_embed_selected_shared).
         self.shared_resize: dict[tuple[Any, ...], Tensor] | None = None
-        # Set by the lean train module's compile_glue: band dropout's random draws go
-        # through _draw_band_dropout, which the compiled step leaves to eager code.
+        # Set by the lean train module's compile_glue: every band set's band-dropout
+        # draws are made up front by _band_dropout_keeps (the same draws in the same
+        # order), through _draw_band_dropout_masks, which the compiled step leaves to
+        # eager code.
         self.separate_band_dropout_draws = False
         # TODO: want to be able to remove certain bands and modalities
         self.per_modality_embeddings = nn.ModuleDict({})
