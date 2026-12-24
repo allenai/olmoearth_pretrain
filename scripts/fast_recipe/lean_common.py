@@ -41,7 +41,7 @@ decoded tokens, compact pooler read, decoder output only for decoded tokens),
 directly), ``FR_LEAN_MAX_QUERIES=<n>`` (changes training: buckets with more than ``n``
 location queries per sample get coarser query patch sizes).
 
-More exact speed-ups (default off; ``research/fr_speed.md``): ``FR_LEAN_FLASH_VARLEN=1``
+More exact speed-ups (default off; ``LeanLatentMIMTrainModuleConfig``): ``FR_LEAN_FLASH_VARLEN=1``
 (the encoder's padded self-attention and the pooler's compact read as flash-attn varlen
 segments instead of masked SDPA), ``FR_LEAN_GRAPH_GRADS=1`` (each step's backward writes
 fresh gradients, owned by the bucket's CUDA graph: no zero fill, no accumulate),

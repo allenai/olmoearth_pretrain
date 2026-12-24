@@ -264,13 +264,15 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             shapes per bucket (``torch.compile(dynamic=False)`` of
             ``_forward_and_losses``), but run the encoder's, the pooler's and the
             decoder's block stacks as opaque calls that keep their own (per-block,
-            dynamic) compiled code, and leave every random draw (the batch masking,
-            band dropout, drop path) to the same code as without it: the same random
-            numbers and the same math, up to float rounding (``compile_static_forward``
-            draws the masks, band dropout and target pixels with Inductor's generator
-            instead, and gives unused parameters zero gradients). Fuses most of the
-            eager glue as ``compile_static_forward`` does; it also compiles per bucket
-            (the glue dominates that time), so use a persistent Inductor cache.
+            dynamic) compiled code; the batch assembly and masking and the
+            distillation head are compiled too. Every random draw (the masking, band
+            dropout, the target pixels, the Gram subset, drop path) is left to the same
+            code as without it: the same random numbers and the same math, up to float
+            rounding (``compile_static_forward`` draws the masks, band dropout and
+            target pixels with Inductor's generator instead, and gives unused
+            parameters zero gradients). Fuses most of the eager glue as
+            ``compile_static_forward`` does; it also compiles per bucket (the glue
+            dominates that time), so use a persistent Inductor cache.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -463,11 +465,17 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._draw_pixel_offsets
         )
         embeddings = getattr(self.model.encoder, "patch_embeddings", None)
-        if embeddings is not None and hasattr(embeddings, "_draw_band_dropout"):
+        if embeddings is not None and hasattr(embeddings, "_draw_band_dropout_masks"):
             embeddings.separate_band_dropout_draws = True
-            embeddings._draw_band_dropout = torch._dynamo.disable(
-                embeddings._draw_band_dropout
+            embeddings._draw_band_dropout_masks = torch._dynamo.disable(
+                embeddings._draw_band_dropout_masks
             )
+        # The distillation head (after _forward_and_losses): compiled, its Gram token
+        # subset drawn by eager code.
+        head = self.model.location_token_distillation_head
+        if head is not None and hasattr(head, "_draw_gram_index"):
+            head._draw_gram_index = torch._dynamo.disable(head._draw_gram_index)
+            head.forward = torch.compile(head.forward, dynamic=False)
         # One graph per bucket and per code object, as compile_static_forward.
         torch._dynamo.config.recompile_limit = max(
             torch._dynamo.config.recompile_limit, 256
@@ -595,6 +603,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             assembler.compile(dynamic=False)
         elif self.compile_model_forward:
             assembler.compile(dynamic=True)
+        elif self.compile_glue:
+            # Static per bucket, the mask draws left to eager code (same numbers).
+            assembler._draw_mask_randoms = torch._dynamo.disable(  # type: ignore[method-assign]
+                assembler._draw_mask_randoms
+            )
+            assembler.compile(dynamic=False)
         self._assembler = assembler
         self._encodable = [
             EncodableUnit(m.name, k, m.multitemporal)

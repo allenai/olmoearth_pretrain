@@ -224,6 +224,26 @@ class GpuBatchAssembler(torch.nn.Module):
         positions = torch.arange(keys.shape[-1], device=keys.device).expand_as(order)
         return torch.empty_like(order).scatter_(-1, order, positions)
 
+    @staticmethod
+    def _draw_mask_randoms(
+        batch: int,
+        timesteps: int,
+        num_units: int,
+        num_tokens: int,
+        device: torch.device,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """The uniform draws of :meth:`token_masks`, in its order.
+
+        Per sample (random fill or not), per timestep, per band set and per token. One
+        method, so a compiled caller can leave the draws to eager code.
+        """
+        return (
+            torch.rand(batch, device=device),
+            torch.rand(batch, timesteps, device=device),
+            torch.rand(batch, num_units, device=device),
+            torch.rand(batch, num_units, num_tokens, device=device),
+        )
+
     def token_masks(
         self, valid: dict[str, Tensor], grid: int, timesteps: int
     ) -> dict[str, Tensor]:
@@ -253,6 +273,10 @@ class GpuBatchAssembler(torch.nn.Module):
         cells = grid * grid
         num_units = len(units)
 
+        # Every random draw up front, in the order the rules below use them.
+        draw_sample, draw_time, draw_unit, draw_token = self._draw_mask_randoms(
+            batch, timesteps, num_units, timesteps * cells, device
+        )
         # [B, U, T] token validity per timestep (single-timestep units use t = 0).
         unit_valid = torch.zeros(
             (batch, num_units, timesteps), dtype=torch.bool, device=device
@@ -269,18 +293,14 @@ class GpuBatchAssembler(torch.nn.Module):
             1
         )  # [B, T]
         n_t = time_present.sum(-1)
-        use_random = (n_t <= 1) | (torch.rand(batch, device=device) < self.random_ratio)
-        time_rank = self._ranks(
-            torch.where(time_present, torch.rand(batch, timesteps, device=device), 2.0)
-        )
+        use_random = (n_t <= 1) | (draw_sample < self.random_ratio)
+        time_rank = self._ranks(torch.where(time_present, draw_time, 2.0))
         num_encode_t = torch.ceil(n_t.double() * self.encode_ratio).long()
         encode_t = time_present & (time_rank < num_encode_t[:, None])
         decode_t = time_present & ~encode_t
 
         # Band-set roles.
-        unit_rank = self._ranks(
-            torch.where(unit_present, torch.rand(batch, num_units, device=device), 2.0)
-        )
+        unit_rank = self._ranks(torch.where(unit_present, draw_unit, 2.0))
         n_present = unit_present.sum(-1)
         num_encode_units = torch.ceil(n_present.double() * self.encode_ratio).long()
         encode_role = unit_present & (unit_rank < num_encode_units[:, None])
@@ -310,13 +330,7 @@ class GpuBatchAssembler(torch.nn.Module):
             .expand(-1, -1, -1, cells)
             .reshape(batch, num_units, timesteps * cells)
         )
-        token_rank = self._ranks(
-            torch.where(
-                token_valid,
-                torch.rand(batch, num_units, timesteps * cells, device=device),
-                2.0,
-            )
-        )
+        token_rank = self._ranks(torch.where(token_valid, draw_token, 2.0))
         random_value = torch.where(
             token_rank < n_encode[..., None],
             ENC,

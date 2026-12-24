@@ -96,6 +96,13 @@ class LocationTokenDistillationHead(nn.Module):
             {str(d): head(d) for d in self.student_dims}
         )
 
+    def _draw_gram_index(self, num_tokens: int, device: torch.device) -> Tensor:
+        """The Gram terms' random token subset.
+
+        One method, so a compiled caller can leave the draw to eager code.
+        """
+        return torch.randperm(num_tokens, device=device)[: self.gram_max_tokens]
+
     def forward(
         self, location_tokens: Tensor, student_location_tokens: Tensor
     ) -> tuple[Tensor, dict[str, Tensor]]:
@@ -126,9 +133,7 @@ class LocationTokenDistillationHead(nn.Module):
         flat_teacher = F.normalize(teacher.reshape(-1, teacher.shape[-1]), dim=-1)
         num_tokens = flat_teacher.shape[0]
         if num_tokens > self.gram_max_tokens:
-            idx = torch.randperm(num_tokens, device=flat_teacher.device)[
-                : self.gram_max_tokens
-            ]
+            idx = self._draw_gram_index(num_tokens, flat_teacher.device)
             flat_teacher = flat_teacher[idx]
         teacher_gram = flat_teacher @ flat_teacher.T
         for dim_str, back_projection in self.back_projections.items():

@@ -462,8 +462,12 @@ class MultiModalPatchEmbeddings(nn.Module):
         patch_size: int,
         only_decode: bool = False,
         select: tuple[Tensor, int] | None = None,
+        band_dropout_keeps: dict[int, Tensor] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Apply embedding to a modality.
+
+        ``band_dropout_keeps``: with ``separate_band_dropout_draws``, the band sets'
+        dropout keep masks, drawn by :meth:`forward` ahead of the embedding.
 
         ``select``: ``(selected, k)``, a bool ``[B, h, w, (t), band sets]`` token mask and a
         static bound ``k`` on any sample's selected tokens per band set. Only selected
@@ -524,9 +528,12 @@ class MultiModalPatchEmbeddings(nn.Module):
                 # Only apply band dropout if there are more than 1 band
                 if num_bands > 1 and (share or self.separate_band_dropout_draws):
                     # The same draws, from one method (see separate_band_dropout_draws).
-                    keep = self._draw_band_dropout(
-                        inp_data.shape[0], num_bands, inp_data.device
-                    )
+                    if band_dropout_keeps is not None:
+                        keep = band_dropout_keeps[idx]
+                    else:
+                        keep = self._draw_band_dropout(
+                            inp_data.shape[0], num_bands, inp_data.device
+                        )
                     if not share:
                         view_shape = [inp_data.shape[0]] + [1] * (inp_data.dim() - 2)
                         inp_data = inp_data * keep.view(*view_shape, num_bands).to(
@@ -643,6 +650,53 @@ class MultiModalPatchEmbeddings(nn.Module):
         out = out.scatter(1, index.unsqueeze(-1).expand_as(embedded), embedded)
         return out.view(flat.shape[0], *grid, embedded.shape[-1])
 
+    def _band_dropout_keeps(
+        self,
+        input_data: MaskedOlmoEarthSample,
+        modalities: list[str],
+        only_decode_modalities: list[str],
+    ) -> dict[str, dict[int, Tensor]]:
+        """Every band set's band-dropout keep mask, drawn in the embedding's order.
+
+        The band sets :meth:`apply_embedding_to_modality` would drop bands of, in its
+        order (modalities, then band sets), so the draws are the same; one call to
+        :meth:`_draw_band_dropout_masks`, ahead of the embedding.
+        """
+        if not (self.training and self.band_dropout_rate > 0.0):
+            return {}
+        plan: list[tuple[str, int, int]] = []
+        for modality in modalities:
+            if modality in only_decode_modalities:
+                continue
+            if not (
+                self.band_dropout_modalities is None
+                or modality in self.band_dropout_modalities
+            ):
+                continue
+            for idx in range(self.tokenization_config.get_num_bandsets(modality)):
+                num_bands = getattr(self, self._get_buffer_name(modality, idx)).numel()
+                if num_bands > 1:
+                    plan.append((modality, idx, num_bands))
+        if not plan:
+            return {}
+        data = getattr(input_data, plan[0][0])
+        masks = self._draw_band_dropout_masks(
+            data.shape[0], [n for _, _, n in plan], data.device
+        )
+        keeps: dict[str, dict[int, Tensor]] = {}
+        for (modality, idx, _), mask in zip(plan, masks):
+            keeps.setdefault(modality, {})[idx] = mask
+        return keeps
+
+    def _draw_band_dropout_masks(
+        self, batch_size: int, num_bands: list[int], device: torch.device
+    ) -> list[Tensor]:
+        """:meth:`_draw_band_dropout` for each band count, in order.
+
+        One method, so a compiled caller can leave all the draws to eager code.
+        """
+        return [self._draw_band_dropout(batch_size, n, device) for n in num_bands]
+
     def _draw_band_dropout(
         self, batch_size: int, num_bands: int, device: torch.device
     ) -> Tensor:
@@ -732,6 +786,13 @@ class MultiModalPatchEmbeddings(nn.Module):
         modalities_to_process = get_modalities_to_process(
             _modalities(input_data), self.supported_modality_names
         )
+        keeps = (
+            self._band_dropout_keeps(
+                input_data, modalities_to_process, only_decode_modalities
+            )
+            if self.separate_band_dropout_draws
+            else None
+        )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
                 modality,
@@ -739,6 +800,7 @@ class MultiModalPatchEmbeddings(nn.Module):
                 patch_size,
                 modality in only_decode_modalities,
                 select=(token_select or {}).get(modality),
+                band_dropout_keeps=None if keeps is None else keeps.get(modality, {}),
             )
             output_dict[modality] = modality_tokens
             modality_mask_name = input_data.get_masked_modality_name(modality)
