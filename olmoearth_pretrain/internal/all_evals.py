@@ -2119,6 +2119,19 @@ FT_EVAL_TASKS["m_cashew_plant_fast_ft"] = replace(
     ft_linear_head_fix=True,
     ft_epoch_val_score_metrics=False,
 )
+# mapbiomas_3k_dense (registry, 48 px S2 monthly, 28 classes; held out of the wave-1 bank with the text-work card),
+# packed by build_ft_packs.py --tasks mapbiomas_3k_dense_ft --name mapbiomas_3k_dense. Primary metric macro F1 as the
+# registry task.
+FT_EVAL_TASKS["mapbiomas_3k_dense_fast_ft"] = replace(
+    FT_EVAL_TASKS["mapbiomas_3k_dense_ft"],
+    fast_pack_dir=f"{MD_PACK_ROOT}/mapbiomas_3k_dense",
+    num_workers=FAST_FT_NUM_WORKERS,
+    ft_batch_size=16,
+    patch_size=4,
+    location_query_patch_size=1,
+    ft_linear_head_fix=True,
+    ft_epoch_val_score_metrics=False,
+)
 
 # PASTIS with every 2019 S2/S1 capture instead of the monthly layers (favyen 2026-12-02,
 # Strata dense-dates FT): same windows, tiles and labels as pastis_year_aligned_ft, but
