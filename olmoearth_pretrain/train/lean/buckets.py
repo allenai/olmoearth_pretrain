@@ -301,6 +301,26 @@ V13_LIKE_WIDE: list[LeanBucket] = [
     LeanBucket(8, 8, 8, 8, weight=0.15, batch_fraction=0.5, source=WIDE_SOURCE),
 ]
 
+# ``v13_like_wide`` with twice the weight on its 64 px set buckets (~22% of the steps
+# wide instead of ~12%): catalog PASTIS (64x64 px tiles) gained 10-15 points from the
+# 12% share (fr_ls15 vs fr_ls3/fr_ls5).
+V13_LIKE_WIDE2: list[LeanBucket] = [
+    *(dataclasses.replace(b) for b in V13_LIKE),
+    *(
+        dataclasses.replace(b, weight=2 * b.weight)
+        for b in V13_LIKE_WIDE
+        if b.source == WIDE_SOURCE
+    ),
+]
+# ``v13_like_wide`` plus 64 px buckets with more timesteps, toward the catalog PASTIS
+# geometry (64x64 px, 12 months, ps4: 16x16 x 12 tokens per band set): g16 x 6 t at
+# 1/8 of the batch and g16 x 12 t at 1/16, one location query per token. Untimed.
+V13_LIKE_WIDE_T: list[LeanBucket] = [
+    *(dataclasses.replace(b) for b in V13_LIKE_WIDE),
+    LeanBucket(4, 16, 6, 4, weight=0.30, batch_fraction=0.125, source=WIDE_SOURCE),
+    LeanBucket(4, 16, 12, 4, weight=0.30, batch_fraction=0.0625, source=WIDE_SOURCE),
+]
+
 BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like": V13_LIKE,
     "v13_small": V13_SMALL,
@@ -309,6 +329,8 @@ BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "eval_ps124": EVAL_PS124,
     "eval_ps124_heavy": EVAL_PS124_HEAVY,
     "v13_like_wide": V13_LIKE_WIDE,
+    "v13_like_wide2": V13_LIKE_WIDE2,
+    "v13_like_wide_t": V13_LIKE_WIDE_T,
 }
 
 
