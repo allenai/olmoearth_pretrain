@@ -128,8 +128,10 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     --model.decoder_config.mlp_activation=relu2"``; for the content queries
     ``EXTRA_OVERRIDES="--model.encoder_config.attention_pooler_config.content_query=true"``
     (plus ``...attention_pooler_config.content_query_hidden=<n>`` if
-    ``FR_POOLER_CONTENT_Q_HIDDEN`` was set; the dropout is training-only). The two init
-    options need nothing.
+    ``FR_POOLER_CONTENT_Q_HIDDEN`` was set; the dropout is training-only). The
+    checkpoint load would ignore the content-query weights of a model rebuilt without
+    them, so ``checkpoint_sweep_evals`` refuses that mismatch (from the step's
+    ``config.json``). The two init options need nothing.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
