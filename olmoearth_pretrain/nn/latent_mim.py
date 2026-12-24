@@ -101,6 +101,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
         open_set_head: OpenSetPixelHead | None = None,
+        open_set_student_head: OpenSetPixelHead | None = None,
+        open_set_student_dim: int | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -129,6 +131,10 @@ class LatentMIM(nn.Module, DistributedMixins):
                 location-token grid (training-only). The train module calls it on the
                 forward's location tokens: its loss normalizes over the whole
                 microbatch, so it stays outside the (possibly chunked) model forward.
+            open_set_student_head: Optional second open-set head on the first
+                ``open_set_student_dim`` channels of the AttentionPooler student's
+                output (the Matryoshka prefix the low-dim embedding uses).
+            open_set_student_dim: That prefix width.
         """
         super().__init__()
         self.encoder = encoder
@@ -136,6 +142,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
         self.open_set_head = open_set_head
+        self.open_set_student_head = open_set_student_head
+        self.open_set_student_dim = open_set_student_dim
         self.location_token_distillation_head = location_token_distillation_head
         # Pixel reconstruction from the decoded tokens (one pixel per cell with pixel
         # targets); its output is returned as ``reconstructed``.
@@ -318,6 +326,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.supervision_head, **fsdp_config)
         if self.open_set_head is not None:
             fully_shard(self.open_set_head, **fsdp_config)
+        if self.open_set_student_head is not None:
+            fully_shard(self.open_set_student_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
             fully_shard(self.location_token_distillation_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
@@ -364,6 +374,9 @@ class LatentMIMConfig(Config):
     # Per-pixel open-set supervision on the location-token grid (ft_eff run O). The FT
     # harness strips unknown config fields, so checkpoints with it load without it.
     open_set_head_config: OpenSetPixelHeadConfig | None = None
+    # A second open-set head on the student's first ``open_set_student_dim`` channels.
+    open_set_student_head_config: OpenSetPixelHeadConfig | None = None
+    open_set_student_dim: int = 128
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -425,6 +438,14 @@ class LatentMIMConfig(Config):
             raise ValueError(
                 "open_set_head_config requires the encoder AttentionPooler"
             )
+        if self.open_set_student_head_config is not None:
+            pooler = self.encoder_config.attention_pooler_config
+            dims = pooler.sorted_student_dims if pooler is not None else None
+            if not dims or self.open_set_student_dim not in dims:
+                raise ValueError(
+                    "open_set_student_head_config needs an AttentionPooler student "
+                    f"with a {self.open_set_student_dim}-wide prefix (student_dims)"
+                )
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
             if (
@@ -462,6 +483,12 @@ class LatentMIMConfig(Config):
                 embedding_dim=self.encoder_config.attention_pooler_config.pooler_dim,
                 max_patch_size=self.encoder_config.max_patch_size,
             )
+        open_set_student_head = None
+        if self.open_set_student_head_config is not None:
+            open_set_student_head = self.open_set_student_head_config.build(
+                embedding_dim=self.open_set_student_dim,
+                max_patch_size=self.encoder_config.max_patch_size,
+            )
         location_token_distillation_head = None
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
@@ -494,4 +521,8 @@ class LatentMIMConfig(Config):
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
             open_set_head=open_set_head,
+            open_set_student_head=open_set_student_head,
+            open_set_student_dim=(
+                self.open_set_student_dim if open_set_student_head is not None else None
+            ),
         )

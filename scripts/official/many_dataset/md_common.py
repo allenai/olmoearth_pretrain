@@ -1,0 +1,328 @@
+r"""Many-dataset supervision, wave 1 (card t-98gx9j): shared builders for arms R1-R6.
+
+Every arm is run O's recipe (``ft_efficient/rc_pixsup_openset.py``: osm_sampling SSL
+data concatenated with the open-set label bank, labels decode-only, per-pixel open-set
+head on the location tokens, regression head on) with the shared supervision recipe
+"S2" on top:
+
+* Data: the bank-v2 keep-lists over the same 1,448,494-sample open-set H5 (``md_k50``:
+  the top-50 slugs plus the train split of every in-corpus eval source; ``md_kall``:
+  every slug minus tier D and MapBiomas). Both drop source val/test, footprints touching
+  val/test windows of every reported eval, the joint holdouts with the text-work card
+  and a 0.5 deg block holdout (``filters/block_holdout.json`` in the TRAIN folder).
+* Head: canonical class vectors with a per-dataset softmax scope
+  (``softmax_scope="dataset"``), dataset-temperature loss weights (tau 0.5) over the
+  keep-list's per-slug counts, loss weight 1.0 (the view weights below scale it).
+* Views: the head (and the student head) run on the masked SSL view with weight
+  ``masked_weight`` and on a second, UNMASKED online encoder forward with weight
+  ``unmasked_weight`` from step ``unmasked_start``. SSL losses are unchanged.
+* A second open-set head on the 128-d student prefix (``student_location_tokens``),
+  detached from the encoder unless ``student_coupled``.
+* Continuations (``init``) start from a converted ``weights.pth`` (new head params keep
+  their fresh init), with a fresh optimizer and a re-warm: ``warmup`` steps to
+  ``lr`` (0.3x the release peak), cosine to 0.1x of that at ``steps``.
+* Trainer: arm A's (no in-loop evals), permanent checkpoints every ``save_interval``
+  steps, all kept, W&B project ``2026_12_24_many_dataset``.
+
+Each arm script (``md_r*.py``) calls :func:`run` with its :class:`Arm`.
+"""
+
+import dataclasses
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parent))
+sys.path.insert(0, str(_HERE.parent / "ft_efficient"))
+sys.path.insert(0, str(_HERE.parent / "v1_3"))
+
+import rc_pixsup  # noqa: E402
+import rc_pixsup_openset as O  # noqa: E402
+from olmo_core.optim.scheduler import CosWithWarmup  # noqa: E402
+from olmo_core.train.common import Duration  # noqa: E402
+from rc_ld1_pixtgt_offset_pix512 import (  # noqa: E402
+    build_dataloader_config as _release_build_dataloader_config,
+)
+from rc_ld1_pixtgt_offset_pix512 import (  # noqa: E402
+    build_model_config as _release_build_model_config,
+)
+from rc_ps8 import (  # noqa: E402
+    build_train_module_config as _rc_build_train_module_config,
+)
+from rc_ps8 import build_visualize_config  # noqa: E402
+
+from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig  # noqa: E402
+from olmoearth_pretrain.data.constants import Modality  # noqa: E402
+from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
+from olmoearth_pretrain.internal.experiment import (  # noqa: E402
+    CommonComponents,
+    main,
+)
+from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
+from olmoearth_pretrain.nn.open_set_pixel_head import (  # noqa: E402
+    DEFAULT_CLASS_MAPPING,
+    OpenSetPixelHeadConfig,
+)
+from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
+    LatentMIMTrainModuleConfig,
+)
+
+TRAIN_DIR = "/weka/dfive-default/agent/favyen/2026-12-24-favyen-many-dataset-ft/train"
+FILTERS_DIR = "/weka/dfive-default/helios/dataset/open_set_dataset/filters"
+# (keep-list .npy, per-slug training counts .json, its sha256).
+KEEP_LISTS = {
+    "k50": (
+        f"{FILTERS_DIR}/md_k50_1448494.npy",
+        f"{TRAIN_DIR}/filters/md_k50_slug_counts.json",
+    ),
+    "kall": (
+        f"{FILTERS_DIR}/md_kall_1448494.npy",
+        f"{TRAIN_DIR}/filters/md_kall_slug_counts.json",
+    ),
+}
+COUNTS_SHA256: dict[str, str | None] = {"k50": None, "kall": None}
+
+INIT_DIR = "/weka/dfive-default/favyen/ftmodel/md_train_init"
+# convert_legacy_checkpoint.py of the raw olmo_core checkpoints (verified to reload
+# identically): gabrielt/v1_3_rc_ld1_pixtgt_pix512/step667200 (= HF v1.3 Base) and
+# favyen/v1_3_large_rc_ld1_pixtgt_pix512/step667200.
+INIT_WEIGHTS = {
+    "release": f"{INIT_DIR}/release_v13_step667200/weights.pth",
+    "large": f"{INIT_DIR}/large_v13_step667200/weights.pth",
+}
+NEW_HEAD_PREFIXES = ["open_set_head.", "open_set_student_head."]
+# Large: the student grows from [128, 64] to [768, 128] (new Linear + LayerNorm and new
+# distillation back-projections), so those checkpoint tensors are not loaded.
+LARGE_NEW_STUDENT_PREFIXES = [
+    "encoder.attention_pooler.student.",
+    "location_token_distillation_head.",
+]
+
+WANDB_PROJECT = "2026_12_24_many_dataset"
+RELEASE_PEAK_LR = 1e-4
+BALANCE_TEMPERATURE = 0.5
+STUDENT_HEAD_DIM = 128
+# Large (1024 x 24): 32 per rank microbatch on H100 (as its pretraining run).
+LARGE_RANK_MICROBATCH = 32
+LARGE_SIZE = dict(width=1024, encoder_depth=24, num_heads=16, decoder_depth=4)
+LARGE_STUDENT_DIMS = [768, 128]
+
+
+@dataclass
+class Arm:
+    """One wave-1 arm (see the module docstring)."""
+
+    lineage: str  # "release" (512 location queries) or "m" (M/O: 4096)
+    keep_list: str  # "k50" or "kall"
+    steps: int
+    save_interval: int
+    masked_weight: float
+    unmasked_weight: float
+    unmasked_start: int = 0
+    student_coupled: bool = False
+    init: str | None = None  # key of INIT_WEIGHTS; None = from scratch
+    large: bool = False
+    lr: float = RELEASE_PEAK_LR
+    warmup: int = 8000
+    extra: dict = field(default_factory=dict)
+
+
+CONTINUATION = dict(
+    lineage="release",
+    keep_list="k50",
+    steps=150_000,
+    save_interval=25_000,
+    masked_weight=0.0,
+    unmasked_weight=1.0,
+    init="release",
+    lr=0.3 * RELEASE_PEAK_LR,
+    warmup=2000,
+)
+
+ARMS = {
+    "r1": Arm(**CONTINUATION),
+    "r2": Arm(
+        lineage="m",
+        keep_list="k50",
+        steps=667_200,
+        save_interval=20_000,
+        masked_weight=0.5,
+        unmasked_weight=1.0,
+        unmasked_start=567_000,
+    ),
+    "r3": Arm(**{**CONTINUATION, "init": "large", "large": True}),
+    "r4": Arm(**{**CONTINUATION, "student_coupled": True}),
+    "r5": Arm(**{**CONTINUATION, "keep_list": "kall"}),
+    "r6": Arm(**{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 0.0}),
+}
+
+# Imagery the encoder sees (the masked view's encoder inputs): every training modality
+# except the decode-only maps and the label layers.
+UNMASKED_MODALITIES = [
+    Modality.SENTINEL2_L2A.name,
+    Modality.SENTINEL1.name,
+    Modality.LANDSAT.name,
+]
+# Unmasked-view chunking: it encodes every token (about 2x the masked view's encoder
+# tokens) but has no decoder; chunk above half of O's masked-view rules.
+MAX_FORWARD_UNMASKED_LOCATION_QUERIES = 64 * 1024
+MAX_FORWARD_UNMASKED_SPATIAL_TOKENS = 32 * 12 * 12
+
+
+def _arm() -> Arm:
+    name = os.environ.get("MD_ARM")
+    if name is None:
+        raise RuntimeError("set MD_ARM (the arm scripts do)")
+    return ARMS[name]
+
+
+def build_common_components(script, cmd, run_name, cluster, overrides):
+    """O's common components (label layers loaded).
+
+    The arm scripts set ``MD_ARM`` themselves, also inside the Beaker job (it re-runs
+    the same script), so nothing needs propagating.
+    """
+    return O.build_common_components(script, cmd, run_name, cluster, overrides)
+
+
+def _head_config(arm: Arm) -> OpenSetPixelHeadConfig:
+    counts_path = KEEP_LISTS[arm.keep_list][1]
+    return OpenSetPixelHeadConfig(
+        pixel_embedding_dim=O.PIXEL_EMBEDDING_DIM,
+        max_pixels_per_sample=O.MAX_PIXELS_PER_SAMPLE,
+        loss_weight=1.0,
+        class_mapping_path=DEFAULT_CLASS_MAPPING,
+        class_mapping_sha256=O._sha256(DEFAULT_CLASS_MAPPING),
+        canonical_classes_path=O.CANONICAL_CLASSES_PATH,
+        canonical_classes_sha256=O.CANONICAL_CLASSES_SHA256,
+        exclusions_path=O.EXCLUSIONS_PATH,
+        exclusions_sha256=O.EXCLUSIONS_SHA256,
+        softmax_scope="dataset",
+        dataset_balance="dataset_temperature",
+        balance_temperature=BALANCE_TEMPERATURE,
+        dataset_counts_path=counts_path,
+        dataset_counts_sha256=COUNTS_SHA256[arm.keep_list],
+    )
+
+
+def _resize_large(config: LatentMIMConfig) -> LatentMIMConfig:
+    """The release model at Large size (as ``rc_ld1_pixtgt_pix512_large.py``)."""
+    enc, dec = config.encoder_config, config.decoder_config
+    pooler = enc.attention_pooler_config
+    assert pooler is not None and pooler.attn_dim == enc.embedding_size
+    w = LARGE_SIZE["width"]
+    config.encoder_config = dataclasses.replace(
+        enc,
+        embedding_size=w,
+        depth=LARGE_SIZE["encoder_depth"],
+        num_heads=LARGE_SIZE["num_heads"],
+        attention_pooler_config=dataclasses.replace(
+            pooler, pooler_dim=w, attn_dim=w, student_dims=LARGE_STUDENT_DIMS
+        ),
+    )
+    config.decoder_config = dataclasses.replace(
+        dec,
+        encoder_embedding_size=w,
+        decoder_embedding_size=w,
+        depth=LARGE_SIZE["decoder_depth"],
+        num_heads=LARGE_SIZE["num_heads"],
+        pooler_dim=w,
+    )
+    return config
+
+
+def build_model_config(common: CommonComponents) -> LatentMIMConfig:
+    """Release model (M's for lineage m; Large-sized for R3) + open-set + student heads."""
+    arm = _arm()
+    config = _release_build_model_config(O._imagery_common(common))
+    if arm.large:
+        config = _resize_large(config)
+    config.open_set_head_config = _head_config(arm)
+    config.open_set_student_head_config = _head_config(arm)
+    config.open_set_student_dim = STUDENT_HEAD_DIM
+    return config
+
+
+def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleConfig:
+    """O's train module + the S2 view weights, init weights and the LR re-warm."""
+    arm = _arm()
+    imagery = O._imagery_common(common)
+    config = _rc_build_train_module_config(imagery)
+    config.max_forward_location_queries = rc_pixsup.MAX_FORWARD_LOCATION_QUERIES
+    config.max_forward_spatial_tokens = O.MAX_FORWARD_SPATIAL_TOKENS
+    config.token_exit_cfg = {m: 0 for m in imagery.training_modalities}
+    config.masking_config.strategy_config["only_decode_modalities"] = O._only_decode()
+    config.open_set_masked_weight = arm.masked_weight
+    config.open_set_unmasked_weight = arm.unmasked_weight
+    config.open_set_unmasked_start_step = arm.unmasked_start
+    config.open_set_unmasked_modalities = list(UNMASKED_MODALITIES)
+    config.max_forward_unmasked_location_queries = MAX_FORWARD_UNMASKED_LOCATION_QUERIES
+    config.max_forward_unmasked_spatial_tokens = MAX_FORWARD_UNMASKED_SPATIAL_TOKENS
+    config.open_set_student_weight = 1.0
+    config.open_set_student_coupled = arm.student_coupled
+    config.optim_config = dataclasses.replace(config.optim_config, lr=arm.lr)
+    config.scheduler = CosWithWarmup(warmup=arm.warmup, alpha_f=0.1)
+    if arm.large:
+        config.rank_microbatch_size = LARGE_RANK_MICROBATCH
+    if arm.init is not None:
+        config.init_weights_path = INIT_WEIGHTS[arm.init]
+        allow = list(NEW_HEAD_PREFIXES)
+        if arm.large:
+            allow += LARGE_NEW_STUDENT_PREFIXES
+            config.init_weights_ignore = list(LARGE_NEW_STUDENT_PREFIXES)
+        config.init_weights_allow_missing = allow
+    for k, v in arm.extra.items():
+        setattr(config, k, v)
+    return config
+
+
+def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConfig:
+    """Release (512) or M (4096) location-query budget; labels decode-only."""
+    arm = _arm()
+    if arm.lineage == "m":
+        config = rc_pixsup.build_dataloader_config(common)
+    else:
+        assert arm.lineage == "release"
+        config = _release_build_dataloader_config(common)
+    config.masking_config.strategy_config["only_decode_modalities"] = O._only_decode()
+    return config
+
+
+def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConfig:
+    """O's osm_sampling + open-set concat, the open-set half on the arm's keep-list."""
+    arm = _arm()
+    config = O.build_dataset_config(common)
+    open_set = config.dataset_configs[1]
+    assert open_set.h5py_dir == O.OPEN_SET_H5_DIR
+    open_set.filter_idx_file = KEEP_LISTS[arm.keep_list][0]
+    return config
+
+
+def build_trainer_config(common: CommonComponents):
+    """Arm A's trainer: no in-loop evals, permanent ckpts every save_interval, all kept."""
+    arm = _arm()
+    trainer_config = O._m_build_trainer_config(common)
+    trainer_config.max_duration = Duration.steps(arm.steps)
+    trainer_config.callbacks["checkpointer"].save_interval = arm.save_interval
+    trainer_config.callbacks["checkpointer"].max_checkpoints = None
+    trainer_config.callbacks["wandb"].project = WANDB_PROJECT
+    return trainer_config
+
+
+def run(arm_name: str) -> None:
+    """Run (or launch) arm ``arm_name``."""
+    os.environ["MD_ARM"] = arm_name
+    main(
+        common_components_builder=build_common_components,
+        model_config_builder=build_model_config,
+        train_module_config_builder=build_train_module_config,
+        dataset_config_builder=build_dataset_config,
+        dataloader_config_builder=build_dataloader_config,
+        trainer_config_builder=build_trainer_config,
+        visualize_config_builder=build_visualize_config,
+    )
