@@ -21,6 +21,7 @@ from olmoearth_pretrain.nn.latent_mim import (
     FrozenTargetProjection,
     LatentMIM,
 )
+from olmoearth_pretrain.nn.moe import moe_aux_scale, pop_moe_metrics, set_moe_aux_scale
 from olmoearth_pretrain.nn.open_set_pixel_head import finalize_open_set_metrics
 from olmoearth_pretrain.nn.pixel_targets import (
     gather_pixels,
@@ -556,6 +557,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
                 )
                 masked_batch = microbatch_masked.to_device(self.device)
+                # MoE aux losses are seeded in the backward with this scale, like
+                # the main loss below (no-op without MoE layers).
+                set_moe_aux_scale(1.0 / num_microbatches)
 
                 if self.open_set_unmasked_active():
                     # Its own forward + backward first: the unmasked graph is freed
@@ -625,6 +629,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             accumulated_extra_metrics, extra_metric_counts
         )
         self.log_regularization(total_batch_reg)
+        for name, value in pop_moe_metrics(self.model).items():
+            self.trainer.record_metric(f"train/{name}", value, ReduceType.mean)
 
         del batch, batch_data  # In case this helps with memory utilization.
         del masked_batch
@@ -816,13 +822,16 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             return None if t is None else t[i * chunk_size : (i + 1) * chunk_size]
 
         def run_chunk(i: int) -> tuple[Any, ...]:
-            return self.model(
-                chunks[i],
-                patch_size,
-                query_pixel_shift=_slice(query_pixel_shift, i),
-                location_query_patch_size=location_query_patch_size,
-                pixel_offsets=_slice(pixel_offsets, i),
-            )
+            # Each chunk's MoE aux losses count 1/num_chunks (one microbatch's worth
+            # in total); the scale is read when the chunk is re-run in the backward.
+            with moe_aux_scale(1.0 / len(chunks)):
+                return self.model(
+                    chunks[i],
+                    patch_size,
+                    query_pixel_shift=_slice(query_pixel_shift, i),
+                    location_query_patch_size=location_query_patch_size,
+                    pixel_offsets=_slice(pixel_offsets, i),
+                )
 
         logger.info(
             f"Chunked model forward: {len(chunks)} chunks of <= {chunk_size} samples"
