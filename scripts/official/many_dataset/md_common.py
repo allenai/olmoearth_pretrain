@@ -85,7 +85,12 @@ KEEP_LISTS = {
         f"{TRAIN_DIR}/filters/md_kall_slug_counts.json",
     ),
 }
-COUNTS_SHA256: dict[str, str | None] = {"k50": None, "kall": None}
+# make_counts.py over the installed keep-lists (K50 354,517 samples / 55 slugs; KALL
+# 1,044,206 / 238 slugs).
+COUNTS_SHA256: dict[str, str | None] = {
+    "k50": "aae7d45ebcaa6981cb06915c3133d49cd3cb72a91082b6a5eb07a514f3d51e7d",
+    "kall": "f486185272c1b7eea115978c21520c91befecbad3706f65bbd655f2009fb1571",
+}
 
 INIT_DIR = "/weka/dfive-default/favyen/ftmodel/md_train_init"
 # convert_legacy_checkpoint.py of the raw olmo_core checkpoints (verified to reload
