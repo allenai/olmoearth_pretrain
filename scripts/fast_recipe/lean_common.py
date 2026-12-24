@@ -24,8 +24,9 @@ warm ``TORCHINDUCTOR_CACHE_DIR`` such as ``FR_INDUCTOR_CACHE`` in train_job.sh),
 opt-in training options of ``recipe_common`` (``FR_OPTIM=muon``, ``FR_SCHEDULE=wsd``,
 ``FR_EMA``, ``FR_STUDENT_LR_MULT``, ``FR_STUDENT_TAIL_S``), the first three also
 settable from a module through the builders' arguments, and its opt-in model options
-(``FR_QK_NORM``, ``FR_ZERO_INIT_PROJ``, ``FR_MLP_ACT``, ``FR_PATCH_WHITEN``; applied by
-``recipe_common.build_v13_sized_model_config``, see ``apply_model_options``).
+(``FR_QK_NORM``, ``FR_ZERO_INIT_PROJ``, ``FR_MLP_ACT``, ``FR_PATCH_WHITEN``,
+``FR_POOLER_CONTENT_Q``; applied by ``recipe_common.build_v13_sized_model_config``, see
+``apply_model_options``).
 
 Gradient accumulation (default off): ``FR_LEAN_ACCUM=<k>`` makes each optimizer step
 ``k`` microbatches of the recipe's batch size (one CUDA-graph replay each, same bucket):
