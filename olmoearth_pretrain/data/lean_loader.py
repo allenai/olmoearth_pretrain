@@ -524,9 +524,14 @@ class CompactSource:
             m for m in self.training_modalities if self.storage_dtype[m] == "uint16"
         ]
         self._layout: dict[str, tuple[int, tuple[int, ...], np.dtype]] = {}
-        for name in self.training_modalities:
-            path = os.path.join(self.compact_dir, f"{name}.npy")
-            offset, shape, dtype = _npy_layout(path)
+        paths = [self.path_of(name) for name in self.training_modalities]
+        # In parallel: the first open of each (huge) file on a node can take ~0.5 s
+        # on Weka; one after the other they took ~5 s of every job's startup.
+        with ThreadPoolExecutor(max_workers=max(1, len(paths))) as pool:
+            layouts = list(pool.map(_npy_layout, paths))
+        for name, path, (offset, shape, dtype) in zip(
+            self.training_modalities, paths, layouts
+        ):
             if shape[0] != self.num_rows or shape[1] != self.crop_px:
                 raise ValueError(f"{path}: shape {shape} does not match meta.json")
             self._layout[name] = (offset, shape, dtype)
