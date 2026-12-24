@@ -35,6 +35,19 @@ Design, following ``scripts/clip/train_text_align.py``:
   with every region of the class as a positive. Many regions in a batch share a class,
   so plain CLIP's one-positive diagonal would push apart matching pairs.
 
+Two optional losses on pixel samples (both off by default):
+
+* ``--closed_set``: a closed-set classifier baseline, one learned weight per training
+  category (exact category name over all ``--pixels`` files), with cross-entropy over all
+  categories (or those of the sample's dataset). Weights start at the head's text
+  embedding of the name (or at random, or stay tied as text + a free delta) and are saved
+  in aligner.pt as ``closed_set``; scoring uses them for matching names.
+* ``--set_loss_weight``: a set softmax over the class texts of the sample's own dataset
+  plus a background text ("none of the listed classes"). Random subsets of the classes
+  are kept, and some leave the true class out, which makes the background the target.
+
+``--contrastive_weight 0`` trains with only those losses.
+
 Evaluation:
 
 * ``val``: Molmo's held-out windows (same source datasets as training).
@@ -700,6 +713,141 @@ def contrastive_loss(
     return (image_to_text + text_to_image.mean()) / 2
 
 
+# Default "none of the listed classes" texts of the set softmax (``--set_background_texts``).
+SET_BACKGROUND_TEXTS = "background|other|none of the above|something else"
+
+
+class ClosedSet(nn.Module):
+    """Closed-set classifier weights, one per training category (``--closed_set``).
+
+    ``init``: "text" starts each weight at the head's text embedding of the category
+    name (unnormalized, full width) and then trains it freely; "random" starts it at
+    random; "residual" keeps it tied, ``text(name) + delta`` with ``delta`` starting at
+    zero, so the text tower moves the weight too. Scores are cosines (a leading
+    ``dims`` prefix, renormalized) times a learnable scale of their own.
+    """
+
+    def __init__(self, init_weight: Tensor, init: str) -> None:
+        """Weights ``[K, width]`` from ``init_weight`` (zeros for "residual")."""
+        super().__init__()
+        if init == "residual":
+            init_weight = torch.zeros_like(init_weight)
+        self.weight = nn.Parameter(init_weight.clone())
+        self.residual = init == "residual"
+        self.logit_scale = nn.Parameter(
+            torch.tensor(np.log(1 / 0.07), dtype=torch.float32)
+        )
+
+    def weights(self, model: Aligner, name_emb: Tensor) -> Tensor:
+        """``[K, width]`` unnormalized weights; ``name_emb`` is the frozen-encoder text of each name."""
+        if self.residual:
+            return model.text(name_emb) + self.weight
+        return self.weight
+
+    def scale(self) -> Tensor:
+        """The logit scale, clamped as the contrastive one is."""
+        return self.logit_scale.exp().clamp(max=100)
+
+
+def sample_candidate_sets(
+    cand_table: Tensor,
+    ds: Tensor,
+    pos: Tensor,
+    true_pair: Tensor,
+    pair_ds: Tensor,
+    pair_cat: Tensor,
+    subset_prob: float,
+    drop_prob: float,
+    pad_to: int = 0,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Candidate classes of each row for the set softmax (``--set_loss_weight``).
+
+    A row's candidates are the training classes ("pairs": dataset, category) of its own
+    dataset, ``cand_table[ds]``. With probability ``subset_prob`` a random subset is kept
+    instead: ``k`` classes, uniform in 1..n, always including the true class; or, with
+    probability ``drop_prob`` of those rows, ``k`` in 1..n-1 of the other classes without
+    the true one (the row's target is then the background candidate). Rows of a
+    single-class dataset are never dropped unless ``pad_to`` adds classes. ``pad_to`` pads
+    every row up to that many candidates with random classes of other datasets whose
+    category differs from the true one.
+
+    Args:
+        cand_table: ``[n_ds, M]`` pair ids of each dataset, -1 padded.
+        ds: ``[R]`` dataset id of each row.
+        pos: ``[R]`` column of the true pair in ``cand_table[ds]``.
+        true_pair: ``[R]`` true pair id.
+        pair_ds: ``[P]`` dataset id of each pair.
+        pair_cat: ``[P]`` category id of each pair.
+        subset_prob: probability of keeping a random subset.
+        drop_prob: probability, given a subset, that it leaves the true class out.
+        pad_to: minimum candidate count, filled with other datasets' classes.
+
+    Returns:
+        cands ``[R, M + pad_to]`` pair ids (arbitrary where unused), keep (same shape,
+        which candidates are scored), dropped ``[R]`` (the true class was left out).
+    """
+    dev = cand_table.device
+    cands = cand_table[ds]
+    valid = cands >= 0
+    n = valid.sum(1)
+    rows = torch.arange(len(ds), device=dev)
+    sub = torch.rand(len(ds), device=dev) < subset_prob
+    drop = (
+        sub & (torch.rand(len(ds), device=dev) < drop_prob) & ((n > 1) | (pad_to > 0))
+    )
+    # Random keys rank the candidates: the true class first when kept, never when
+    # dropped (3); padding never (4).
+    key = torch.rand(cands.shape, device=dev).masked_fill(~valid, 4.0)
+    key[rows, pos] = torch.where(
+        drop, torch.tensor(3.0, device=dev), torch.tensor(-1.0, device=dev)
+    )
+    u = torch.rand(len(ds), device=dev)
+    k_keep = 1 + (u * n).long().clamp(max=n - 1)  # 1..n
+    k_drop = 1 + (u * (n - 1).clamp(min=1)).long().clamp(max=(n - 2).clamp(min=0))
+    k = torch.where(sub, torch.where(drop, k_drop, k_keep), n)
+    rank = key.argsort(1).argsort(1)
+    keep = (rank < k[:, None]) & (key < 2.0)
+    cands = cands.clamp(min=0)
+    if pad_to > 0:
+        extra = torch.randint(len(pair_ds), (len(ds), pad_to), device=dev)
+        need = (pad_to - keep.sum(1)).clamp(min=0)
+        ok = (
+            (pair_ds[extra] != ds[:, None])
+            & (pair_cat[extra] != pair_cat[true_pair][:, None])
+            & (torch.arange(pad_to, device=dev)[None, :] < need[:, None])
+        )
+        cands = torch.cat([cands, extra], 1)
+        keep = torch.cat([keep, ok], 1)
+    return cands, keep, drop
+
+
+def set_softmax_logits(
+    image: Tensor,
+    cand_text: Tensor,
+    keep: Tensor,
+    text_emb: Tensor,
+    bg_emb: Tensor,
+    bg_pick: Tensor | None,
+    similarity: Callable[[Tensor, Tensor], Tensor],
+    scale: Tensor | float = 1.0,
+) -> Tensor:
+    """``[R, C + 1]`` scaled scores of each row against its candidates, background last.
+
+    ``cand_text`` ``[R, C]`` indexes ``text_emb`` (``[T, D]``, normalized); unkept
+    candidates score -inf. The background column is ``bg_emb[bg_pick]`` per row, or the
+    best of all ``bg_emb`` when ``bg_pick`` is None. Masking follows the scaling, so
+    the scale's gradient never meets -inf.
+    """
+    sim = scale * similarity(image, text_emb)  # [R, T]
+    scores = sim.gather(1, cand_text.clamp(min=0)).masked_fill(~keep, float("-inf"))
+    bg = scale * similarity(image, bg_emb)  # [R, nbg]
+    if bg_pick is None:
+        bg_col = bg.max(1, keepdim=True).values
+    else:
+        bg_col = bg.gather(1, bg_pick[:, None])
+    return torch.cat([scores, bg_col], 1)
+
+
 def class_text_matrix(
     model: Aligner,
     view_emb: Tensor,
@@ -993,6 +1141,94 @@ def main() -> None:
         "normalize(x - center) instead of x, here and in the Studio lab",
     )
     parser.add_argument(
+        "--contrastive_weight",
+        type=float,
+        default=1.0,
+        help="weight of the contrastive loss; 0 skips it (e.g. a set-softmax-only run)",
+    )
+    parser.add_argument(
+        "--freeze_text",
+        action="store_true",
+        help="freeze the text projection (Aligner.text) at its initial value "
+        "(random, or --init_from's)",
+    )
+    parser.add_argument(
+        "--init_from",
+        default="",
+        help="aligner.pt of a trained head to start the Aligner from (same shape; ignored "
+        "when resuming from out_dir/checkpoint.pt)",
+    )
+    parser.add_argument(
+        "--closed_set",
+        action="store_true",
+        help="closed-set classifier baseline: a learned weight per training pixel category "
+        "(exact category name, all --pixels files), cross-entropy over the categories; "
+        "saved in aligner.pt as closed_set {names, weights}",
+    )
+    parser.add_argument(
+        "--closed_set_weight",
+        type=float,
+        default=1.0,
+        help="weight of the closed-set cross-entropy",
+    )
+    parser.add_argument(
+        "--closed_set_init",
+        default="text",
+        choices=["text", "random", "residual"],
+        help="text: start at the head's text embedding of the name, then free; random; "
+        "residual: text(name) + a free delta (tied to the text tower)",
+    )
+    parser.add_argument(
+        "--closed_set_within_dataset",
+        action="store_true",
+        help="closed-set softmax only over the categories of the sample's own dataset",
+    )
+    parser.add_argument(
+        "--set_loss_weight",
+        type=float,
+        default=0.0,
+        help="weight of the set softmax: each pixel sample scored against its dataset's "
+        "class texts (random subsets) plus a background text, whose target is the "
+        "background when the subset leaves the true class out",
+    )
+    parser.add_argument(
+        "--set_levels", default="name", help="text levels the set softmax uses"
+    )
+    parser.add_argument(
+        "--set_background_texts",
+        default=SET_BACKGROUND_TEXTS,
+        help="'|'-separated background texts; each row draws one",
+    )
+    parser.add_argument(
+        "--set_subset_prob",
+        type=float,
+        default=0.5,
+        help="probability that a row's candidates are a random subset of its dataset's classes",
+    )
+    parser.add_argument(
+        "--set_drop_prob",
+        type=float,
+        default=0.5,
+        help="given a subset, probability that it leaves out the true class (target background)",
+    )
+    parser.add_argument(
+        "--set_pad_to",
+        type=int,
+        default=0,
+        help="pad each row's candidates to this many with random classes of other datasets",
+    )
+    parser.add_argument(
+        "--set_max_texts",
+        type=int,
+        default=64,
+        help="cap on the texts per (dataset, category) at each set level",
+    )
+    parser.add_argument(
+        "--set_eval",
+        action="store_true",
+        help="log within-dataset set metrics (on by default with --set_loss_weight or --closed_set)",
+    )
+    parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
     args = parser.parse_args()
@@ -1010,6 +1246,15 @@ def main() -> None:
         parser.error("--osm_regions and --osm_texts go together")
     if args.context and not args.native:
         parser.error("--context needs --native")
+    use_set = args.set_loss_weight > 0
+    if (args.closed_set or use_set) and not args.pixels:
+        parser.error("--closed_set and --set_loss_weight need --pixels")
+    if not (args.contrastive_weight > 0 or args.closed_set or use_set):
+        parser.error("--contrastive_weight 0 needs --closed_set or --set_loss_weight")
+    set_eval = args.set_eval or args.closed_set or use_set
+    bg_texts = [t for t in args.set_background_texts.split("|") if t.strip()]
+    if set_eval and not bg_texts:
+        parser.error("--set_background_texts is empty")
 
     # One table of samples for both sources. A group is what shares texts: a class, a
     # chip or a quadrant. Texts are deduplicated by string across all groups.
@@ -1166,6 +1411,12 @@ def main() -> None:
 
     pixel_files = [p for p in args.pixels.split(",") if p]
     pixel_names: list[str] = []
+    # For the closed-set and set modes: (first sample index, dataset id, category id) per
+    # --pixels file. A dataset is a (file, dataset name) pair; a category is an exact
+    # category name across all files.
+    pixel_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
+    ds_key: dict[tuple[int, str], int] = {}
+    cat_key: dict[str, int] = {}
     if pixel_files:
         pixel_text_files = args.pixel_texts.split(",")
         if len(pixel_text_files) != len(pixel_files):
@@ -1185,6 +1436,7 @@ def main() -> None:
         ):
             pixels = load_pixel_samples(pixels_path, texts_path)
             n = len(pixels["split"])
+            first_sample = len(split)
             embeddings += list(pixels["embedding"])
             contexts += list(pixels["context"])
             text_group = {}
@@ -1239,6 +1491,15 @@ def main() -> None:
                                 for d, b, a in zip(names, before, after) if abs(a / max(after.sum(), 1e-12) - b / before.sum()) > 0.002 or a == 0)
                 )
             weight += list(w * mult[inverse])
+            ds_ids = np.array(
+                [ds_key.setdefault((file_index, str(d)), len(ds_key)) for d in names]
+            )
+            cat_ids = np.array(
+                [cat_key.setdefault(str(c), len(cat_key)) for c in pixels["category_names"]]
+            )
+            pixel_meta.append(
+                (first_sample, ds_ids[inverse], cat_ids[pixels["category"]])
+            )
             origin += [file_index] * n
             pixel_names.append(os.path.basename(pixels_path).removesuffix(".npz"))
             logger.info(f"pixel samples: {n} from {pixels_path}")
@@ -1271,6 +1532,21 @@ def main() -> None:
             tuple(args.related_kinds.split(",")),
         )
 
+    # Texts of the new modes, appended so the other text ids are unchanged.
+    cat_names = list(cat_key)
+    cat_text_ids = (
+        np.array([text_index.setdefault(c, len(text_index)) for c in cat_names])
+        if args.closed_set
+        else np.zeros(0, int)
+    )
+    bg_text_ids = np.zeros(0, int)
+    if set_eval:
+        held_bg = [t for t in bg_texts if spec and spec.class_held(t)]
+        if held_bg:
+            parser.error(f"background texts name held-out classes: {held_bg}")
+        bg_text_ids = np.array(
+            [text_index.setdefault(t, len(text_index)) for t in bg_texts]
+        )
     texts = [""] * len(text_index)
     for t, i in text_index.items():
         texts[i] = t
@@ -1384,8 +1660,149 @@ def main() -> None:
             c = c[rows]
         return model.embed_image(x, dims, c)
 
+    if args.init_from:
+        model.load_state_dict(
+            torch.load(args.init_from, map_location=device, weights_only=False)[
+                "state_dict"
+            ]
+        )
+        logger.info(f"aligner initialized from {args.init_from}")
+    if args.freeze_text:
+        for p in model.text.parameters():
+            p.requires_grad_(False)
+        logger.info("text projection frozen")
+
+    # Pixel datasets and categories (closed-set and set modes). A "pair" is a (dataset,
+    # category) with training samples; held-out classes never have any (their samples
+    # are held_class), and names the split spec holds are dropped again here.
+    extra_modules = nn.ModuleDict()
+    closed: ClosedSet | None = None
+    pair_codes = np.zeros(0, np.int64)
+    if pixel_meta and set_eval:
+        n_all, n_cat, n_ds = len(split_a), max(len(cat_names), 1), len(ds_key)
+        sample_ds = np.full(n_all, -1)
+        sample_cat = np.full(n_all, -1)
+        for first, d_ids, c_ids in pixel_meta:
+            sample_ds[first : first + len(d_ids)] = d_ids
+            sample_cat[first : first + len(c_ids)] = c_ids
+        held_cat = np.array(
+            [bool(spec and spec.class_held(c)) or not c.strip() for c in cat_names]
+            or [True]
+        )
+        pair_rows = train & (sample_ds >= 0) & ~held_cat[sample_cat.clip(min=0)]
+        codes = sample_ds.astype(np.int64) * n_cat + sample_cat
+        pair_codes = np.unique(codes[pair_rows])
+        pair_ds, pair_cat = pair_codes // n_cat, pair_codes % n_cat
+        at = np.searchsorted(pair_codes, codes).clip(max=len(pair_codes) - 1)
+        # Every sample whose (dataset, category) has training samples, held_location included.
+        sample_pair = np.where(
+            (sample_ds >= 0) & (pair_codes[at] == codes), at, -1
+        )
+        ds_start = np.searchsorted(pair_ds, np.arange(n_ds))
+        ds_count = np.bincount(pair_ds, minlength=n_ds)
+        cols = np.arange(max(ds_count.max(), 1))
+        cand_table = np.where(
+            cols[None, :] < ds_count[:, None], ds_start[:, None] + cols[None, :], -1
+        )
+        pair_pos = np.arange(len(pair_codes)) - ds_start[pair_ds]
+        logger.info(
+            f"set tables: {n_ds} datasets ({(ds_count == 1).sum()} with one class), "
+            f"{len(pair_codes)} (dataset, category) pairs, up to {len(cols)} per dataset, "
+            f"{held_cat.sum()} held/empty category names never used"
+        )
+        cand_table_t = torch.from_numpy(cand_table).to(device)
+        pair_ds_t = torch.from_numpy(pair_ds).to(device)
+        pair_cat_t = torch.from_numpy(pair_cat).to(device)
+        pair_pos_t = torch.from_numpy(pair_pos).to(device)
+        sample_ds_t = torch.from_numpy(sample_ds).to(device)
+        sample_pair_t = torch.from_numpy(sample_pair).to(device)
+
+        # Texts of each pair per set level: the level's texts (after the level fallback)
+        # of every group with training samples of the pair, at most --set_max_texts.
+        set_levels = [lv for lv in args.set_levels.split(",") if lv]
+        n_groups = len(group_levels)
+        combos = np.unique(
+            sample_pair[pair_rows].astype(np.int64) * n_groups + group_a[pair_rows]
+        )
+        table_rng = np.random.default_rng(args.seed + 2)
+        pair_text_t: dict[str, Tensor] = {}
+        pair_ntext_t: dict[str, Tensor] = {}
+        for lv in set_levels:
+            lists: list[list[int]] = [[] for _ in range(len(pair_codes))]
+            for code in combos.tolist():
+                p, g = divmod(code, n_groups)
+                gl = group_levels[g]
+                lists[p] += next(
+                    (gl[f] for f in LEVEL_FALLBACK.get(lv, (lv,)) if gl.get(f)), []
+                )
+            lists = [list(dict.fromkeys(x)) for x in lists]
+            capped = sum(len(x) > args.set_max_texts for x in lists)
+            lists = [
+                x
+                if len(x) <= args.set_max_texts
+                else table_rng.choice(x, args.set_max_texts, replace=False).tolist()
+                for x in lists
+            ]
+            width = max(max(map(len, lists), default=1), 1)
+            table = np.full((len(lists), width), -1)
+            for p, x in enumerate(lists):
+                table[p, : len(x)] = x
+            pair_text_t[lv] = torch.from_numpy(table).to(device)
+            pair_ntext_t[lv] = torch.from_numpy(np.array(list(map(len, lists)))).to(
+                device
+            )
+            logger.info(
+                f"set level {lv}: {np.mean(list(map(len, lists))):.2f} texts per pair, "
+                f"{sum(not x for x in lists)} pairs without texts, {capped} capped"
+            )
+        bg_ids_t = torch.from_numpy(bg_text_ids).to(device)
+
+        if args.closed_set:
+            closed_cats = np.flatnonzero(
+                np.bincount(sample_cat[pair_rows], minlength=n_cat) > 0
+            )
+            closed_names = [cat_names[c] for c in closed_cats]
+            closed_of_cat = np.full(n_cat, -1)
+            closed_of_cat[closed_cats] = np.arange(len(closed_cats))
+            sample_closed = np.where(
+                sample_cat >= 0, closed_of_cat[sample_cat.clip(min=0)], -1
+            )
+            ds_closed = np.zeros((n_ds, len(closed_cats)), bool)
+            ds_closed[pair_ds, closed_of_cat[pair_cat]] = True
+            ds_closed_t = torch.from_numpy(ds_closed).to(device)
+            closed_name_emb = view_emb[torch.from_numpy(cat_text_ids[closed_cats]).to(device)]
+            with torch.no_grad():
+                text_init = model.text(closed_name_emb)
+            if args.closed_set_init == "random":
+                norm = text_init.norm(dim=-1).mean()
+                text_init = F.normalize(torch.randn_like(text_init), dim=-1) * norm
+            closed = ClosedSet(text_init, args.closed_set_init).to(device)
+            extra_modules["closed"] = closed
+            no_train = sum(
+                1 for c in range(len(cat_names)) if not held_cat[c] and closed_of_cat[c] < 0
+            )
+            logger.info(
+                f"closed set: {len(closed_cats)} categories ({args.closed_set_init} init"
+                f"{', within dataset' if args.closed_set_within_dataset else ''}); "
+                f"{held_cat.sum()} held/empty names and {no_train} names without "
+                "training samples left out"
+            )
+        logger.info(
+            f"losses: contrastive x{args.contrastive_weight}"
+            + (f", closed set x{args.closed_set_weight}" if args.closed_set else "")
+            + (
+                f", set softmax x{args.set_loss_weight} (levels {set_levels}, subset "
+                f"{args.set_subset_prob}, drop {args.set_drop_prob}, pad {args.set_pad_to}, "
+                f"backgrounds {bg_texts})"
+                if use_set
+                else ""
+            )
+        )
+
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+        list(model.parameters()) + list(extra_modules.parameters()),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
     )
     schedule = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=args.lr, total_steps=args.steps, pct_start=0.05
@@ -1567,6 +1984,21 @@ def main() -> None:
                         np.arange(len(text_ids)),
                         model.similarity,
                     )
+                if len(pair_codes):
+                    for name, rows, _, _ in pixel_eval:
+                        if name.endswith(f"_{HELD_CLASS}"):
+                            continue  # held classes have no training pairs
+                        r = rows[sample_pair[rows] >= 0]
+                        if len(r):
+                            metrics["set_" + name + suffix] = set_metrics(
+                                projected_rows(r), r, dims
+                            )
+                        if closed is not None:
+                            r = rows[sample_closed[rows] >= 0]
+                            if len(r):
+                                metrics["closed_" + name + suffix] = closed_metrics(
+                                    projected_rows(r), r, dims
+                                )
             osm_val = np.flatnonzero((source_a == "osm") & (split_a == "osm_val"))
             if len(osm_val):
                 for dims in prefixes:
@@ -1613,6 +2045,142 @@ def main() -> None:
         model.train()
         return metrics
 
+    def closed_loss(batch: np.ndarray) -> Tensor:
+        """Closed-set cross-entropy of the batch's pixel samples of training categories."""
+        assert closed is not None
+        rows = batch[sample_closed[batch] >= 0]
+        if not len(rows):
+            return torch.zeros((), device=device)
+        target = torch.from_numpy(sample_closed[rows]).to(device)
+        weights = closed.weights(model, closed_name_emb)
+        outside = (
+            ~ds_closed_t[torch.from_numpy(sample_ds[rows]).to(device)]
+            if args.closed_set_within_dataset
+            else None
+        )
+        out = []
+        for dims in prefixes:
+            logits = closed.scale() * model.similarity(
+                project(dims, rows), F.normalize(weights[:, :dims], dim=-1)
+            )
+            if outside is not None:
+                logits = logits.masked_fill(outside, float("-inf"))
+            out.append(F.cross_entropy(logits, target))
+        return sum(out) / len(out)
+
+    def set_loss(batch: np.ndarray) -> Tensor:
+        """Set softmax of the batch's pixel samples against their datasets' classes + background."""
+        rows_t = torch.from_numpy(batch[sample_pair[batch] >= 0]).to(device)
+        if not len(rows_t):
+            return torch.zeros((), device=device)
+        true_pair = sample_pair_t[rows_t]
+        pos = pair_pos_t[true_pair]
+        cands, keep, drop = sample_candidate_sets(
+            cand_table_t,
+            sample_ds_t[rows_t],
+            pos,
+            true_pair,
+            pair_ds_t,
+            pair_cat_t,
+            args.set_subset_prob,
+            args.set_drop_prob,
+            args.set_pad_to,
+        )
+        cols = torch.arange(cands.shape[1], device=device)
+        is_true = (cols[None, :] == pos[:, None]) & ~drop[:, None]
+        target = torch.where(drop, cands.shape[1], pos)
+        bg_pick = torch.randint(len(bg_ids_t), (len(rows_t),), device=device)
+        scale = model.logit_scale.exp().clamp(max=100)
+        out = []
+        for lv in set_levels:
+            # One text per pair in play this step, as level_texts picks one per group.
+            used = torch.unique(torch.cat([cands[keep], true_pair]))
+            n_text = pair_ntext_t[lv][used]
+            pick = (torch.rand(len(used), device=device) * n_text).long()
+            tid = pair_text_t[lv][used, pick.clamp(max=pair_text_t[lv].shape[1] - 1)]
+            tid = tid.masked_fill(n_text == 0, -1)
+            loc = torch.searchsorted(used, cands).clamp(max=len(used) - 1)
+            cand_tid = tid[loc]
+            true_tid = tid[torch.searchsorted(used, true_pair)]
+            # A candidate with the true class's text would be a positive scored as a negative.
+            k = keep & (used[loc] == cands) & (cand_tid >= 0)
+            k &= ~((cand_tid == true_tid[:, None]) & ~is_true)
+            ok = true_tid >= 0
+            if not ok.any():
+                continue
+            texts_u, text_of_used = torch.unique(tid.clamp(min=0), return_inverse=True)
+            cand_text = text_of_used[loc]
+            for dims in prefixes:
+                logits = set_softmax_logits(
+                    project(dims, rows_t[ok]),
+                    cand_text[ok],
+                    k[ok],
+                    model.embed_text(view_emb[texts_u], dims),
+                    model.embed_text(view_emb[bg_ids_t], dims),
+                    bg_pick[ok],
+                    model.similarity,
+                    scale,
+                )
+                out.append(F.cross_entropy(logits, target[ok]))
+        return sum(out) / len(out) if out else torch.zeros((), device=device)
+
+    def set_metrics(image: Tensor, rows: np.ndarray, dims: int | None) -> dict:
+        """Each row against its dataset's training classes plus the best background text.
+
+        Classes use the first text of the first set level. top1: the true class wins (background included); top1_nobg: among the classes
+        only; bg_false: the background wins although the true class is listed;
+        bg_recall_dropped: the background wins once the true class is left out.
+        """
+        pair_tid = pair_text_t[set_levels[0]][:, 0]
+        rows_t = torch.from_numpy(rows).to(device)
+        true_pair = sample_pair_t[rows_t]
+        has = (pair_tid[true_pair] >= 0).cpu().numpy()
+        rows_t, true_pair = rows_t[has], true_pair[has]
+        image = image[torch.from_numpy(has).to(image.device)]
+        pos = pair_pos_t[true_pair]
+        cands = cand_table_t[sample_ds_t[rows_t]]
+        keep = (cands >= 0) & (pair_tid[cands.clamp(min=0)] >= 0)
+        scores = set_softmax_logits(
+            image,
+            cands.clamp(min=0),
+            keep,
+            model.embed_text(view_emb[pair_tid.clamp(min=0)], dims),
+            model.embed_text(view_emb[bg_ids_t], dims),
+            None,
+            model.similarity,
+        )
+        bg_col = scores.shape[1] - 1
+        win = scores.argmax(1)
+        dropped = scores.clone()
+        dropped[torch.arange(len(pos), device=device), pos] = float("-inf")
+        return {
+            "top1": float((win == pos).float().mean()),
+            "top1_nobg": float((scores[:, :-1].argmax(1) == pos).float().mean()),
+            "bg_false": float((win == bg_col).float().mean()),
+            "bg_recall_dropped": float((dropped.argmax(1) == bg_col).float().mean()),
+            "mean_classes": float(keep.sum(1).float().mean()),
+            "num_regions": int(len(pos)),
+        }
+
+    def closed_metrics(image: Tensor, rows: np.ndarray, dims: int | None) -> dict:
+        """The closed-set weights vs the head's text of the same names, among the rows' categories."""
+        assert closed is not None
+        target = sample_closed[rows]
+        present = np.unique(target)
+        weights = F.normalize(
+            closed.weights(model, closed_name_emb)[:, :dims], dim=-1
+        )
+        return {
+            "weights": evaluate(image, target, weights, present, model.similarity),
+            "text": evaluate(
+                image,
+                target,
+                model.embed_text(closed_name_emb, dims),
+                present,
+                model.similarity,
+            ),
+        }
+
     history = []
     start = 1
     ckpt_path = os.path.join(args.out_dir, "checkpoint.pt")
@@ -1624,6 +2192,8 @@ def main() -> None:
         rng.bit_generator.state = ckpt["rng"]
         torch.set_rng_state(ckpt["torch_rng"])
         history = ckpt["history"]
+        if "extra" in ckpt:
+            extra_modules.load_state_dict(ckpt["extra"])
         start = ckpt["step"] + 1
         logger.info(f"resumed from {ckpt_path} at step {ckpt['step']}")
     for step in range(start, args.steps + 1):
@@ -1631,7 +2201,8 @@ def main() -> None:
         batch_t = torch.from_numpy(batch).to(device)
         scale = model.logit_scale.exp().clamp(max=100)
         losses = []
-        for level in levels:
+        # --contrastive_weight 0 skips the contrastive loss (and its text draws).
+        for level in levels if args.contrastive_weight > 0 else []:
             unique_texts, targets = level_texts(batch, level)
             keep = unique_texts[targets] >= 0
             level_rows = batch
@@ -1682,7 +2253,13 @@ def main() -> None:
                         model.similarity,
                     )
                 )
-        loss = sum(losses) / len(losses)
+        loss = sum(losses) / len(losses) if losses else torch.zeros((), device=device)
+        if args.contrastive_weight != 1.0:
+            loss = args.contrastive_weight * loss
+        if closed is not None:
+            loss = loss + args.closed_set_weight * closed_loss(batch)
+        if use_set:
+            loss = loss + args.set_loss_weight * set_loss(batch)
         if rd_emb is not None:
             pick = torch.randint(len(rd_emb), (args.rd_batch,), device=device)
             raw = rd_emb[pick]
@@ -1708,11 +2285,29 @@ def main() -> None:
                     "rng": rng.bit_generator.state,
                     "torch_rng": torch.get_rng_state(),
                     "history": history,
+                    **({"extra": extra_modules.state_dict()} if len(extra_modules) else {}),
                     "step": step,
                 },
                 ckpt_path + ".tmp",
             )
             os.replace(ckpt_path + ".tmp", ckpt_path)
+
+    def modes_export() -> dict:
+        """aligner.pt entries of the closed-set and set modes (none otherwise)."""
+        out: dict = {}
+        if closed is not None:
+            with torch.no_grad():
+                weights = closed.weights(model, closed_name_emb)
+            out["closed_set"] = {
+                "names": closed_names,
+                "weights": weights.detach().float().cpu().numpy(),
+                "scale": float(closed.scale()),
+                "init": args.closed_set_init,
+                "within_dataset": args.closed_set_within_dataset,
+            }
+        if use_set:
+            out["set_loss"] = {"background_texts": bg_texts}
+        return out
 
     torch.save(
         {
@@ -1722,6 +2317,7 @@ def main() -> None:
             "class_names": class_names,
             "osm_categories": osm_categories,
             "args": vars(args),
+            **modes_export(),
         },
         os.path.join(args.out_dir, "aligner.pt"),
     )
