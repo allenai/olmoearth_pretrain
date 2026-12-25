@@ -149,6 +149,7 @@ class EvalResult:
         micro_map: float | None = None,
         auroc: float | None = None,
         prauc: float | None = None,
+        per_class_prauc: list[float] | None = None,
         is_multilabel: bool = False,
         primary_metric: EvalMetric | None = None,
         primary_metric_class: int | None = None,
@@ -173,6 +174,9 @@ class EvalResult:
         if per_class_f1 is not None:
             for i, score in enumerate(per_class_f1):
                 metrics[f"f1_class_{i}"] = score
+        if per_class_prauc is not None:
+            for i, score in enumerate(per_class_prauc):
+                metrics[f"prauc_class_{i}"] = score
 
         if primary_metric is None:
             primary_metric = EvalMetric.F1 if is_multilabel else EvalMetric.ACCURACY
@@ -452,6 +456,9 @@ def classification_metrics(
         scores: Per-class continuous scores (softmax/sigmoid probabilities),
             shape (N, num_classes). Used to compute the macro one-vs-rest
             ``auroc`` and ``prauc`` (and ``micro_map`` for multilabel tasks).
+            Single-label tasks also get ``prauc_class_{i}``, the one-vs-rest
+            average precision of each class (for a binary task,
+            ``prauc_class_1`` is the PRAUC of the positive class).
         is_multilabel: Whether this is a multi-label task (sigmoid/multi-hot)
             rather than single-label (softmax/argmax).
         primary_metric: Override the default primary metric (None = task default).
@@ -495,6 +502,11 @@ def classification_metrics(
     one_hot = _indices_to_one_hot(labels_np, scores_np.shape[-1])
     auroc = _macro_binary_score(scores_np, one_hot, roc_auc_score)
     prauc = _macro_binary_score(scores_np, one_hot, average_precision_score)
+    # ``prauc`` is the mean of these; a class absent from the labels gives NaN.
+    per_class_prauc = [
+        _macro_binary_score(scores_np[:, [c]], one_hot[:, [c]], average_precision_score)
+        for c in range(one_hot.shape[1])
+    ]
     return EvalResult.from_classification(
         accuracy,
         balanced_accuracy=balanced_accuracy,
@@ -502,6 +514,7 @@ def classification_metrics(
         per_class_f1=per_class_f1,
         auroc=auroc,
         prauc=prauc,
+        per_class_prauc=per_class_prauc,
         primary_metric=primary_metric,
         primary_metric_class=primary_metric_class,
     )

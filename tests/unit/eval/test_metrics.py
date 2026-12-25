@@ -319,6 +319,19 @@ class TestClassificationMetrics:
         assert "f1_class_1" in result.metrics
         assert "auroc" in result.metrics
 
+    def test_single_label_per_class_prauc(self) -> None:
+        """prauc_class_i is the one-vs-rest average precision of class i."""
+        labels = torch.tensor([1, 0, 0, 1], dtype=torch.long)
+        class_1 = torch.tensor([0.9, 0.8, 0.3, 0.2])
+        scores = torch.stack([1 - class_1, class_1], dim=1)
+        result = classification_metrics(scores.argmax(-1), labels, scores)
+
+        # Ranked by the class-1 score: positive, negative, negative, positive.
+        assert result.metrics["prauc_class_1"] == pytest.approx((1 + 2 / 4) / 2)
+        # Ranked by the class-0 score: negative, positive, positive, negative.
+        assert result.metrics["prauc_class_0"] == pytest.approx((1 / 2 + 2 / 3) / 2)
+        assert result.metrics["prauc"] == pytest.approx((3 / 4 + 7 / 12) / 2)
+
     def test_single_label_balanced_accuracy(self) -> None:
         """Balanced accuracy is the mean per-class recall (AEF protocol)."""
         # Class 0: 2/2 correct; class 1: 1/2 correct -> balanced acc 0.75.
