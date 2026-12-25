@@ -50,6 +50,17 @@ from olmoearth_pretrain.types import ArrayTensor
 logger = logging.getLogger(__name__)
 
 
+def is_uncompacted(stored_t: int, missing_timestep_mask: np.ndarray) -> bool:
+    """Whether a modality stores every timestep slot (absent ones as filler).
+
+    The pretraining converter stores only the present timesteps (stored T ==
+    mask.sum()). Some H5 sets store all slots, absent ones zeroed (stored T ==
+    len(mask) != mask.sum()); their present slots must be taken by position.
+    """
+    mask = np.asarray(missing_timestep_mask, dtype=bool)
+    return stored_t == len(mask) and stored_t != int(mask.sum())
+
+
 # =============================================================================
 # Subsetting Functions
 # =============================================================================
@@ -919,6 +930,13 @@ class OlmoEarthDataset(Dataset):
 
         # Copy the existing data to the appropriate timestep positions
         present_indices = np.where(missing_timestep_mask)[0]
+        if is_uncompacted(t, missing_timestep_mask):
+            # Every slot is stored (absent ones as filler): take the present slots
+            # themselves instead of the first k stored timesteps.
+            full_timesteps_data[:, :, present_indices, :] = modality_data[
+                :, :, present_indices, :
+            ]
+            return full_timesteps_data
         num_to_copy = min(len(present_indices), t)
         if num_to_copy > 0:
             full_timesteps_data[:, :, present_indices[:num_to_copy], :] = modality_data[
@@ -1089,6 +1107,27 @@ class OlmoEarthDataset(Dataset):
                     missing_timesteps_masks = {}
         return sample_dict, missing_timesteps_masks
 
+    @staticmethod
+    def _compact_stored_timesteps(
+        sample_dict: dict[str, Any], missing_timesteps_masks: dict[str, Any]
+    ) -> None:
+        """Keep only the present timesteps of modalities stored with every slot.
+
+        The converter (convert_to_h5py.py) stores only the present timesteps, and the
+        loader fills them into the mask's True slots in order. Some H5 sets (piperw's
+        open-set label banks, mix/convert.py) store all slots with absent ones zeroed;
+        without this, a leading or interior gap would shift every later timestep by one,
+        feed a zeroed timestep as present and drop the last one. Runs before
+        _crop_timestamps_and_masks, while the mask still lines up with the stored slots.
+        Compacted storage (stored T == mask.sum()) is left unchanged.
+        """
+        for modality, mask in missing_timesteps_masks.items():
+            data = sample_dict.get(modality)
+            if data is None or data.ndim != 4:
+                continue
+            if is_uncompacted(data.shape[2], mask):
+                sample_dict[modality] = data[:, :, np.asarray(mask, dtype=bool)]
+
     def _get_h5_file_path(self, index: int) -> UPath:
         """Get the h5 file path."""
         return self.h5py_dir / ConvertToH5py.sample_file_pattern.format(index=index)
@@ -1185,6 +1224,7 @@ class OlmoEarthDataset(Dataset):
         h5_file_path = self._get_h5_file_path(index)
 
         sample_dict, missing_timesteps_masks = self.read_h5_file(h5_file_path)
+        self._compact_stored_timesteps(sample_dict, missing_timesteps_masks)
         timestamps, missing_timesteps_masks = self._crop_timestamps_and_masks(
             sample_dict["timestamps"], missing_timesteps_masks
         )
