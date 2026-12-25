@@ -173,7 +173,50 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
             pooler.content_query_hidden = int(os.environ["FR_POOLER_CONTENT_Q_HIDDEN"])
         if os.environ.get("FR_POOLER_CONTENT_Q_DROP"):
             pooler.content_query_dropout = float(os.environ["FR_POOLER_CONTENT_Q_DROP"])
+    for path, value in _model_set_overrides():
+        _set_dotted(config, path, value)
     return config
+
+
+def _model_set_overrides() -> list[tuple[str, object]]:
+    """``FR_MODEL_SET="encoder_config.depth=16;encoder_config.rope_mixed_base=10"``.
+
+    Generic model-config overrides from the environment, applied after the other
+    options. Unlike training CLI overrides (``FR_ARGS``), the in-job eval inherits the
+    environment, so an architecture change made this way rebuilds the same model there.
+    Values are parsed as int, float, true/false, or kept as strings.
+    """
+    spec = os.environ.get("FR_MODEL_SET", "").strip()
+    out: list[tuple[str, object]] = []
+    for item in filter(None, (x.strip() for x in spec.split(";"))):
+        path, _, raw = item.partition("=")
+        if not raw:
+            raise ValueError(f"FR_MODEL_SET item needs path=value, got {item!r}")
+        value: object
+        if raw.lower() in ("true", "false"):
+            value = raw.lower() == "true"
+        else:
+            try:
+                value = int(raw)
+            except ValueError:
+                try:
+                    value = float(raw)
+                except ValueError:
+                    value = raw
+        out.append((path.strip(), value))
+    return out
+
+
+def _set_dotted(obj: object, path: str, value: object) -> None:
+    """Set ``obj.a.b.c = value`` for ``path="a.b.c"``; every attribute must exist."""
+    *parents, leaf = path.split(".")
+    for name in parents:
+        obj = getattr(obj, name)
+    if not hasattr(obj, leaf):
+        raise AttributeError(
+            f"FR_MODEL_SET: {type(obj).__name__} has no field {leaf!r}"
+        )
+    setattr(obj, leaf, value)
 
 
 def build_v13_sized_model_config(
