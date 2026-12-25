@@ -645,6 +645,21 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             device=self.device,
         )
 
+    def _restrict_decode_targets(
+        self,
+        batch: MaskedOlmoEarthSample,
+        pixel_offsets: torch.Tensor | None,
+        patch_size: int,
+    ) -> tuple[MaskedOlmoEarthSample, dict[str, Any] | None]:
+        """Hook before the forward: take decode tokens out of the MIM targets (off here).
+
+        A subclass may turn DECODER tokens TARGET_ENCODER_ONLY (neither encoded nor
+        decoded, so not scored and not a negative). ``pixel_offsets`` are the drawn
+        target pixels (None at patch size 1 or without pixel targets). Returns the
+        batch and metrics to log (None).
+        """
+        return batch, None
+
     def _target_input(self, batch: MaskedOlmoEarthSample) -> MaskedOlmoEarthSample:
         """The target encoder's input: the batch with every present token visible.
 
@@ -696,6 +711,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         if self.pixel_targets and patch_size > 1:
             pixel_offsets = self._draw_pixel_offsets(batch, patch_size)
             query_pixel_shift = offsets_to_query_shift(pixel_offsets, patch_size)
+        batch, target_metrics = self._restrict_decode_targets(
+            batch, pixel_offsets, patch_size
+        )
         encoder_select, target_select, skip_outputs = self._unused_token_skips(
             batch, patch_size
         )
@@ -734,6 +752,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 max_length_of_decoded_tokens=max_length_of_decoded_tokens,
                 **speedups,
             )
+            if target_metrics is not None:
+                extra_metrics = {**(extra_metrics or {}), **target_metrics}
 
             with torch.no_grad():
                 target_input = self._target_input(batch)

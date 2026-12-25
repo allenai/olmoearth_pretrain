@@ -518,6 +518,14 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
     Equivalent to ModalityPatchDiscriminationMaskedNegatives but fully batched:
     no per-sample Python loops, no .item() syncs, no repeated torch.eye allocations.
+
+    Opt-in same-month false-negative masking (``same_month_threshold``, default None:
+    off): for the spatial multitemporal modalities without same-target masking (the
+    continuous S2/S1/Landsat), a token's negatives from the same sample AND the same
+    timestep whose target cosine with its own target exceeds the threshold are left
+    out of its softmax (near-duplicates such as neighbours in a homogeneous field). A
+    row left with no negative is skipped (dropped from its sample's mean), not its
+    whole sample.
     """
 
     name = "ModalityPatchDiscMaskedVec"
@@ -530,20 +538,46 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         modality_weights: dict[str, float] | None = None,
         same_target_threshold: float = 0.999,
         mask_negatives_for_modalities: list[str] | None = None,
+        same_month_threshold: float | None = None,
     ) -> None:
-        """Initialize with same params as ModalityPatchDiscriminationMaskedNegatives."""
+        """Initialize with same params as ModalityPatchDiscriminationMaskedNegatives.
+
+        ``same_month_threshold``: same-month false-negative masking (see the class).
+        """
         self.tau = tau
         self.pred2unit = pred2unit
         self.weight = weight
         self.modality_weights = modality_weights
         self.same_target_threshold = same_target_threshold
         self.mask_negatives_for_modalities = mask_negatives_for_modalities
+        if same_month_threshold is not None and not -1.0 <= same_month_threshold <= 1.0:
+            raise ValueError(
+                f"same_month_threshold must be a cosine in [-1, 1], got "
+                f"{same_month_threshold}"
+            )
+        self.same_month_threshold = same_month_threshold
 
     def _should_mask(self, modality: str) -> bool:
         return (
             self.mask_negatives_for_modalities is None
             or modality in self.mask_negatives_for_modalities
         )
+
+    def _same_month(self, modality: str) -> bool:
+        """Whether same-month false-negative masking applies to ``modality``."""
+        if self.same_month_threshold is None or self._should_mask(modality):
+            return False
+        spec = Modality.get(modality)
+        return spec.is_spatial and spec.is_multitemporal
+
+    @staticmethod
+    def _token_months(tokens: Tensor) -> Tensor:
+        """``[N]`` timestep of each flattened token of ``[B, h, w, T, (band sets,) D]``."""
+        layout = tokens.shape[1:-1]
+        t = layout[2]
+        view = [1, 1, t] + [1] * (len(layout) - 3)
+        months = torch.arange(t, device=tokens.device).view(view)
+        return months.expand(layout).reshape(-1)
 
     def _compute_modality_loss_parallel(
         self,
@@ -564,6 +598,8 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         should_mask: bool,
         num_groups: int,
         max_decoded: int | None = None,
+        token_months: Tensor | None = None,
+        stats: dict[str, Tensor] | None = None,
     ) -> Tensor:
         """Per-group losses for ``num_groups`` same-shaped modalities stacked on dim 0.
 
@@ -575,6 +611,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         lean trainer's static bucket bound). Only that many sorted tokens are scored:
         the rest are never decoder tokens, so their rows and columns are masked out
         anyway, and the loss is the same up to float rounding. None scores all tokens.
+
+        ``token_months``: ``[batch, N]`` timestep of each token: same-month
+        false-negative masking at ``same_month_threshold`` (not with ``should_mask``).
+        ``stats``: with ``token_months``, filled with ``[num_groups]`` tensors: the
+        share of the decoded negatives masked (``masked_negatives``) and of the decoded
+        rows skipped (``skipped_rows``).
         """
         batch_size, num_tokens, dim = all_preds.shape
         decoder_mask = all_masks == MaskValue.DECODER.value
@@ -642,6 +684,44 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
             scores = scores.masked_fill(invalid_negatives, float("-inf"))
 
+        row_keep: Tensor | None = None
+        if token_months is not None and not should_mask:
+            assert self.same_month_threshold is not None
+            months = token_months.gather(1, sort_indices)  # (batch, T)
+            target_sim = torch.bmm(sorted_targets, sorted_targets.transpose(1, 2))
+            diag = torch.eye(num_tokens, dtype=torch.bool, device=scores.device)
+            negatives = (
+                valid_mask.unsqueeze(1) & valid_mask.unsqueeze(2) & ~diag.unsqueeze(0)
+            )
+            false_negatives = (
+                negatives
+                & (months.unsqueeze(1) == months.unsqueeze(2))
+                & (target_sim > self.same_month_threshold)
+            )
+            scores = scores.masked_fill(false_negatives, float("-inf"))
+            # A row whose every negative is masked has nothing to discriminate: skip
+            # the row (a sample with one decoded token keeps its row, as without it).
+            num_negatives = negatives.sum(dim=-1)
+            skipped = (
+                valid_mask
+                & (num_negatives > 0)
+                & (num_negatives == false_negatives.sum(dim=-1))
+            )
+            row_keep = valid_mask & ~skipped
+            if stats is not None:
+
+                def group_share(part: Tensor, whole: Tensor) -> Tensor:
+                    """Per group: sum of ``part`` / sum of ``whole`` (per-row counts)."""
+                    part = part.view(num_groups, -1).sum(dim=1)
+                    return part / whole.view(num_groups, -1).sum(dim=1).clamp(min=1)
+
+                stats["masked_negatives"] = group_share(
+                    false_negatives.sum(dim=(1, 2)), negatives.sum(dim=(1, 2))
+                )
+                stats["skipped_rows"] = group_share(
+                    skipped.sum(dim=1), valid_mask.sum(dim=1)
+                )
+
         # Mask out non-decoder columns
         col_mask = valid_mask.unsqueeze(1).expand_as(scores)
         scores = scores.masked_fill(~col_mask, -torch.finfo(scores.dtype).max)
@@ -661,6 +741,19 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         loss_per_pos = loss_per_pos.reshape(batch_size, num_tokens)
 
         # Zero out invalid positions and skipped samples
+        if row_keep is not None:
+            # Same-month masking: skipped rows leave their sample's mean.
+            kept = row_keep.sum(dim=1)
+            sample_contributes = (kept > 0) & ~sample_skip
+            effective_valid = row_keep.float() * sample_contributes.unsqueeze(1).float()
+            effective_count = kept.float() * sample_contributes.float()
+            num_contributing = sample_contributes.view(num_groups, -1).sum(dim=1)
+            loss_per_sample = (loss_per_pos * effective_valid).sum(
+                dim=1
+            ) / effective_count.clamp(min=1)
+            return loss_per_sample.view(num_groups, -1).sum(
+                dim=1
+            ) / num_contributing.float().clamp(min=1)
         sample_contributes = (count > 0) & ~sample_skip
         effective_valid = valid_mask.float() * sample_contributes.unsqueeze(1).float()
         effective_count = count.float() * sample_contributes.float()
@@ -692,7 +785,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
         ``max_decoded_tokens``: optional per-modality bound on a sample's decoder tokens
         (see ``_grouped_losses``); a modality without an entry is scored over all tokens.
+
+        ``stats``: with ``same_month_threshold``, a dict this fills, per modality it
+        applies to, with ``pd_same_month/masked_negatives/<modality>`` and
+        ``pd_same_month/skipped_rows/<modality>`` (shares, 0-dim tensors).
         """
+        stats: dict[str, Tensor] | None = kwargs.get("stats")
         modality_preds, modality_masks = (
             predictions.flatten_tokens_and_masks_per_modality()
         )
@@ -714,6 +812,7 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                     preds.dtype,
                     modality_targets[i].dtype,
                     self._should_mask(modality),
+                    self._same_month(modality),
                 )
             )
             groups.setdefault(key, []).append(i)
@@ -728,7 +827,8 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
 
         losses: list[Tensor | None] = [None] * len(modalities)
         for members in groups.values():
-            if len(members) == 1 and max_decoded_tokens is None:
+            same_month = self._same_month(modalities[members[0]])
+            if len(members) == 1 and max_decoded_tokens is None and not same_month:
                 (i,) = members
                 losses[i] = self._compute_modality_loss_parallel(
                     modality_preds[i],
@@ -737,6 +837,19 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                     modalities[i],
                 )
                 continue
+            token_months = None
+            group_stats: dict[str, Tensor] | None = None
+            if same_month:
+                # [batch, N]: each member's token layout (h, w, T, band sets), per row.
+                token_months = torch.cat(
+                    [
+                        self._token_months(getattr(predictions, modalities[i])).expand(
+                            modality_preds[i].shape[0], -1
+                        )
+                        for i in members
+                    ]
+                )
+                group_stats = {} if stats is not None else None
             group_losses = self._grouped_losses(
                 torch.cat([modality_preds[i] for i in members]),
                 torch.cat([modality_masks[i] for i in members]),
@@ -744,9 +857,14 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                 self._should_mask(modalities[members[0]]),
                 len(members),
                 max_decoded=group_bound(members),
+                token_months=token_months,
+                stats=group_stats,
             )
             for j, i in enumerate(members):
                 losses[i] = group_losses[j]
+                if stats is not None and group_stats:
+                    for name, value in group_stats.items():
+                        stats[f"pd_same_month/{name}/{modalities[i]}"] = value[j]
 
         total_loss = 0
         for loss, modality in zip(losses, modalities):

@@ -99,6 +99,20 @@ Sentinel-1 after a ``k x k`` spatial mean of its linear power (multilook); the o
 encoder sees the raw values. Target-only patch whitening is ``FR_PATCH_WHITEN=target``
 (a model option, above).
 
+Valid-observation targets (default off; ``LeanLatentMIMTrainModuleConfig.drop_cloudy_targets``):
+``FR_LEAN_DROP_CLOUDY_TARGETS=1`` (or ``cloud_snow``) turns Sentinel-2 and Landsat decode
+tokens whose target pixel is cloud or snow (a temporal-outlier blue test and an NDSI snow
+test; ``research/innovation_round1.md`` #4) TARGET_ENCODER_ONLY: no loss, not a negative;
+``FR_LEAN_DROP_CLOUDY_TARGETS=cloud`` flags cloud only. Same buckets, bounds and graphs;
+the step logs ``lean/cloudy_targets/<modality>`` (share of decode tokens dropped).
+
+Same-month false-negative masking (default off; the patch-discrimination loss's
+``same_month_threshold``, ``research/innovation_round1.md`` #6): ``FR_PD_SAME_MONTH_FN=<c>``
+(e.g. 0.98) leaves out of each S2/S1/Landsat decode token's softmax the negatives of the
+same sample and month whose target cosine with its target exceeds ``c``; a token left with
+no negative is skipped (not its sample). The step logs
+``pd_same_month/masked_negatives/<modality>`` and ``pd_same_month/skipped_rows/<modality>``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -129,6 +143,7 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     WIDE_SOURCE,
     LeanBucket,
 )
+from olmoearth_pretrain.train.loss import LossConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
 )
@@ -254,6 +269,20 @@ def build_dataloader_config(
     )
 
 
+def cloudy_targets_setting() -> str:
+    """``FR_LEAN_DROP_CLOUDY_TARGETS``: ``off`` (unset/0), ``cloud_snow`` (1) or ``cloud``."""
+    value = os.environ.get("FR_LEAN_DROP_CLOUDY_TARGETS", "").strip()
+    if value in ("", "0", "off", "false", "False"):
+        return "off"
+    if value in ("1", "true", "True", "cloud_snow"):
+        return "cloud_snow"
+    if value == "cloud":
+        return "cloud"
+    raise ValueError(
+        f"FR_LEAN_DROP_CLOUDY_TARGETS must be 0, 1, cloud_snow or cloud, got {value!r}"
+    )
+
+
 def _env_flag(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     return default if value is None else value not in ("0", "", "false", "False")
@@ -339,11 +368,33 @@ def build_train_module_config(
         s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
         time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),
         target_s1_multilook=int(os.environ.get("FR_TARGET_S1_MULTILOOK") or 1),
+        drop_cloudy_targets=cloudy_targets_setting(),
         **view_settings(num_views, view_contrast),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
+    threshold = same_month_fn_threshold()
+    if threshold is not None:
+        loss = dict(config.loss_config.loss_config)
+        if loss.get("type") != "modality_patch_discrimination_masked_negatives_vec":
+            raise ValueError(
+                f"FR_PD_SAME_MONTH_FN needs the vectorized masked-negatives patch "
+                f"discrimination loss, not {loss.get('type')!r}"
+            )
+        loss["same_month_threshold"] = threshold
+        config.loss_config = LossConfig(loss_config=loss)
     return config
+
+
+def same_month_fn_threshold() -> float | None:
+    """``FR_PD_SAME_MONTH_FN``: the same-month false-negative cosine (unset/0/off: None)."""
+    value = os.environ.get("FR_PD_SAME_MONTH_FN", "").strip()
+    if value in ("", "0", "off"):
+        return None
+    threshold = float(value)
+    if not 0.0 < threshold <= 1.0:
+        raise ValueError(f"FR_PD_SAME_MONTH_FN must be in (0, 1], got {value!r}")
+    return threshold
 
 
 def build_trainer_config(

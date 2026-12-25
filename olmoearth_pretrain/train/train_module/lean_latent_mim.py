@@ -84,6 +84,15 @@ Opt-in denoised Sentinel-1 targets (``target_s1_multilook = k``, default 1; reci
 ``FR_TARGET_S1_MULTILOOK``): the target projection sees Sentinel-1 after a ``k x k``
 spatial mean in linear power (multilook; :func:`~olmoearth_pretrain.nn.pixel_targets.multilook_db`),
 the online encoder the raw values. With ``k = 1`` the step is exactly the one before.
+
+Opt-in valid-observation targets (``drop_cloudy_targets = "cloud_snow"`` or ``"cloud"``,
+default ``"off"``; recipes: ``FR_LEAN_DROP_CLOUDY_TARGETS``): Sentinel-2 and Landsat
+decode tokens whose target pixel is flagged cloud (or snow) become
+TARGET_ENCODER_ONLY, so they carry no loss and are no negatives; the encoder input is
+unchanged (see :meth:`LeanLatentMIMTrainModule._restrict_decode_targets`). Decode counts
+only fall, so the bounds, shapes and graphs hold. The step logs
+``lean/cloudy_targets/<modality>``, the share of the modality's decode tokens dropped.
+With ``"off"`` the step is exactly the one before.
 """
 
 from __future__ import annotations
@@ -112,7 +121,10 @@ from olmoearth_pretrain.train.lean.buckets import (
     token_bounds,
 )
 from olmoearth_pretrain.train.lean.gpu_batch import (
+    CLOUD_SNOW_BANDS,
+    DEC,
     SENTINEL2,
+    TGT,
     GpuBatchAssembler,
     build_layouts,
     normalization_bounds,
@@ -130,6 +142,8 @@ logger = logging.getLogger(__name__)
 
 VIEW_CONTRASTS = ("none", "instance", "dense")
 SENTINEL1 = "sentinel1"
+# drop_cloudy_targets: off, or the flags that drop a decode token (cloud_snow: either).
+CLOUDY_TARGETS = ("off", "cloud_snow", "cloud")
 
 
 def info_nce(
@@ -327,6 +341,16 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             the crop's edge replicated, same shape. The online encoder, the decoder
             and every other loss see the raw values. With ``glue_rewrites``,
             Sentinel-1 is then not in the encoder/target shared resize.
+        drop_cloudy_targets: Valid-observation targets (changes training; default
+            ``"off"``): ``"cloud_snow"`` (or ``"cloud"``) turns every Sentinel-2 and
+            Landsat DECODER token whose target pixel (the drawn pixel of its cell with
+            pixel targets, else the cell's majority) is flagged cloud or snow (cloud
+            only) TARGET_ENCODER_ONLY: no loss, not a negative of the patch
+            discrimination, the encoder input unchanged. The flags
+            (:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.cloud_snow_flags`)
+            compare each month with the pixel's other months in the bucket's window:
+            deterministic, no random draw. Decode counts only fall, so the same token
+            bounds, buckets and graphs.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -357,6 +381,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     s2_only_prob: float = 0.0
     time_block: int = 0
     target_s1_multilook: int = 1
+    drop_cloudy_targets: str = "off"
 
     def build(
         self,
@@ -418,6 +443,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         s2_only_prob: float = 0.0,
         time_block: int = 0,
         target_s1_multilook: int = 1,
+        drop_cloudy_targets: str = "off",
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -478,12 +504,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
         self.target_s1_multilook = int(target_s1_multilook)
         self._s1_db_bounds: tuple[Tensor, Tensor] | None = None
+        # The loss's statistics of the step being traced/run (see loss_fn).
+        self._loss_stats: dict[str, Tensor] | None = None
         if self.target_s1_multilook > 1:
             lo, hi = normalization_bounds(SENTINEL1)
             self._s1_db_bounds = (
                 torch.tensor(lo, dtype=torch.float32, device=self.device),
                 torch.tensor(hi, dtype=torch.float32, device=self.device),
             )
+        if drop_cloudy_targets not in CLOUDY_TARGETS:
+            raise ValueError(
+                f"drop_cloudy_targets must be one of {CLOUDY_TARGETS}, got "
+                f"{drop_cloudy_targets!r}"
+            )
+        self.drop_cloudy_targets = drop_cloudy_targets
         self._init_views(
             num_views,
             view_contrast,
@@ -941,19 +975,106 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
         return type(target)(**{**target._asdict(), SENTINEL1: s1})
 
+    def _restrict_decode_targets(
+        self,
+        batch: MaskedOlmoEarthSample,
+        pixel_offsets: Tensor | None,
+        patch_size: int,
+    ) -> tuple[MaskedOlmoEarthSample, dict[str, Any] | None]:
+        """``drop_cloudy_targets``: flagged S2/Landsat decode tokens become target-only.
+
+        Per optical modality in the batch, the cloud (and snow) flag of each token
+        cell's target pixel and month (:meth:`_target_pixel_flags`); its DECODER
+        tokens with a flag become TARGET_ENCODER_ONLY (static shapes, no host sync, no
+        random draw). Returns the batch with those masks and, per modality, the share
+        of its decode tokens dropped. Off: the batch itself and None.
+        """
+        if self.drop_cloudy_targets == "off":
+            return batch, None
+        snow = self.drop_cloudy_targets == "cloud_snow"
+        updates: dict[str, Tensor] = {}
+        dropped: dict[str, Tensor] = {}
+        for name in CLOUD_SNOW_BANDS:
+            x = getattr(batch, name, None)
+            if x is None:
+                continue
+            mask_name = batch.get_masked_modality_name(name)
+            mask = getattr(batch, mask_name)
+            flags = self._target_pixel_flags(name, x, pixel_offsets, patch_size, snow)
+            # The pixel masks are constant over each patch (GpuBatchAssembler.forward).
+            token = mask[:, ::patch_size, ::patch_size]  # [B, h, w, T, band sets]
+            decode = token == DEC
+            drop = decode & flags[..., None]
+            token = torch.where(drop, TGT, token)
+            b, h, w, t, nb = token.shape
+            updates[mask_name] = (
+                token[:, :, None, :, None]
+                .expand(b, h, patch_size, w, patch_size, t, nb)
+                .reshape(b, h * patch_size, w * patch_size, t, nb)
+            )
+            dropped[name] = drop.sum() / decode.sum().clamp(min=1)
+        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+        batch = type(batch)(**{**batch._asdict(), **updates})
+        return batch, {"lean/cloudy_targets": dropped}
+
+    def _target_pixel_flags(
+        self,
+        name: str,
+        x: Tensor,
+        pixel_offsets: Tensor | None,
+        patch_size: int,
+        snow: bool,
+    ) -> Tensor:
+        """``[B, h, w, T]`` cloud/snow flags of each token cell's target, per month.
+
+        With pixel targets the drawn pixel's; at patch size 1 the cell's pixel;
+        otherwise (patch targets) whether at least half the patch's pixels are flagged.
+        """
+        assert self._assembler is not None
+        if pixel_offsets is not None:
+            b, h, w, _ = pixel_offsets.shape
+            device = pixel_offsets.device
+            rows = (
+                torch.arange(h, device=device).view(1, h, 1) * patch_size
+                + pixel_offsets[..., 0]
+            )
+            cols = (
+                torch.arange(w, device=device).view(1, 1, w) * patch_size
+                + pixel_offsets[..., 1]
+            )
+            cell = x[torch.arange(b, device=device).view(b, 1, 1), rows, cols]
+            return self._assembler.cloud_snow_flags(name, cell, snow)
+        flags = self._assembler.cloud_snow_flags(name, x, snow)
+        if patch_size == 1:
+            return flags
+        b, height, width, t = flags.shape
+        cells = flags.view(
+            b, height // patch_size, patch_size, width // patch_size, patch_size, t
+        )
+        return cells.float().mean((2, 4)) >= 0.5
+
     def loss_fn(self, pred: Any, targets: Any) -> Tensor:
-        """The base loss, scored over each modality's decode bound when enabled."""
+        """The base loss, scored over each modality's decode bound when enabled.
+
+        With the loss's same-month false-negative masking (``same_month_threshold``),
+        its statistics are kept for the step's metrics (:meth:`_step`).
+        """
         bounds = self._active_bounds
-        if (
-            bounds is not None
-            and self.truncate_loss_to_decoded
-            and isinstance(
-                self.base_loss, ModalityPatchDiscriminationMaskedNegativesVec
+        if isinstance(self.base_loss, ModalityPatchDiscriminationMaskedNegativesVec):
+            stats: dict[str, Tensor] | None = (
+                {} if self.base_loss.same_month_threshold is not None else None
             )
-        ):
-            return self.base_loss.compute(
-                pred, targets, max_decoded_tokens=bounds.decoded_per_modality
+            max_decoded = (
+                bounds.decoded_per_modality
+                if bounds is not None and self.truncate_loss_to_decoded
+                else None
             )
+            loss = self.base_loss.compute(
+                pred, targets, max_decoded_tokens=max_decoded, stats=stats
+            )
+            if stats:
+                self._loss_stats = stats
+            return loss
         return super().loss_fn(pred, targets)
 
     def _step(self, state: _BucketState) -> None:
@@ -1036,6 +1157,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 metrics[key] = value.detach()
         if s2_only is not None:
             metrics["lean/encoder_s2_only"] = s2_only
+        loss_stats, self._loss_stats = self._loss_stats, None
+        for key, value in (loss_stats or {}).items():
+            metrics[key] = value.detach()
         if self.grad_accum_steps > 1:
             # The mean over the step's microbatches (metrics stay per microbatch).
             loss = loss / self.grad_accum_steps

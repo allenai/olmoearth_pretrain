@@ -45,6 +45,70 @@ MIS = MaskValue.MISSING.value
 # The modality the S2-only encoder dropout keeps (``encoder_subset``'s default).
 SENTINEL2 = Modality.SENTINEL2_L2A.name
 
+# Cloud/snow flags (:meth:`GpuBatchAssembler.cloud_snow_flags`): per optical modality,
+# the stored value -> surface reflectance scale and offset, and the bands the flags read.
+CLOUD_SNOW_BANDS: dict[str, tuple[float, float, dict[str, str]]] = {
+    Modality.SENTINEL2_L2A.name: (
+        1e-4,
+        0.0,
+        {"blue": "B02", "green": "B03", "nir": "B08", "swir": "B11"},
+    ),
+    # Landsat Collection 2 Level-2 surface reflectance.
+    Modality.LANDSAT.name: (
+        2.75e-5,
+        -0.2,
+        {"blue": "B2", "green": "B3", "nir": "B5", "swir": "B6"},
+    ),
+}
+
+
+def masked_median(x: Tensor, valid: Tensor) -> Tensor:
+    """Median of ``x`` over its ``valid`` entries along the last dim, keepdim.
+
+    As ``numpy.nanmedian`` (the mean of the two middle values for an even count), with
+    static shapes and no host synchronization; 0 where no entry is valid.
+    """
+    n = valid.sum(-1, keepdim=True)
+    ordered = torch.where(valid, x, torch.inf).sort(dim=-1).values
+    lower = ordered.gather(-1, ((n - 1) // 2).clamp(min=0))
+    upper = ordered.gather(-1, (n // 2).clamp(max=x.shape[-1] - 1))
+    return torch.where(n > 0, (lower + upper) / 2, 0.0)
+
+
+def cloud_snow_flags(
+    blue: Tensor,
+    green: Tensor,
+    nir: Tensor,
+    swir: Tensor,
+    valid: Tensor,
+    snow: bool = True,
+) -> Tensor:
+    """Cloud (and snow) flags of reflectance time series ``[..., T]`` (bool, same shape).
+
+    The monthly composites carry clouds and snow with no mask; this flags them per
+    observation (``research/innovation_round1.md`` #4):
+
+    * snow: NDSI ``(green - swir) / (green + swir) > 0.4``, ``nir > 0.11`` and
+      ``green > 0.1``;
+    * cloud: not snow, ``blue > 0.12`` and ``blue`` more than 0.08 above the median of
+      the series' valid observations (a temporal outlier, so that surfaces that are
+      always bright, such as deserts and roofs, are not flagged).
+
+    Args:
+        blue: ``[..., T]`` blue surface reflectance (S2 B02, Landsat B2).
+        green: ``[..., T]`` green (B03, B3).
+        nir: ``[..., T]`` near infrared (B08, B5).
+        swir: ``[..., T]`` shortwave infrared 1.6 um (B11, B6).
+        valid: ``[..., T]`` the observations with data (others are never flagged and
+            do not enter the median).
+        snow: Also flag snow (False: cloud only).
+    """
+    ndsi = (green - swir) / (green + swir + 1e-6)
+    is_snow = (ndsi > 0.4) & (nir > 0.11) & (green > 0.1)
+    cloud = (blue > masked_median(blue, valid) + 0.08) & (blue > 0.12) & ~is_snow
+    flags = (cloud | is_snow) if snow else cloud
+    return flags & valid
+
 
 def normalization_bounds(modality: str) -> tuple[np.ndarray, np.ndarray]:
     """Per-band ``(min, max)`` the pretraining dataset normalizes ``modality`` with.
@@ -273,6 +337,32 @@ class GpuBatchAssembler(torch.nn.Module):
             data[m.name] = x
             valid[m.name] = ok
         return data, valid
+
+    def cloud_snow_flags(self, name: str, x: Tensor, snow: bool = True) -> Tensor:
+        """``[..., T]`` cloud (and snow) flags of normalized ``[..., T, C]`` values.
+
+        ``x`` holds an optical modality (a key of :data:`CLOUD_SNOW_BANDS`) as
+        :meth:`assemble` returns it (``MISSING_VALUE`` where missing); its normalization
+        is undone to surface reflectance, then :func:`cloud_snow_flags` flags each
+        observation against the series along ``T`` (the bucket's window of months).
+        """
+        refl_scale, refl_offset, bands = CLOUD_SNOW_BANDS[name]
+        order = Modality.get(name).band_order
+        minimum = getattr(self, f"_min_{name}")
+        scale = getattr(self, f"_scale_{name}")
+
+        def reflectance(band: str) -> Tensor:
+            i = order.index(bands[band])
+            return (x[..., i] / scale[i] + minimum[i]) * refl_scale + refl_offset
+
+        return cloud_snow_flags(
+            reflectance("blue"),
+            reflectance("green"),
+            reflectance("nir"),
+            reflectance("swir"),
+            x[..., 0] != MISSING_VALUE,
+            snow=snow,
+        )
 
     # ------------------------------------------------------------------ masking
 
