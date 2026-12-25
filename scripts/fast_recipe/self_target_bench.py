@@ -2,20 +2,20 @@
 
 Builds a lean recipe's model and train module as ``lean_speed_bench.py`` does (every
 ``FR_*`` flag applies; ``FR_SELF_TARGET_AT`` must be set, so the model has the aux target
-head and the module a snapshot), reads one real batch per bucket, prepares every bucket
-(base and self-target steps, as ``prepare_all_buckets`` does before step 1), and times a
-full step (the CUDA-graph replay with its input copy, plus the optimizer step) per
-bucket: first the base steps, then, after the switch, the self-target step of each
-``--variants`` entry ``depth:fraction`` (snapshot blocks kept and
-``self_target_batch_frac``; the snapshot is rebuilt and the self steps recaptured per
-variant). Reports per-bucket ms, the bucket-weight mean (the steps' expected mean at the
-preset's fixed draw probabilities) and each variant's ratio to the base.
+head and the module a snapshot; ``FR_SELF_TARGET_DEPTH`` / ``FR_SELF_TARGET_FRAC`` pick the
+variant), reads one real batch per bucket, prepares every bucket as training does before
+step 1 (``prepare_all_buckets``: base and self-target steps, all warm-ups before any
+capture), and times a full step (the CUDA-graph replay with its input copy, plus the
+optimizer step) per bucket: the base steps, then, after the switch, the self-target
+steps. Reports per-bucket ms, the bucket-weight mean (the expected mean step at the
+preset's fixed draw probabilities) and the ratio. One variant per process: rebuilding
+the snapshot in-process would warm up eagerly next to the grown CUDA-graph pool (an
+earlier version did, and ran out of memory); the job script loops over variants.
 
 Usage (repo root)::
 
-    FR_SELF_TARGET_AT=0.5 FR_OPTIM=muon FR_LEAN_SKIP_UNUSED=1 ... (env flags)
-    python scripts/fast_recipe/self_target_bench.py --module <recipe>
-        --variants 12:1,12:0.5,8:1 --out <json>
+    FR_SELF_TARGET_AT=0.5 FR_SELF_TARGET_DEPTH=8 FR_SELF_TARGET_FRAC=0.5 <recipe FR_* flags>
+    python scripts/fast_recipe/self_target_bench.py --module <recipe> --out <json>
 """
 
 import argparse
@@ -41,10 +41,6 @@ from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     LeanDataLoader,
 )
 from olmoearth_pretrain.train.lean.buckets import BUCKET_PRESETS  # noqa: E402
-from olmoearth_pretrain.train.lean.self_target import (  # noqa: E402
-    build_snapshot_encoder,
-    snapshot_copy_pairs,
-)
 
 log = logging.getLogger("self_target_bench")
 
@@ -56,7 +52,6 @@ def main() -> None:
     p.add_argument("--batch", type=int, default=256)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--steps", type=int, default=30, help="timed steps per bucket")
-    p.add_argument("--variants", default="12:1,12:0.5,8:1,8:0.5")
     p.add_argument("--compact-dir", default=lb.COMPACT)
     p.add_argument("--wide-dir", default=lb.COMPACT_WIDE)
     p.add_argument("--wide-rows", type=int, default=None)
@@ -84,7 +79,6 @@ def main() -> None:
             str(b): {"weight": float(w), "batch": b.resolved_batch_size(args.batch)}
             for b, w in zip(buckets, weights)
         },
-        "variants": {},
     }
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
 
@@ -123,8 +117,12 @@ def main() -> None:
     module = config.build(model, device=device)
     module._trainer = lb.StubTrainer(loader)  # type: ignore[assignment]
     module.attach_lean_loader(loader)
-    full_snapshot = module.snapshot_encoder
-    assert full_snapshot is not None
+    snapshot = module.snapshot_encoder
+    assert snapshot is not None
+    results["variant"] = {
+        "depth": len(snapshot.blocks),
+        "batch_frac": module.self_target_batch_frac,
+    }
 
     # One real batch per bucket (the same rows each run), as lean_speed_bench.
     batches: dict[int, Any] = {}
@@ -181,34 +179,19 @@ def main() -> None:
     results["base"] = timed_steps("base")
     save()
     module.start_self_target()
-    for spec in args.variants.split(","):
-        depth_s, frac_s = spec.split(":")
-        depth, frac = int(depth_s), float(frac_s)
-        # Free the previous variant's graphs, then rebuild the snapshot and recapture.
-        module._self_states.clear()
-        torch.cuda.empty_cache()
-        snapshot = build_snapshot_encoder(
-            full_snapshot, depth, 1, compile_blocks=bool(config.compile_model)
-        )
-        snapshot.padded_varlen_attn = model.encoder.padded_varlen_attn
-        module.snapshot_encoder = snapshot
-        module._snapshot_pairs = snapshot_copy_pairs(snapshot, model.encoder)
-        module.self_target_batch_frac = frac
-        t0 = time.monotonic()
-        for i in range(len(buckets)):
-            module._self_state(i)
-        prep = time.monotonic() - t0
-        entry = timed_steps(f"self depth {depth} fraction {frac}")
-        entry["prepare_s"] = prep
-        entry["ratio"] = entry["mean_ms"] / results["base"]["mean_ms"]
-        entry["peak_mem_gib"] = torch.cuda.max_memory_allocated() / 2**30
-        results["variants"][spec] = entry
-        log.info(f"variant {spec}: ratio {entry['ratio']:.3f}")
-        save()
+    entry = timed_steps(
+        f"self depth {results['variant']['depth']} fraction "
+        f"{results['variant']['batch_frac']}"
+    )
+    entry["ratio"] = entry["mean_ms"] / results["base"]["mean_ms"]
+    results["self"] = entry
+    results["peak_mem_gib_end"] = torch.cuda.max_memory_allocated() / 2**30
+    save()
     log.info(
-        "summary: base %.1f ms; %s",
+        "summary: base %.1f ms, self %.1f ms, ratio %.3f",
         results["base"]["mean_ms"],
-        ", ".join(f"{k} x{v['ratio']:.3f}" for k, v in results["variants"].items()),
+        entry["mean_ms"],
+        entry["ratio"],
     )
 
 
