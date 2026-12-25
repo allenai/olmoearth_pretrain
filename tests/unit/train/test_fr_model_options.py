@@ -348,12 +348,14 @@ def test_patch_whiten_option(
         build_tiny()
 
 
-def test_real_stats_whiten_the_small_model() -> None:
-    """The stats file on Weka loads and whitens the ViT-S model (skipped without it)."""
+@pytest.mark.parametrize("name", ["PATCH_WHITEN_STATS", "PATCH_WHITEN_STATS_NODROP"])
+def test_real_stats_whiten_the_small_model(name: str) -> None:
+    """The stats files on Weka load and whiten the ViT-S model (skipped without them)."""
     sys.path.insert(0, str(FAST_RECIPE))
     import recipe_common as rc
 
-    if not Path(rc.PATCH_WHITEN_STATS).exists():
+    path = getattr(rc, name)
+    if not Path(path).exists():
         pytest.skip("no patch-whitening stats on this machine")
     import lean_bench
 
@@ -364,12 +366,51 @@ def test_real_stats_whiten_the_small_model() -> None:
     model = rc.build_v13_sized_model_config(
         common, "small_shallow_decoder", 384
     ).build()
-    info = whiten_patch_embeddings(
-        model.encoder.patch_embeddings, rc.PATCH_WHITEN_STATS
-    )
+    info = whiten_patch_embeddings(model.encoder.patch_embeddings, path)
     assert set(info) == {f"{m}__0" for m in WHITENED}
     for summary in info.values():
         assert summary["k"] == 128 and 5 < summary["whitened_variance"] <= 128
+
+
+def test_target_whitening_from_stats_env_in_the_module_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR_PATCH_WHITEN=target + FR_PATCH_WHITEN_STATS through lean_v13_small's builder.
+
+    The builder the in-job eval rebuilds the model with (it inherits the environment):
+    the given file whitens the target, the online encoder stays bitwise at its default
+    init. The no-band-dropout stats give another S2 and Landsat target than the default
+    file, and the same Sentinel-1 one (it never had band dropout).
+    """
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    paths = (rc.PATCH_WHITEN_STATS, rc.PATCH_WHITEN_STATS_NODROP)
+    if not all(Path(path).exists() for path in paths):
+        pytest.skip("no patch-whitening stats on this machine")
+    import lean_bench
+    import lean_v13_small
+
+    common = lean_bench.common_components("t")
+
+    def build() -> nn.Module:
+        torch.manual_seed(0)
+        return lean_v13_small.build_model_config(common).build()
+
+    default = build()
+    monkeypatch.setenv("FR_PATCH_WHITEN", "target")
+    monkeypatch.setenv("FR_PATCH_WHITEN_EPS", "0.1")
+    built = {}
+    for path in paths:
+        monkeypatch.setenv("FR_PATCH_WHITEN_STATS", path)
+        built[path] = build()
+        changed = differing(default, built[path])
+        assert changed and all(n.startswith("target_encoder.") for n in changed)
+    assert (
+        differing(*built.values())
+        == {n for n in changed if ".sentinel1." not in n}
+        != set()
+    )
 
 
 # ------------------------------------------------------------------ lean step

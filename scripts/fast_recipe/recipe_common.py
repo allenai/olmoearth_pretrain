@@ -83,6 +83,10 @@ COMPACT_CROP_PX = 32
 # Patch-whitening statistics of the lean training data (FR_PATCH_WHITEN; built by
 # patch_whiten_stats.py with the v13_like_wide buckets).
 PATCH_WHITEN_STATS = f"{COMPACT_C32}/stats/patch_whiten.npz"
+# The same without the online encoder's band dropout (patch_whiten_stats.py
+# --no-band-dropout): the inputs as the frozen target sees them, for FR_PATCH_WHITEN=target
+# (FR_PATCH_WHITEN_STATS=<this>). Not the default, so earlier runs keep their targets.
+PATCH_WHITEN_STATS_NODROP = f"{COMPACT_C32}/stats/patch_whiten_nodrop.npz"
 
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
@@ -114,7 +118,12 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     set, ``FR_PATCH_WHITEN_EPS`` (0.1 x the mean eigenvalue); ``FR_PATCH_WHITEN=both``
     also whitens the frozen target projection (which changes the latent-MIM targets),
     ``FR_PATCH_WHITEN=target`` whitens only the target projection (whitened targets,
-    the online encoder at its default init).
+    the online encoder at its default init). The default statistics were built with the
+    online encoder's band dropout, which the frozen target never sees: they leave the
+    target's S2/Landsat spectrum far from white (effective rank ~3 of 12 at ps=1) and
+    make ``FR_PATCH_WHITEN_EPS`` a no-op. For target whitening give
+    ``FR_PATCH_WHITEN_STATS`` :data:`PATCH_WHITEN_STATS_NODROP` (eps then matters; 0.1
+    whitens best), and check a new stats/eps pair with ``patch_whiten_spectrum.py``.
     ``FR_POOLER_CONTENT_Q=1``: content-conditioned AttentionPooler location queries
     (``AttentionPoolerConfig.content_query``): a zero-initialized MLP of each query
     cell's encoder-visible S2/S1/Landsat values in 12 calendar-month slots is added to
