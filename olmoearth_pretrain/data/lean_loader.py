@@ -1458,6 +1458,11 @@ class LeanRawBatch:
     crop_rows: float | None = None
     # Gradient accumulation: equal consecutive row blocks, one per microbatch.
     num_microbatches: int = 1
+    # With the loader's timeline_inputs (else None): ``[B, M_mt, 12]`` whether each
+    # stored slot of each multitemporal modality holds data, and its calendar month
+    # (0-11), for targets computed from the whole stored timeline.
+    timeline_valid: torch.Tensor | None = None
+    timeline_month: torch.Tensor | None = None
 
     @property
     def batch_size(self) -> int:
@@ -1488,6 +1493,10 @@ class LeanRawBatch:
             present=self.present,
             timestamps=self.timestamps,
         )
+        if self.timeline_valid is not None:
+            out["timeline_valid"] = self.timeline_valid
+        if self.timeline_month is not None:
+            out["timeline_month"] = self.timeline_month
         return out
 
 
@@ -1540,6 +1549,10 @@ class LeanDataLoader(DataLoaderBase):
     loader reads is local (a complete local copy, or a finished RAM load) and at least
     one has a local copy, the batches are read by this many threads instead (many
     threads hide a network file system's latency; a local disk needs fewer).
+
+    ``timeline_inputs`` (default False): every batch also carries each stored slot's
+    validity and calendar month for the whole stored timeline (:meth:`_timeline_plan`),
+    not only the bucket's window.
     """
 
     def __init__(
@@ -1568,6 +1581,7 @@ class LeanDataLoader(DataLoaderBase):
         grad_accum_steps: int = 1,
         fast_mock_batches: bool = False,
         local_io_threads: int | None = None,
+        timeline_inputs: bool = False,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -1644,6 +1658,7 @@ class LeanDataLoader(DataLoaderBase):
         self.prefetch_batches = prefetch_batches
         self.fast_mock_batches = fast_mock_batches
         self.local_io_threads = local_io_threads
+        self.timeline_inputs = timeline_inputs
         self._pool: ThreadPoolExecutor | None = None
         # The IO threads switched to local_io_threads (once every read is local).
         self._io_switched = False
@@ -2002,7 +2017,7 @@ class LeanDataLoader(DataLoaderBase):
         present = src.present[rows][
             :, [src.training_modalities.index(m) for m in src.static]
         ]
-        return {
+        plan = {
             "start_h": start_h,
             "start_w": start_w,
             "start_t": start_t,
@@ -2011,6 +2026,37 @@ class LeanDataLoader(DataLoaderBase):
             "present": present,
             "timestamps": timestamps,
             "mt_present": mt_present,
+        }
+        if self.timeline_inputs:
+            plan.update(self._timeline_plan(src, rows, mt_present))
+        return plan
+
+    @staticmethod
+    def _timeline_plan(
+        src: CompactSource, rows: np.ndarray, mt_present: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        """``timeline_inputs``: every stored slot's validity and calendar month.
+
+        By the rules :meth:`plan` applies to the window's slots: a modality with a
+        missing-timestep mask stores timeline position ``s`` in slot ``s`` (valid if
+        filled); one without stores the cropped timeline from its first position
+        (``first + s``, valid while ``s`` is within the cropped length). An absent
+        modality, or a row without multitemporal data, is invalid everywhere. Returns
+        ``[B, M_mt, 12]`` ``timeline_valid`` (bool) and ``timeline_month`` (int64).
+        """
+        s = np.arange(MAX_SEQUENCE_LENGTH)
+        has_mask = src.has_mask[rows][..., None]  # [B, M_mt, 1]
+        first = src.first[rows][:, None, None]
+        last = src.last[rows][:, None, None]
+        position = np.where(has_mask, s, np.minimum(first + s, last))
+        in_length = s < src.current_length[rows][:, None, None]
+        valid = np.where(has_mask, src.filled[rows], in_length)
+        valid &= mt_present[..., None] & ~src.no_data[rows][:, None, None]
+        months = np.broadcast_to(src.timestamps[rows][:, None, :, 1], position.shape)
+        month = np.take_along_axis(months, position, axis=2)
+        return {
+            "timeline_valid": np.ascontiguousarray(valid),
+            "timeline_month": month.astype(np.int64),
         }
 
     def _alloc_raw(self, bucket: LeanBucket, batch: int) -> dict[str, torch.Tensor]:
@@ -2056,6 +2102,9 @@ class LeanDataLoader(DataLoaderBase):
             curriculum_progress=curriculum_progress,
             num_microbatches=num_microbatches,
         )
+        if "timeline_valid" in plan:
+            data.timeline_valid = pinned(plan["timeline_valid"], torch.bool)
+            data.timeline_month = pinned(plan["timeline_month"], torch.int64)
         return LeanBatch(bucket.patch_size, data, bucket.query_patch_size)
 
     def _make_batch(self, step: int) -> LeanBatch:
@@ -2143,6 +2192,12 @@ class LeanDataLoader(DataLoaderBase):
                 axis=-1,
             )[None].repeat(b, axis=0),
         }
+        if self.timeline_inputs:
+            shape = (b, len(src.multitemporal), MAX_SEQUENCE_LENGTH)
+            plan["timeline_valid"] = np.ones(shape, dtype=bool)
+            plan["timeline_month"] = np.broadcast_to(
+                np.arange(MAX_SEQUENCE_LENGTH) % 12, shape
+            ).astype(np.int64)
         return self._to_batch(bucket_index, raw, plan, np.zeros(b, dtype=np.int64))
 
 
@@ -2197,6 +2252,11 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
         local_io_threads: Threads reading crops once every read is local (sources with
             ``local_cache_dir``; see :class:`LeanDataLoader`). None: ``num_io_threads``
             throughout.
+        timeline_inputs: Also give every batch each stored slot's validity and
+            calendar month (``LeanRawBatch.timeline_valid`` / ``timeline_month``), for
+            targets computed from the whole stored timeline (the lean module's
+            phenology target, ``FR_PHENO_TARGET``). False (default): the batches as
+            before the option existed.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -2213,6 +2273,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     grad_accum_steps: int = 1
     fast_mock_batches: bool = False
     local_io_threads: int | None = None
+    timeline_inputs: bool = False
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -2259,4 +2320,5 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             grad_accum_steps=self.grad_accum_steps,
             fast_mock_batches=self.fast_mock_batches,
             local_io_threads=self.local_io_threads,
+            timeline_inputs=self.timeline_inputs,
         )

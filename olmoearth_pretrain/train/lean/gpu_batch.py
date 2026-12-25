@@ -338,6 +338,36 @@ class GpuBatchAssembler(torch.nn.Module):
             valid[m.name] = ok
         return data, valid
 
+    def timeline_pixels(
+        self,
+        raw: dict[str, Tensor],
+        col0: Tensor,
+        name: str,
+        pixels: int,
+        bands: Tensor | None = None,
+    ) -> Tensor:
+        """A modality's crop over its whole stored timeline, unnormalized.
+
+        As :meth:`assemble`'s column crop, but every stored slot and no normalization
+        or missing-value fill: ``[B, P, P, T_s, C]`` float32 stored values (unsigned
+        widened), with ``C`` the ``bands`` (an index tensor into the band order) or
+        all bands. Slots without data hold whatever the set stores there.
+        """
+        unsigned16 = False
+        for m in self.layouts:
+            if m.name == name:
+                unsigned16 = m.unsigned16
+        x = raw[name]
+        if bands is not None:
+            x = x.index_select(-1, bands)
+        batch, p, _, t_stored, c = x.shape
+        cols = col0[:, None] + torch.arange(pixels, device=col0.device)
+        index = cols[:, None, :, None, None].expand(batch, p, pixels, t_stored, c)
+        x = x.gather(2, index)
+        if unsigned16:
+            x = x.to(torch.int32) & 0xFFFF
+        return x.float()
+
     def cloud_snow_flags(self, name: str, x: Tensor, snow: bool = True) -> Tensor:
         """``[..., T]`` cloud (and snow) flags of normalized ``[..., T, C]`` values.
 

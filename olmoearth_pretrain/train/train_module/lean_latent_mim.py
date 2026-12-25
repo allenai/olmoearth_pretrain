@@ -115,6 +115,23 @@ without the option. The logged ``train/<total loss>`` stays the v1.3 losses (the
 is logged unweighted as ``self_target/loss``), and every step logs
 ``self_target/active``. The snapshot is not part of the model (nor of checkpoints); the
 head is (``LatentMIMConfig.aux_target_head_dim``).
+
+Opt-in nonlinear-phenology target (``pheno_target``, default off; recipes:
+``FR_PHENO_TARGET``; :mod:`~olmoearth_pretrain.train.lean.phenology`): the batch also
+carries every stored slot's validity and calendar month (the loader's
+``timeline_inputs``), and the step computes, from each sample's own stored inputs, 100
+phenology descriptors of every pixel over its WHOLE stored timeline (monthly NDVI /
+red-edge / NDMI / SWIR ratio / S1 curves by calendar month, green-up / peak / harvest
+timing, amplitude, ...; clouds and missing months masked), standardized with training
+statistics and averaged over each location query's pixels. The model's zero-initialized
+``pheno_head`` maps each location token (the AttentionPooler's output, from the
+encoder-visible tokens only) to them; the masked mean squared error, weighted
+``pheno_weight``, is added to the v1.3 losses. Static shapes, no host sync, no random
+draw (compiled with the glue under ``compile_glue``). The logged ``train/<total loss>``
+stays the v1.3 losses; the term is logged unweighted as ``pheno/loss`` (with per-group
+``pheno/loss_<group>`` and ``pheno/valid_frac``). The head is training-only: a model
+rebuilt without it (final evals) loads the checkpoint. With the option off the step is
+exactly the one before it existed.
 """
 
 from __future__ import annotations
@@ -150,6 +167,13 @@ from olmoearth_pretrain.train.lean.gpu_batch import (
     GpuBatchAssembler,
     build_layouts,
     normalization_bounds,
+)
+from olmoearth_pretrain.train.lean.phenology import (
+    DEFAULT_MIN_MONTHS,
+    PHENO_DIM,
+    PHENO_GROUPS,
+    PhenologyTargets,
+    masked_mse,
 )
 from olmoearth_pretrain.train.lean.self_target import (
     SELF_TARGET_CAPTURES,
@@ -410,6 +434,18 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         self_target_capture: ``"startup"`` (capture the self steps' graphs with the
             others, before step 1) or ``"switch"`` (each on its bucket's first step
             after the switch). Either way the compile and capture time is in the budget.
+        pheno_target: Nonlinear-phenology target (changes training; default False; see
+            the module docstring and :mod:`~olmoearth_pretrain.train.lean.phenology`).
+            Needs the model built with ``pheno_head_dim = PHENO_DIM`` and a loader with
+            ``timeline_inputs`` (the recipes' ``FR_PHENO_TARGET`` sets all three); one
+            view only.
+        pheno_weight: Weight of its masked-MSE term (added to the v1.3 losses).
+        pheno_stats: The per-feature training statistics the targets are standardized
+            with (``scripts/fast_recipe/pheno_stats.py``); None: unscaled (tests).
+        pheno_cloud: Optical observations treated as missing: flagged cloud or snow
+            (``"cloud_snow"``), cloud only (``"cloud"``) or none (``"off"``).
+        pheno_min_months: Calendar months with a valid observation a pixel's NDVI (VH)
+            phenology scalars need.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -450,6 +486,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     self_target_tau: float = 0.1
     self_target_batch_frac: float = 1.0
     self_target_capture: str = "startup"
+    pheno_target: bool = False
+    pheno_weight: float = 0.2
+    pheno_stats: str | None = None
+    pheno_cloud: str = "cloud_snow"
+    pheno_min_months: int = DEFAULT_MIN_MONTHS
 
     def build(
         self,
@@ -525,6 +566,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self_target_tau: float = 0.1,
         self_target_batch_frac: float = 1.0,
         self_target_capture: str = "startup",
+        pheno_target: bool = False,
+        pheno_weight: float = 0.2,
+        pheno_stats: str | None = None,
+        pheno_cloud: str = "cloud_snow",
+        pheno_min_months: int = DEFAULT_MIN_MONTHS,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -627,6 +673,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             dense_projector,
             dense_same_sample_negatives,
         )
+        self._init_pheno(
+            pheno_target,
+            pheno_weight,
+            pheno_stats,
+            pheno_cloud,
+            pheno_min_months,
+            unsupported={"num_views=2": num_views != 1},
+        )
         if glue_rewrites:
             self._enable_glue_rewrites()
         self.compile_glue = compile_glue
@@ -653,8 +707,53 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._forward_and_losses = torch.compile(  # type: ignore[method-assign]
                 self._forward_and_losses, dynamic=False
             )
+        if self.pheno_target and (compile_glue or compile_static_forward):
+            # Static per bucket, as the glue; it draws nothing.
+            self._pheno_targets = torch.compile(  # type: ignore[method-assign]
+                self._pheno_targets, dynamic=False
+            )
 
     # ------------------------------------------------------------------ setup
+
+    def _init_pheno(
+        self,
+        on: bool,
+        weight: float,
+        stats: str | None,
+        cloud: str,
+        min_months: int,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the phenology-target settings; with it on, build the target computer."""
+        self.pheno_target = bool(on)
+        self.pheno_weight = float(weight)
+        self._phenology: PhenologyTargets | None = None
+        if not on:
+            return
+        if weight <= 0:
+            raise ValueError(f"pheno_weight must be > 0, got {weight}")
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(f"the phenology target does not support {name}")
+        head = getattr(self.model, "pheno_head", None)
+        if head is None:
+            raise ValueError(
+                "pheno_target needs the model built with pheno_head_dim (recipes: "
+                "FR_PHENO_TARGET sets it)"
+            )
+        linears = [m for m in head.modules() if isinstance(m, nn.Linear)]
+        if not linears or linears[-1].out_features != PHENO_DIM:
+            raise ValueError(f"the phenology head must output {PHENO_DIM} values")
+        if getattr(self.model.encoder, "attention_pooler", None) is None:
+            raise ValueError("the phenology head reads the AttentionPooler's tokens")
+        self._phenology = PhenologyTargets(stats, cloud, min_months).to(self.device)
+        # _forward_and_losses returns the location tokens even without a
+        # distillation head.
+        self._wants_location_tokens = True
+        logger.info(
+            f"phenology target: weight {weight}, statistics {stats}, cloud rule "
+            f"{cloud}, min months {min_months}"
+        )
 
     def _init_self_target(
         self,
@@ -932,6 +1031,17 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._decode_only = {
             m.name: (m.multitemporal, m.num_bandsets) for m in layouts if m.decode_only
         }
+        if self.pheno_target:
+            if not loader.timeline_inputs:
+                raise ValueError(
+                    "pheno_target needs a loader with timeline_inputs (recipes: "
+                    "FR_PHENO_TARGET sets it)"
+                )
+            needed = {SENTINEL2, SENTINEL1} - set(assembler.multitemporal)
+            if needed:
+                raise ValueError(
+                    f"the phenology target reads {sorted(needed)} (multitemporal)"
+                )
         self._loader = loader
 
     def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
@@ -1433,6 +1543,16 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         s2_only = (
             self._encoder_s2_only_fraction(sample) if self.s2_only_prob > 0 else None
         )
+        pheno_targets: tuple[Tensor, Tensor] | None = None
+        if self.pheno_target:
+            pheno_targets = self._pheno_targets(
+                raw,
+                inputs["col0"],
+                inputs["timeline_valid"],
+                inputs["timeline_month"],
+                bucket.pixels,
+                bucket.query_patch_size,
+            )
         self._active_bounds = state.bounds
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
@@ -1441,17 +1561,23 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         )
         contrast: tuple[Tensor, Tensor] | None = None
         self_term: Tensor | None = None
+        pheno: tuple[Tensor, dict[str, Tensor]] | None = None
         try:
             with attention:
                 if self.num_views == 1:
-                    loss, latent, decoded, _, extra_metrics = self.model_forward(
-                        sample,
-                        bucket.patch_size,
-                        self.token_exit_cfg,
-                        location_query_patch_size=bucket.query_patch_size,
-                        max_length_of_unmasked_tokens=state.bounds.encoder,
-                        max_length_of_decoded_tokens=state.bounds.decoder,
-                    )
+                    if pheno_targets is None:
+                        loss, latent, decoded, _, extra_metrics = self.model_forward(
+                            sample,
+                            bucket.patch_size,
+                            self.token_exit_cfg,
+                            location_query_patch_size=bucket.query_patch_size,
+                            max_length_of_unmasked_tokens=state.bounds.encoder,
+                            max_length_of_decoded_tokens=state.bounds.decoder,
+                        )
+                    else:
+                        loss, latent, decoded, extra_metrics, pheno = (
+                            self._pheno_forward(sample, state, pheno_targets)
+                        )
                     if state.self_target:
                         self_term = self._self_target_term(
                             sample, decoded, state.bounds, bucket.patch_size
@@ -1477,6 +1603,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Logged unweighted.
             loss = loss + self.self_target_weight * self_term
             metrics["self_target/loss"] = self_term.detach()
+        if pheno is not None:
+            # Logged unweighted (with its per-group losses and valid share).
+            pheno_term, pheno_metrics = pheno
+            loss = loss + self.pheno_weight * pheno_term
+            metrics.update(pheno_metrics)
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -1510,6 +1641,126 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             state.out = torch.zeros_like(values)
             state.metric_names = list(metrics)
         state.out.copy_(values)
+
+    def _pheno_targets(
+        self,
+        raw: dict[str, Tensor],
+        col0: Tensor,
+        timeline_valid: Tensor,
+        timeline_month: Tensor,
+        pixels: int,
+        query_patch_size: int,
+    ) -> tuple[Tensor, Tensor]:
+        """The step's phenology targets ``[B, N, PHENO_DIM]`` and validity (no grad).
+
+        From the raw S2 / S1 crops over every stored slot (``timeline_*``: the loader's
+        ``[B, M_mt, 12]`` slot validity and calendar month), on the bucket's
+        location-query grid (``N`` cells, row-major). See
+        :class:`~olmoearth_pretrain.train.lean.phenology.PhenologyTargets`.
+        """
+        assembler, phenology = self._assembler, self._phenology
+        assert assembler is not None and phenology is not None
+        j2 = assembler.multitemporal.index(SENTINEL2)
+        j1 = assembler.multitemporal.index(SENTINEL1)
+        with torch.no_grad():
+            s2 = assembler.timeline_pixels(
+                raw, col0, SENTINEL2, pixels, phenology.s2_bands
+            )
+            s1 = assembler.timeline_pixels(raw, col0, SENTINEL1, pixels)
+            return phenology(
+                s2,
+                s1,
+                timeline_valid[:, j2],
+                timeline_valid[:, j1],
+                timeline_month[:, j2],
+                timeline_month[:, j1],
+                query_patch_size,
+            )
+
+    def _pheno_forward(
+        self,
+        sample: MaskedOlmoEarthSample,
+        state: _BucketState,
+        targets: tuple[Tensor, Tensor],
+    ) -> tuple[
+        Tensor,
+        TokensAndMasks,
+        TokensAndMasks,
+        dict[str, Any] | None,
+        tuple[Tensor, dict[str, Tensor]],
+    ]:
+        """:meth:`model_forward` (the same calls), plus the phenology term.
+
+        Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics and
+        the unweighted phenology term with its metrics (:meth:`_pheno_term`).
+        """
+        bucket = state.bucket
+        loss, latent, decoded, _, extra_metrics, location_tokens = (
+            self._forward_and_losses(
+                sample,
+                bucket.patch_size,
+                self.token_exit_cfg,
+                location_query_patch_size=bucket.query_patch_size,
+                max_length_of_unmasked_tokens=state.bounds.encoder,
+                max_length_of_decoded_tokens=state.bounds.decoder,
+            )
+        )
+        loss, extra_metrics = self._location_token_losses(
+            loss,
+            extra_metrics,
+            location_tokens,
+            sample,
+            bucket.patch_size,
+            bucket.query_patch_size,
+        )
+        assert location_tokens is not None
+        return (
+            loss,
+            latent,
+            decoded,
+            extra_metrics,
+            self._pheno_term(location_tokens[0], *targets),
+        )
+
+    def _pheno_term(
+        self, tokens: Tensor, targets: Tensor, valid: Tensor
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """The phenology head's masked MSE (unweighted) and its metrics.
+
+        Args:
+            tokens: ``[B, N, pooler_dim]`` location tokens (row-major cells).
+            targets: ``[B, N, PHENO_DIM]`` standardized targets.
+            valid: ``[B, N, PHENO_DIM]`` their validity.
+        """
+        if tokens.shape[:2] != targets.shape[:2]:
+            raise ValueError(
+                f"{tokens.shape[1]} location tokens for {targets.shape[1]} "
+                "phenology target cells"
+            )
+        head = self.model.pheno_head
+        assert head is not None
+        device_type = torch.device(self.device).type
+        # The head runs under the model's autocast (as the other heads), the loss in
+        # fp32 (as the v1.3 losses).
+        with torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
+            preds = head(tokens)
+        with torch.autocast(device_type, enabled=False):
+            preds = preds.float()
+            term = masked_mse(preds, targets, valid)
+            metrics = {"pheno/loss": term.detach()}
+            detached = preds.detach()
+            for group, (start, end) in PHENO_GROUPS.items():
+                metrics[f"pheno/loss_{group}"] = masked_mse(
+                    detached[..., start:end],
+                    targets[..., start:end],
+                    valid[..., start:end],
+                )
+            metrics["pheno/valid_frac"] = valid.float().mean()
+        return term, metrics
 
     def _encoder_s2_only_fraction(self, sample: MaskedOlmoEarthSample) -> Tensor:
         """Share of the samples whose online encoder sees S2 and no other modality."""
