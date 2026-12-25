@@ -29,6 +29,11 @@ The RAM copy can load in the background (``CompactSourceConfig.background_load``
 the model is built, compiled and captured, with ``O_DIRECT`` reads; a row a batch needs
 before the load reaches it is loaded on first use. Batches are the same either way.
 
+A set read by ``pread`` can instead be copied to a local disk in the background
+(``CompactSourceConfig.local_cache_dir``, :class:`_LocalCopy`): a read goes to the copy
+once every chunk it touches is copied, and to the set's files until then. Batches are
+the same either way.
+
 Gradient accumulation (``grad_accum_steps = k``, default 1): ``global_batch_size`` stays
 the samples per optimizer step; a step's batch holds ``k`` microbatches of one bucket,
 ``k`` times the bucket's microbatch rows (its batch size under ``global_batch_size /
@@ -51,6 +56,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 import zlib
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -186,7 +192,106 @@ _DIRECT_ALIGN = 4096
 _ABSENT, _LOADING, _READY = 0, 1, 2
 
 
-class _RamLoad:
+class _ChunkWorkers:
+    """Threads that run a queue of chunk tasks, with periodic progress logs.
+
+    The structure shared by a :class:`CompactSource`'s background reads: the RAM load
+    (:class:`_RamLoad`) and the copy to a local disk (:class:`_LocalCopy`). Subclasses
+    queue tasks in ``self._tasks`` and implement :meth:`_do`, :attr:`fraction`,
+    :attr:`complete` and :meth:`describe`. :meth:`run` runs ``threads`` workers in the
+    caller's thread until the queue is empty (or :meth:`stop`); a failed task is
+    recorded in ``errors`` and the others go on.
+    """
+
+    label = "load"  # in progress log lines
+    thread_prefix = "lean-bg"
+
+    def __init__(self, threads: int, log_every_s: float) -> None:
+        """No tasks yet; :meth:`run` starts the workers."""
+        self.threads = max(1, threads)
+        self.errors: list[str] = []
+        self.seconds: float | None = None
+        self.log_every_s = log_every_s
+        self._stop = False
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._started = time.monotonic()
+        self._tasks: collections.deque = collections.deque()
+
+    def _do(self, task: Any) -> None:
+        raise NotImplementedError
+
+    @property
+    def fraction(self) -> float:
+        """Share of the work done (bytes)."""
+        raise NotImplementedError
+
+    @property
+    def complete(self) -> bool:
+        """Every task's bytes are done."""
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        """Bytes, time, rate and how."""
+        raise NotImplementedError
+
+    def _scratch(self, nbytes: int) -> mmap.mmap:
+        """This thread's page-aligned buffer of at least ``nbytes``."""
+        buf = getattr(self._local, "buf", None)
+        if buf is None or len(buf) < nbytes:
+            if buf is not None:
+                buf.close()
+            buf = mmap.mmap(
+                -1,
+                max(nbytes, _DIRECT_ALIGN),
+                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+            )
+            self._local.buf = buf
+        return buf
+
+    def stop(self) -> None:
+        """Drop the queued tasks (tasks in flight finish)."""
+        with self._lock:
+            self._stop = True
+            self._tasks.clear()
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if self._stop or not self._tasks:
+                    return
+                task = self._tasks.popleft()
+            try:
+                self._do(task)
+            except Exception as exc:  # noqa: BLE001 - reported; the bytes stay readable
+                with self._lock:
+                    self.errors.append(f"{task}: {exc!r}")
+
+    def run(self) -> None:
+        """Run the workers until every task is done (or :meth:`stop`); log progress."""
+        self._started = time.monotonic()
+        next_log = self._started + self.log_every_s
+        workers = [
+            threading.Thread(
+                target=self._work, name=f"{self.thread_prefix}-{i}", daemon=True
+            )
+            for i in range(self.threads)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            while worker.is_alive():
+                worker.join(timeout=max(0.05, next_log - time.monotonic()))
+                if time.monotonic() >= next_log:
+                    next_log += self.log_every_s
+                    logger.info(
+                        f"CompactSource: {self.label} {self.fraction:.0%}: "
+                        f"{self.describe()}"
+                    )
+        self.seconds = time.monotonic() - self._started
+
+
+class _RamLoad(_ChunkWorkers):
     """Reads rows ``[0, num_rows)`` of a :class:`CompactSource`'s modalities into its RAM.
 
     ``threads`` workers read chunks of consecutive rows (``chunk_bytes`` each; None: 256
@@ -204,6 +309,9 @@ class _RamLoad:
     caller's thread (:meth:`run`), or in a background thread started by the source.
     """
 
+    label = "RAM load"
+    thread_prefix = "lean-ram"
+
     def __init__(
         self,
         source: CompactSource,
@@ -214,9 +322,9 @@ class _RamLoad:
         log_every_s: float = 60.0,
     ) -> None:
         """Plan the chunk reads and open the files."""
+        super().__init__(threads, log_every_s)
         self.source = source
         self.num_rows = num_rows
-        self.threads = max(1, threads)
         self.names = list(source.training_modalities)
         self.row_bytes = {name: source.row_bytes(name) for name in self.names}
         self.state = {name: np.zeros(num_rows, dtype=np.int8) for name in self.names}
@@ -224,13 +332,6 @@ class _RamLoad:
         self.bytes_ready = 0
         self.rows_fetched = 0  # (modality, row)s loaded by readers on first use
         self.rows_bypassed = 0  # reads served from the file while a row was loading
-        self.errors: list[str] = []
-        self.seconds: float | None = None
-        self.log_every_s = log_every_s
-        self._stop = False
-        self._lock = threading.Lock()
-        self._local = threading.local()
-        self._started = time.monotonic()
         tasks = []
         for order, name in enumerate(self.names):
             step = (
@@ -243,7 +344,7 @@ class _RamLoad:
                 tasks.append((key, (name, a, min(num_rows, a + step))))
         # Every modality fills at the same pace (in fractions of the rows).
         tasks.sort(key=lambda t: t[0])
-        self._tasks: collections.deque = collections.deque(t for _, t in tasks)
+        self._tasks.extend(t for _, t in tasks)
         self._fds: dict[str, int] = {}
         self._direct_fds: dict[str, int] = {}
         for name in self.names:
@@ -258,20 +359,6 @@ class _RamLoad:
         self.direct_io = bool(self._direct_fds)
 
     # ------------------------------------------------------------ reading
-
-    def _scratch(self, nbytes: int) -> mmap.mmap:
-        """This thread's page-aligned buffer of at least ``nbytes``."""
-        buf = getattr(self._local, "buf", None)
-        if buf is None or len(buf) < nbytes:
-            if buf is not None:
-                buf.close()
-            buf = mmap.mmap(
-                -1,
-                max(nbytes, _DIRECT_ALIGN),
-                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-            )
-            self._local.buf = buf
-        return buf
 
     def _read_into_ram(self, name: str, a: int, b: int) -> None:
         """Read stored rows ``[a, b)`` of a modality into the RAM array."""
@@ -364,23 +451,8 @@ class _RamLoad:
 
     # ------------------------------------------------------------ running
 
-    def stop(self) -> None:
-        """Drop the queued reads (reads in flight finish)."""
-        with self._lock:
-            self._stop = True
-            self._tasks.clear()
-
-    def _work(self) -> None:
-        while True:
-            with self._lock:
-                if self._stop or not self._tasks:
-                    return
-                task = self._tasks.popleft()
-            try:
-                self._load_chunk(*task)
-            except Exception as exc:  # noqa: BLE001 - reported; the rows stay readable
-                with self._lock:
-                    self.errors.append(f"{task}: {exc!r}")
+    def _do(self, task: tuple[str, int, int]) -> None:
+        self._load_chunk(*task)
 
     @property
     def fraction(self) -> float:
@@ -410,23 +482,7 @@ class _RamLoad:
 
     def run(self) -> None:
         """Run the workers until every chunk is read (or :meth:`stop`); log progress."""
-        self._started = time.monotonic()
-        next_log = self._started + self.log_every_s
-        workers = [
-            threading.Thread(target=self._work, name=f"lean-ram-{i}", daemon=True)
-            for i in range(self.threads)
-        ]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            while worker.is_alive():
-                worker.join(timeout=max(0.05, next_log - time.monotonic()))
-                if time.monotonic() >= next_log:
-                    next_log += self.log_every_s
-                    logger.info(
-                        f"CompactSource: RAM load {self.fraction:.0%}: {self.describe()}"
-                    )
-        self.seconds = time.monotonic() - self._started
+        super().run()
         if self.complete:
             # Nothing reads through this load any more (every row is ready).
             self.close()
@@ -435,6 +491,434 @@ class _RamLoad:
         """Stop and close the files (only once nothing reads through this load)."""
         self.stop()
         fds, self._open_fds = self._open_fds, []
+        for fd in fds:
+            os.close(fd)
+
+
+# Share of its file system a local copy leaves free by default.
+_LOCAL_RESERVE_SHARE = 0.10
+# Serializes the free-space checks and allocations of a process's local copies (the
+# main and extra sets copy concurrently), so each check sees the others' allocations.
+_LOCAL_ALLOC_LOCK = threading.Lock()
+# Attempts of a chunk's read from the set before the chunk is left to the set's reads.
+_LOCAL_COPY_ATTEMPTS = 3
+
+
+def _align_up(n: int) -> int:
+    """``n`` rounded up to the ``O_DIRECT`` alignment."""
+    return -(-n // _DIRECT_ALIGN) * _DIRECT_ALIGN
+
+
+def _write_exact(fd: int, view: memoryview, position: int, what: str) -> None:
+    """``pwritev`` all of ``view`` at byte ``position`` (continuing short writes)."""
+    done = 0
+    while done < view.nbytes:
+        got = os.pwritev(fd, [view[done:]], position + done)
+        if got <= 0:
+            raise OSError(f"short write of {what} at byte {position + done}")
+        done += got
+
+
+@dataclass(eq=False)
+class _CachedFile:
+    """One modality file's local copy: bytes ``[0, nbytes)`` in chunks."""
+
+    name: str
+    src_path: str
+    nbytes: int
+    chunk_bytes: int
+    # ready[k]: chunk k is in the local file. Set only after all of its bytes are
+    # written; never cleared (a failed file is dropped whole with ``failed``).
+    ready: np.ndarray = field(init=False)
+    num_chunks: int = field(init=False)
+    chunks_done: int = 0
+    bytes_ready: int = 0
+    complete: bool = False  # every chunk ready
+    failed: str = ""  # why reads stopped using the copy (a local write or read failed)
+    skipped: str = ""  # why the file is not copied (no space, ...)
+    src_fd: int = -1
+    src_direct_fd: int = -1
+    rw_fd: int = -1  # buffered: allocation, buffered writes and reads
+    write_fd: int = -1  # O_DIRECT where supported
+    read_fd: int = -1  # O_DIRECT where supported
+    direct_write: bool = False
+    direct_read: bool = False
+
+    def __post_init__(self) -> None:
+        self.num_chunks = -(-self.nbytes // self.chunk_bytes)
+        self.ready = np.zeros(self.num_chunks, dtype=bool)
+
+    def fds(self) -> list[int]:
+        """The open file descriptors."""
+        return [
+            fd
+            for fd in (
+                self.src_fd,
+                self.src_direct_fd,
+                self.rw_fd,
+                self.write_fd,
+                self.read_fd,
+            )
+            if fd >= 0
+        ]
+
+
+class _LocalCopy(_ChunkWorkers):
+    """Copies a :class:`CompactSource`'s modality files to a local disk, chunk by chunk.
+
+    Each training modality's file, from byte 0 to the end of the rows in use, is copied
+    in ``chunk_bytes`` pieces (every file at the same pace) by ``threads`` workers, with
+    ``O_DIRECT`` reads from the set and ``O_DIRECT`` writes to the copy (buffered where
+    unsupported), so neither side goes through the page cache. A chunk is marked ready
+    only after all of its bytes are written, and :meth:`reader` hands out the copy for a
+    byte range only when every chunk the range touches is ready: a read never sees a
+    partly written region. Every other read goes to the set, as without the copy; the
+    bytes are the same either way.
+
+    The copies are unnamed: each file is created in ``cache_dir`` and unlinked at once,
+    so it lives while this process holds it open. A job that ends in any way frees its
+    space, and processes sharing a directory never see each other's files. Before a
+    file is copied its blocks are allocated (``posix_fallocate``), only if at least
+    ``reserve_bytes`` (None: 10% of the file system) stay free afterwards; files that do
+    not fit (the largest are allocated first) are read from the set. A failed write
+    ends the copy of that file and a failed local read sends that file's reads back to
+    the set: neither stops training. :meth:`run` copies in the caller's thread (the
+    source runs it in a background thread).
+    """
+
+    label = "local copy"
+    thread_prefix = "lean-cache"
+
+    def __init__(
+        self,
+        source: CompactSource,
+        cache_dir: str,
+        num_rows: int,
+        threads: int,
+        chunk_bytes: int,
+        reserve_bytes: int | None = None,
+        log_every_s: float = 60.0,
+    ) -> None:
+        """Plan the copy (files are created and allocated in :meth:`run`)."""
+        super().__init__(threads, log_every_s)
+        self.source = source
+        self.cache_dir = cache_dir
+        self.chunk_bytes = max(
+            _DIRECT_ALIGN, chunk_bytes // _DIRECT_ALIGN * _DIRECT_ALIGN
+        )
+        self.reserve_bytes = reserve_bytes
+        self.files: dict[str, _CachedFile] = {}
+        for name in source.training_modalities:
+            offset = source._layout[name][0]
+            file_end = offset + source.num_rows * source.row_bytes(name)
+            used_end = offset + num_rows * source.row_bytes(name)
+            self.files[name] = _CachedFile(
+                name,
+                source.path_of(name),
+                min(file_end, _align_up(used_end)),
+                self.chunk_bytes,
+            )
+        self.total_bytes = sum(f.nbytes for f in self.files.values())
+        self.bytes_ready = 0
+        # Reads served by the copy and by the set (unlocked counters: approximate).
+        self.local_reads = 0
+        self.set_reads = 0
+        # O_DIRECT source fds replaced by buffered reads, closed in close().
+        self._spare_fds: list[int] = []
+
+    # ------------------------------------------------------------ setup
+
+    def _open(self) -> None:
+        """Create, allocate and open the copies; queue their chunks."""
+        os.makedirs(self.cache_dir, exist_ok=True)
+        tag = (
+            f"{os.path.basename(os.path.normpath(self.source.compact_dir))}-"
+            f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        )
+        # Largest first: when space runs out, the most bytes are local.
+        for f in sorted(self.files.values(), key=lambda f: -f.nbytes):
+            path = os.path.join(self.cache_dir, f".{tag}-{f.name}.npy")
+            try:
+                self._create(f, path)
+            except OSError as exc:
+                f.skipped = str(exc)
+                self._close_file(f)
+                logger.warning(
+                    f"CompactSource: {f.name} of {self.source.compact_dir} is not "
+                    f"copied to {self.cache_dir} (read from the set): {exc}"
+                )
+        tasks = []
+        for order, f in enumerate(self.files.values()):
+            if f.skipped:
+                continue
+            for k in range(f.num_chunks):
+                tasks.append(((k / f.num_chunks, order), (f.name, k)))
+        tasks.sort(key=lambda t: t[0])
+        self._tasks.extend(t for _, t in tasks)
+
+    def _create(self, f: _CachedFile, path: str) -> None:
+        """Allocate and open one copy (unnamed once open) and its source."""
+        f.src_fd = os.open(f.src_path, os.O_RDONLY)
+        try:
+            f.src_direct_fd = os.open(f.src_path, os.O_RDONLY | os.O_DIRECT)
+        except OSError as exc:
+            logger.warning(f"CompactSource: no O_DIRECT for {f.src_path} ({exc})")
+        with _LOCAL_ALLOC_LOCK:
+            st = os.statvfs(self.cache_dir)
+            free = st.f_bavail * st.f_frsize
+            reserve = (
+                self.reserve_bytes
+                if self.reserve_bytes is not None
+                else int(_LOCAL_RESERVE_SHARE * st.f_blocks * st.f_frsize)
+            )
+            if free - f.nbytes < reserve:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"{free / 2**30:.0f} GiB free, the copy takes "
+                    f"{f.nbytes / 2**30:.1f} GiB and {reserve / 2**30:.0f} GiB stay free",
+                )
+            f.rw_fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                try:
+                    f.write_fd = os.open(path, os.O_WRONLY | os.O_DIRECT)
+                    f.direct_write = True
+                except OSError:
+                    f.write_fd = -1
+                try:
+                    f.read_fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                    f.direct_read = True
+                except OSError:
+                    f.read_fd = -1
+            finally:
+                # Unnamed from here on: freed when this process closes it or exits.
+                os.unlink(path)
+            os.posix_fallocate(f.rw_fd, 0, f.nbytes)
+        if f.direct_read:
+            # Probe: an O_DIRECT read the file system rejects means buffered reads.
+            probe = mmap.mmap(
+                -1, _DIRECT_ALIGN, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            )
+            try:
+                os.preadv(f.read_fd, [probe], 0)
+            except OSError:
+                f.direct_read = False
+            finally:
+                probe.close()
+        if not f.direct_read and hasattr(os, "posix_fadvise"):
+            # Buffered reads of whole crops at random rows: no read-ahead.
+            os.posix_fadvise(f.rw_fd, 0, 0, os.POSIX_FADV_RANDOM)
+
+    def _close_file(self, f: _CachedFile) -> None:
+        for fd in f.fds():
+            os.close(fd)
+        f.src_fd = f.src_direct_fd = f.rw_fd = f.write_fd = f.read_fd = -1
+
+    # ------------------------------------------------------------ copying
+
+    def _read_source(
+        self, f: _CachedFile, view: memoryview, start: int, n: int
+    ) -> None:
+        """Bytes ``[start, start + n)`` of the set's file into ``view`` (aligned)."""
+        fd = f.src_direct_fd
+        if fd >= 0:
+            done = 0
+            try:
+                while done < n:
+                    # At the end of the file the read is short; the bytes needed are there.
+                    got = os.preadv(fd, [view[done:]], start + done)
+                    if got <= 0:
+                        raise OSError(
+                            f"short read of {f.src_path} at byte {start + done}"
+                        )
+                    done += got
+                return
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+                # Buffered reads of this file from now on (the fd stays open until
+                # close(): another worker may be using it).
+                with self._lock:
+                    dropped = f.src_direct_fd == fd
+                    if dropped:
+                        f.src_direct_fd = -1
+                        self._spare_fds.append(fd)
+                if dropped:
+                    logger.warning(
+                        f"CompactSource: O_DIRECT read of {f.src_path} failed ({exc}); "
+                        "buffered reads from now on"
+                    )
+        _read_exact(f.src_fd, view[:n], start, f.src_path)
+
+    def _write_local(
+        self, f: _CachedFile, view: memoryview, start: int, n: int
+    ) -> None:
+        """``view[:n]`` to bytes ``[start, start + n)`` of the copy."""
+        if f.direct_write and n % _DIRECT_ALIGN == 0:
+            try:
+                _write_exact(f.write_fd, view[:n], start, f.name)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+                f.direct_write = False
+                logger.warning(
+                    f"CompactSource: O_DIRECT write of the {f.name} copy failed ({exc}); "
+                    "buffered writes from now on"
+                )
+        # The file's unaligned tail, or no O_DIRECT: through the page cache. O_DIRECT
+        # reads of the range see these bytes (the kernel writes the range back first).
+        _write_exact(f.rw_fd, view[:n], start, f.name)
+        if hasattr(os, "posix_fadvise"):
+            # Start writing back now and drop the pages once written.
+            os.posix_fadvise(f.rw_fd, start, n, os.POSIX_FADV_DONTNEED)
+
+    def _do(self, task: tuple[str, int]) -> None:
+        name, k = task
+        f = self.files[name]
+        if f.failed:
+            return
+        start = k * self.chunk_bytes
+        n = min(self.chunk_bytes, f.nbytes - start)
+        view = memoryview(self._scratch(_align_up(n)))[: _align_up(n)]
+        for attempt in range(_LOCAL_COPY_ATTEMPTS):
+            try:
+                self._read_source(f, view, start, n)
+                break
+            except OSError:
+                if attempt == _LOCAL_COPY_ATTEMPTS - 1:
+                    raise  # recorded; the chunk's reads stay with the set
+                time.sleep(1.0 + attempt)
+        try:
+            self._write_local(f, view, start, n)
+        except OSError as exc:
+            self.fail(f, f"write failed: {exc!r}")
+            raise
+        with self._lock:
+            if f.failed:
+                return
+            # After the write: readers may take the chunk from the copy from now on.
+            f.ready[k] = True
+            f.chunks_done += 1
+            f.bytes_ready += n
+            self.bytes_ready += n
+            if f.chunks_done == f.num_chunks:
+                f.complete = True
+
+    # ------------------------------------------------------------ reading
+
+    def reader(self, name: str, position: int, nbytes: int) -> _CachedFile | None:
+        """The copy of ``name`` if bytes ``[position, position + nbytes)`` are in it."""
+        f = self.files.get(name)
+        if f is None or f.failed:
+            return None
+        if f.complete:
+            return f
+        if position + nbytes > f.nbytes:
+            return None
+        c = self.chunk_bytes
+        a, b = position // c, (position + nbytes - 1) // c
+        ready = f.ready
+        if a == b:
+            return f if ready[a] else None
+        if b == a + 1:
+            return f if ready[a] and ready[b] else None
+        return f if bool(ready[a : b + 1].all()) else None
+
+    def read(self, f: _CachedFile, out: np.ndarray, position: int) -> None:
+        """Bytes ``[position, position + out.nbytes)`` of the copy into ``out``."""
+        view = memoryview(out).cast("B")
+        n = view.nbytes
+        if not f.direct_read:
+            got = os.preadv(f.rw_fd, [view], position)
+            if got != n:
+                raise OSError(f"short read of the {f.name} copy at byte {position}")
+            return
+        # O_DIRECT: the aligned span around the bytes into this thread's buffer.
+        lo = position - position % _DIRECT_ALIGN
+        span = _align_up(position + n) - lo
+        buf = memoryview(self._scratch(span))[:span]
+        need = position + n - lo
+        done = 0
+        while done < need:
+            # At the end of the file the read is short; the bytes needed are there.
+            got = os.preadv(f.read_fd, [buf[done:]], lo + done)
+            if got <= 0:
+                raise OSError(f"short read of the {f.name} copy at byte {lo + done}")
+            done += got
+        # numpy copies without the GIL.
+        np.copyto(
+            np.frombuffer(view, dtype=np.uint8),
+            np.frombuffer(buf, dtype=np.uint8, count=n, offset=position - lo),
+        )
+
+    def fail(self, f: _CachedFile, why: str) -> None:
+        """Stop using (and copying) a file's copy: its reads go to the set again."""
+        with self._lock:
+            if f.failed:
+                return
+            f.failed = why
+            f.complete = False
+            self.bytes_ready -= f.bytes_ready
+        logger.warning(
+            f"CompactSource: the local copy of {f.name} ({self.cache_dir}) {why}; "
+            "its reads go to the set from now on"
+        )
+
+    # ------------------------------------------------------------ state
+
+    @property
+    def fraction(self) -> float:
+        """Share of the used bytes that reads take from the copy."""
+        return self.bytes_ready / max(self.total_bytes, 1)
+
+    @property
+    def complete(self) -> bool:
+        """Every file is copied whole: every read goes to the copy."""
+        return all(f.complete for f in self.files.values())
+
+    def describe(self) -> str:
+        """Bytes, time, rate, how, and what is not copied."""
+        seconds = self.seconds or (time.monotonic() - self._started)
+        gib = self.bytes_ready / 2**30
+        files = [f for f in self.files.values() if f.rw_fd >= 0 or f.failed]
+        reads = self.local_reads + self.set_reads
+        text = (
+            f"{gib:.1f} of {self.total_bytes / 2**30:.1f} GiB in {seconds:.0f}s "
+            f"({gib / max(seconds, 1e-6):.2f} GiB/s, {self.threads} threads, "
+            f"{self.chunk_bytes / 2**20:g} MiB chunks; O_DIRECT writes "
+            f"{sum(f.direct_write for f in files)}/{len(files)} files, reads "
+            f"{sum(f.direct_read for f in files)}/{len(files)}) to {self.cache_dir}; "
+            f"{self.local_reads / max(reads, 1):.0%} of {reads} reads from the copy"
+        )
+        skipped = [f.name for f in self.files.values() if f.skipped]
+        failed = [f"{f.name} ({f.failed})" for f in self.files.values() if f.failed]
+        if skipped:
+            text += f"; not copied: {skipped}"
+        if failed:
+            text += f"; dropped: {failed}"
+        if self.errors:
+            text += f"; {len(self.errors)} chunk errors, first: {self.errors[0]}"
+        return text
+
+    def run(self) -> None:
+        """Create the copies and copy until done (or :meth:`stop`); log progress."""
+        try:
+            self._open()
+            super().run()
+        finally:
+            # The copying side is done; readers keep the copies' read fds.
+            for f in self.files.values():
+                for fd in (f.write_fd, f.src_fd, f.src_direct_fd):
+                    if fd >= 0:
+                        os.close(fd)
+                f.write_fd = f.src_fd = f.src_direct_fd = -1
+
+    def close(self) -> None:
+        """Stop and close every file (only once nothing reads through the copy)."""
+        self.stop()
+        for f in self.files.values():
+            self._close_file(f)
+        fds, self._spare_fds = self._spare_fds, []
         for fd in fds:
             os.close(fd)
 
@@ -463,6 +947,15 @@ class CompactSourceConfig(Config):
         load_threads: Concurrent reads of the RAM load.
         load_chunk_mib: MiB per read of the RAM load's sequential phase. None: 256 rows
             per read.
+        local_cache_dir: Without ``in_memory``: copy the used rows' files to this
+            directory on a local disk in background threads (from ``prepare``), and
+            read each chunk from the copy once it is there (:class:`_LocalCopy`):
+            the same bytes, without the network file system's latency and load. None
+            (default): every read goes to the set's files.
+        local_cache_threads: Concurrent chunk copies of the local copy.
+        local_cache_chunk_mib: MiB per chunk of the local copy (rounded down to 4 KiB).
+        local_cache_reserve_gib: GiB the local copy leaves free on its file system
+            (files that do not fit stay on the set). None: 10% of the file system.
     """
 
     compact_dir: str
@@ -473,6 +966,10 @@ class CompactSourceConfig(Config):
     direct_io: bool = False
     load_threads: int = 32
     load_chunk_mib: float | None = None
+    local_cache_dir: str | None = None
+    local_cache_threads: int = 32
+    local_cache_chunk_mib: float = 16.0
+    local_cache_reserve_gib: float | None = None
 
     def build(self) -> CompactSource:
         """Open the set."""
@@ -485,6 +982,10 @@ class CompactSourceConfig(Config):
             direct_io=self.direct_io,
             load_threads=self.load_threads,
             load_chunk_mib=self.load_chunk_mib,
+            local_cache_dir=self.local_cache_dir,
+            local_cache_threads=self.local_cache_threads,
+            local_cache_chunk_mib=self.local_cache_chunk_mib,
+            local_cache_reserve_gib=self.local_cache_reserve_gib,
         )
 
 
@@ -511,6 +1012,10 @@ class CompactSource:
         direct_io: bool = False,
         load_threads: int = 32,
         load_chunk_mib: float | None = None,
+        local_cache_dir: str | None = None,
+        local_cache_threads: int = 32,
+        local_cache_chunk_mib: float = 16.0,
+        local_cache_reserve_gib: float | None = None,
     ) -> None:
         """Open the set's metadata (rows are chosen and read in :meth:`prepare`)."""
         self.compact_dir = str(compact_dir)
@@ -525,6 +1030,10 @@ class CompactSource:
         self.direct_io = direct_io
         self.load_threads = load_threads
         self.load_chunk_mib = load_chunk_mib
+        self.local_cache_dir = local_cache_dir or None
+        self.local_cache_threads = local_cache_threads
+        self.local_cache_chunk_mib = local_cache_chunk_mib
+        self.local_cache_reserve_gib = local_cache_reserve_gib
         stored = {m["name"]: m for m in self.meta["modalities"]}
         self.stored_order = [m["name"] for m in self.meta["modalities"]]
         self.stored_multitemporal = list(self.meta["multitemporal_modalities"])
@@ -563,6 +1072,9 @@ class CompactSource:
         # The RAM load while rows are still missing (None once every row is in RAM).
         self._load: _RamLoad | None = None
         self._load_thread: threading.Thread | None = None
+        # The copy to local_cache_dir (None without one).
+        self._local: _LocalCopy | None = None
+        self._local_thread: threading.Thread | None = None
 
     # ---------------------------------------------------------------- shapes
 
@@ -675,6 +1187,65 @@ class CompactSource:
         )
         if self.in_memory:
             self._load_to_ram(num_rows)
+            if self.local_cache_dir:
+                logger.info(
+                    f"CompactSource: rows of {self.compact_dir} in RAM, no local copy "
+                    f"in {self.local_cache_dir}"
+                )
+        elif self.local_cache_dir:
+            self._start_local_copy(num_rows)
+
+    def _start_local_copy(self, num_rows: int) -> None:
+        """Copy rows ``[0, num_rows)`` of every modality to the local disk.
+
+        In background threads; reads switch to the copy chunk by chunk.
+        """
+        assert self.local_cache_dir is not None
+        copy = _LocalCopy(
+            self,
+            self.local_cache_dir,
+            num_rows,
+            threads=self.local_cache_threads,
+            chunk_bytes=max(1, int(self.local_cache_chunk_mib * 2**20)),
+            reserve_bytes=(
+                None
+                if self.local_cache_reserve_gib is None
+                else int(self.local_cache_reserve_gib * 2**30)
+            ),
+        )
+        self._local = copy
+
+        def run() -> None:
+            try:
+                copy.run()
+            except Exception as exc:  # noqa: BLE001 - the set's files stay readable
+                logger.warning(
+                    f"CompactSource: local copy of {self.compact_dir} to "
+                    f"{copy.cache_dir} failed ({exc!r}); reads stay on the set"
+                )
+                return
+            if copy.complete:
+                logger.info(
+                    f"CompactSource: local copy of {self.compact_dir} complete, every "
+                    f"read from the copy now: {copy.describe()}" + _since_job_start()
+                )
+            else:
+                logger.warning(
+                    f"CompactSource: local copy of {self.compact_dir} ended with "
+                    f"{copy.fraction:.0%} of the bytes local (the rest is read from "
+                    f"the set): {copy.describe()}" + _since_job_start()
+                )
+
+        self._local_thread = threading.Thread(
+            target=run, name="lean-local-copy", daemon=True
+        )
+        self._local_thread.start()
+        logger.info(
+            f"CompactSource: copying {copy.total_bytes / 2**30:.1f} GiB of {num_rows} "
+            f"rows of {self.compact_dir} to {copy.cache_dir} in the background "
+            f"({copy.threads} threads, {copy.chunk_bytes / 2**20:g} MiB chunks); reads "
+            "switch to the copy chunk by chunk"
+        )
 
     def _load_to_ram(self, num_rows: int) -> None:
         """Read rows ``[0, num_rows)`` of every modality into RAM, in parallel reads.
@@ -751,8 +1322,39 @@ class CompactSource:
             self._load_thread.join(timeout)
         return bool(self._ram) and self._load is None
 
+    # ---------------------------------------------------------------- local copy
+
+    @property
+    def local_cache(self) -> bool:
+        """Reads switch to a copy on a local disk as it fills."""
+        return self._local is not None
+
+    def local_cache_bytes(self) -> tuple[int, int]:
+        """Bytes reads take from the local copy, and bytes in use (0, 0 without one)."""
+        copy = self._local
+        if copy is None:
+            return 0, 0
+        return copy.bytes_ready, copy.total_bytes
+
+    def local_cache_fraction(self) -> float:
+        """Share of the bytes in use that reads take from the local copy."""
+        copy = self._local
+        return 0.0 if copy is None else copy.fraction
+
+    @property
+    def local_cache_complete(self) -> bool:
+        """Every read goes to the local copy."""
+        copy = self._local
+        return copy is not None and copy.complete
+
+    def wait_local_cache(self, timeout: float | None = None) -> bool:
+        """Wait for the local copy to end; True if every read goes to it."""
+        if self._local_thread is not None:
+            self._local_thread.join(timeout)
+        return self.local_cache_complete
+
     def close(self) -> None:
-        """Stop a background RAM load and close the files (reads must have ended)."""
+        """Stop background loads and copies, close the files (reads must have ended)."""
         load = self._load
         if load is not None:
             load.stop()
@@ -760,6 +1362,12 @@ class CompactSource:
             self._load_thread.join()
         if load is not None:
             load.close()
+        copy = self._local
+        if copy is not None:
+            copy.stop()
+            if self._local_thread is not None:
+                self._local_thread.join()
+            copy.close()
         with self._fd_lock:
             for fd in self._fds.values():
                 os.close(fd)
@@ -778,6 +1386,21 @@ class CompactSource:
                     out.dtype
                 )
                 return
+        offset, shape, _ = self._layout[name]
+        line = self.line_bytes(name)
+        position = offset + row * shape[1] * line + start_h * line
+        copy = self._local
+        if copy is not None:
+            # From the local copy once every chunk of the bytes is there.
+            cached = copy.reader(name, position, out.nbytes)
+            if cached is not None:
+                try:
+                    copy.read(cached, out, position)
+                    copy.local_reads += 1
+                    return
+                except OSError as exc:
+                    copy.fail(cached, f"read failed: {exc!r}")
+            copy.set_reads += 1
         fd = self._fds.get(name)
         if fd is None:
             with self._fd_lock:
@@ -785,9 +1408,6 @@ class CompactSource:
                 if fd is None:
                     fd = os.open(self.path_of(name), os.O_RDONLY)
                     self._fds[name] = fd
-        offset, shape, _ = self._layout[name]
-        line = self.line_bytes(name)
-        position = offset + row * shape[1] * line + start_h * line
         view = memoryview(out).cast("B")
         got = os.preadv(fd, [view], position)
         if got != view.nbytes:
@@ -915,6 +1535,11 @@ class LeanDataLoader(DataLoaderBase):
 
     ``grad_accum_steps`` (default 1): microbatches per step (see the module docstring);
     ``global_batch_size`` must be a multiple of it.
+
+    ``local_io_threads`` (default None: keep ``num_io_threads``): once every source the
+    loader reads is local (a complete local copy, or a finished RAM load) and at least
+    one has a local copy, the batches are read by this many threads instead (many
+    threads hide a network file system's latency; a local disk needs fewer).
     """
 
     def __init__(
@@ -942,6 +1567,7 @@ class LeanDataLoader(DataLoaderBase):
         crop_threshold: float = DEFAULT_CROP_THRESHOLD,
         grad_accum_steps: int = 1,
         fast_mock_batches: bool = False,
+        local_io_threads: int | None = None,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -1017,7 +1643,10 @@ class LeanDataLoader(DataLoaderBase):
         self.num_io_threads = num_io_threads
         self.prefetch_batches = prefetch_batches
         self.fast_mock_batches = fast_mock_batches
+        self.local_io_threads = local_io_threads
         self._pool: ThreadPoolExecutor | None = None
+        # The IO threads switched to local_io_threads (once every read is local).
+        self._io_switched = False
         self._perm: np.ndarray | None = None
         self._extra_perms: dict[str, np.ndarray] = {}
         self.row_sampler: RowSampler | None = None
@@ -1206,11 +1835,52 @@ class LeanDataLoader(DataLoaderBase):
     # ------------------------------------------------------------ batch building
 
     def _executor(self) -> ThreadPoolExecutor:
+        if (
+            self.local_io_threads
+            and not self._io_switched
+            and any(src.local_cache for src in self.sources())
+            and self._reads_local()
+        ):
+            # Called by one thread (the batch producer), between batches.
+            self._io_switched = True
+            old, self._pool = self._pool, None
+            if old is not None:
+                old.shutdown(wait=False)
+            self.num_io_threads = self.local_io_threads
+            logger.info(
+                f"lean loader: every read is local now, {self.num_io_threads} IO "
+                "threads" + _since_job_start()
+            )
         if self._pool is None:
             self._pool = ThreadPoolExecutor(
                 max_workers=self.num_io_threads, thread_name_prefix="lean-io"
             )
         return self._pool
+
+    def sources(self) -> list[CompactSource]:
+        """The main source and the extra sources."""
+        return [self.dataset, *self.extra_sources.values()]
+
+    def _reads_local(self) -> bool:
+        """Every source's reads come from a complete local copy or a finished RAM load."""
+        return all(
+            src.local_cache_complete or (src.in_memory and not src.loading)
+            for src in self.sources()
+        )
+
+    def local_cache_fraction(self) -> float | None:
+        """Share of the bytes in use that reads take from local copies.
+
+        Over the sources with one; None if none has one.
+        """
+        ready = total = 0
+        for src in self.sources():
+            r, t = src.local_cache_bytes()
+            ready += r
+            total += t
+        if not any(src.local_cache for src in self.sources()):
+            return None
+        return ready / max(total, 1)
 
     def source_of(self, bucket: LeanBucket) -> CompactSource:
         """The compact crop set a bucket reads."""
@@ -1524,6 +2194,9 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             instead of drawing every value: they train nothing (the warm-up steps take
             no optimizer step and their random draws do not depend on the values), and
             drawing all of them took minutes of the start-up with many buckets.
+        local_io_threads: Threads reading crops once every read is local (sources with
+            ``local_cache_dir``; see :class:`LeanDataLoader`). None: ``num_io_threads``
+            throughout.
     """
 
     buckets: list[LeanBucket] | None = None
@@ -1539,6 +2212,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     crop_threshold: float = DEFAULT_CROP_THRESHOLD
     grad_accum_steps: int = 1
     fast_mock_batches: bool = False
+    local_io_threads: int | None = None
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -1584,4 +2258,5 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             crop_threshold=self.crop_threshold,
             grad_accum_steps=self.grad_accum_steps,
             fast_mock_batches=self.fast_mock_batches,
+            local_io_threads=self.local_io_threads,
         )

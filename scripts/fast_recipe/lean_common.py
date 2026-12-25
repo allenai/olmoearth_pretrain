@@ -71,6 +71,18 @@ crops, ``FR_LEAN_COMPACT_DIR_WIDE`` (default ``.../datasets/fr_c64``), by ``prea
 its files (``FR_LEAN_WIDE_RAM_ROWS=<k>``: its first k rows in RAM instead, ~2.6 MB
 each). The main set stays as above; a preset without wide buckets never opens it.
 
+Local-disk copy of the sets (default off; ``CompactSourceConfig.local_cache_dir``):
+``FR_LEAN_LOCAL_CACHE=<dir>`` (e.g. ``/tmp/fr_cache``, on the container's local disk)
+copies the files of every set read by ``pread`` (the main set with
+``FR_LEAN_RAM_ROWS=0``, the wide set unless ``FR_LEAN_WIDE_RAM_ROWS``) to ``<dir>`` in
+background threads from the start of the job (``O_DIRECT`` both ways, unnamed files that
+vanish with the process), and reads each chunk from the copy once it is there; the
+batches are bitwise the same. ``FR_LEAN_LOCAL_CACHE_THREADS`` (32 concurrent copies),
+``FR_LEAN_LOCAL_CACHE_CHUNK_MIB`` (16), ``FR_LEAN_LOCAL_CACHE_RESERVE_GIB`` (space left
+free on the disk; default 10% of it: files that do not fit stay on Weka),
+``FR_LEAN_LOCAL_IO_THREADS`` (crop-reading threads once every read is local, default
+32; 0 keeps ``FR_LEAN_IO_THREADS``). The step logs ``lean/local_cache_frac``.
+
 Cropland row reweighting (default off; :mod:`olmoearth_pretrain.data.row_weights`):
 ``FR_LEAN_ROW_WEIGHTS=<scheme>`` samples the main set's rows by their precomputed
 cropland pixel fraction (``<set>/stats/row_stats.npz``, from
@@ -168,6 +180,31 @@ def ram_load_settings() -> dict[str, Any]:
     )
 
 
+def local_cache_settings() -> dict[str, Any]:
+    """The local-disk copy of ``pread`` sets (``CompactSourceConfig`` fields), from the env.
+
+    ``FR_LEAN_LOCAL_CACHE=<dir>`` turns it on; unset (default): no copy, every read from
+    the set on Weka. A set held in RAM ignores it.
+    """
+    reserve = os.environ.get("FR_LEAN_LOCAL_CACHE_RESERVE_GIB")
+    return dict(
+        local_cache_dir=os.environ.get("FR_LEAN_LOCAL_CACHE") or None,
+        local_cache_threads=int(os.environ.get("FR_LEAN_LOCAL_CACHE_THREADS", 32)),
+        local_cache_chunk_mib=float(
+            os.environ.get("FR_LEAN_LOCAL_CACHE_CHUNK_MIB", 16)
+        ),
+        local_cache_reserve_gib=float(reserve) if reserve else None,
+    )
+
+
+def local_io_threads() -> int | None:
+    """``FR_LEAN_LOCAL_IO_THREADS`` (default 32) with a local copy, else None."""
+    if not os.environ.get("FR_LEAN_LOCAL_CACHE"):
+        return None
+    threads = int(os.environ.get("FR_LEAN_LOCAL_IO_THREADS", 32))
+    return threads if threads > 0 else None
+
+
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
     ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
@@ -177,6 +214,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         num_samples=ram_rows if ram_rows > 0 else None,
         in_memory=ram_rows > 0,
         **ram_load_settings(),
+        **local_cache_settings(),
     )
 
 
@@ -198,6 +236,7 @@ def build_extra_sources(
             num_samples=ram_rows if ram_rows > 0 else None,
             in_memory=ram_rows > 0,
             **ram_load_settings(),
+            **local_cache_settings(),
         )
     }
 
@@ -251,6 +290,7 @@ def build_dataloader_config(
             os.environ.get("FR_LEAN_CROP_THRESHOLD", DEFAULT_CROP_THRESHOLD)
         ),
         fast_mock_batches=_env_flag("FR_LEAN_FAST_MOCK", False),
+        local_io_threads=local_io_threads(),
     )
 
 
