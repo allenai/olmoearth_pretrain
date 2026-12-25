@@ -6,13 +6,25 @@ student. Here the student and the decoder's view stay on a 384-d core of the 768
 (``recipe_common.set_location_core``):
 
 * the detached student reads only dims ``:384`` (``AttentionPoolerConfig.
-  student_input_dims``: ``Linear(384, 128)`` + LayerNorm), distilled onto the full
-  768-d teacher as before (``DISTILL_TEACHER_DIMS``);
-* nested dropout before the decoder: per sample, with probability ``CORE_DROPOUT``, dims
-  ``384:`` of the decoder's location tokens are multiplied by 0
+  student_input_dims``: ``Linear(384, 128)`` + LayerNorm) and is distilled onto the
+  teacher's dims ``:384`` only (``LocationTokenDistillationHeadConfig.teacher_dims``:
+  the back-projections map to 384);
+* nested dropout before the decoder: per sample, with probability ``CORE_DROPOUT`` (0.5),
+  dims ``384:`` of the decoder's location tokens are multiplied by 0
   (``LatentMIMConfig.location_core_dims`` / ``location_core_dropout``), so the core alone
-  must carry the latent-MIM task for those samples;
+  must carry the latent-MIM task for those samples (without it, dims ``:384`` of the
+  final LayerNorm are an arbitrary half, not a core);
 * the supervision heads (and the eval probes of the location tokens) read all 768 dims.
+
+``build_model_config`` carries every shape-changing field (pooler and decoder width 768,
+student input 384, distillation target 384), so ``launch_final_evals.sh`` with this
+module rebuilds and loads the checkpoints with no extra overrides. Another module's
+rebuild (e.g. ``diag_teacher_readout.py``, which builds ``lean_v13_small``'s 384-wide
+model) needs ``EXTRA_OVERRIDES="--model.encoder_config.attention_pooler_config.
+pooler_dim=768 --model.decoder_config.pooler_dim=768 --model.encoder_config.
+attention_pooler_config.student_input_dims=384 --model.location_token_distillation_head_config.
+teacher_dims=384"`` (``location_core_dims`` / ``location_core_dropout`` have no
+parameters and act only in training).
 
 Env overrides (``recipe_common.apply_location_core``): ``FR_STUDENT_INPUT_DIMS``,
 ``FR_LOCATION_CORE_DIMS``, ``FR_LOCATION_CORE_DROPOUT``, ``FR_DISTILL_TEACHER_DIMS``.
@@ -43,8 +55,8 @@ POOLER_DIM = 768
 CORE_DIMS = 384
 # Per sample, the probability that the decoder sees only the core.
 CORE_DROPOUT = 0.5
-# The student's distillation target width (None: the full 768-d teacher).
-DISTILL_TEACHER_DIMS = None
+# The student's distillation target: the teacher's core (None would be all 768 dims).
+DISTILL_TEACHER_DIMS = CORE_DIMS
 BATCH = 128
 LR = 0.0002
 WARMUP = 2000

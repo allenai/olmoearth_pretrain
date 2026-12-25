@@ -305,15 +305,19 @@ def apply_location_core(config: LatentMIMConfig) -> LatentMIMConfig:
     per-sample probability (``location_core_dropout``, default 0.5). Training only (no
     parameters).
     ``FR_DISTILL_TEACHER_DIMS=<n>``: distil the student onto the teacher's first ``n``
-    dims (``LocationTokenDistillationHeadConfig.teacher_dims``). Training only (the
-    head is not in the encoder).
+    dims (``LocationTokenDistillationHeadConfig.teacher_dims``; the back-projections
+    map to ``n``).
     Each width also takes 0 / none / off (None: all dims, i.e. that part off). Unset:
     the module's choice.
 
-    Only the student's input width changes the encoder: the in-job eval inherits the
-    environment, but ``launch_final_evals.sh`` rebuilds from the module alone, so a run
-    that changed it by environment needs ``EXTRA_OVERRIDES="--model.encoder_config.
-    attention_pooler_config.student_input_dims=<n>"`` (``null`` for none) there.
+    The student's input width and the distillation target width change parameter
+    shapes (the eval jobs load the whole model, heads included, and the checkpoint load
+    fails on a size mismatch). The in-job eval inherits the environment, but
+    ``launch_final_evals.sh`` rebuilds from the module alone, so a run that changed them
+    by environment needs ``EXTRA_OVERRIDES="--model.encoder_config.
+    attention_pooler_config.student_input_dims=<n>
+    --model.location_token_distillation_head_config.teacher_dims=<n>"`` (``null`` for
+    none) there. The core dropout has no parameters.
     """
     pooler = config.encoder_config.attention_pooler_config
     given, dims = _env_dims("FR_STUDENT_INPUT_DIMS")

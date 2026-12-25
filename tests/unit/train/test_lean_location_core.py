@@ -379,7 +379,19 @@ def test_recipe_env_overrides(clean_env: pytest.MonkeyPatch) -> None:
         tiny_config()
 
 
-def build_module_model(name: str, seed: int = 0) -> Any:
+# The CLI overrides (without "--model.") that rebuild a p768core checkpoint's model from
+# a 384-wide module (lean_v13_small_p768core.py's docstring).
+DIAG_OVERRIDES = [
+    "encoder_config.attention_pooler_config.pooler_dim=768",
+    "decoder_config.pooler_dim=768",
+    "encoder_config.attention_pooler_config.student_input_dims=384",
+    "location_token_distillation_head_config.teacher_dims=384",
+]
+
+
+def build_module_model(
+    name: str, seed: int = 0, config_overrides: list[str] | None = None
+) -> Any:
     """A recipe module's model, built as checkpoint_sweep_evals.py builds it."""
     from olmoearth_pretrain.internal.all_evals import load_user_module
 
@@ -387,12 +399,19 @@ def build_module_model(name: str, seed: int = 0) -> Any:
     common = module.build_common_components(
         module.MODULE_PATH, "evaluate", "core_test", "local", []
     )
+    config = module.build_model_config(common)
+    if config_overrides:
+        config = config.merge(config_overrides)
     torch.manual_seed(seed)
-    return module.build_model_config(common).build()
+    return config.build()
 
 
 def test_module_builds_and_its_checkpoint_round_trips(tmp_path: Path) -> None:
-    """lean_v13_small_p768core: 768-d tokens, a 384-d core; save + rebuild + load."""
+    """lean_v13_small_p768core: 768-d tokens, a 384-d core; save + rebuild + load.
+
+    The student reads the core and is distilled onto the core; the decoder's view gets
+    the core dropout (0.5).
+    """
     from olmo_core.distributed.checkpoint import (
         load_model_and_optim_state,
         save_model_and_optim_state,
@@ -408,8 +427,8 @@ def test_module_builds_and_its_checkpoint_round_trips(tmp_path: Path) -> None:
     assert trained.location_core_dims == 384 and trained.location_core_dropout == 0.5
     assert trained.supervision_head is not None
     head = trained.location_token_distillation_head
-    assert head.teacher_dims is None
-    assert all(p[-1].out_features == 768 for p in head.back_projections.values())
+    assert head.teacher_dims == 384
+    assert all(p[-1].out_features == 384 for p in head.back_projections.values())
     with torch.no_grad():
         for p in trained.parameters():
             p.add_(0.01)
@@ -418,6 +437,12 @@ def test_module_builds_and_its_checkpoint_round_trips(tmp_path: Path) -> None:
     load_model_and_optim_state(tmp_path / "core" / "model_and_optim", fresh)
     named = dict(trained.named_parameters())
     for name, p in fresh.named_parameters():
+        assert torch.equal(p, named[name]), name
+    # Another module's rebuild (diag_teacher_readout.py builds lean_v13_small's 384-d
+    # model) loads it with the overrides the module docstring lists.
+    small = build_module_model("lean_v13_small", config_overrides=DIAG_OVERRIDES)
+    load_model_and_optim_state(tmp_path / "core" / "model_and_optim", small)
+    for name, p in small.named_parameters():
         assert torch.equal(p, named[name]), name
     # The plain p768 module's model (its student reads all 768 dims) refuses it.
     p768 = build_module_model("lean_v13_small_p768")

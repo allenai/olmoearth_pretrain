@@ -26,8 +26,9 @@ class LocationTokenDistillationHeadConfig(Config):
         teacher_dims: If set, the distillation target is the first ``teacher_dims``
             dims of the teacher location tokens (e.g. the core the student reads,
             ``AttentionPoolerConfig.student_input_dims``) and the back-projections map
-            to that width. None (default): every dim, as before. Training only (the
-            head is not part of the encoder).
+            to that width. None (default): every dim, as before. Changes the
+            back-projections' shapes, so a job that rebuilds and loads the whole model
+            (evals) needs the same setting.
     """
 
     back_projection_hidden: int | None = None
