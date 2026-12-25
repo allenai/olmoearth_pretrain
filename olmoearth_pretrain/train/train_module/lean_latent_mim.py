@@ -32,7 +32,8 @@ static inputs have that set's crop width. With such extra sets the step logs the
 bucket fields above plus ``lean/pixels``, ``lean/query_patch_size`` and
 ``lean/extra_source``. With per-row sampling weights on the loader (``row_weights``)
 the step logs its rows' mean cropland pixel fraction ``lean/crop_frac`` and the share
-of cropland rows ``lean/crop_rows``.
+of cropland rows ``lean/crop_rows`` (the ``rarecrop`` scheme: ``lean/rare_frac``, the
+rare-crop pixel fraction, and ``lean/rare_rows``, the share of upweighted rows).
 
 Opt-in two-view mode (``num_views=2``, default off): each sample is masked twice
 independently inside the same graph and both views run as one ``2B`` batch (static
@@ -1741,10 +1742,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Local copies on: share of the bytes read from local disk (host value).
             self.trainer.record_metric("lean/local_cache_frac", local_frac)
         if data.crop_frac is not None:
-            # Row weights on: the step's rows' cropland fraction (host values).
-            self.trainer.record_metric("lean/crop_frac", data.crop_frac)
+            # Row weights on: the step's rows' cropland (rarecrop: rare-crop) fraction
+            # (host values).
+            name = data.row_stat_name
+            self.trainer.record_metric(f"lean/{name}_frac", data.crop_frac)
             if data.crop_rows is not None:
-                self.trainer.record_metric("lean/crop_rows", data.crop_rows)
+                self.trainer.record_metric(f"lean/{name}_rows", data.crop_rows)
         if data.curriculum_progress is not None or (
             loader is not None and loader.extra_sources
         ):

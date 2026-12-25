@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -74,6 +75,13 @@ class SupervisionModalityConfig(Config):
             in ``class_values`` (e.g. WorldCover 0) is ignored rather than learned
             as a real class. None (default) keeps nearest-value matching for every
             pixel.
+        class_weights: For classification only. If set (one per class, in
+            ``class_values`` order), each valid pixel's cross-entropy is multiplied by
+            its class's weight and the loss stays a sum over the valid pixels divided
+            by their count, so weights with mean 1 over the training pixels keep the
+            loss scale (e.g. class-balanced weights, inverse training frequency to a
+            power: :func:`class_balance_weights`). The unweighted loss is then also
+            reported as ``<modality>_unweighted``. None (default): every pixel 1.
     """
 
     task_type: str  # stored as str for OmegaConf compat; coerced to SupervisionTaskType in __post_init__
@@ -85,6 +93,7 @@ class SupervisionModalityConfig(Config):
     regression_loss_type: str = "mse"
     mask_negatives: bool = False
     class_match_tolerance: float | None = None
+    class_weights: list[float] | None = None
 
     def __post_init__(self) -> None:
         """Validate and coerce task_type."""
@@ -95,6 +104,14 @@ class SupervisionModalityConfig(Config):
             and self.class_values is None
         ):
             raise ValueError("class_values must be provided for classification tasks")
+        if self.class_weights is not None:
+            if self.task_type != SupervisionTaskType.CLASSIFICATION:
+                raise ValueError("class_weights are for classification tasks only")
+            if len(self.class_weights) != self.num_output_channels:
+                raise ValueError(
+                    f"class_weights has {len(self.class_weights)} entries, the head "
+                    f"{self.num_output_channels} classes"
+                )
         if self.regression_loss_type not in ("mse", "l1"):
             raise ValueError(
                 f"regression_loss_type must be 'mse' or 'l1', got "
@@ -178,6 +195,14 @@ class SupervisionHead(nn.Module):
                 self.register_buffer(
                     f"_class_values_{name}",
                     torch.tensor(cfg.class_values, dtype=torch.float32),
+                )
+            if cfg.class_weights is not None:
+                # Not persistent: the weights live in the config, and checkpoints keep
+                # the same keys with or without them.
+                self.register_buffer(
+                    f"_class_weights_{name}",
+                    torch.tensor(cfg.class_weights, dtype=torch.float32),
+                    persistent=False,
                 )
         # Training speed-up (set by the train module; no parameters change): predict
         # straight at the target resolution, see _direct_prediction. The per-axis
@@ -316,6 +341,10 @@ class SupervisionHead(nn.Module):
         """Retrieve the cached class_values buffer for a modality."""
         return getattr(self, f"_class_values_{name}")
 
+    def get_class_weights(self, name: str) -> Tensor | None:
+        """The per-class loss weights of a modality (None: unweighted)."""
+        return getattr(self, f"_class_weights_{name}", None)
+
     @staticmethod
     def _maybe_interpolate_to_target(
         output: Tensor, raw_target: Tensor | None
@@ -389,13 +418,16 @@ def _compute_per_modality_losses(
     predictions: dict[str, Tensor],
     batch: MaskedOlmoEarthSample,
     supervision_head: SupervisionHead,
+    unweighted: dict[str, Tensor] | None = None,
 ) -> dict[str, Tensor]:
     """Compute per-modality supervision losses (non-detached, unweighted).
 
     Returns a dict of raw loss values suitable for external weighting.
     Each loss is a mean over the valid pixels; a modality whose target is absent
     or entirely missing-valued contributes a zero loss that still depends on
-    ``pred`` so that FSDP sees gradients for all parameters.
+    ``pred`` so that FSDP sees gradients for all parameters. A classification head
+    with ``class_weights`` returns its class-weighted loss; with ``unweighted`` given,
+    its plain mean cross-entropy is stored there (detached), keyed by modality.
     """
     modality_configs = supervision_head.modality_configs
     first_pred = next(iter(predictions.values()))
@@ -419,13 +451,16 @@ def _compute_per_modality_losses(
 
         if cfg.task_type == SupervisionTaskType.CLASSIFICATION:
             class_values = supervision_head.get_class_values(name)
-            loss = _classification_loss(
+            loss, plain = _classification_loss_and_unweighted(
                 pred,
                 raw_target,
                 valid_mask,
                 class_values,
                 class_match_tolerance=cfg.class_match_tolerance,
+                class_weights=supervision_head.get_class_weights(name),
             )
+            if plain is not None and unweighted is not None:
+                unweighted[name] = plain
         elif cfg.task_type == SupervisionTaskType.BINARY_CLASSIFICATION:
             loss = _binary_classification_loss(
                 pred, raw_target, valid_mask, pos_weight=cfg.pos_weight
@@ -463,7 +498,10 @@ def compute_supervision_loss(
         total_loss: Weighted sum of per-modality losses.
         per_modality_losses: Dict of unweighted per-modality loss values (detached).
     """
-    raw_losses = _compute_per_modality_losses(predictions, batch, supervision_head)
+    unweighted: dict[str, Tensor] = {}
+    raw_losses = _compute_per_modality_losses(
+        predictions, batch, supervision_head, unweighted
+    )
     modality_configs = supervision_head.modality_configs
     first_pred = next(iter(predictions.values()))
     device = first_pred.device
@@ -474,6 +512,9 @@ def compute_supervision_loss(
     for name, loss in raw_losses.items():
         per_modality_losses[name] = loss.detach()
         total_loss = total_loss + modality_configs[name].weight * loss
+    # Class-weighted heads: also their plain cross-entropy, comparable across runs.
+    for name, loss in unweighted.items():
+        per_modality_losses[f"{name}_unweighted"] = loss
 
     return total_loss, per_modality_losses
 
@@ -501,19 +542,89 @@ def _masked_mean(values: Tensor, valid: Tensor) -> Tensor:
     return values.where(valid, 0.0).sum() / valid.sum().clamp(min=1)
 
 
+def class_balance_weights(
+    class_counts: list[float] | np.ndarray, power: float, cap: float | None = None
+) -> list[float]:
+    """Class-balanced loss weights: inverse training frequency to ``power``, mean 1.
+
+    ``w_c = f_c^-power`` with ``f_c`` the class's share of the training pixels, scaled
+    so the mean weight over the training pixels, ``sum_c f_c w_c``, is 1 (a weighted
+    loss keeps its scale in expectation); a class with no training pixel gets the
+    largest weight of the others. ``cap``: no weight above ``cap`` (in units of that
+    mean): the weights are clipped and the others rescaled until both hold (water
+    filling), so the largest weight is the cap when it binds. ``power`` 0 gives every
+    class 1.
+    """
+    counts = np.asarray(class_counts, dtype=np.float64)
+    if counts.ndim != 1 or (counts < 0).any() or counts.sum() <= 0:
+        raise ValueError("class_counts must be non-negative with a positive sum")
+    if power < 0:
+        raise ValueError(f"power must be >= 0, got {power}")
+    if cap is not None and cap < 1:
+        raise ValueError(f"cap must be >= 1 (the mean weight), got {cap}")
+    freq = counts / counts.sum()
+    seen = freq > 0
+    weights = np.zeros_like(freq)
+    weights[seen] = freq[seen] ** -power
+    weights[~seen] = weights[seen].max()
+    weights /= (freq * weights).sum()
+    if cap is not None:
+        # Clip at the cap and rescale the others so the mean stays 1, until none is
+        # above the cap (each round caps at least one more class, so it ends).
+        for _ in range(len(weights) + 1):
+            capped = weights >= cap
+            free_mass = 1.0 - cap * freq[capped].sum()
+            rest = (freq * weights)[~capped].sum()
+            if free_mass <= 0 or rest <= 0:
+                # Everything is capped: the cap is the mean, every class 1.
+                weights = np.ones_like(weights)
+                break
+            weights = np.where(capped, cap, weights * free_mass / rest)
+            if (weights <= cap * (1 + 1e-12)).all():
+                break
+        weights = np.minimum(weights, cap)
+    return [float(w) for w in weights]
+
+
 def _classification_loss(
     pred: Tensor,
     raw_target: Tensor,
     valid_mask: Tensor,
     class_values: Tensor,
     class_match_tolerance: float | None = None,
+    class_weights: Tensor | None = None,
 ) -> Tensor:
     """Cross-entropy loss for single-band categorical modalities.
 
     Converts normalized float targets to integer class indices using
     class_values as the lookup table (nearest-value matching). With
     ``class_match_tolerance``, pixels farther than that from every class value
-    are dropped from the loss.
+    are dropped from the loss. With ``class_weights`` (one per class), each pixel's
+    cross-entropy is multiplied by its class's weight, still divided by the number of
+    valid pixels.
+    """
+    return _classification_loss_and_unweighted(
+        pred,
+        raw_target,
+        valid_mask,
+        class_values,
+        class_match_tolerance=class_match_tolerance,
+        class_weights=class_weights,
+    )[0]
+
+
+def _classification_loss_and_unweighted(
+    pred: Tensor,
+    raw_target: Tensor,
+    valid_mask: Tensor,
+    class_values: Tensor,
+    class_match_tolerance: float | None = None,
+    class_weights: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None]:
+    """:func:`_classification_loss`, plus the unweighted loss when class-weighted.
+
+    The second value is the plain mean cross-entropy (detached) when
+    ``class_weights`` is given, else None.
     """
     class_values = class_values.to(dtype=raw_target.dtype)
     # raw_target: [B, H, W, 1] -> [B, H, W]
@@ -531,7 +642,11 @@ def _classification_loss(
         pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"
     )
     valid = valid_mask.flatten()
-    return _masked_mean(loss, valid).to(pred.dtype)
+    if class_weights is None:
+        return _masked_mean(loss, valid).to(pred.dtype), None
+    weighted = loss * class_weights.to(loss.dtype)[target_indices.flatten()]
+    unweighted = _masked_mean(loss.detach(), valid).to(pred.dtype)
+    return _masked_mean(weighted, valid).to(pred.dtype), unweighted
 
 
 def _binary_classification_loss(

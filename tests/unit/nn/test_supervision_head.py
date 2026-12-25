@@ -24,6 +24,7 @@ from olmoearth_pretrain.nn.supervision_head import (
     _build_band_valid_mask,
     _build_valid_mask,
     _classification_loss,
+    class_balance_weights,
     compute_supervision_loss,
 )
 
@@ -663,3 +664,116 @@ class TestBinaryClassificationBandMask:
         torch.testing.assert_close(
             per_mod["worldcereal"].float(), expected.float(), rtol=1e-4, atol=1e-5
         )
+
+
+class TestClassWeights:
+    """Class-balanced classification loss (``class_weights``; default off)."""
+
+    VALUES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0]
+
+    def _cfg(self, class_weights: list[float] | None) -> dict:
+        return {
+            "worldcover": SupervisionModalityConfig(
+                task_type=SupervisionTaskType.CLASSIFICATION,
+                num_output_channels=11,
+                weight=0.1,
+                class_values=self.VALUES,
+                class_weights=class_weights,
+            ),
+        }
+
+    def test_balance_weights_mean_one_and_capped(self) -> None:
+        """Inverse frequency to the power, mean 1 over the pixels, capped, unseen max."""
+        counts = np.array([1000.0, 100.0, 10.0, 1.0, 0.0])
+        freq = counts / counts.sum()
+        w = np.array(class_balance_weights(counts, power=0.5))
+        assert (freq * w).sum() == pytest.approx(1.0)
+        np.testing.assert_allclose(w[:4] / w[0], np.sqrt(1000.0 / counts[:4]))
+        assert w[4] == pytest.approx(w[3])  # a class never seen gets the largest
+        capped = np.array(class_balance_weights(counts, power=1.0, cap=3.0))
+        assert capped.max() == pytest.approx(3.0)
+        assert (freq * capped).sum() == pytest.approx(1.0)
+        assert (np.diff(capped[:4]) >= 0).all()  # rarer never weighs less
+        np.testing.assert_allclose(class_balance_weights(counts, power=0.0), 1.0)
+        for bad in ({"power": -1.0}, {"power": 1.0, "cap": 0.5}):
+            with pytest.raises(ValueError):
+                class_balance_weights(counts, **bad)  # type: ignore[arg-type]
+
+    def test_config_validation(self) -> None:
+        """One weight per class, classification only."""
+        with pytest.raises(ValueError):
+            self._cfg([1.0] * 10)
+        with pytest.raises(ValueError):
+            SupervisionModalityConfig(
+                task_type=SupervisionTaskType.REGRESSION,
+                num_output_channels=1,
+                class_weights=[1.0],
+            )
+
+    def test_weighted_loss_matches_manual_and_logs_unweighted(self) -> None:
+        """Weighted CE = sum(w_y * ce) / n_valid; the plain CE is logged next to it."""
+        torch.manual_seed(0)
+        weights = [float(i + 1) for i in range(11)]
+        head = SupervisionHead(
+            self._cfg(weights), embedding_dim=D, max_patch_size=MAX_PATCH_SIZE
+        )
+        plain_head = SupervisionHead(
+            self._cfg(None), embedding_dim=D, max_patch_size=MAX_PATCH_SIZE
+        )
+        pred = torch.randn(B, H_PIX, W_PIX, 1, 11)
+        batch = _make_batch_with_worldcover()
+        # Some missing pixels.
+        wc = batch.worldcover.clone()  # type: ignore[union-attr]
+        wc[0, :3] = MISSING_VALUE
+        batch = batch._replace(worldcover=wc)
+        total, per_mod = compute_supervision_loss({"worldcover": pred}, batch, head)
+        plain_total, plain_mod = compute_supervision_loss(
+            {"worldcover": pred}, batch, plain_head
+        )
+        target = (
+            (wc[..., 0, 0].unsqueeze(-1) - torch.tensor(self.VALUES)).abs().argmin(-1)
+        )
+        valid = wc[..., 0, 0] != MISSING_VALUE
+        ce = F.cross_entropy(
+            pred.reshape(-1, 11), target.reshape(-1), reduction="none"
+        ).reshape(valid.shape)
+        w = torch.tensor(weights)[target]
+        expected = (ce * w)[valid].sum() / valid.sum()
+        assert per_mod["worldcover"].item() == pytest.approx(expected.item(), rel=1e-5)
+        assert total.item() == pytest.approx(0.1 * expected.item(), rel=1e-5)
+        assert per_mod["worldcover_unweighted"].item() == pytest.approx(
+            ce[valid].mean().item(), rel=1e-5
+        )
+        assert plain_mod["worldcover"].item() == pytest.approx(
+            per_mod["worldcover_unweighted"].item(), rel=1e-6
+        )
+        # Off: no extra metric, the loss as before.
+        assert set(plain_mod) == {"worldcover"}
+        assert plain_total.item() == pytest.approx(
+            0.1 * ce[valid].mean().item(), rel=1e-5
+        )
+
+    def test_unit_weights_equal_unweighted(self) -> None:
+        """All-ones weights give exactly the unweighted loss."""
+        torch.manual_seed(1)
+        pred = torch.randn(B, H_PIX, W_PIX, 1, 11)
+        target = _make_batch_with_worldcover().worldcover
+        assert target is not None
+        args = (pred, target, _build_valid_mask(target), torch.tensor(self.VALUES))
+        torch.testing.assert_close(
+            _classification_loss(*args, class_weights=torch.ones(11)),
+            _classification_loss(*args),
+        )
+
+    def test_weights_are_not_in_the_state_dict(self) -> None:
+        """Checkpoints keep the same keys with or without class weights."""
+        weighted = SupervisionHead(
+            self._cfg([2.0] * 11), embedding_dim=D, max_patch_size=MAX_PATCH_SIZE
+        )
+        plain = SupervisionHead(
+            self._cfg(None), embedding_dim=D, max_patch_size=MAX_PATCH_SIZE
+        )
+        assert set(weighted.state_dict()) == set(plain.state_dict())
+        assert weighted.get_class_weights("worldcover") is not None
+        assert plain.get_class_weights("worldcover") is None
+        weighted.load_state_dict(plain.state_dict())

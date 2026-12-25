@@ -90,7 +90,19 @@ cropland pixel fraction (``<set>/stats/row_stats.npz``, from
 ``crop3`` (rows with ``crop_frac >= FR_LEAN_CROP_THRESHOLD``, default 0.1, drawn 2x / 3x
 as often), ``cropmix`` (half of every step from those rows, half uniform),
 ``uniform`` (the default order, but log ``lean/crop_frac``). Unset: the original
-uniform order.
+uniform order. ``FR_LEAN_ROW_WEIGHTS=rarecrop[<k>]`` (default k 4) instead draws rows
+holding rare fine crop classes (CDL orchards, grapes, fruits/vegetables, berries,
+sorghum, sunflower, barley, triticale, small grains, pulses, other crops) up to k times
+per epoch by their inverse-square-root-frequency rarity score
+(``<set>/stats/rarecrop_stats.npz`` from ``compact_rarecrop_stats.py``;
+``FR_LEAN_RARE_STATS`` overrides the path, ``FR_LEAN_RARE_SAT``, default 0.1, is the
+score that earns the full k); steps log ``lean/rare_frac`` and ``lean/rare_rows``.
+
+CDL class balance (default off; ``SupervisionModalityConfig.class_weights``):
+``FR_SUP_CLASS_BALANCE=<power>`` (e.g. 0.5) weights each pixel of the CDL supervision
+head's cross-entropy by its class's inverse training frequency to that power
+(``recipe_common.apply_sup_class_balance``; capped at ``FR_SUP_CLASS_BALANCE_CAP``,
+default 10, times the mean; mean weight 1 over the training pixels).
 
 S2-only encoder dropout (default off; ``LeanLatentMIMTrainModuleConfig.s2_only_prob``):
 ``FR_LEAN_S2ONLY_P=<p>`` (e.g. 0.25) gives the online encoder only Sentinel-2 in a
@@ -164,7 +176,10 @@ from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     CompactSourceConfig,
     LeanDataLoaderConfig,
 )
-from olmoearth_pretrain.data.row_weights import DEFAULT_CROP_THRESHOLD  # noqa: E402
+from olmoearth_pretrain.data.row_weights import (  # noqa: E402
+    DEFAULT_CROP_THRESHOLD,
+    DEFAULT_RARE_SATURATION,
+)
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
 from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     BUCKET_PRESETS,
@@ -319,6 +334,10 @@ def build_dataloader_config(
         row_stats_path=os.environ.get("FR_LEAN_ROW_STATS") or None,
         crop_threshold=float(
             os.environ.get("FR_LEAN_CROP_THRESHOLD", DEFAULT_CROP_THRESHOLD)
+        ),
+        rare_stats_path=os.environ.get("FR_LEAN_RARE_STATS") or None,
+        rare_saturation=float(
+            os.environ.get("FR_LEAN_RARE_SAT", DEFAULT_RARE_SATURATION)
         ),
         fast_mock_batches=_env_flag("FR_LEAN_FAST_MOCK", False),
         local_io_threads=local_io_threads(),

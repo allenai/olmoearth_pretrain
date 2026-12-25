@@ -41,14 +41,18 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 ``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``),
 ``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
 ``FR_SELF_TARGET_AT=<f>`` (the head for the lean path's self-snapshot target;
-``lean_common`` reads the rest of ``FR_SELF_TARGET_*``).
+``lean_common`` reads the rest of ``FR_SELF_TARGET_*``), ``FR_SUP_CLASS_BALANCE=<power>``
+(class-balanced CDL supervision loss, :func:`apply_sup_class_balance`).
 QK-norm, the activation and the content queries change the model, so final-eval jobs
 need them too (see :func:`apply_model_options`).
 """
 
+import logging
 import os
 import sys
 from pathlib import Path
+
+import numpy as np
 
 # The official recipes live in scripts/official.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "official"))
@@ -56,11 +60,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "official"))
 from olmo_core.train.common import Duration  # noqa: E402
 from v1_3 import base as v13  # noqa: E402
 
+from olmoearth_pretrain.data.constants import Modality  # noqa: E402
+from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
+from olmoearth_pretrain.data.row_weights import RARE_STATS_NAME  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
 from olmoearth_pretrain.nn.location_token_distillation_head import (  # noqa: E402
     LocationTokenDistillationHeadConfig,
 )
+from olmoearth_pretrain.nn.supervision_head import class_balance_weights  # noqa: E402
 from olmoearth_pretrain.train.muon import MuonAdamWConfig  # noqa: E402
 from olmoearth_pretrain.train.time_budget import (  # noqa: E402
     TimeBudgetCallback,
@@ -70,6 +78,8 @@ from olmoearth_pretrain.train.time_budget import (  # noqa: E402
 from olmoearth_pretrain.train.weight_ema import (  # noqa: E402
     WeightEMACallback,
 )
+
+logger = logging.getLogger(__name__)
 
 H5_705 = (
     "/weka/dfive-default/helios/dataset/osm_sampling_h5_20261219/"
@@ -156,6 +166,9 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     encoder's output width; built from a forked RNG, so every other weight is
     initialized as without it). Training only: a model rebuilt without it loads the
     checkpoint (the extra head is ignored).
+    ``FR_SUP_CLASS_BALANCE=<power>`` (:func:`apply_sup_class_balance`): class-balanced
+    weights in the CDL supervision head's cross-entropy. Training only (a loss
+    weighting; no parameter or checkpoint key changes).
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -213,8 +226,74 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
             pooler.content_query_hidden = int(os.environ["FR_POOLER_CONTENT_Q_HIDDEN"])
         if os.environ.get("FR_POOLER_CONTENT_Q_DROP"):
             pooler.content_query_dropout = float(os.environ["FR_POOLER_CONTENT_Q_DROP"])
+    apply_sup_class_balance(config)
     for path, value in _model_set_overrides():
         _set_dotted(config, path, value)
+    return config
+
+
+# The supervised CDL head the class balance applies to.
+SUP_CLASS_BALANCE_MODALITY = Modality.CDL.name
+DEFAULT_SUP_CLASS_BALANCE_CAP = 10.0
+
+
+def sup_class_counts(class_values: list[float], code_px: np.ndarray) -> np.ndarray:
+    """Training pixels per head class from per-code pixel counts (``[256]``, raw CDL).
+
+    Each raw code goes to the class the loss assigns it: the nearest normalized class
+    value (the first on a tie), as ``supervision_head._classification_loss`` does.
+    """
+    codes = np.arange(len(code_px))
+    normalized = np.asarray(
+        normalize_class_codes(Modality.CDL, codes.tolist()), dtype=np.float32
+    )
+    values = np.asarray(class_values, dtype=np.float32)
+    nearest = np.abs(normalized[:, None] - values[None, :]).argmin(axis=1)
+    return np.bincount(
+        nearest, weights=np.asarray(code_px, dtype=np.float64), minlength=len(values)
+    )
+
+
+def apply_sup_class_balance(config: LatentMIMConfig) -> LatentMIMConfig:
+    """``FR_SUP_CLASS_BALANCE=<power>``: class-balanced CDL supervision loss (default off).
+
+    Each valid pixel of the CDL head's cross-entropy is weighted by its class's inverse
+    training-pixel frequency to ``power`` (e.g. 0.5: inverse square root; 1: fully
+    balanced), with mean weight 1 over the training pixels, capped at
+    ``FR_SUP_CLASS_BALANCE_CAP`` (default 10) times that mean
+    (``supervision_head.class_balance_weights``). The frequencies are the per-code pixel
+    counts ``cdl_code_px`` of the training set, ``FR_SUP_CLASS_COUNTS`` (default
+    ``<FR_LEAN_COMPACT_DIR or fr_c32>/stats/rarecrop_stats.npz``, from
+    ``compact_rarecrop_stats.py``). The step then logs ``supervision/cdl`` (weighted)
+    and ``supervision/cdl_unweighted``. Unset, empty or 0: unchanged.
+    """
+    value = os.environ.get("FR_SUP_CLASS_BALANCE", "").strip()
+    if value.lower() in ("", "0", "off", "none"):
+        return config
+    power = float(value)
+    if power <= 0:
+        raise ValueError(f"FR_SUP_CLASS_BALANCE must be > 0, got {value!r}")
+    sup = config.supervision_head_config
+    if sup is None or SUP_CLASS_BALANCE_MODALITY not in sup.modality_configs:
+        raise ValueError("FR_SUP_CLASS_BALANCE needs the CDL supervision head")
+    head = sup.modality_configs[SUP_CLASS_BALANCE_MODALITY]
+    assert head.class_values is not None
+    path = os.environ.get("FR_SUP_CLASS_COUNTS") or os.path.join(
+        os.environ.get("FR_LEAN_COMPACT_DIR", COMPACT_C32), "stats", RARE_STATS_NAME
+    )
+    with np.load(path) as stats:
+        code_px = np.asarray(stats["cdl_code_px"])
+    cap = float(
+        os.environ.get("FR_SUP_CLASS_BALANCE_CAP") or DEFAULT_SUP_CLASS_BALANCE_CAP
+    )
+    counts = sup_class_counts(head.class_values, code_px)
+    head.class_weights = class_balance_weights(counts, power, cap)
+    weights = np.asarray(head.class_weights)
+    logger.info(
+        f"FR_SUP_CLASS_BALANCE={power:g} (cap {cap:g}, counts {path}): CDL class "
+        f"weights {weights.min():.2f}..{weights.max():.2f}, "
+        f"{int((weights >= cap * (1 - 1e-9)).sum())} of {len(weights)} classes capped"
+    )
     return config
 
 

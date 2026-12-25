@@ -22,8 +22,9 @@ gather, missing-value fill and masking all happen on the GPU in the train module
 
 The epoch's row order is a seeded uniform permutation of the main set's rows, or, with
 opt-in per-row sampling weights (``LeanDataLoaderConfig.row_weights``,
-:mod:`olmoearth_pretrain.data.row_weights`), an order that draws cropland rows more
-often, from the set's precomputed per-row map statistics.
+:mod:`olmoearth_pretrain.data.row_weights`), an order that draws cropland rows (or rows
+with rare fine crop classes) more often, from the set's precomputed per-row map
+statistics.
 
 The RAM copy can load in the background (``CompactSourceConfig.background_load``) while
 the model is built, compiled and captured, with ``O_DIRECT`` reads; a row a batch needs
@@ -75,10 +76,14 @@ from olmoearth_pretrain.data.constants import MAX_SEQUENCE_LENGTH, Modality
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig
 from olmoearth_pretrain.data.row_weights import (
     DEFAULT_CROP_THRESHOLD,
+    DEFAULT_RARE_SATURATION,
     RowSampler,
+    default_rare_stats_path,
     default_row_stats_path,
     load_crop_frac,
+    load_rare_stats,
     parse_row_weights,
+    rare_repeats,
 )
 from olmoearth_pretrain.train.lean.buckets import (
     BUCKET_PRESETS,
@@ -1453,9 +1458,12 @@ class LeanRawBatch:
     # curriculum).
     curriculum_progress: float | None = None
     # With row weights (statistics loaded): mean cropland pixel fraction of the rows,
-    # and the share of rows at or above the cropland threshold (None: not known).
+    # and the share of rows at or above the cropland threshold (None: not known). For
+    # the rarecrop scheme (row_stat_name "rare"): mean rare-crop pixel fraction and
+    # share of upweighted rows.
     crop_frac: float | None = None
     crop_rows: float | None = None
+    row_stat_name: str = "crop"
     # Gradient accumulation: equal consecutive row blocks, one per microbatch.
     num_microbatches: int = 1
 
@@ -1527,11 +1535,15 @@ class LeanDataLoader(DataLoaderBase):
     ``row_weights`` (default None: the uniform permutation of the main set's rows, the
     loader's original order) names a per-row sampling scheme of
     :mod:`olmoearth_pretrain.data.row_weights` (``uniform``, ``crop<k>``,
-    ``cropmix[<pct>]``) over the main set's rows, from the set's per-row cropland
-    fractions (``row_stats_path``, default ``<compact_dir>/stats/row_stats.npz``; a row
-    is cropland at ``crop_frac >= crop_threshold``). The scheme sets each epoch's row
+    ``cropmix[<pct>]``, ``rarecrop[<k>]``) over the main set's rows, from the set's
+    per-row cropland fractions (``row_stats_path``, default
+    ``<compact_dir>/stats/row_stats.npz``; a row is cropland at ``crop_frac >=
+    crop_threshold``) or, for ``rarecrop``, its per-row rare-crop scores
+    (``rare_stats_path``, default ``<compact_dir>/stats/rarecrop_stats.npz``; full
+    weight at ``rare_score >= rare_saturation``). The scheme sets each epoch's row
     order (a function of seed and epoch, so resumable); each step then records its
-    rows' cropland fraction. Buckets that read an extra source are not reweighted.
+    rows' cropland (or rare-crop) fraction. Buckets that read an extra source are not
+    reweighted.
 
     ``grad_accum_steps`` (default 1): microbatches per step (see the module docstring);
     ``global_batch_size`` must be a multiple of it.
@@ -1568,6 +1580,8 @@ class LeanDataLoader(DataLoaderBase):
         grad_accum_steps: int = 1,
         fast_mock_batches: bool = False,
         local_io_threads: int | None = None,
+        rare_stats_path: str | None = None,
+        rare_saturation: float = DEFAULT_RARE_SATURATION,
     ) -> None:
         """Create the loader; see :class:`LeanDataLoaderConfig`."""
         super().__init__(
@@ -1651,7 +1665,25 @@ class LeanDataLoader(DataLoaderBase):
         self._extra_perms: dict[str, np.ndarray] = {}
         self.row_sampler: RowSampler | None = None
         scheme = parse_row_weights(row_weights)
-        if scheme is not None:
+        if scheme is not None and scheme.rare_repeat:
+            source.prepare()  # no-op when prepared
+            assert source.sample_indices is not None
+            stats_path = rare_stats_path or default_rare_stats_path(source.compact_dir)
+            rare_frac, rare_score = load_rare_stats(
+                stats_path, source.num_rows, source.meta.get("build_id")
+            )
+            self.row_sampler = RowSampler(
+                scheme,
+                rare_frac[source.sample_indices],
+                threshold=rare_saturation,
+                batch_size=global_batch_size,
+                repeats=rare_repeats(
+                    rare_score[source.sample_indices],
+                    scheme.rare_repeat,
+                    rare_saturation,
+                ),
+            )
+        elif scheme is not None:
             source.prepare()  # no-op when prepared
             assert source.sample_indices is not None
             stats_path = row_stats_path or default_row_stats_path(source.compact_dir)
@@ -1664,6 +1696,7 @@ class LeanDataLoader(DataLoaderBase):
                 threshold=crop_threshold,
                 batch_size=global_batch_size,
             )
+        if self.row_sampler is not None:
             logger.info(
                 f"lean loader: {self.row_sampler.describe()} (statistics: {stats_path})"
             )
@@ -1705,15 +1738,16 @@ class LeanDataLoader(DataLoaderBase):
                 if self.extra_sources
                 else {}
             ),
-            **(
-                {
-                    "row_weights": self.row_sampler.scheme.name,
-                    "crop_threshold": self.row_sampler.threshold,
-                }
-                if self.row_sampler is not None
-                else {}
-            ),
+            **self._row_weight_state(),
         }
+
+    def _row_weight_state(self) -> dict[str, Any]:
+        """The row-weight scheme's entries of :meth:`state_dict` (none when off)."""
+        sampler = self.row_sampler
+        if sampler is None:
+            return {}
+        key = "rare_saturation" if sampler.scheme.rare_repeat else "crop_threshold"
+        return {"row_weights": sampler.scheme.name, key: sampler.threshold}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Resume from :meth:`state_dict`."""
@@ -1722,16 +1756,13 @@ class LeanDataLoader(DataLoaderBase):
         extra = {name: src.fingerprint for name, src in self.extra_sources.items()}
         if state_dict.get("extra_source_fingerprints", {}) != extra:
             logger.warning("Restoring lean loader state with different extra sources")
-        sampler = self.row_sampler
-        if state_dict.get("row_weights") != (sampler and sampler.scheme.name) or (
-            sampler is not None
-            and state_dict.get("crop_threshold") != sampler.threshold
-        ):
+        current = self._row_weight_state()
+        keys = ("row_weights", "crop_threshold", "rare_saturation")
+        saved = {k: state_dict[k] for k in keys if k in state_dict}
+        if saved != current:
             logger.warning(
                 "Restoring lean loader state with different row weights: saved "
-                f"{state_dict.get('row_weights')!r} (threshold "
-                f"{state_dict.get('crop_threshold')}), now "
-                f"{sampler and sampler.scheme.name!r}"
+                f"{saved}, now {current}"
             )
         self.seed = state_dict["seed"]
         self.batches_processed = state_dict["batches_processed"]
@@ -2100,6 +2131,7 @@ class LeanDataLoader(DataLoaderBase):
             batch.data.crop_frac, batch.data.crop_rows = self.row_sampler.batch_stats(
                 rows
             )
+            batch.data.row_stat_name = self.row_sampler.stat_name
         return batch
 
     def _synthetic_batch(self, bucket_index: int) -> LeanBatch:
@@ -2177,12 +2209,18 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             (``olmoearth_pretrain.data.row_weights``): ``uniform`` (original order, logs
             the cropland fraction), ``crop<k>`` (cropland rows k times as often, e.g.
             ``crop2``), ``cropmix`` / ``cropmix<pct>`` (half / pct% of each step from
-            cropland rows). None (default) or ``"none"``: the original uniform order,
-            no statistics read.
+            cropland rows), ``rarecrop`` / ``rarecrop<k>`` (rows with rare fine crop
+            classes up to k times as often, default 4). None (default) or ``"none"``:
+            the original uniform order, no statistics read.
         row_stats_path: The set's per-row statistics
             (``scripts/fast_recipe/compact_row_stats.py``). None:
             ``<compact_dir>/stats/row_stats.npz``.
         crop_threshold: A row with ``crop_frac >= crop_threshold`` is a cropland row.
+        rare_stats_path: The set's per-row rare-crop scores for ``rarecrop``
+            (``scripts/fast_recipe/compact_rarecrop_stats.py``). None:
+            ``<compact_dir>/stats/rarecrop_stats.npz``.
+        rare_saturation: ``rarecrop``: the rare-crop score that earns the full k
+            draws (:func:`~olmoearth_pretrain.data.row_weights.rare_repeats`).
         grad_accum_steps: Gradient accumulation: microbatches per optimizer step
             (recipes: ``FR_LEAN_ACCUM``). ``global_batch_size`` stays the samples per
             step and must be a multiple; each microbatch is ``global_batch_size /
@@ -2213,6 +2251,8 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
     grad_accum_steps: int = 1
     fast_mock_batches: bool = False
     local_io_threads: int | None = None
+    rare_stats_path: str | None = None
+    rare_saturation: float = DEFAULT_RARE_SATURATION
 
     def resolved_buckets(self) -> list[LeanBucket]:
         """The bucket list in use, with ``bucket_max_location_queries`` applied."""
@@ -2259,4 +2299,6 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             grad_accum_steps=self.grad_accum_steps,
             fast_mock_batches=self.fast_mock_batches,
             local_io_threads=self.local_io_threads,
+            rare_stats_path=self.rare_stats_path,
+            rare_saturation=self.rare_saturation,
         )
