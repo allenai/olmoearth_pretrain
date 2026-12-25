@@ -312,6 +312,16 @@ V13_LIKE_WIDE2: list[LeanBucket] = [
         if b.source == WIDE_SOURCE
     ),
 ]
+# ``v13_like_wide`` with four times the weight on its 64 px set buckets (~36% of the
+# steps wide): does a larger 64 px share keep moving catalog PASTIS? Untimed.
+V13_LIKE_WIDE4: list[LeanBucket] = [
+    *(dataclasses.replace(b) for b in V13_LIKE),
+    *(
+        dataclasses.replace(b, weight=4 * b.weight)
+        for b in V13_LIKE_WIDE
+        if b.source == WIDE_SOURCE
+    ),
+]
 # ``v13_like_wide`` plus 64 px buckets with more timesteps, toward the catalog PASTIS
 # geometry (64x64 px, 12 months, ps4: 16x16 x 12 tokens per band set): g16 x 6 t at
 # 1/8 of the batch and g16 x 12 t at 1/16, one location query per token. Untimed.
@@ -330,6 +340,7 @@ BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "eval_ps124_heavy": EVAL_PS124_HEAVY,
     "v13_like_wide": V13_LIKE_WIDE,
     "v13_like_wide2": V13_LIKE_WIDE2,
+    "v13_like_wide4": V13_LIKE_WIDE4,
     "v13_like_wide_t": V13_LIKE_WIDE_T,
 }
 
