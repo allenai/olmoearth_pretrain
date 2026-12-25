@@ -117,6 +117,10 @@ class EvalResult:
             if class_idx is None:
                 raise ValueError("class_idx is required when metric is CLASS_F1")
             return f"f1_class_{class_idx}"
+        if metric == EvalMetric.PRAUC and class_idx is not None:
+            # One class's average precision (e.g. the positive class of a binary
+            # task) instead of the mean over classes.
+            return f"prauc_class_{class_idx}"
         return metric.value
 
     def with_primary_metric(
@@ -204,6 +208,7 @@ class EvalResult:
         per_class_f1: list[float] | None = None,
         auroc: float | None = None,
         prauc: float | None = None,
+        per_class_prauc: list[float] | None = None,
         primary_metric: EvalMetric | None = None,
         primary_metric_class: int | None = None,
     ) -> EvalResult:
@@ -222,6 +227,9 @@ class EvalResult:
         if per_class_f1 is not None:
             for i, score in enumerate(per_class_f1):
                 metrics[f"f1_class_{i}"] = score
+        if per_class_prauc is not None:
+            for i, score in enumerate(per_class_prauc):
+                metrics[f"prauc_class_{i}"] = score
         if primary_metric is None:
             primary_metric = EvalMetric.MIOU
         resolved_key = cls._resolve_metric_key(primary_metric, primary_metric_class)
@@ -385,6 +393,13 @@ def segmentation_metrics(
     one_hot = _indices_to_one_hot(labels_np[valid_mask], num_classes)
     auroc = _macro_binary_score(valid_scores, one_hot, roc_auc_score)
     prauc = _macro_binary_score(valid_scores, one_hot, average_precision_score)
+    # ``prauc`` is the mean of these; a class absent from the labels gives NaN.
+    per_class_prauc = [
+        _macro_binary_score(
+            valid_scores[:, [c]], one_hot[:, [c]], average_precision_score
+        )
+        for c in range(num_classes)
+    ]
 
     # Per-class statistics from confusion matrix
     # confusion[i, j] = number of pixels with true label i predicted as j
@@ -435,6 +450,7 @@ def segmentation_metrics(
         per_class_f1=per_class_f1.tolist(),
         auroc=auroc,
         prauc=prauc,
+        per_class_prauc=per_class_prauc,
         primary_metric=primary_metric,
         primary_metric_class=primary_metric_class,
     )

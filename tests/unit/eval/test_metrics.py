@@ -294,7 +294,7 @@ class TestSegmentationMetrics:
             "micro_f1",
             "auroc",
             "prauc",
-        } | {f"f1_class_{i}" for i in range(num_classes)}
+        } | {f"{m}_class_{i}" for m in ("f1", "prauc") for i in range(num_classes)}
         assert set(result.metrics.keys()) == expected_keys
 
         for key in expected_keys:
@@ -545,3 +545,24 @@ class TestAurocMetrics:
             primary_metric=EvalMetric.AUROC,
         )
         assert result.metrics["auroc"] == pytest.approx(1.0)
+
+    def test_segmentation_per_class_prauc(self) -> None:
+        """prauc_class_i is class i's average precision; PRAUC + class selects it."""
+        # Pixels ranked by the class-1 score: positive, negative, negative, positive.
+        labels = torch.tensor([[[1, 0], [0, 1]]], dtype=torch.long)
+        class_1 = torch.tensor([[[0.9, 0.8], [0.3, 0.2]]])
+        scores = torch.stack([1 - class_1, class_1], dim=1)
+        result = segmentation_metrics(
+            scores.argmax(1),
+            labels,
+            num_classes=2,
+            scores=scores,
+            primary_metric=EvalMetric.PRAUC,
+            primary_metric_class=1,
+        )
+        assert result.metrics["prauc_class_1"] == pytest.approx(3 / 4)
+        assert result.metrics["prauc_class_0"] == pytest.approx(7 / 12)
+        assert result.primary_metric_key == "prauc_class_1"
+        assert result.primary == pytest.approx(3 / 4)
+        macro = result.with_primary_metric(EvalMetric.PRAUC)
+        assert macro.primary == pytest.approx((3 / 4 + 7 / 12) / 2)

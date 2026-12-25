@@ -226,7 +226,8 @@ class DownstreamTaskConfig:
     # Override the default primary metric (e.g. EvalMetric.F1 instead of ACCURACY).
     # None = use the default for the task type (accuracy for classification, miou for segmentation).
     primary_metric: EvalMetric | None = None
-    # Class index for CLASS_F1 primary metric. Required when primary_metric is CLASS_F1.
+    # Class index for a per-class primary metric: required for CLASS_F1; with PRAUC it
+    # selects that class's average precision instead of the mean over classes.
     primary_metric_class: int | None = None
     # For pretrain_subset dataset: path to training h5py data
     h5py_dir: str | None = None
