@@ -149,7 +149,7 @@ Nonlinear-phenology target (default off; ``LeanLatentMIMTrainModuleConfig.pheno_
 and adds the head's masked MSE against 100 standardized phenology descriptors of each
 location cell's pixels over their whole stored timeline (monthly NDVI / red-edge / NDMI /
 SWIR ratio / S1 curves, green-up / peak / harvest timing, amplitude, ...).
-``FR_PHENO_W`` (weight, 0.2), ``FR_PHENO_STATS`` (the statistics, default
+``FR_PHENO_W`` (weight, 0.3), ``FR_PHENO_STATS`` (the statistics, default
 ``recipe_common.PHENO_STATS``), ``FR_PHENO_CLOUD`` (``cloud_snow``, the default, ``cloud``
 or ``off``: optical observations treated as missing), ``FR_PHENO_MIN_MONTHS`` (6: valid
 calendar months a pixel's phenology scalars need). The step logs ``pheno/loss``
@@ -480,7 +480,7 @@ def pheno_settings() -> dict[str, Any]:
     on = rc.pheno_target_on()
     return dict(
         pheno_target=on,
-        pheno_weight=float(os.environ.get("FR_PHENO_W") or 0.2),
+        pheno_weight=float(os.environ.get("FR_PHENO_W") or 0.3),
         pheno_stats=(os.environ.get("FR_PHENO_STATS") or rc.PHENO_STATS)
         if on
         else None,

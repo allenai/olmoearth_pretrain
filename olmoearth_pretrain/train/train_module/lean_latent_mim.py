@@ -439,7 +439,10 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             Needs the model built with ``pheno_head_dim = PHENO_DIM`` and a loader with
             ``timeline_inputs`` (the recipes' ``FR_PHENO_TARGET`` sets all three); one
             view only.
-        pheno_weight: Weight of its masked-MSE term (added to the v1.3 losses).
+        pheno_weight: Weight of its masked-MSE term (added to the v1.3 losses). At
+            the end of a 25 min ViT-S smoke the unweighted term's encoder gradient is
+            ~0.33x the v1.3 losses' (cosine ~+0.1), so 0.3 makes it ~9% of the update
+            (``runs/fr_pheno_smoke1/grad_probe.json`` in the fast-recipe folder).
         pheno_stats: The per-feature training statistics the targets are standardized
             with (``scripts/fast_recipe/pheno_stats.py``); None: unscaled (tests).
         pheno_cloud: Optical observations treated as missing: flagged cloud or snow
@@ -487,7 +490,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     self_target_batch_frac: float = 1.0
     self_target_capture: str = "startup"
     pheno_target: bool = False
-    pheno_weight: float = 0.2
+    pheno_weight: float = 0.3
     pheno_stats: str | None = None
     pheno_cloud: str = "cloud_snow"
     pheno_min_months: int = DEFAULT_MIN_MONTHS
@@ -567,7 +570,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self_target_batch_frac: float = 1.0,
         self_target_capture: str = "startup",
         pheno_target: bool = False,
-        pheno_weight: float = 0.2,
+        pheno_weight: float = 0.3,
         pheno_stats: str | None = None,
         pheno_cloud: str = "cloud_snow",
         pheno_min_months: int = DEFAULT_MIN_MONTHS,

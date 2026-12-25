@@ -542,7 +542,12 @@ def test_zero_init_head_keeps_the_step_but_the_term(
     # The same rows and windows (the on-loader's batch adds the timeline inputs).
     plain, batch_off = lean_module(compact_dir, bucket, tiny_model(False), **EXACT)
     on, batch = lean_module(
-        compact_dir, bucket, tiny_model(True), pheno_target=True, **EXACT
+        compact_dir,
+        bucket,
+        tiny_model(True),
+        pheno_target=True,
+        pheno_weight=0.2,
+        **EXACT,
     )
     heavy, _ = lean_module(
         compact_dir,
@@ -689,7 +694,8 @@ def test_recipe_reads_the_env(
     config: Any = lc.build_train_module_config(common, 128, 2e-4, 100)
     assert not config.pheno_target and config.pheno_stats is None
     monkeypatch.setenv("FR_PHENO_TARGET", "1")
-    monkeypatch.setenv("FR_PHENO_W", "0.3")
+    assert lc.build_train_module_config(common, 128, 2e-4, 100).pheno_weight == 0.3
+    monkeypatch.setenv("FR_PHENO_W", "0.5")
     monkeypatch.setenv("FR_PHENO_HIDDEN", "0")
     monkeypatch.setenv("FR_PHENO_CLOUD", "cloud")
     monkeypatch.setenv("FR_PHENO_MIN_MONTHS", "4")
@@ -697,7 +703,7 @@ def test_recipe_reads_the_env(
     assert model.pheno_head_dim == PHENO_DIM and model.pheno_head_hidden == 0
     assert lc.build_dataloader_config(common, 8).timeline_inputs
     config = lc.build_train_module_config(common, 128, 2e-4, 100)
-    assert config.pheno_target and config.pheno_weight == 0.3
+    assert config.pheno_target and config.pheno_weight == 0.5
     assert config.pheno_stats == rc.PHENO_STATS
     assert config.pheno_cloud == "cloud" and config.pheno_min_months == 4
     monkeypatch.setenv("FR_PHENO_STATS", "/x/y.npz")
