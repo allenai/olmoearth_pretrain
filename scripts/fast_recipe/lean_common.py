@@ -175,6 +175,26 @@ or ``off``: optical observations treated as missing), ``FR_PHENO_MIN_MONTHS`` (6
 calendar months a pixel's phenology scalars need). The step logs ``pheno/loss``
 (unweighted), ``pheno/loss_<group>`` and ``pheno/valid_frac``.
 
+OSM land-use supervision (default off; ``LeanLatentMIMTrainModuleConfig.osm_landuse*``,
+:mod:`olmoearth_pretrain.train.lean.osm_landuse`, ``research/eurolu_feasibility.md``):
+``FR_OSM_LANDUSE=1`` reads the ``osm_landuse`` side layer with the sets
+(``CompactSourceConfig.side_layers``; ``build_osm_landuse.py``: OSM vineyard / orchard /
+olive / greenhouse / nursery / allotment / farmland / meadow polygons per pixel, rows
+within 5 km of France or over the PASTIS tiles invalid), gives the model a
+zero-initialized head on the location tokens (``recipe_common.apply_model_options``;
+``FR_OSM_LANDUSE_HIDDEN``, default 0 = linear) and adds its cell-weighted BCE (per-class
+batch ``pos_weight``) against each location cell's class shares.
+``FR_OSM_LANDUSE_DIR`` (the main set's side directory, default ``<main set>_osmlu``,
+e.g. ``datasets/fr_c32_osmlu``), ``FR_OSM_LANDUSE_DIR_WIDE`` (the 64 px set's, default
+``<wide set>_osmlu``; ``none``: the wide buckets' steps carry no labels),
+``FR_OSM_LANDUSE_W`` (weight, 0.1: the OSM raster head's), ``FR_OSM_LANDUSE_CLASSES``
+(comma-separated, default ``vineyard,orchard,olive,greenhouse,plant_nursery,allotments,
+farmland,meadow``; also ``plantation``, ``farmland_crop``), ``FR_OSM_LANDUSE_NEG``
+(``all``, the default: every unlabeled pixel of a valid row is a negative; ``mapped``:
+only pixels inside some OSM land-use / natural / leisure area count). The step logs
+``osmlu/loss`` (unweighted), ``osmlu/loss_<class>``, ``osmlu/pos_frac_<class>``,
+``osmlu/skill``, ``osmlu/valid_rows`` and ``osmlu/valid_frac``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -208,6 +228,7 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     WIDE_SOURCE,
     LeanBucket,
 )
+from olmoearth_pretrain.train.lean.osm_landuse import OSM_LANDUSE  # noqa: E402
 from olmoearth_pretrain.train.loss import LossConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
     LatentMIMTrainModuleConfig,
@@ -227,6 +248,14 @@ DEFAULT_RAM_ROWS = 200_000
 # read by pread unless FR_LEAN_WIDE_RAM_ROWS > 0.
 COMPACT_DIR_WIDE = os.environ.get(
     "FR_LEAN_COMPACT_DIR_WIDE", "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c64"
+)
+
+
+# FR_OSM_LANDUSE_W's default: the v1.3 binary supervision heads' weight (the OSM raster
+# head's), SUPERVISION_BASE_WEIGHT x TASK_TYPE_WEIGHTS[BINARY_CLASSIFICATION].
+OSM_LANDUSE_WEIGHT = (
+    v13.SUPERVISION_BASE_WEIGHT
+    * v13.TASK_TYPE_WEIGHTS[v13.SupervisionTaskType.BINARY_CLASSIFICATION]
 )
 
 
@@ -273,6 +302,20 @@ def local_io_threads() -> int | None:
     return threads if threads > 0 else None
 
 
+def osm_landuse_side_layers(compact_dir: str, env: str) -> dict[str, str] | None:
+    """``{"osm_landuse": <side dir>}`` for a set with ``FR_OSM_LANDUSE`` on, else None.
+
+    ``env`` (``FR_OSM_LANDUSE_DIR`` / ``FR_OSM_LANDUSE_DIR_WIDE``) names the side
+    directory; unset: ``<compact_dir>_osmlu``; ``none``: no side layer for this set.
+    """
+    if not rc.osm_landuse_on():
+        return None
+    side_dir = os.environ.get(env, "").strip()
+    if side_dir.lower() == "none":
+        return None
+    return {OSM_LANDUSE: side_dir or os.path.normpath(compact_dir) + "_osmlu"}
+
+
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
     ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
@@ -283,6 +326,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         in_memory=ram_rows > 0,
         **ram_load_settings(),
         **local_cache_settings(),
+        side_layers=osm_landuse_side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR"),
     )
 
 
@@ -305,6 +349,9 @@ def build_extra_sources(
             in_memory=ram_rows > 0,
             **ram_load_settings(),
             **local_cache_settings(),
+            side_layers=osm_landuse_side_layers(
+                COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE"
+            ),
         )
     }
 
@@ -470,6 +517,7 @@ def build_train_module_config(
         **view_settings(num_views, view_contrast),
         **self_target_settings(),
         **pheno_settings(),
+        **osm_landuse_settings(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -513,6 +561,18 @@ def pheno_settings() -> dict[str, Any]:
         else None,
         pheno_cloud=os.environ.get("FR_PHENO_CLOUD") or "cloud_snow",
         pheno_min_months=int(os.environ.get("FR_PHENO_MIN_MONTHS") or 6),
+    )
+
+
+def osm_landuse_settings() -> dict[str, Any]:
+    """The train module's OSM land-use fields from ``FR_OSM_LANDUSE*``."""
+    on = rc.osm_landuse_on()
+    weight = os.environ.get("FR_OSM_LANDUSE_W", "").strip()
+    return dict(
+        osm_landuse=on,
+        osm_landuse_weight=float(weight) if weight else OSM_LANDUSE_WEIGHT,
+        osm_landuse_classes=rc.osm_landuse_classes() if on else None,
+        osm_landuse_neg=os.environ.get("FR_OSM_LANDUSE_NEG", "").strip() or "all",
     )
 
 

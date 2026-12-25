@@ -142,6 +142,26 @@ stays the v1.3 losses; the term is logged unweighted as ``pheno/loss`` (with per
 ``pheno/loss_<group>`` and ``pheno/valid_frac``). The head is training-only: a model
 rebuilt without it (final evals) loads the checkpoint. With the option off the step is
 exactly the one before it existed.
+
+Opt-in OSM land-use supervision (``osm_landuse``, default off; recipes:
+``FR_OSM_LANDUSE``; :mod:`~olmoearth_pretrain.train.lean.osm_landuse`,
+``research/eurolu_feasibility.md``): the loader's sources carry the ``osm_landuse`` side
+layer (bit flags of OSM vineyard / orchard / olive / greenhouse / nursery / allotment /
+farmland / meadow polygons, rasterized onto each row's window, and each row's validity:
+False within 5 km of France and over the PASTIS tiles), and the step turns it into each
+location cell's share of each class (``osm_landuse_classes``) with a per-cell weight
+(``osm_landuse_neg``: ``all`` rows' cells, or only their OSM-mapped share). The model's
+zero-initialized ``landuse_head`` maps each location token to per-class logits; the
+cell-weighted binary cross-entropy with per-class batch ``pos_weight`` (as the v1.3 binary
+heads), weighted ``osm_landuse_weight``, is added to the v1.3 losses. Static shapes, no
+host sync, no random draw. The logged ``train/<total loss>`` stays the v1.3 losses; the
+term is logged unweighted as ``osmlu/loss``, with ``osmlu/loss_<class>``,
+``osmlu/pos_frac_<class>`` (the batch's weighted positive share), ``osmlu/skill``
+(``1 - loss / the batch prior's loss``, summed over classes), ``osmlu/valid_rows`` (the
+share of rows with any weight) and ``osmlu/valid_frac`` (the mean cell weight). A bucket whose source has no side layer gets all-invalid rows
+(zero term, zero head gradient). The head is training-only (final evals rebuild the
+model without it and load the checkpoint). With the option off the step is exactly the
+one before it existed.
 """
 
 from __future__ import annotations
@@ -177,6 +197,14 @@ from olmoearth_pretrain.train.lean.gpu_batch import (
     GpuBatchAssembler,
     build_layouts,
     normalization_bounds,
+)
+from olmoearth_pretrain.train.lean.osm_landuse import (
+    DEFAULT_MAX_POS_WEIGHT,
+    OSM_LANDUSE,
+    LandUseTargets,
+    check_bit_table,
+    landuse_bce,
+    parse_classes,
 )
 from olmoearth_pretrain.train.lean.phenology import (
     DEFAULT_MIN_MONTHS,
@@ -459,6 +487,21 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             (``"cloud_snow"``), cloud only (``"cloud"``) or none (``"off"``).
         pheno_min_months: Calendar months with a valid observation a pixel's NDVI (VH)
             phenology scalars need.
+        osm_landuse: OSM land-use supervision (changes training; default False; see the
+            module docstring and :mod:`~olmoearth_pretrain.train.lean.osm_landuse`).
+            Needs the model built with ``landuse_head_dim = len(classes)`` and the
+            loader's main source with the ``osm_landuse`` side layer (the recipes'
+            ``FR_OSM_LANDUSE`` sets both); one view only.
+        osm_landuse_weight: Weight of its term (added to the v1.3 losses); default the
+            v1.3 binary supervision heads' (``SUPERVISION_BASE_WEIGHT x
+            TASK_TYPE_WEIGHTS[BINARY_CLASSIFICATION]`` = 0.1, the OSM raster head's).
+        osm_landuse_classes: The head's classes, in output order (``osm_landuse.BITS``
+            names). None: ``osm_landuse.DEFAULT_CLASSES`` (vineyard, orchard, olive,
+            greenhouse, plant_nursery, allotments, farmland, meadow).
+        osm_landuse_neg: ``"all"`` (every pixel of a valid row without a class's
+            polygon is that class's negative) or ``"mapped"`` (only pixels inside some
+            OSM land-use / natural / leisure area count, as positives or negatives).
+        osm_landuse_max_pos_weight: Cap of the per-class batch ``pos_weight``.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -504,6 +547,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     pheno_stats: str | None = None
     pheno_cloud: str = "cloud_snow"
     pheno_min_months: int = DEFAULT_MIN_MONTHS
+    osm_landuse: bool = False
+    osm_landuse_weight: float = 0.1
+    osm_landuse_classes: list[str] | None = None
+    osm_landuse_neg: str = "all"
+    osm_landuse_max_pos_weight: float = DEFAULT_MAX_POS_WEIGHT
 
     def build(
         self,
@@ -584,6 +632,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         pheno_stats: str | None = None,
         pheno_cloud: str = "cloud_snow",
         pheno_min_months: int = DEFAULT_MIN_MONTHS,
+        osm_landuse: bool = False,
+        osm_landuse_weight: float = 0.1,
+        osm_landuse_classes: list[str] | None = None,
+        osm_landuse_neg: str = "all",
+        osm_landuse_max_pos_weight: float = DEFAULT_MAX_POS_WEIGHT,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -694,6 +747,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             pheno_min_months,
             unsupported={"num_views=2": num_views != 1},
         )
+        self._init_osm_landuse(
+            osm_landuse,
+            osm_landuse_weight,
+            osm_landuse_classes,
+            osm_landuse_neg,
+            osm_landuse_max_pos_weight,
+            unsupported={"num_views=2": num_views != 1},
+        )
         if glue_rewrites:
             self._enable_glue_rewrites()
         self.compile_glue = compile_glue
@@ -724,6 +785,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Static per bucket, as the glue; it draws nothing.
             self._pheno_targets = torch.compile(  # type: ignore[method-assign]
                 self._pheno_targets, dynamic=False
+            )
+        if self.osm_landuse and (compile_glue or compile_static_forward):
+            # Static per bucket, as the glue; it draws nothing.
+            self._landuse_targets = torch.compile(  # type: ignore[method-assign]
+                self._landuse_targets, dynamic=False
             )
 
     # ------------------------------------------------------------------ setup
@@ -766,6 +832,54 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         logger.info(
             f"phenology target: weight {weight}, statistics {stats}, cloud rule "
             f"{cloud}, min months {min_months}"
+        )
+
+    def _init_osm_landuse(
+        self,
+        on: bool,
+        weight: float,
+        classes: list[str] | None,
+        neg: str,
+        max_pos_weight: float,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the OSM land-use settings; with it on, build the target computer."""
+        self.osm_landuse = bool(on)
+        self.osm_landuse_weight = float(weight)
+        self.osm_landuse_max_pos_weight = float(max_pos_weight)
+        self._landuse: LandUseTargets | None = None
+        if not on:
+            return
+        if weight <= 0 or max_pos_weight < 1:
+            raise ValueError(
+                f"osm_landuse_weight must be > 0 and osm_landuse_max_pos_weight >= 1, "
+                f"got {weight} and {max_pos_weight}"
+            )
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(f"the OSM land-use term does not support {name}")
+        landuse = LandUseTargets(parse_classes(classes), neg)
+        head = getattr(self.model, "landuse_head", None)
+        if head is None:
+            raise ValueError(
+                "osm_landuse needs the model built with landuse_head_dim (recipes: "
+                "FR_OSM_LANDUSE sets it)"
+            )
+        linears = [m for m in head.modules() if isinstance(m, nn.Linear)]
+        if not linears or linears[-1].out_features != len(landuse.classes):
+            raise ValueError(
+                f"the land-use head must output {len(landuse.classes)} values (one per "
+                f"class of {list(landuse.classes)})"
+            )
+        if getattr(self.model.encoder, "attention_pooler", None) is None:
+            raise ValueError("the land-use head reads the AttentionPooler's tokens")
+        self._landuse = landuse.to(self.device)
+        # _forward_and_losses returns the location tokens even without a
+        # distillation head.
+        self._wants_location_tokens = True
+        logger.info(
+            f"OSM land-use term: weight {weight}, classes {list(landuse.classes)}, "
+            f"negatives {neg}, pos_weight <= {max_pos_weight}"
         )
 
     def _init_self_target(
@@ -1059,6 +1173,25 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if needed:
                 raise ValueError(
                     f"the phenology target reads {sorted(needed)} (multitemporal)"
+                )
+        if self.osm_landuse:
+            if OSM_LANDUSE not in source.side_dirs:
+                raise ValueError(
+                    f"osm_landuse needs the loader's main source with the {OSM_LANDUSE!r} "
+                    "side layer (CompactSourceConfig.side_layers; recipes: "
+                    "FR_OSM_LANDUSE sets it)"
+                )
+            for src in loader.sources():
+                if OSM_LANDUSE in src.side_meta:
+                    check_bit_table(src.side_meta[OSM_LANDUSE].get("bits", []))
+            unlabeled = sorted(
+                str(b)
+                for b in loader.buckets
+                if OSM_LANDUSE not in loader.source_of(b).side_dirs
+            )
+            if unlabeled:
+                logger.info(
+                    f"OSM land-use term: no labels (all rows invalid) for {unlabeled}"
                 )
         self._loader = loader
 
@@ -1576,6 +1709,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 bucket.pixels,
                 bucket.query_patch_size,
             )
+        landuse_targets: tuple[Tensor, Tensor] | None = None
+        if self.osm_landuse:
+            landuse_targets = self._landuse_targets(
+                inputs[f"side/{OSM_LANDUSE}"],
+                inputs["col0"],
+                inputs[f"side_valid/{OSM_LANDUSE}"],
+                bucket.pixels,
+                bucket.query_patch_size,
+            )
         self._active_bounds = state.bounds
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
@@ -1585,10 +1727,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         contrast: tuple[Tensor, Tensor] | None = None
         self_term: Tensor | None = None
         pheno: tuple[Tensor, dict[str, Tensor]] | None = None
+        landuse: tuple[Tensor, dict[str, Tensor]] | None = None
         try:
             with attention:
                 if self.num_views == 1:
-                    if pheno_targets is None:
+                    if pheno_targets is None and landuse_targets is None:
                         loss, latent, decoded, _, extra_metrics = self.model_forward(
                             sample,
                             bucket.patch_size,
@@ -1598,8 +1741,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                             max_length_of_decoded_tokens=state.bounds.decoder,
                         )
                     else:
-                        loss, latent, decoded, extra_metrics, pheno = (
-                            self._pheno_forward(sample, state, pheno_targets)
+                        loss, latent, decoded, extra_metrics, pheno, landuse = (
+                            self._pheno_forward(
+                                sample, state, pheno_targets, landuse_targets
+                            )
                         )
                     if state.self_target:
                         self_term = self._self_target_term(
@@ -1631,6 +1776,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             pheno_term, pheno_metrics = pheno
             loss = loss + self.pheno_weight * pheno_term
             metrics.update(pheno_metrics)
+        if landuse is not None:
+            # Logged unweighted (with its per-class losses and positive shares).
+            landuse_term, landuse_metrics = landuse
+            loss = loss + self.osm_landuse_weight * landuse_term
+            metrics.update(landuse_metrics)
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -1704,18 +1854,22 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self,
         sample: MaskedOlmoEarthSample,
         state: _BucketState,
-        targets: tuple[Tensor, Tensor],
+        targets: tuple[Tensor, Tensor] | None,
+        landuse_targets: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[
         Tensor,
         TokensAndMasks,
         TokensAndMasks,
         dict[str, Any] | None,
-        tuple[Tensor, dict[str, Tensor]],
+        tuple[Tensor, dict[str, Tensor]] | None,
+        tuple[Tensor, dict[str, Tensor]] | None,
     ]:
-        """:meth:`model_forward` (the same calls), plus the phenology term.
+        """:meth:`model_forward` (the same calls), plus the location-token head terms.
 
-        Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics and
-        the unweighted phenology term with its metrics (:meth:`_pheno_term`).
+        Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics, and
+        the unweighted phenology term with its metrics (:meth:`_pheno_term`; None
+        without ``targets``) and the unweighted OSM land-use term with its metrics
+        (:meth:`_landuse_term`; None without ``landuse_targets``).
         """
         bucket = state.bucket
         loss, latent, decoded, _, extra_metrics, location_tokens = (
@@ -1742,8 +1896,71 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             latent,
             decoded,
             extra_metrics,
-            self._pheno_term(location_tokens[0], *targets),
+            None if targets is None else self._pheno_term(location_tokens[0], *targets),
+            None
+            if landuse_targets is None
+            else self._landuse_term(location_tokens[0], *landuse_targets),
         )
+
+    def _landuse_targets(
+        self,
+        side: Tensor,
+        col0: Tensor,
+        row_valid: Tensor,
+        pixels: int,
+        query_patch_size: int,
+    ) -> tuple[Tensor, Tensor]:
+        """The step's land-use targets ``[B, N, K]`` and cell weights ``[B, N]`` (no grad).
+
+        From the batch's ``osm_landuse`` side-layer rows and their validity, on the
+        bucket's location-query grid (``N`` cells, row-major). See
+        :class:`~olmoearth_pretrain.train.lean.osm_landuse.LandUseTargets`.
+        """
+        assert self._landuse is not None
+        with torch.no_grad():
+            return self._landuse(side, col0, row_valid, pixels, query_patch_size)
+
+    def _landuse_term(
+        self, tokens: Tensor, targets: Tensor, weight: Tensor
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """The land-use head's weighted BCE (unweighted by the term weight), metrics.
+
+        Args:
+            tokens: ``[B, N, pooler_dim]`` location tokens (row-major cells).
+            targets: ``[B, N, K]`` soft targets.
+            weight: ``[B, N]`` cell weights.
+        """
+        if tokens.shape[:2] != targets.shape[:2]:
+            raise ValueError(
+                f"{tokens.shape[1]} location tokens for {targets.shape[1]} "
+                "land-use target cells"
+            )
+        head = self.model.landuse_head
+        assert head is not None and self._landuse is not None
+        device_type = torch.device(self.device).type
+        # The head runs under the model's autocast (as the other heads), the loss in
+        # fp32 (as the v1.3 losses).
+        with torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
+            logits = head(tokens)
+        with torch.autocast(device_type, enabled=False):
+            term, per_class, pos_frac, prior = landuse_bce(
+                logits.float(), targets, weight, self.osm_landuse_max_pos_weight
+            )
+            metrics = {"osmlu/loss": term.detach()}
+            per_class = per_class.detach()
+            for k, name in enumerate(self._landuse.classes):
+                metrics[f"osmlu/loss_{name}"] = per_class[k]
+            for k, name in enumerate(self._landuse.classes):
+                metrics[f"osmlu/pos_frac_{name}"] = pos_frac[k]
+            metrics["osmlu/skill"] = 1.0 - per_class.sum() / prior.sum().clamp(min=1e-6)
+            # Rows with any weight; the mean cell weight.
+            metrics["osmlu/valid_rows"] = (weight > 0).any(1).float().mean()
+            metrics["osmlu/valid_frac"] = weight.mean()
+        return term, metrics
 
     def _pheno_term(
         self, tokens: Tensor, targets: Tensor, valid: Tensor

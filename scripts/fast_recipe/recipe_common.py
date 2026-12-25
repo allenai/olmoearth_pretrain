@@ -44,7 +44,9 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 ``lean_common`` reads the rest of ``FR_SELF_TARGET_*``), ``FR_SUP_CLASS_BALANCE=<power>``
 (class-balanced CDL supervision loss, :func:`apply_sup_class_balance`), ``FR_PHENO_TARGET=1`` (+
 ``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
-the rest of ``FR_PHENO_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
+the rest of ``FR_PHENO_*``), ``FR_OSM_LANDUSE=1`` (+ ``FR_OSM_LANDUSE_CLASSES``,
+``FR_OSM_LANDUSE_HIDDEN``; the head for the lean path's OSM land-use term,
+``lean_common`` reads the rest of ``FR_OSM_LANDUSE_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
 ``FR_LOCATION_CORE_DROPOUT`` / ``FR_DISTILL_TEACHER_DIMS`` (a protected location-token
 core, :func:`apply_location_core`; ``lean_v13_small_p768core.py`` sets them in its
 builder).
@@ -182,6 +184,12 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     (``LatentMIMConfig.pheno_head_dim``; ``FR_PHENO_HIDDEN``, default 256, its hidden
     width, 0 a linear head; built from a forked RNG). Training only, as the self-target
     head.
+    ``FR_OSM_LANDUSE=1`` (:func:`osm_landuse_on`): the model gets the zero-initialized
+    head on the location tokens that the lean path's OSM land-use term trains
+    (``LatentMIMConfig.landuse_head_dim`` = the number of :func:`osm_landuse_classes`;
+    ``FR_OSM_LANDUSE_HIDDEN``, default 0, a linear head; built from a forked RNG).
+    Training only, as the phenology head: final evals rebuild the model without it and
+    load the checkpoint.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -235,6 +243,11 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         hidden = os.environ.get("FR_PHENO_HIDDEN", "").strip()
         if hidden:
             config.pheno_head_hidden = int(hidden)
+    if osm_landuse_on():
+        config.landuse_head_dim = len(osm_landuse_classes())
+        hidden = os.environ.get("FR_OSM_LANDUSE_HIDDEN", "").strip()
+        if hidden:
+            config.landuse_head_hidden = int(hidden)
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -426,6 +439,20 @@ def self_target_at() -> float | None:
 def pheno_target_on() -> bool:
     """``FR_PHENO_TARGET``: the lean path's nonlinear-phenology target (unset/0: off)."""
     return _env_on("FR_PHENO_TARGET")
+
+
+def osm_landuse_on() -> bool:
+    """``FR_OSM_LANDUSE``: the lean path's OSM land-use term (unset/0: off)."""
+    return _env_on("FR_OSM_LANDUSE")
+
+
+def osm_landuse_classes() -> list[str]:
+    """``FR_OSM_LANDUSE_CLASSES`` (comma-separated; unset: the default classes)."""
+    from olmoearth_pretrain.train.lean.osm_landuse import parse_classes
+
+    raw = os.environ.get("FR_OSM_LANDUSE_CLASSES", "").strip()
+    names = [c.strip() for c in raw.split(",") if c.strip()] if raw else None
+    return list(parse_classes(names))
 
 
 def _model_set_overrides() -> list[tuple[str, object]]:

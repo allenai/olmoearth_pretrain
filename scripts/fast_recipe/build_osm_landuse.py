@@ -81,7 +81,6 @@ import datetime as dt
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -354,6 +353,7 @@ def parse_tile(path: str, keep_buildings: bool) -> dict[str, list[Any]]:
         try:
             wkb = wkbf.create_multipolygon(area)
         except Exception:  # noqa: BLE001 - broken geometry: skipped, as the counts did
+            kinds["broken"].append(None)
             continue
         geom = shapely.from_wkb(bytes.fromhex(wkb) if isinstance(wkb, str) else wkb)
         if geom is None or geom.is_empty:
@@ -592,22 +592,27 @@ def tile_job(args: tuple[Any, ...]) -> dict[str, Any]:
 
 
 def git_commit() -> str:
-    """The builder's repo commit (or 'unknown')."""
+    """The builder's repo commit, read from ``.git`` (or 'unknown')."""
     try:
-        return subprocess.check_output(
-            [
-                "git",
-                "-c",
-                "safe.directory=*",
-                "-C",
-                os.path.dirname(__file__),
-                "rev-parse",
-                "HEAD",
-            ],
-            text=True,
-        ).strip()
-    except Exception:  # noqa: BLE001
-        return "unknown"
+        git = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", ".git"
+        )
+        with open(os.path.join(git, "HEAD")) as f:
+            head = f.read().strip()
+        if not head.startswith("ref: "):
+            return head
+        ref = head[5:]
+        path = os.path.join(git, ref)
+        if os.path.exists(path):
+            with open(path) as f:
+                return f.read().strip()
+        with open(os.path.join(git, "packed-refs")) as f:
+            for line in f:
+                if line.strip().endswith(" " + ref):
+                    return line.split()[0]
+    except OSError:
+        pass
+    return "unknown"
 
 
 def summarize(
@@ -748,6 +753,7 @@ def main() -> None:
                     "status": res["status"],
                     "parse_s": round(res["parse_s"], 1),
                     "burn_s": round(res["burn_s"], 1),
+                    "polygons": res["polygons"],
                 }
             )
             if k % 200 == 0:

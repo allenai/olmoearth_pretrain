@@ -25,6 +25,11 @@ half; see :meth:`GpuBatchAssembler._time_block_keys`.
 Opt-in full-sensor encode masking, per bucket (``LeanBucket.all_sensors``, passed as
 ``all_sensors=True``): every encodable band set encodes, time-masked; see
 :meth:`GpuBatchAssembler.token_masks`.
+
+Side layers (the loader's ``LeanRawBatch.side``, e.g. OSM land-use bit flags) are not
+modalities: they pass through untouched. :func:`crop_columns` gives them the maps'
+column crop and :func:`pool_cells` averages per-pixel values over each location query's
+pixels, for training-only targets on the location tokens.
 """
 
 from __future__ import annotations
@@ -112,6 +117,35 @@ def cloud_snow_flags(
     cloud = (blue > masked_median(blue, valid) + 0.08) & (blue > 0.12) & ~is_snow
     flags = (cloud | is_snow) if snow else cloud
     return flags & valid
+
+
+def crop_columns(x: Tensor, col0: Tensor, pixels: int) -> Tensor:
+    """The column crop of :meth:`GpuBatchAssembler.assemble`, for a pass-through tensor.
+
+    ``x``: ``[B, P, S, ...]`` stored rows of the crop (``P = pixels`` rows of the
+    ``S``-column stored window, as the loader reads every layer); returns ``[B, P, P,
+    ...]``, columns ``col0 .. col0 + P - 1`` of each sample, in ``x``'s dtype.
+    """
+    batch, p = x.shape[:2]
+    cols = col0[:, None] + torch.arange(pixels, device=col0.device)  # [B, P]
+    rest = x.shape[3:]
+    index = cols.view(batch, 1, pixels, *([1] * len(rest))).expand(
+        batch, p, pixels, *rest
+    )
+    return x.gather(2, index)
+
+
+def pool_cells(x: Tensor, cell: int) -> Tensor:
+    """Means over ``cell x cell`` pixel blocks: ``[B, H, W, K]`` -> ``[B, N, K]``.
+
+    ``N = (H / cell) * (W / cell)`` cells in row-major order: the order of the location
+    tokens of a bucket whose location-query patch size is ``cell``.
+    """
+    b, height, width, k = x.shape
+    if height % cell or width % cell:
+        raise ValueError(f"cell size {cell} does not divide {height}x{width}")
+    h, w = height // cell, width // cell
+    return x.view(b, h, cell, w, cell, k).mean((2, 4)).reshape(b, h * w, k)
 
 
 def normalization_bounds(modality: str) -> tuple[np.ndarray, np.ndarray]:

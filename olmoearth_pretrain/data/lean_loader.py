@@ -35,6 +35,16 @@ A set read by ``pread`` can instead be copied to a local disk in the background
 once every chunk it touches is copied, and to the set's files until then. Batches are
 the same either way.
 
+Opt-in side layers (``CompactSourceConfig.side_layers``, default none): extra per-row
+arrays built for a set in their own directories (e.g. the OSM land-use bit flags of
+``scripts/fast_recipe/build_osm_landuse.py``), row-aligned with the set and stored like
+its static maps (``(rows, crop_px, crop_px, 1, C)``). They are not modalities: the
+model never encodes or decodes them. Each is read with the maps' rules (the same rows,
+RAM load, local copy or ``pread``) at the batch's crop rows, and ships in
+``LeanRawBatch.side`` with each row's validity (``LeanRawBatch.side_valid``, the side
+directory's ``valid.npy``) for training-only targets. Without side layers the loader is
+exactly the one before the option existed.
+
 Gradient accumulation (``grad_accum_steps = k``, default 1): ``global_batch_size`` stays
 the samples per optimizer step; a step's batch holds ``k`` microbatches of one bucket,
 ``k`` times the bucket's microbatch rows (its batch size under ``global_batch_size /
@@ -330,7 +340,7 @@ class _RamLoad(_ChunkWorkers):
         super().__init__(threads, log_every_s)
         self.source = source
         self.num_rows = num_rows
-        self.names = list(source.training_modalities)
+        self.names = list(source.read_names)
         self.row_bytes = {name: source.row_bytes(name) for name in self.names}
         self.state = {name: np.zeros(num_rows, dtype=np.int8) for name in self.names}
         self.total_bytes = sum(self.row_bytes[n] * num_rows for n in self.names)
@@ -613,7 +623,7 @@ class _LocalCopy(_ChunkWorkers):
         )
         self.reserve_bytes = reserve_bytes
         self.files: dict[str, _CachedFile] = {}
-        for name in source.training_modalities:
+        for name in source.read_names:
             offset = source._layout[name][0]
             file_end = offset + source.num_rows * source.row_bytes(name)
             used_end = offset + num_rows * source.row_bytes(name)
@@ -961,6 +971,11 @@ class CompactSourceConfig(Config):
         local_cache_chunk_mib: MiB per chunk of the local copy (rounded down to 4 KiB).
         local_cache_reserve_gib: GiB the local copy leaves free on its file system
             (files that do not fit stay on the set). None: 10% of the file system.
+        side_layers: Side layers to read with the set, by name: ``{name: side_dir}``,
+            ``side_dir`` holding ``<name>.npy`` (``(num_rows, crop_px, crop_px, 1, C)``,
+            row-aligned with the set), ``valid.npy`` (``(num_rows,)`` bool) and a
+            ``meta.json`` whose ``parent_build_id``, ``num_rows`` and ``crop_px`` must
+            be the set's (see the module docstring). None (default): none.
     """
 
     compact_dir: str
@@ -975,6 +990,7 @@ class CompactSourceConfig(Config):
     local_cache_threads: int = 32
     local_cache_chunk_mib: float = 16.0
     local_cache_reserve_gib: float | None = None
+    side_layers: dict[str, str] | None = None
 
     def build(self) -> CompactSource:
         """Open the set."""
@@ -991,6 +1007,7 @@ class CompactSourceConfig(Config):
             local_cache_threads=self.local_cache_threads,
             local_cache_chunk_mib=self.local_cache_chunk_mib,
             local_cache_reserve_gib=self.local_cache_reserve_gib,
+            side_layers=self.side_layers,
         )
 
 
@@ -1021,6 +1038,7 @@ class CompactSource:
         local_cache_threads: int = 32,
         local_cache_chunk_mib: float = 16.0,
         local_cache_reserve_gib: float | None = None,
+        side_layers: dict[str, str] | None = None,
     ) -> None:
         """Open the set's metadata (rows are chosen and read in :meth:`prepare`)."""
         self.compact_dir = str(compact_dir)
@@ -1058,18 +1076,33 @@ class CompactSource:
         self.unsigned16 = [
             m for m in self.training_modalities if self.storage_dtype[m] == "uint16"
         ]
+        # Side layers (by name: their directory and meta.json): read like the maps.
+        self.side_dirs: dict[str, str] = dict(side_layers or {})
+        self.side_meta: dict[str, dict[str, Any]] = {
+            name: self._check_side_layer(name, side_dir)
+            for name, side_dir in self.side_dirs.items()
+        }
+        # Every file the source reads per row: the modalities, then the side layers.
+        self.read_names = [*self.training_modalities, *self.side_dirs]
         self._layout: dict[str, tuple[int, tuple[int, ...], np.dtype]] = {}
-        paths = [self.path_of(name) for name in self.training_modalities]
+        paths = [self.path_of(name) for name in self.read_names]
         # In parallel: the first open of each (huge) file on a node can take ~0.5 s
         # on Weka; one after the other they took ~5 s of every job's startup.
         with ThreadPoolExecutor(max_workers=max(1, len(paths))) as pool:
             layouts = list(pool.map(_npy_layout, paths))
-        for name, path, (offset, shape, dtype) in zip(
-            self.training_modalities, paths, layouts
-        ):
+        for name, path, (offset, shape, dtype) in zip(self.read_names, paths, layouts):
             if shape[0] != self.num_rows or shape[1] != self.crop_px:
                 raise ValueError(f"{path}: shape {shape} does not match meta.json")
+            if name in self.side_dirs and (
+                len(shape) != 5 or shape[2] != self.crop_px or shape[3] != 1
+            ):
+                raise ValueError(
+                    f"{path}: side layer shape {shape}, expected (rows, "
+                    f"{self.crop_px}, {self.crop_px}, 1, C)"
+                )
             self._layout[name] = (offset, shape, dtype)
+        # Per prepared row, each side layer's validity (set by prepare).
+        self.side_valid: dict[str, np.ndarray] = {}
         self.sample_indices: np.ndarray | None = None
         self._fds: dict[str, int] = {}
         self._fd_lock = threading.Lock()
@@ -1083,9 +1116,35 @@ class CompactSource:
 
     # ---------------------------------------------------------------- shapes
 
+    def _check_side_layer(self, name: str, side_dir: str) -> dict[str, Any]:
+        """A side layer's ``meta.json``, checked against the set's."""
+        if name in self.stored_order:
+            raise ValueError(f"side layer {name!r} has a modality's name")
+        with open(os.path.join(side_dir, "meta.json")) as f:
+            meta: dict[str, Any] = json.load(f)
+        want = {
+            "parent_build_id": self.meta.get("build_id"),
+            "num_rows": self.num_rows,
+            "crop_px": self.crop_px,
+        }
+        got = {key: meta.get(key) for key in want}
+        if got != want:
+            raise ValueError(
+                f"side layer {name!r} ({side_dir}) was built for {got}, the set "
+                f"{self.compact_dir} is {want}"
+            )
+        return meta
+
     def path_of(self, name: str) -> str:
-        """The ``.npy`` file of a modality."""
+        """The ``.npy`` file of a modality (or of a side layer)."""
+        side_dir = self.side_dirs.get(name)
+        if side_dir is not None:
+            return os.path.join(side_dir, f"{name}.npy")
         return os.path.join(self.compact_dir, f"{name}.npy")
+
+    def side_dtype(self, name: str) -> str:
+        """Stored dtype of a side layer."""
+        return self._layout[name][2].name
 
     def row_shape(self, name: str) -> tuple[int, int, int, int]:
         """Stored ``(crop_px, crop_px, T_stored, C)`` of a modality."""
@@ -1110,12 +1169,21 @@ class CompactSource:
 
     @property
     def fingerprint(self) -> str:
-        """Identifies the set and the rows in use."""
+        """Identifies the set and the rows in use (and the side layers, if any)."""
         h = hashlib.sha256()
         h.update(
             f"{os.path.normpath(self.compact_dir)},{self.meta.get('build_id')},"
             f"{sorted(self.training_modalities)},{self.num_samples}".encode()
         )
+        if self.side_dirs:
+            h.update(
+                str(
+                    sorted(
+                        (name, meta.get("build_id"))
+                        for name, meta in self.side_meta.items()
+                    )
+                ).encode()
+            )
         return h.hexdigest()
 
     def __len__(self) -> int:
@@ -1185,6 +1253,18 @@ class CompactSource:
         )
         self.shifts = np.where(self.has_mask, first[:, None], 0)  # [R, M_mt]
         self.timestamps = index["timestamps"][rows]  # [R, 12, 3]
+        for name, side_dir in self.side_dirs.items():
+            side_valid = _read_npy_prefix(os.path.join(side_dir, "valid.npy"), num_rows)
+            if side_valid.shape != (num_rows,) or side_valid.dtype != bool:
+                raise ValueError(
+                    f"{side_dir}/valid.npy: {side_valid.dtype} {side_valid.shape}, "
+                    f"expected bool ({num_rows},) rows"
+                )
+            self.side_valid[name] = side_valid[rows]
+            logger.info(
+                f"CompactSource: side layer {name!r} from {side_dir}: "
+                f"{int(self.side_valid[name].sum())} of {len(rows)} rows valid"
+            )
         logger.info(
             f"CompactSource: {len(rows)} of {num_rows} rows ({self.num_rows} in the set); "
             f"{int(self.no_data.sum())} with no multitemporal data; index read in "
@@ -1259,7 +1339,7 @@ class CompactSource:
         ``preadv`` calls of a few MB each read several GB/s. With ``background_load``
         this returns at once and :class:`_RamLoad` runs in a daemon thread.
         """
-        for name in self.training_modalities:
+        for name in self.read_names:
             _, shape, dtype = self._layout[name]
             self._ram[name] = _ram_array((num_rows, *shape[1:]), dtype)
         load = _RamLoad(
@@ -1471,6 +1551,11 @@ class LeanRawBatch:
     # (0-11), for targets computed from the whole stored timeline.
     timeline_valid: torch.Tensor | None = None
     timeline_month: torch.Tensor | None = None
+    # With side layers (else empty): per layer the ``[B, P, S, 1, C]`` stored rows of the
+    # crop (as ``raw``'s maps; zeros for a bucket whose source lacks the layer) and the
+    # ``[B]`` row validity (False there).
+    side: dict[str, torch.Tensor] = field(default_factory=dict)
+    side_valid: dict[str, torch.Tensor] = field(default_factory=dict)
 
     @property
     def batch_size(self) -> int:
@@ -1505,6 +1590,9 @@ class LeanRawBatch:
             out["timeline_valid"] = self.timeline_valid
         if self.timeline_month is not None:
             out["timeline_month"] = self.timeline_month
+        for name, tensor in self.side.items():
+            out[f"side/{name}"] = tensor
+            out[f"side_valid/{name}"] = self.side_valid[name]
         return out
 
 
@@ -1565,6 +1653,12 @@ class LeanDataLoader(DataLoaderBase):
     ``timeline_inputs`` (default False): every batch also carries each stored slot's
     validity and calendar month for the whole stored timeline (:meth:`_timeline_plan`),
     not only the bucket's window.
+
+    Side layers (:class:`CompactSourceConfig` ``side_layers`` of ``source`` or of an
+    extra source; default none): every batch carries each layer any source has
+    (:attr:`side_layers`), read at the crop's rows like a map, with its rows' validity.
+    A bucket whose source lacks a layer gets zeros and invalid rows for it (e.g. no
+    labels for the 64 px steps), so every bucket has the same inputs.
     """
 
     def __init__(
@@ -1623,6 +1717,16 @@ class LeanDataLoader(DataLoaderBase):
         for name, extra in self.extra_sources.items():
             _check_compatible(source, extra, name)
             extra.prepare()  # no-op when prepared
+        # Side layers of any source: name -> (stored dtype, (T, C)), the same everywhere.
+        self.side_layers: dict[str, tuple[str, tuple[int, int]]] = {}
+        for src in [source, *self.extra_sources.values()]:
+            for name in src.side_dirs:
+                spec = (src.side_dtype(name), src.row_shape(name)[2:])
+                if self.side_layers.setdefault(name, spec) != spec:
+                    raise ValueError(
+                        f"side layer {name!r} is {spec} in {src.compact_dir}, "
+                        f"{self.side_layers[name]} in another source"
+                    )
         self.buckets = list(buckets)
         for bucket in self.buckets:
             bucket_source = self.source_of(bucket)
@@ -2103,6 +2207,33 @@ class LeanDataLoader(DataLoaderBase):
             )
         return raw
 
+    def _alloc_side(self, bucket: LeanBucket, batch: int) -> dict[str, torch.Tensor]:
+        """Pinned ``[batch, P, S, T, C]`` buffers of every side layer (zeros)."""
+        src = self.source_of(bucket)
+        pin = torch.cuda.is_available()
+        return {
+            name: torch.zeros(
+                (batch, bucket.pixels, src.crop_px, *shape),
+                dtype=_TORCH_DTYPES[dtype],
+                pin_memory=pin,
+            )
+            for name, (dtype, shape) in self.side_layers.items()
+        }
+
+    def _side_valid(
+        self, bucket: LeanBucket, rows: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        """``[B]`` validity of the step's rows per side layer (False: source lacks it)."""
+        src = self.source_of(bucket)
+        return {
+            name: (
+                src.side_valid[name][rows]
+                if name in src.side_valid
+                else np.zeros(len(rows), dtype=bool)
+            )
+            for name in self.side_layers
+        }
+
     def _to_batch(
         self,
         bucket_index: int,
@@ -2111,6 +2242,8 @@ class LeanDataLoader(DataLoaderBase):
         rows: np.ndarray,
         curriculum_progress: float | None = None,
         num_microbatches: int = 1,
+        side: dict[str, torch.Tensor] | None = None,
+        side_valid: dict[str, np.ndarray] | None = None,
     ) -> LeanBatch:
         pin = torch.cuda.is_available()
 
@@ -2136,6 +2269,12 @@ class LeanDataLoader(DataLoaderBase):
         if "timeline_valid" in plan:
             data.timeline_valid = pinned(plan["timeline_valid"], torch.bool)
             data.timeline_month = pinned(plan["timeline_month"], torch.int64)
+        if side:
+            assert side_valid is not None
+            data.side = side
+            data.side_valid = {
+                name: pinned(valid, torch.bool) for name, valid in side_valid.items()
+            }
         return LeanBatch(bucket.patch_size, data, bucket.query_patch_size)
 
     def _make_batch(self, step: int) -> LeanBatch:
@@ -2156,6 +2295,13 @@ class LeanDataLoader(DataLoaderBase):
         mt_index = {m: i for i, m in enumerate(src.multitemporal)}
         st_index = {m: i for i, m in enumerate(src.static)}
         arrays = {name: raw[name].numpy() for name in raw}
+        side = self._alloc_side(bucket, b) if self.side_layers else {}
+        # The source's side layers are read like its maps (the others stay zero).
+        side_arrays = {
+            name: tensor.numpy()
+            for name, tensor in side.items()
+            if name in src.side_dirs
+        }
 
         def fill(i: int) -> None:
             for name in src.training_modalities:
@@ -2171,10 +2317,21 @@ class LeanDataLoader(DataLoaderBase):
                 src.read_lines(
                     name, int(stored_rows[i]), int(plan["start_h"][i]), arrays[name][i]
                 )
+            for name, array in side_arrays.items():
+                src.read_lines(
+                    name, int(stored_rows[i]), int(plan["start_h"][i]), array[i]
+                )
 
         list(self._executor().map(fill, range(b)))
         batch = self._to_batch(
-            bucket_index, raw, plan, stored_rows, progress, self.grad_accum_steps
+            bucket_index,
+            raw,
+            plan,
+            stored_rows,
+            progress,
+            self.grad_accum_steps,
+            side=side,
+            side_valid=self._side_valid(bucket, rows) if side else None,
         )
         if self.row_sampler is not None and bucket.source is None:
             batch.data.crop_frac, batch.data.crop_rows = self.row_sampler.batch_stats(
@@ -2230,7 +2387,25 @@ class LeanDataLoader(DataLoaderBase):
             plan["timeline_month"] = np.broadcast_to(
                 np.arange(MAX_SEQUENCE_LENGTH) % 12, shape
             ).astype(np.int64)
-        return self._to_batch(bucket_index, raw, plan, np.zeros(b, dtype=np.int64))
+        side = self._alloc_side(bucket, b) if self.side_layers else {}
+        for tensor in side.values():
+            # Random bit flags, every row valid (drawn after everything above, so the
+            # other values are those without side layers).
+            arr = tensor.numpy()
+            size = min(arr.size, 1 << 16) if self.fast_mock_batches else arr.shape
+            values = rng.integers(0, 256, size=size)
+            if self.fast_mock_batches:
+                arr.reshape(-1)[...] = np.resize(values, arr.size)
+            else:
+                arr[...] = values
+        return self._to_batch(
+            bucket_index,
+            raw,
+            plan,
+            np.zeros(b, dtype=np.int64),
+            side=side,
+            side_valid={name: np.ones(b, dtype=bool) for name in side},
+        )
 
 
 @dataclass
