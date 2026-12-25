@@ -135,7 +135,9 @@ S2/S1/Landsat token, the snapshot's output for it computed from the unmasked inp
 target layer; default all), ``FR_SELF_TARGET_AVG`` (mean of the last k kept blocks, each
 layer-normalized, data2vec; default 1: the encoder's final output), ``FR_SELF_TARGET_NORM``
 (``instance``, the default, or ``none``), ``FR_SELF_TARGET_LOSS`` (``pd``, the default, or
-``mse``), ``FR_SELF_TARGET_TAU`` (0.1), ``FR_SELF_TARGET_CAPTURE`` (``startup``: the extra
+``mse``), ``FR_SELF_TARGET_TAU`` (0.1), ``FR_SELF_TARGET_FRAC`` (the term on this fraction of
+each step's samples, 1.0; the snapshot forward is its main cost),
+``FR_SELF_TARGET_CAPTURE`` (``startup``: the extra
 CUDA graphs with the others before step 1, the default; ``switch``: at the switch). The
 step logs ``self_target/active`` and, after the switch, ``self_target/loss`` (unweighted).
 
@@ -452,6 +454,7 @@ def self_target_settings() -> dict[str, Any]:
         self_target_norm=os.environ.get("FR_SELF_TARGET_NORM") or "instance",
         self_target_loss=os.environ.get("FR_SELF_TARGET_LOSS") or "pd",
         self_target_tau=float(os.environ.get("FR_SELF_TARGET_TAU") or 0.1),
+        self_target_batch_frac=float(os.environ.get("FR_SELF_TARGET_FRAC") or 1.0),
         self_target_capture=os.environ.get("FR_SELF_TARGET_CAPTURE") or "startup",
     )
 

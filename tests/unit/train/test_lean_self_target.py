@@ -130,11 +130,11 @@ def test_decoded_rows_and_mse() -> None:
     torch.testing.assert_close(rows_mse(pred, tgt, rows), want)
 
 
-def unmasked_sensors(module: Any, batch: Any) -> tuple[Any, int]:
-    """A batch assembled by the module, unmasked, the decode-only maps left out."""
+def assembled(module: Any, batch: Any) -> Any:
+    """A loader batch assembled and masked by the module's assembler (seed 0)."""
     data = batch.data
     torch.manual_seed(0)
-    sample = module._assembler(
+    return module._assembler(
         data.raw,
         data.col0,
         data.slots,
@@ -143,13 +143,18 @@ def unmasked_sensors(module: Any, batch: Any) -> tuple[Any, int]:
         data.timestamps,
         patch_size=data.bucket.patch_size,
         grid=data.bucket.grid,
-    ).unmask()
+    )
+
+
+def unmasked_sensors(module: Any, batch: Any) -> tuple[Any, int]:
+    """A batch assembled by the module, unmasked, the decode-only maps left out."""
+    sample = assembled(module, batch).unmask()
     drop: dict[str, None] = {}
     for name in sample.modalities:
         if name not in SENSORS:
             drop[name] = None
             drop[f"{name}_mask"] = None
-    return type(sample)(**{**sample._asdict(), **drop}), data.bucket.patch_size
+    return type(sample)(**{**sample._asdict(), **drop}), batch.data.bucket.patch_size
 
 
 @pytest.mark.parametrize(("depth", "avg"), [(None, 1), (1, 1), (2, 2), (None, 2)])
@@ -386,6 +391,66 @@ def test_the_switch_adds_only_the_term(
     assert any(changed)
 
 
+def test_batch_fraction_scores_the_first_samples(
+    compact_dir: Path,  # noqa: F811
+    highest_precision: None,  # noqa: F811
+) -> None:
+    """``self_target_batch_frac``: the term of the batch's first samples only."""
+    bucket = LeanBucket(2, 3, 5, 1)
+    module, batch = lean_module(
+        compact_dir,
+        bucket,
+        tiny_model(True),
+        self_target_at=0.5,
+        self_target_batch_frac=0.5,
+        **EXACT,
+    )
+    perturb(module.model.encoder, 7)
+    switch(module)
+    state = module._self_states[0]
+    sample = assembled(module, batch)
+    module._active_bounds = state.bounds
+    try:
+        with torch.no_grad():
+            decoded = module.model_forward(
+                sample,
+                bucket.patch_size,
+                module.token_exit_cfg,
+                location_query_patch_size=bucket.query_patch_size,
+                max_length_of_unmasked_tokens=state.bounds.encoder,
+                max_length_of_decoded_tokens=state.bounds.decoder,
+            )[2]
+            half = module._self_target_term(
+                sample, decoded, state.bounds, bucket.patch_size
+            )
+            module.self_target_batch_frac = 1.0
+            full = module._self_target_term(
+                sample, decoded, state.bounds, bucket.patch_size
+            )
+
+            def first(x: Any) -> Any:
+                return type(x)(
+                    **{k: None if v is None else v[:2] for k, v in x._asdict().items()}
+                )
+
+            want = module._self_target_term(
+                first(sample), first(decoded), state.bounds, bucket.patch_size
+            )
+    finally:
+        module._active_bounds = None
+    assert decoded.batch_size == 4
+    torch.testing.assert_close(half, want)
+    assert not torch.allclose(half, full)
+    with pytest.raises(ValueError, match="batch_frac"):
+        lean_module(
+            compact_dir,
+            bucket,
+            tiny_model(True),
+            self_target_at=0.5,
+            self_target_batch_frac=0.0,
+        )
+
+
 def test_trigger_follows_the_time_budget_progress(
     compact_dir: Path,  # noqa: F811
 ) -> None:
@@ -464,6 +529,7 @@ def test_recipe_reads_the_env(
         "FR_SELF_TARGET_NORM",
         "FR_SELF_TARGET_LOSS",
         "FR_SELF_TARGET_TAU",
+        "FR_SELF_TARGET_FRAC",
         "FR_SELF_TARGET_CAPTURE",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -477,7 +543,9 @@ def test_recipe_reads_the_env(
     monkeypatch.setenv("FR_SELF_TARGET_AVG", "4")
     monkeypatch.setenv("FR_SELF_TARGET_LOSS", "mse")
     monkeypatch.setenv("FR_SELF_TARGET_CAPTURE", "switch")
+    monkeypatch.setenv("FR_SELF_TARGET_FRAC", "0.5")
     config = lc.build_train_module_config(common, 128, 2e-4, 100)
+    assert config.self_target_batch_frac == 0.5
     assert (
         config.self_target_at,
         config.self_target_weight,

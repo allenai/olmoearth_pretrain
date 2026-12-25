@@ -404,6 +404,9 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             valid tokens of the modality; data2vec 2.0) or ``"none"``.
         self_target_loss: ``"pd"`` (patch discrimination, as the base loss) or ``"mse"``.
         self_target_tau: The patch discrimination's temperature.
+        self_target_batch_frac: The term on the first ``round(f * B)`` samples of each
+            step's ``B`` only (at least 1; the batch order is random): the snapshot
+            forward, its main cost, shrinks with it. 1.0 (default): every sample.
         self_target_capture: ``"startup"`` (capture the self steps' graphs with the
             others, before step 1) or ``"switch"`` (each on its bucket's first step
             after the switch). Either way the compile and capture time is in the budget.
@@ -445,6 +448,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     self_target_norm: str = "instance"
     self_target_loss: str = "pd"
     self_target_tau: float = 0.1
+    self_target_batch_frac: float = 1.0
     self_target_capture: str = "startup"
 
     def build(
@@ -519,6 +523,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self_target_norm: str = "instance",
         self_target_loss: str = "pd",
         self_target_tau: float = 0.1,
+        self_target_batch_frac: float = 1.0,
         self_target_capture: str = "startup",
         **kwargs: Any,
     ) -> None:
@@ -545,6 +550,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self_target_norm,
             self_target_loss,
             self_target_tau,
+            self_target_batch_frac,
             self_target_capture,
             compile_blocks=bool(kwargs.get("compile_model"))
             and torch.cuda.is_available(),
@@ -659,6 +665,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         norm: str,
         loss: str,
         tau: float,
+        batch_frac: float,
         capture: str,
         compile_blocks: bool,
         unsupported: dict[str, bool],
@@ -669,6 +676,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.self_target_norm = norm
         self.self_target_loss = loss
         self.self_target_capture = capture
+        self.self_target_batch_frac = float(batch_frac)
         self.snapshot_encoder: Encoder | None = None
         self._self_target_active = False
         self._self_states: dict[int, _BucketState] = {}
@@ -695,6 +703,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
         if weight <= 0 or tau <= 0:
             raise ValueError("self_target_weight and self_target_tau must be > 0")
+        if not 0.0 < batch_frac <= 1.0:
+            raise ValueError(
+                f"self_target_batch_frac must be in (0, 1], got {batch_frac}"
+            )
         for name, on in unsupported.items():
             if on:
                 raise ValueError(f"the self-snapshot target does not support {name}")
@@ -727,7 +739,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         logger.info(
             f"self target: snapshot at progress {at} of {blocks}/{len(encoder.blocks)} "
             f"blocks (layer average {layer_avg}, norm {norm}, loss {loss}, weight "
-            f"{weight}, capture {capture})"
+            f"{weight}, batch fraction {batch_frac}, capture {capture})"
         )
 
     def _enable_compile_glue(self) -> None:
@@ -1531,11 +1543,27 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         target is the snapshot's output token, instance-normalized with statistics over
         all the sample's valid tokens of the modality (``self_target_norm``). Scored as
         ``self_target_loss`` (the patch discrimination over each sample's decoded
-        tokens, or their mean squared error), the modalities' terms summed.
+        tokens, or their mean squared error), the modalities' terms summed. With
+        ``self_target_batch_frac < 1``, on the batch's first samples only.
         """
         snapshot = self.snapshot_encoder
         head = self.model.aux_target_head
         assert snapshot is not None and head is not None
+        rows = decoded.batch_size
+        keep = max(1, round(self.self_target_batch_frac * rows))
+        if keep < rows:
+            sample = type(sample)(
+                **{
+                    k: v[:keep] if v is not None else None
+                    for k, v in sample._asdict().items()
+                }
+            )
+            decoded = TokensAndMasks(
+                **{
+                    k: v[:keep] if v is not None else None
+                    for k, v in decoded._asdict().items()
+                }
+            )
         encodable = {unit.modality for unit in self._encodable}
         names = [n for n in _modalities(sample) if n in encodable]
         unmasked = sample.unmask()
