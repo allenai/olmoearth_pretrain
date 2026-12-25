@@ -81,6 +81,15 @@ with the same numbers of encoded and decoded months (see
 :meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler._time_block_keys`).
 Same bounds, shapes and graphs; with ``k = 0`` the step is exactly the one before.
 
+Opt-in full-sensor encode buckets (``LeanBucket.all_sensors``, default False; recipes:
+``FR_LEAN_BUCKETS=v13_like_wide2_all3``): such a bucket's samples encode every present
+encodable band set (S2, S1 and Landsat together) at half the months and decode every
+band set at the other half (see
+:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`); its
+static bounds have room for that (:func:`~olmoearth_pretrain.train.lean.buckets.token_bounds`).
+With such buckets the step logs ``lean/all_sensors`` (whether it is one, a host value).
+Other buckets' steps are exactly the ones before the option.
+
 Opt-in denoised Sentinel-1 targets (``target_s1_multilook = k``, default 1; recipes:
 ``FR_TARGET_S1_MULTILOOK``): the target projection sees Sentinel-1 after a ``k x k``
 spatial mean in linear power (multilook; :func:`~olmoearth_pretrain.nn.pixel_targets.multilook_db`),
@@ -1531,8 +1540,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         bucket = state.bucket
         inputs = state.inputs
         raw = {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")}
-        # One view: the call (and so the compiled assembly) exactly as before views.
-        views = {"num_views": self.num_views} if self.num_views > 1 else {}
+        # One view: the call (and so the compiled assembly) exactly as before views; a
+        # bucket without all_sensors: as before that option.
+        views: dict[str, Any] = (
+            {"num_views": self.num_views} if self.num_views > 1 else {}
+        )
+        if bucket.all_sensors:
+            views["all_sensors"] = True
         sample = self._assembler(
             raw,
             inputs["col0"],
@@ -2025,6 +2039,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 ]
             for name, value in bucket_values:
                 self.trainer.record_metric(name, float(value))
+        if loader is not None and any(b.all_sensors for b in loader.buckets):
+            # Full-sensor buckets in use: whether this step is one (host value).
+            self.trainer.record_metric(
+                "lean/all_sensors", float(data.bucket.all_sensors)
+            )
 
     def zero_grads(self) -> None:
         """No-op once the gradient buffers are fixed: each step zeroes them itself."""

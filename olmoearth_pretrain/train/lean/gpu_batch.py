@@ -21,6 +21,10 @@ probability per sample, the online encoder sees only the ``encoder_subset`` moda
 Opt-in season-block time masking (``time_block = k``, default 0): in time mode the
 decoded timesteps are alternating blocks of ``k`` consecutive months instead of a random
 half; see :meth:`GpuBatchAssembler._time_block_keys`.
+
+Opt-in full-sensor encode masking, per bucket (``LeanBucket.all_sensors``, passed as
+``all_sensors=True``): every encodable band set encodes, time-masked; see
+:meth:`GpuBatchAssembler.token_masks`.
 """
 
 from __future__ import annotations
@@ -468,7 +472,11 @@ class GpuBatchAssembler(torch.nn.Module):
         return (decode_block.to(draw_time.dtype) + within) / 2
 
     def token_masks(
-        self, valid: dict[str, Tensor], grid: int, timesteps: int
+        self,
+        valid: dict[str, Tensor],
+        grid: int,
+        timesteps: int,
+        all_sensors: bool = False,
     ) -> dict[str, Tensor]:
         """``random_time_with_decode`` token masks ``[B, grid, grid, T_m, band sets]``.
 
@@ -506,6 +514,21 @@ class GpuBatchAssembler(torch.nn.Module):
         timesteps are alternating blocks of ``k`` consecutive months; the numbers of
         encoded and decoded timesteps (and so every token count and bound) are
         unchanged. Random-fill samples are unaffected.
+
+        With ``all_sensors`` (full-sensor encode masking, an ``all_sensors`` bucket's
+        steps; default False: the rules above): a sample with data at two or more
+        timesteps skips step 2's band-set draw and step 3's random/time draw. Every
+        present encodable band set takes the encode role and the sample is masked by
+        whole timesteps (step 3's timestep split, ``time_block`` included): each
+        multitemporal band set's valid tokens are ONLINE_ENCODER at the encoded
+        timesteps and DECODER at the decoded ones, so all band sets share the same
+        visible months and no month is visible in one sensor and decoded in another.
+        Single-timestep encodable band sets (none in v1.3) are random-filled in the
+        encode role. A sample with data at one timestep cannot be time-masked and
+        follows the rules above. The encoder subset dropout skips these samples (they
+        exist to show the encoder every sensor). Same draws, in the same order;
+        :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds` of an
+        ``all_sensors`` bucket bounds the masks.
         """
         enc_layouts = [m for m in self.layouts if not m.decode_only]
         units: list[tuple[ModalityLayout, int]] = [
@@ -549,6 +572,10 @@ class GpuBatchAssembler(torch.nn.Module):
         )  # [B, T]
         n_t = time_present.sum(-1)
         use_random = (n_t <= 1) | (draw_sample < self.random_ratio)
+        if all_sensors:
+            # [B] full-sensor samples: every sample that can be time-masked.
+            full = n_t >= 2
+            use_random = ~full
         time_rank = self._ranks(torch.where(time_present, time_keys, 2.0))
         num_encode_t = torch.ceil(n_t.double() * self.encode_ratio).long()
         encode_t = time_present & (time_rank < num_encode_t[:, None])
@@ -562,6 +589,8 @@ class GpuBatchAssembler(torch.nn.Module):
             subset = (draws[4] < self.encoder_subset_prob) & (
                 unit_present & unit_kept
             ).any(-1)
+            if all_sensors:
+                subset = subset & ~full
             # Their kept band sets shuffle ahead of the others (keys in [-1, 0)).
             unit_keys = torch.where(
                 subset[:, None] & unit_kept, draw_unit - 1.0, draw_unit
@@ -570,13 +599,17 @@ class GpuBatchAssembler(torch.nn.Module):
         n_present = unit_present.sum(-1)
         num_encode_units = torch.ceil(n_present.double() * self.encode_ratio).long()
         encode_role = unit_present & (unit_rank < num_encode_units[:, None])
+        if all_sensors:
+            encode_role = torch.where(full[:, None], unit_present, encode_role)
         decode_role = unit_present & ~encode_role
 
         # Time masking where it applies: a multitemporal unit with data at its role's
-        # timesteps.
+        # timesteps (full-sensor samples: at any timestep with data).
         role_t = torch.where(
             encode_role[..., None], encode_t[:, None], decode_t[:, None]
         )
+        if all_sensors:
+            role_t = torch.where(full[:, None, None], time_present[:, None], role_t)
         time_mode = (
             ~use_random[:, None] & unit_mt[None] & (unit_valid & role_t).any(-1)
         )  # [B, U]
@@ -604,6 +637,12 @@ class GpuBatchAssembler(torch.nn.Module):
         )
         role_value = torch.where(encode_role, ENC, DEC)[..., None]  # [B, U, 1]
         time_value = torch.where(role_t, role_value, TGT)  # [B, U, T]
+        if all_sensors:
+            # Every band set: encoded at the encoded timesteps, decoded at the others.
+            both = torch.where(encode_t, ENC, torch.where(decode_t, DEC, TGT))
+            time_value = torch.where(
+                full[:, None, None], both[:, None].to(time_value.dtype), time_value
+            )
         time_value = (
             time_value[..., None]
             .expand(-1, -1, -1, cells)
@@ -646,26 +685,31 @@ class GpuBatchAssembler(torch.nn.Module):
         patch_size: int,
         grid: int,
         num_views: int = 1,
+        all_sensors: bool = False,
     ) -> MaskedOlmoEarthSample:
         """Assemble and mask one batch; see :meth:`assemble` and :meth:`token_masks`.
 
         ``num_views > 1``: each sample is assembled once and masked ``num_views`` times
         independently (as the v1.2 two-view collator masks one transformed batch twice);
         the views are stacked along the batch, view-major: sample ``i`` of view ``v`` is
-        row ``v * B + i`` of the ``num_views * B`` returned rows.
+        row ``v * B + i`` of the ``num_views * B`` returned rows. ``all_sensors``: the
+        full-sensor encode masking (:meth:`token_masks`).
         """
         pixels = grid * patch_size
         data, valid = self.assemble(raw, col0, slots, valid_mt, present, pixels)
         timesteps = timestamps.shape[1]
         if num_views > 1:
-            views = [self.token_masks(valid, grid, timesteps) for _ in range(num_views)]
+            views = [
+                self.token_masks(valid, grid, timesteps, all_sensors)
+                for _ in range(num_views)
+            ]
             token_masks = {
                 name: torch.cat([view[name] for view in views]) for name in views[0]
             }
             data = {name: torch.cat([x] * num_views) for name, x in data.items()}
             timestamps = torch.cat([timestamps] * num_views)
         else:
-            token_masks = self.token_masks(valid, grid, timesteps)
+            token_masks = self.token_masks(valid, grid, timesteps, all_sensors)
         fields: dict[str, Tensor] = {"timestamps": timestamps}
         for m in self.layouts:
             token = token_masks[m.name]

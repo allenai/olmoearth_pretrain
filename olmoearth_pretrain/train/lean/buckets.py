@@ -48,6 +48,17 @@ class LeanBucket(Config):
             (default) = the loader's main set; otherwise one of the loader's
             ``extra_sources`` (e.g. ``"wide"``, a set of larger crops for grids that do
             not fit the main set's crops).
+        all_sensors: Full-sensor encode masking (changes training; default False:
+            ``random_time_with_decode`` as everywhere else): every sample with data at
+            two or more timesteps encodes every present encodable band set (S2, S1 and
+            Landsat together, which the default 2-of-3 band-set draw never does) and is
+            masked by whole timesteps, all band sets at the same months: each band set
+            encodes its tokens at the encoded months and decodes them at the others
+            (:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`).
+            :func:`token_bounds` gives such a bucket room for every band set's encoded
+            (and decoded) months, ~1.5x the encoder and up to 3x the band-set decoder
+            tokens of the default masking for the v1.3 sensors, so it usually takes a
+            ``batch_fraction`` below 1.
     """
 
     patch_size: int
@@ -58,6 +69,7 @@ class LeanBucket(Config):
     batch_size: int | None = None
     batch_fraction: float | None = None
     source: str | None = None
+    all_sensors: bool = False
 
     @property
     def pixels(self) -> int:
@@ -110,6 +122,10 @@ class LeanBucket(Config):
                 raise ValueError(
                     f"bucket batch_fraction must be in (0, 1], got {self.batch_fraction}"
                 )
+        if self.all_sensors and self.timesteps < 2:
+            raise ValueError(
+                f"all_sensors masks by whole timesteps; bucket {self} has one timestep"
+            )
 
     def resolved_batch_size(self, global_batch_size: int) -> int:
         """Samples in this bucket's steps under a loader's ``global_batch_size``."""
@@ -127,14 +143,17 @@ class LeanBucket(Config):
     def __str__(self) -> str:
         """Short name, e.g. ``ps2_g8_t12_q1``.
 
-        ``_b16`` is appended with a batch size, ``_f0.5`` with a batch fraction and
-        ``@wide`` with a source other than the main one.
+        ``_b16`` is appended with a batch size, ``_f0.5`` with a batch fraction,
+        ``_all`` with ``all_sensors`` and ``@wide`` with a source other than the main
+        one.
         """
         name = f"ps{self.patch_size}_g{self.grid}_t{self.timesteps}_q{self.query_patch_size}"
         if self.batch_size is not None:
             name += f"_b{self.batch_size}"
         if self.batch_fraction is not None:
             name += f"_f{self.batch_fraction:g}"
+        if self.all_sensors:
+            name += "_all"
         if self.source is not None:
             name += f"@{self.source}"
         return name
@@ -331,6 +350,46 @@ V13_LIKE_WIDE_T: list[LeanBucket] = [
     LeanBucket(4, 16, 12, 4, weight=0.30, batch_fraction=0.0625, source=WIDE_SOURCE),
 ]
 
+
+def _with_all_sensors(
+    base: list[LeanBucket], share: float, batch_fraction: float
+) -> list[LeanBucket]:
+    """``base`` plus ``all_sensors`` copies of ``v13_like``'s full-year eval-ps buckets.
+
+    The copies are ``v13_like``'s 12-month buckets at the eval patch sizes 1, 2 and 4
+    (4x4 tokens, every location-query size they have: ``ps4_g4_t12_q1`` is the 16x16 px
+    eval geometry itself), in proportion to their weights, scaled so the copies are
+    ``share`` of the steps, at ``batch_fraction`` of the global batch.
+    """
+    copies = [b for b in V13_LIKE if b.patch_size in (1, 2, 4) and b.timesteps == 12]
+    total = sum(b.weight for b in base)
+    scale = share / (1 - share) * total / sum(b.weight for b in copies)
+    return [
+        *(dataclasses.replace(b) for b in base),
+        *(
+            dataclasses.replace(
+                b,
+                weight=round(scale * b.weight, 6),
+                batch_fraction=batch_fraction,
+                all_sensors=True,
+            )
+            for b in copies
+        ),
+    ]
+
+
+# ``v13_like_wide2`` plus full-sensor encode steps (``LeanBucket.all_sensors``): the
+# default masking encodes ceil(3 x 0.5) = 2 of S2 / S1 / Landsat, so the encoder never
+# sees the three together, yet 30 of the 32 eval configs (the 4 year-aligned PASTIS ones
+# among them) feed all three. Copies of the six full-year ps1 / ps2 / ps4 buckets (4x4
+# tokens, 12 months, all their query sizes) encode every sensor at half the months and
+# decode every sensor at the other half, on ~20% of the steps at 0.6 of the batch
+# (1.5x the encoder and 3x the S2/S1/Landsat decoder tokens per sample, so about the
+# step cost of the full-batch originals; ~6% fewer samples per step on average).
+V13_LIKE_WIDE2_ALL3: list[LeanBucket] = _with_all_sensors(V13_LIKE_WIDE2, 0.20, 0.6)
+# The same copies on ~9% of the steps: a lighter dose.
+V13_LIKE_WIDE2_ALL3L: list[LeanBucket] = _with_all_sensors(V13_LIKE_WIDE2, 0.09, 0.6)
+
 BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like": V13_LIKE,
     "v13_small": V13_SMALL,
@@ -342,6 +401,8 @@ BUCKET_PRESETS: dict[str, list[LeanBucket]] = {
     "v13_like_wide2": V13_LIKE_WIDE2,
     "v13_like_wide4": V13_LIKE_WIDE4,
     "v13_like_wide_t": V13_LIKE_WIDE_T,
+    "v13_like_wide2_all3": V13_LIKE_WIDE2_ALL3,
+    "v13_like_wide2_all3l": V13_LIKE_WIDE2_ALL3L,
 }
 
 
@@ -400,6 +461,13 @@ def token_bounds(
     every valid token at ``ceil(n_t * encode_ratio)`` (encode) or the remaining (decode)
     of its ``n_t`` present timesteps; decode-only modalities decode every valid token.
 
+    An ``all_sensors`` bucket's samples can also be masked with every band set at once:
+    each multitemporal band set encodes at the ``ceil(n_t * encode_ratio)`` encoded
+    timesteps and decodes at the others, each single-timestep one is random-filled in
+    the encode role. Its bounds are the larger of those and the rules above (samples
+    with data at one timestep follow them). The per-band-set and per-modality bounds are
+    unchanged: they already allow every band set its largest share.
+
     Args:
         bucket: The bucket.
         encodable: The encode/decode band sets.
@@ -441,6 +509,19 @@ def token_bounds(
         # A decode band set with a single valid token encodes it (masking quirk).
         encoder += max_decode_roles
     decoder = sum(sorted(dec_u, reverse=True)[:max_decode_roles])
+    if bucket.all_sensors and t >= 2:
+        # Every band set encodes (a multitemporal one at the encoded timesteps, a
+        # single-timestep one random-filled: its enc_u either way), and every
+        # multitemporal one decodes at the other timesteps.
+        encoder = max(encoder, sum(enc_u))
+        decoder = max(
+            decoder,
+            sum(
+                cells * max(nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1))
+                for unit in encodable
+                if unit.multitemporal
+            ),
+        )
 
     tokens_per_modality: dict[str, int] = {}
     decoded_per_modality: dict[str, int] = {}
@@ -483,13 +564,13 @@ def cap_location_queries(
     A bucket over the cap gets the smallest location-query patch size that divides its
     patch size, is at least its current one and keeps it under the cap (the patch size
     itself, one query per token, if none does). Buckets that become identical are merged,
-    their weights summed (buckets with different batch sizes or sources are kept apart).
-    None returns the buckets unchanged.
+    their weights summed (buckets with different batch sizes, sources or masking are
+    kept apart). None returns the buckets unchanged.
     """
     if max_queries is None:
         return list(buckets)
     merged: dict[
-        tuple[tuple[int, int, int, int], int | None, float | None, str | None],
+        tuple[tuple[int, int, int, int], int | None, float | None, str | None, bool],
         LeanBucket,
     ] = {}
     for bucket in buckets:
@@ -503,7 +584,13 @@ def cap_location_queries(
             ]
             q = choices[0] if choices else bucket.patch_size
         new = dataclasses.replace(bucket, location_query_patch_size=q)
-        key = (new.key, new.batch_size, new.batch_fraction, new.source)
+        key = (
+            new.key,
+            new.batch_size,
+            new.batch_fraction,
+            new.source,
+            new.all_sensors,
+        )
         if key in merged:
             merged[key].weight += new.weight
         else:
