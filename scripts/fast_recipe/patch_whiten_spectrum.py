@@ -7,7 +7,8 @@ eigenvalue), three ways:
 
 * ``map``: the stats' patch-whitening map applied to a constant base patch (a ps=1
   pixel, ``research/innovation_round1.md`` C1), on the covariance of raw pixels from
-  ``--rows`` random compact-set rows (every 4th pixel, months with data);
+  ``--rows`` random compact-set rows (every 4th pixel, months with data); with
+  ``--mode pixel`` the per-pixel channel whitening ``W_c`` (``FR_PATCH_WHITEN_MODE=pixel``);
 * ``module``: the same pixels as 1x1 images at ``patch_size=1`` through the model's
   actual target patch embedding, built by the recipe (``apply_model_options``: per-pixel
   MLP, ``rest_scale`` default init, the same frames), in float32 and, with ``--bf16``,
@@ -24,7 +25,7 @@ Usage::
 
     PYTHONPATH=. python scripts/fast_recipe/patch_whiten_spectrum.py \
         --stats .../fr_c32/stats/patch_whiten_nodrop.npz --eps 0.1 0.01 0.001 [--bf16] \
-        [--real-steps 20]
+        [--real-steps 20] [--mode pixel] [--rest-scale 0.1]
 """
 
 import argparse
@@ -80,16 +81,23 @@ def raw_pixels(name: str, rows: np.ndarray) -> np.ndarray:
     return np.concatenate(out)
 
 
-def map_spectrum(st, sigma: np.ndarray, k: int, eps: float) -> dict:
-    """The stats' patch-whitening map on a constant patch: spectrum of ``M sigma M^T``."""
+def map_spectrum(st, sigma: np.ndarray, k: int, eps: float, mode: str) -> dict:
+    """The stats' whitening map on a constant patch: spectrum of ``M sigma M^T``."""
     c, p = st.num_channels, st.patch_size
+    if mode == "pixel":
+        r = min(k, c)
+        scales = 1 / np.sqrt(st.pixel_evals[:r] + eps * st.pixel_evals.mean())
+        m = scales[:, None] * st.pixel_evecs[:, :r].T
+        return spectrum(m @ sigma @ m.T, c)
     k = min(k, len(st.patch_evals))
     scales = 1 / np.sqrt(st.patch_evals[:k] + eps * st.patch_evals.mean())
     m = (scales[:, None] * st.patch_evecs[:, :k].T) @ np.tile(np.eye(c), (p * p, 1))
     return spectrum(m @ sigma @ m.T, c)
 
 
-def target_embeddings(common, stats: str | None, eps: float, k: int):
+def target_embeddings(
+    common, stats: str | None, eps: float, k: int, mode: str, rest: float | None
+):
     """The recipe's ViT-S target patch embeddings, whitened as a run with these env."""
     import recipe_common as rc
 
@@ -99,7 +107,10 @@ def target_embeddings(common, stats: str | None, eps: float, k: int):
             FR_PATCH_WHITEN_STATS=stats,
             FR_PATCH_WHITEN_EPS=str(eps),
             FR_PATCH_WHITEN_K=str(k),
+            FR_PATCH_WHITEN_MODE=mode,
         )
+        if rest is not None:
+            env["FR_PATCH_WHITEN_REST"] = str(rest)
     old = {key: os.environ.get(key) for key in env}
     os.environ.update(env)
     try:
@@ -140,6 +151,8 @@ def main() -> None:
     p.add_argument("--preset", default="v13_like_wide2")
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--seed", type=int, default=11)
+    p.add_argument("--mode", choices=("patch", "pixel"), default="patch")
+    p.add_argument("--rest-scale", type=float, default=None)
     a = p.parse_args()
 
     os.environ["FR_LEAN_BUCKETS"] = a.preset
@@ -152,11 +165,15 @@ def main() -> None:
     stats = load_stats(a.stats)
     rows = np.sort(np.random.default_rng(a.seed).choice(650000, a.rows, replace=False))
     pixels = {name: raw_pixels(name, rows) for name in OPTICAL}
-    targets = {None: target_embeddings(common, None, 0.0, a.k)}
+    targets = {None: target_embeddings(common, None, 0.0, a.k, a.mode, None)}
     for eps in a.eps:
-        targets[eps] = target_embeddings(common, a.stats, eps, a.k)
+        targets[eps] = target_embeddings(
+            common, a.stats, eps, a.k, a.mode, a.rest_scale
+        )
 
-    print(f"stats {a.stats}, k {a.k}, {a.rows} rows")
+    print(
+        f"stats {a.stats}, mode {a.mode}, k {a.k}, rest {a.rest_scale}, {a.rows} rows"
+    )
     for name in OPTICAL:
         st = stats[f"{name}__0"]
         c = st.num_channels
@@ -168,7 +185,7 @@ def main() -> None:
         for eps, pe in targets.items():
             tag = "unwhitened" if eps is None else f"eps {eps}"
             if eps is not None:
-                print(fmt(f"{tag} map", map_spectrum(st, sigma, a.k, eps)))
+                print(fmt(f"{tag} map", map_spectrum(st, sigma, a.k, eps, a.mode)))
             for bf16 in (False, True) if a.bf16 else (False,):
                 tokens = embed(pe, name, ones, 1, bf16).reshape(len(x), -1)
                 s = spectrum(np.cov(tokens.numpy().T), c)
