@@ -1304,6 +1304,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self.trainer.record_metric(
                 "lean/ram_loaded", float(loader.dataset.ram_fraction())
             )
+        local_frac = None if loader is None else loader.local_cache_fraction()
+        if local_frac is not None:
+            # Local copies on: share of the bytes read from local disk (host value).
+            self.trainer.record_metric("lean/local_cache_frac", local_frac)
         if data.crop_frac is not None:
             # Row weights on: the step's rows' cropland fraction (host values).
             self.trainer.record_metric("lean/crop_frac", data.crop_frac)
