@@ -71,6 +71,14 @@ crops, ``FR_LEAN_COMPACT_DIR_WIDE`` (default ``.../datasets/fr_c64``), by ``prea
 its files (``FR_LEAN_WIDE_RAM_ROWS=<k>``: its first k rows in RAM instead, ~2.6 MB
 each). The main set stays as above; a preset without wide buckets never opens it.
 
+Full-sensor encode buckets (``LeanBucket.all_sensors``): ``FR_LEAN_BUCKETS=
+v13_like_wide2_all3`` is ``v13_like_wide2`` plus copies of ``v13_like``'s six full-year
+ps1 / ps2 / ps4 buckets (4x4 tokens, 12 months) on ~20% of the steps at 0.6 of the batch
+(~15% of the samples), whose samples encode S2, S1 and Landsat together at half the
+months and decode all three at the other half (the default masking encodes 2 of the
+3); ``v13_like_wide2_all3l`` has them on ~9% of the steps. The step logs
+``lean/all_sensors``.
+
 Local-disk copy of the sets (default off; ``CompactSourceConfig.local_cache_dir``):
 ``FR_LEAN_LOCAL_CACHE=<dir>`` (e.g. ``/tmp/fr_cache``, on the container's local disk)
 copies the files of every set read by ``pread`` (the main set with
