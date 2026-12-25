@@ -393,3 +393,182 @@ def test_finalize_open_set_metrics_ratios_and_gaps() -> None:
     torch.testing.assert_close(averaged["open_set/ce"], torch.tensor(2.0))
     torch.testing.assert_close(averaged["open_set/acc"], torch.tensor(0.25))
     assert torch.isnan(averaged["open_set/mse"])
+
+
+# ----------------------------------------------------------------------------------
+# Many-dataset options (favyen/20261224-md-train): per-dataset softmax scope and
+# dataset-temperature balancing.
+# ----------------------------------------------------------------------------------
+_MD_MAPPING = {
+    "open_set": {
+        "num_classes": 7,
+        "classes": [
+            {"global_id": 0, "slug": "a", "name": "Wheat"},
+            {"global_id": 1, "slug": "a", "name": "Maize"},
+            {"global_id": 2, "slug": "b", "name": "wheat"},
+            {"global_id": 3, "slug": "b", "name": "Built"},
+            {"global_id": 4, "slug": "b", "name": "Other"},
+            {"global_id": 5, "slug": "c", "name": "Mine"},
+            {
+                "global_id": 6,
+                "slug": None,
+                "name": "road",
+                "members": [{"slug": "c"}, {"slug": "d"}],
+            },
+        ],
+        "training_datasets": [
+            {"name": "a", "global_ids": [0, 1]},
+            {"name": "b", "global_ids": [2, 3, 4]},
+            {"name": "__presence_only__", "global_ids": [5, 6]},
+        ],
+    },
+    "open_set_regression": {"datasets": [{"slug": "r", "value_range": [0.0, 1.0]}]},
+}
+# global -> canonical: wheat shared by a and b; "Other" removed.
+_MD_CANON = {
+    "global_to_canonical": [0, 1, 0, 2, -1, 3, 4],
+    "classes": ["wheat", "maize", "built", "mine", "road"],
+}
+
+
+def _md_files(tmp_path: Path, exclusions: dict, counts: dict | None = None) -> dict:
+    paths = {}
+    for name, obj in [
+        ("cm.json", _MD_MAPPING),
+        ("cc.json", _MD_CANON),
+        ("ex.json", {"exclusions": exclusions}),
+        ("counts.json", counts or {}),
+    ]:
+        (tmp_path / name).write_text(json.dumps(obj))
+        paths[name] = str(tmp_path / name)
+    return paths
+
+
+def _md_head(tmp_path: Path, exclusions: dict, **kwargs) -> OpenSetPixelHead:
+    p = _md_files(tmp_path, exclusions, kwargs.pop("counts", None))
+    return OpenSetPixelHeadConfig(
+        pixel_embedding_dim=E,
+        max_pixels_per_sample=10_000,
+        loss_weight=1.0,
+        class_mapping_path=p["cm.json"],
+        canonical_classes_path=p["cc.json"],
+        exclusions_path=p["ex.json"],
+        dataset_counts_path=p["counts.json"] if "dataset_balance" in kwargs else None,
+        **kwargs,
+    ).build(D, MPS)
+
+
+def test_dataset_scope_allowed_rows(tmp_path: Path) -> None:
+    """Targets compete only with their own dataset's canonical classes.
+
+    Cross-dataset exclusions (wheat <-> built) are dropped; inside the pooled
+    presence-only group the curated exclusions (mine <-> road) still apply.
+    """
+    exclusions = {"0": [2], "2": [0], "3": [4], "4": [3]}
+    head = _md_head(tmp_path, exclusions, softmax_scope="dataset")
+    assert head.scoped
+    # targets: wheat from a (g0), wheat from b (g2), built (g3), mine (g5), road (g6)
+    target = torch.tensor([[0, 0, 2, 3, 4]])
+    target_global = torch.tensor([[0, 2, 3, 5, 6]])
+    allowed = head.allowed_classes(target, target_global)[0].int().tolist()
+    assert allowed == [
+        [1, 1, 0, 0, 0],  # a: wheat, maize
+        [1, 0, 1, 0, 0],  # b: wheat, built (the removed "Other" has no row)
+        [1, 0, 1, 0, 0],  # b: the curated built <-> wheat exclusion is gone
+        [0, 0, 0, 1, 0],  # pooled group: mine excludes road
+        [0, 0, 0, 0, 1],
+    ]
+    canonical = _md_head(tmp_path, exclusions)
+    assert not canonical.scoped
+    assert canonical.allowed_classes(target, target_global)[0].int().tolist()[0] == [
+        1,
+        1,
+        0,
+        1,
+        1,
+    ]
+
+
+def test_dataset_scope_loss_matches_manual_ce(tmp_path: Path) -> None:
+    """Scoped CE equals CE over the target dataset's canonical rows of the shared matrix."""
+    torch.manual_seed(0)
+    head = _md_head(tmp_path, {}, softmax_scope="dataset")
+    labels = torch.tensor(
+        [[0.0, 1.0], [2.0, 4.0]]
+    )  # a:wheat, a:maize; b:wheat, b:other
+    labels = labels[None].repeat(1, 1, 1)  # [1, 2, 2]
+    tokens = torch.randn(1, 1, 1, D)
+    loss, metrics = head(tokens, _batch(labels[..., None, None]))
+    emb = head.pixel_embeddings(tokens, 2, 2).reshape(4, E)
+    logits = head.cls_head(emb)
+    rows = {0: [0, 1], 2: [0, 2]}  # dataset a: wheat, maize; dataset b: wheat, built
+    per = []
+    for p, g in enumerate([0, 1, 2, 4]):
+        if g == 4:
+            continue  # removed class
+        c = _MD_CANON["global_to_canonical"][g]
+        keep = rows[0] if g in (0, 1) else rows[2]
+        sub = logits[p, keep]
+        per.append(F.cross_entropy(sub[None], torch.tensor([keep.index(c)])))
+    torch.testing.assert_close(loss, torch.stack(per).mean())
+    assert metrics["open_set/ce_samples"] == 1
+
+
+def test_dataset_balance_weights_normalized(tmp_path: Path) -> None:
+    """w_d = Z n_d^(tau-1), E_natural[w] = 1; concept classes count all members."""
+    counts = {"a": 900, "b": 100, "c": 50, "d": 50, "r": 0}
+    head = _md_head(
+        tmp_path,
+        {},
+        softmax_scope="dataset",
+        dataset_balance="dataset_temperature",
+        balance_temperature=0.5,
+        counts=counts,
+    )
+    assert head.balanced
+    n = torch.tensor([900.0, 100, 50, 50], dtype=torch.float64)
+    z = n.sum() / n.sqrt().sum()
+    w = head.class_balance_weight.double()
+    torch.testing.assert_close(w[0], z * 900**-0.5, check_dtype=False)
+    torch.testing.assert_close(w[2], z * 100**-0.5, check_dtype=False)
+    torch.testing.assert_close(w[6], z * 100**-0.5, check_dtype=False)  # c + d
+    assert float((n * (z * n**-0.5)).sum() / n.sum()) == pytest.approx(1.0)
+    assert float(head.reg_balance_weight[0]) == 1.0  # no samples -> weight 1
+
+    # The per-pixel CE is scaled by its dataset's weight.
+    torch.manual_seed(0)
+    tokens = torch.randn(2, 1, 1, D)
+    labels = torch.zeros(2, 2, 2)
+    labels[1] = 2  # sample 1: dataset b
+    loss_bal, _ = head(tokens, _batch(labels[..., None, None]))
+    torch.manual_seed(0)
+    head.balanced = False
+    plain = [
+        head(tokens[i : i + 1], _batch(labels[i : i + 1, ..., None, None]))[0]
+        for i in range(2)
+    ]
+    expected = (plain[0] * w[0] + plain[1] * w[2]) / 2
+    torch.testing.assert_close(loss_bal.double(), expected)
+
+
+def test_scope_and_balance_config_validation(tmp_path: Path) -> None:
+    """Unknown scope / balance modes and a missing counts file are rejected."""
+    with pytest.raises(ValueError, match="softmax_scope"):
+        OpenSetPixelHeadConfig(softmax_scope="global").validate()
+    with pytest.raises(ValueError, match="dataset_counts_path"):
+        OpenSetPixelHeadConfig(dataset_balance="dataset_temperature").validate()
+
+
+def test_finalize_open_set_metrics_any_prefix() -> None:
+    """Every head / view prefix gets its own ratios."""
+    acc = {}
+    for prefix, ce in [("open_set", 2.0), ("open_set_unmasked_student", 4.0)]:
+        acc[f"{prefix}/ce_sum"] = torch.tensor(ce)
+        acc[f"{prefix}/ce_samples"] = torch.tensor(1.0)
+        acc[f"{prefix}/ce_correct"] = torch.tensor(1.0)
+        acc[f"{prefix}/ce_pixels"] = torch.tensor(4.0)
+    counts = dict.fromkeys(acc, 1)
+    finalize_open_set_metrics(acc, counts)
+    assert float(acc["open_set/ce"]) == 2.0
+    assert float(acc["open_set_unmasked_student/ce"]) == 4.0
+    assert float(acc["open_set_unmasked_student/acc"]) == 0.25

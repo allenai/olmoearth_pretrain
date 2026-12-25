@@ -32,6 +32,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Optimizer
+from upath import UPath
 
 from olmoearth_pretrain._compat import deprecated_class_alias as _deprecated_class_alias
 from olmoearth_pretrain.config import Config
@@ -78,6 +79,55 @@ def _strip_unknown_fields(d: Any) -> Any:
     return cleaned
 
 
+def load_init_weights(
+    model: torch.nn.Module,
+    path: str,
+    allow_missing: tuple[str, ...] = (),
+    ignore: tuple[str, ...] = (),
+) -> list[str]:
+    """Initialize ``model`` from a flat ``weights.pth`` state dict; returns missing keys.
+
+    See ``OlmoEarthTrainModuleConfig.init_weights_path``. Keys of the file starting
+    with an ``ignore`` prefix are dropped; model keys absent from the (filtered) file
+    must start with an ``allow_missing`` prefix; every other key must match in name
+    and shape.
+    """
+    with UPath(path).open("rb") as f:
+        state_dict = torch.load(f, map_location="cpu", weights_only=True)
+    if "model" in state_dict and isinstance(state_dict["model"], dict):
+        state_dict = state_dict["model"]
+    ignored = sorted(k for k in state_dict if k.startswith(ignore)) if ignore else []
+    state_dict = {k: v for k, v in state_dict.items() if k not in set(ignored)}
+    model_state = model.state_dict()
+    missing = sorted(set(model_state) - set(state_dict))
+    unexpected = sorted(set(state_dict) - set(model_state))
+    disallowed_missing = [k for k in missing if not k.startswith(allow_missing)]
+    mismatched = sorted(
+        k
+        for k in set(state_dict) & set(model_state)
+        if tuple(state_dict[k].shape) != tuple(model_state[k].shape)
+    )
+    if disallowed_missing or unexpected or mismatched:
+        raise RuntimeError(
+            f"init_weights_path {path} does not match the model: missing keys "
+            f"{disallowed_missing[:10]}, unexpected keys {unexpected[:10]}, "
+            f"shape mismatches {mismatched[:10]}"
+        )
+    result = model.load_state_dict(state_dict, strict=False)
+    assert not result.unexpected_keys
+    logger.info(
+        "Initialized %d model tensors from %s; ignored %d file tensors (%s); %d kept "
+        "their fresh initialization: %s",
+        len(state_dict),
+        path,
+        len(ignored),
+        ", ".join(ignored) if ignored else "-",
+        len(missing),
+        ", ".join(missing) if missing else "-",
+    )
+    return missing
+
+
 @dataclass
 class OlmoEarthTrainModuleConfig(Config):
     """A configuration class for building :class:`OlmoEarthTrainModule` instances.
@@ -95,6 +145,20 @@ class OlmoEarthTrainModuleConfig(Config):
         state_dict_save_opts: Override state dict options for saving.
         state_dict_load_opts: Override state dict options for loading.
         find_unused_parameters: Whether to find unused parameters for DDP.
+        init_weights_path: Optional flat ``weights.pth`` model state dict (as written
+            by ``scripts/official/v1_3/convert_legacy_checkpoint.py``) to initialize
+            the model from at construction. Only affects a fresh start: a checkpoint
+            in the trainer's save folder (preemption resume) is loaded afterwards and
+            overrides these weights. Use it to continue training from a finished run
+            into a model that extends it (new heads) with a fresh optimizer and
+            schedule. Ported from ``favyen/20260712-open-set``.
+        init_weights_allow_missing: Parameter-name prefixes that may be ABSENT from
+            ``init_weights_path``; they keep their fresh initialization. Any other
+            missing key is an error.
+        init_weights_ignore: Parameter-name prefixes of ``init_weights_path`` that are
+            NOT loaded (e.g. a resized student); list them in
+            ``init_weights_allow_missing`` too if the model has them. Any other
+            unexpected or shape-mismatched key is an error.
     """
 
     # Training settings
@@ -122,6 +186,9 @@ class OlmoEarthTrainModuleConfig(Config):
     state_dict_save_opts: dict[str, Any] | None = None
     state_dict_load_opts: dict[str, Any] | None = None
     regularizer_config: LossConfig | None = None
+    init_weights_path: str | None = None
+    init_weights_allow_missing: list[str] | None = None
+    init_weights_ignore: list[str] | None = None
 
     def prepare_kwargs(self) -> dict[str, Any]:
         """Prepare the kwargs for the train module."""
@@ -198,6 +265,9 @@ class OlmoEarthTrainModule(TrainModule):
         device: torch.device | None = None,
         state_dict_save_opts: dist_cp_sd.StateDictOptions | None = None,
         state_dict_load_opts: dist_cp_sd.StateDictOptions | None = None,
+        init_weights_path: str | None = None,
+        init_weights_allow_missing: list[str] | None = None,
+        init_weights_ignore: list[str] | None = None,
     ):
         """Initialize the training module.
 
@@ -216,10 +286,23 @@ class OlmoEarthTrainModule(TrainModule):
             device: The device to train on.
             state_dict_save_opts: Override state dict options for saving.
             state_dict_load_opts: Override state dict options for loading.
+            init_weights_path: Optional ``weights.pth`` to initialize the model from
+                (see :class:`OlmoEarthTrainModuleConfig`).
+            init_weights_allow_missing: Prefixes that may be absent from it.
+            init_weights_ignore: Prefixes of it that are not loaded.
         """
         super().__init__()
 
         self.model = model
+        if init_weights_path is not None:
+            # Before DP setup, so the plain module's names apply and every rank starts
+            # from the same weights (replicated DP also broadcasts from rank 0).
+            load_init_weights(
+                self.model,
+                init_weights_path,
+                allow_missing=tuple(init_weights_allow_missing or ()),
+                ignore=tuple(init_weights_ignore or ()),
+            )
 
         # Band dropout is disabled by default in the encoder so it never activates
         # during fine-tuning. We enable it here since the train module is only

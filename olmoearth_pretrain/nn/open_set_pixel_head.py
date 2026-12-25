@@ -28,6 +28,21 @@ majority-voted register cells of the earlier open-set probe:
 
 The head is training-only: the FT harness rebuilds the model from ``config.json`` with
 unknown fields stripped, so an O checkpoint loads without it.
+
+Many-dataset options (card t-98gx9j, ``favyen/20261224-md-train``), both off by default:
+
+* ``softmax_scope="dataset"``: the class vectors stay canonical (one shared row per
+  canonical class across datasets), but each target competes only against the
+  canonical classes of its own source dataset, i.e. its ``class_mapping.json``
+  training-dataset group. The curated exclusion table is then unused, except inside
+  the one multi-source group (``__presence_only__``, presence-only classes pooled from
+  many datasets), where the curated exclusions still apply. Residual classes stay
+  removed.
+* ``dataset_balance="dataset_temperature"``: each scored pixel's loss is weighted by
+  ``Z * n_d ** (tau - 1)`` for its source dataset ``d`` (port of
+  ``OpenSetProbe._dataset_balance_weights`` from ``favyen/20260712-open-set``):
+  sample-level weighting in the head loss, which emulates drawing datasets with
+  probability ``~ n_d ** tau`` for this loss only (the sampler is unchanged).
 """
 
 from __future__ import annotations
@@ -149,6 +164,77 @@ def curated_canonical_mapping(
     return g2c, allowed
 
 
+SOFTMAX_SCOPES = ("canonical", "dataset")
+DATASET_BALANCE_MODES = ("sample", "dataset_temperature")
+
+
+def dataset_groups(class_mapping: dict) -> tuple[Tensor, list[str]]:
+    """``[num_global]`` training-dataset group of every global id, and the group names."""
+    open_set = class_mapping["open_set"]
+    num_global = int(open_set["num_classes"])
+    group_of = torch.full((num_global,), -1, dtype=torch.long)
+    names = []
+    for group_idx, td in enumerate(open_set["training_datasets"]):
+        names.append(str(td.get("name") or td.get("slug")))
+        for gid in td["global_ids"]:
+            group_of[int(gid)] = group_idx
+    if (group_of < 0).any():
+        raise ValueError(
+            f"{int((group_of < 0).sum())} global ids are in no training-dataset group"
+        )
+    return group_of, names
+
+
+def dataset_scope(
+    group_of: Tensor, global_to_canonical: Tensor, num_canonical: int
+) -> Tensor:
+    """``[G, C]``: True where canonical class c belongs to training-dataset group g."""
+    num_groups = int(group_of.max()) + 1
+    scope = torch.zeros(num_groups, num_canonical, dtype=torch.bool)
+    kept = global_to_canonical >= 0
+    scope[group_of[kept], global_to_canonical[kept]] = True
+    return scope
+
+
+def dataset_balance_weights(
+    class_mapping: dict, dataset_counts: dict[str, int], temperature: float
+) -> tuple[Tensor, Tensor]:
+    """Per-global-id and per-regression-dataset weights ``w_d = Z * n_d ** (tau - 1)``.
+
+    Port of ``OpenSetProbe._dataset_balance_weights`` (``favyen/20260712-open-set``).
+    ``n_d`` is the source dataset's training sample count (a merged concept class counts
+    every member dataset). ``Z`` normalizes the expected weight under natural sampling
+    to one: ``sum_d n_d * w_d / sum_d n_d == 1``, over the datasets with ``n_d > 0``.
+    Classes whose datasets have no samples get weight 1 (they never occur).
+    """
+    open_set = class_mapping["open_set"]
+    classes = open_set["classes"]
+    reg_datasets = class_mapping.get("open_set_regression", {}).get("datasets", [])
+    class_weight = torch.ones(int(open_set["num_classes"]), dtype=torch.float32)
+    reg_weight = torch.ones(max(len(reg_datasets), 1), dtype=torch.float32)
+
+    def members(c: dict) -> list[str]:
+        return [str(m["slug"]) for m in (c.get("members") or [{"slug": c["slug"]}])]
+
+    slugs = {s for c in classes for s in members(c)} | {
+        str(d["slug"]) for d in reg_datasets
+    }
+    counts = {s: float(dataset_counts.get(s, 0)) for s in slugs}
+    positive = torch.tensor([n for n in counts.values() if n > 0], dtype=torch.float64)
+    if len(positive) == 0:
+        raise ValueError("dataset_counts has no positive count for any bank dataset")
+    normalizer = positive.sum() / positive.pow(temperature).sum()
+
+    def weight(n: float) -> float:
+        return float(normalizer * n ** (temperature - 1.0)) if n > 0 else 1.0
+
+    for c in classes:
+        class_weight[int(c["global_id"])] = weight(sum(counts[s] for s in members(c)))
+    for idx, d in enumerate(reg_datasets):
+        reg_weight[idx] = weight(counts[str(d["slug"])])
+    return class_weight, reg_weight
+
+
 @dataclass
 class OpenSetPixelHeadConfig(Config):
     """Configuration for :class:`OpenSetPixelHead`.
@@ -165,6 +251,15 @@ class OpenSetPixelHeadConfig(Config):
             exclusions (both or neither). None = the placeholder mapping (identity
             over non-residual classes, group-local exclusions; for smoke tests).
         *_sha256: Expected sha256 of each file (checked at build).
+        softmax_scope: ``"canonical"`` (run O: all canonical classes minus the
+            target's curated exclusions) or ``"dataset"`` (only the canonical classes
+            of the target's own training dataset; see the module docstring).
+        dataset_balance: ``"sample"`` (every labeled sample equal) or
+            ``"dataset_temperature"`` (per-pixel loss weight ``Z * n_d ** (tau - 1)``).
+        balance_temperature: The ``tau`` above.
+        dataset_counts_path: JSON ``{slug: training samples}`` (counts over the
+            training keep-list); required for ``dataset_temperature``.
+        dataset_counts_sha256: Expected sha256 of that file.
     """
 
     pixel_embedding_dim: int = 256
@@ -178,11 +273,25 @@ class OpenSetPixelHeadConfig(Config):
     canonical_classes_sha256: str | None = None
     exclusions_path: str | None = None
     exclusions_sha256: str | None = None
+    softmax_scope: str = "canonical"
+    dataset_balance: str = "sample"
+    balance_temperature: float = 0.5
+    dataset_counts_path: str | None = None
+    dataset_counts_sha256: str | None = None
 
     def validate(self) -> None:
-        """Both curated files or neither."""
+        """Both curated files or neither; known scope / balance modes."""
         if (self.canonical_classes_path is None) != (self.exclusions_path is None):
             raise ValueError("set canonical_classes_path and exclusions_path together")
+        if self.softmax_scope not in SOFTMAX_SCOPES:
+            raise ValueError(f"softmax_scope must be one of {SOFTMAX_SCOPES}")
+        if self.dataset_balance not in DATASET_BALANCE_MODES:
+            raise ValueError(f"dataset_balance must be one of {DATASET_BALANCE_MODES}")
+        if (
+            self.dataset_balance == "dataset_temperature"
+            and not self.dataset_counts_path
+        ):
+            raise ValueError("dataset_temperature needs dataset_counts_path")
 
     def build(self, embedding_dim: int, max_patch_size: int) -> OpenSetPixelHead:
         """Build the head on a ``embedding_dim``-wide location-token grid."""
@@ -199,6 +308,23 @@ class OpenSetPixelHeadConfig(Config):
                 int(class_mapping["open_set"]["num_classes"]),
             )
         regression = class_mapping.get("open_set_regression", {}).get("datasets", [])
+        group_of, group_names = dataset_groups(class_mapping)
+        scope = None
+        pooled_groups = None
+        if self.softmax_scope == "dataset":
+            scope = dataset_scope(group_of, g2c, allowed.shape[0])
+            # Groups pooling several source datasets keep the curated exclusions.
+            pooled_groups = torch.tensor(
+                [n.startswith("__") for n in group_names], dtype=torch.bool
+            )
+        class_weight = reg_weight = None
+        if self.dataset_balance == "dataset_temperature":
+            assert self.dataset_counts_path is not None
+            class_weight, reg_weight = dataset_balance_weights(
+                class_mapping,
+                _load_json(self.dataset_counts_path, self.dataset_counts_sha256),
+                self.balance_temperature,
+            )
         return OpenSetPixelHead(
             embedding_dim=embedding_dim,
             max_patch_size=max_patch_size,
@@ -210,6 +336,11 @@ class OpenSetPixelHeadConfig(Config):
             loss_weight=self.loss_weight,
             seg_loss_weight=self.seg_loss_weight,
             reg_loss_weight=self.reg_loss_weight,
+            group_of_global=group_of,
+            dataset_scope=scope,
+            pooled_groups=pooled_groups,
+            class_balance_weight=class_weight,
+            reg_balance_weight=reg_weight,
         )
 
 
@@ -260,8 +391,19 @@ class OpenSetPixelHead(nn.Module):
         loss_weight: float = 0.1,
         seg_loss_weight: float = 1.0,
         reg_loss_weight: float = 1.0,
+        group_of_global: Tensor | None = None,
+        dataset_scope: Tensor | None = None,
+        pooled_groups: Tensor | None = None,
+        class_balance_weight: Tensor | None = None,
+        reg_balance_weight: Tensor | None = None,
     ) -> None:
-        """Initialize the head (see :class:`OpenSetPixelHeadConfig`)."""
+        """Initialize the head (see :class:`OpenSetPixelHeadConfig`).
+
+        ``dataset_scope`` (``[G, C]``, with ``group_of_global`` ``[num_global]`` and
+        ``pooled_groups`` ``[G]``) switches to the per-dataset softmax scope;
+        ``class_balance_weight`` (``[num_global]``) / ``reg_balance_weight``
+        (``[num_reg]``) to dataset-temperature loss weights.
+        """
         super().__init__()
         self.max_patch_size = max_patch_size
         self.pixel_embedding_dim = pixel_embedding_dim
@@ -287,11 +429,31 @@ class OpenSetPixelHead(nn.Module):
         self.register_buffer(
             "valid_regression_datasets", valid_regression_datasets, persistent=False
         )
+        self.scoped = dataset_scope is not None
+        if self.scoped:
+            if group_of_global is None or pooled_groups is None:
+                raise ValueError(
+                    "dataset_scope needs group_of_global and pooled_groups"
+                )
+            self.register_buffer("group_of_global", group_of_global, persistent=False)
+            self.register_buffer("dataset_scope", dataset_scope, persistent=False)
+            self.register_buffer("pooled_groups", pooled_groups, persistent=False)
+        self.balanced = class_balance_weight is not None
+        if self.balanced:
+            assert reg_balance_weight is not None
+            self.register_buffer(
+                "class_balance_weight", class_balance_weight, persistent=False
+            )
+            self.register_buffer(
+                "reg_balance_weight", reg_balance_weight, persistent=False
+            )
         logger.info(
             f"open-set head: {self.num_canonical} canonical classes "
             f"({int((global_to_canonical >= 0).sum())} / {self.num_global} global ids "
             f"kept), {int((~allowed).sum())} excluded pairs, "
-            f"{int(valid_regression_datasets.sum())} regression datasets"
+            f"{int(valid_regression_datasets.sum())} regression datasets, softmax "
+            f"scope {'dataset' if self.scoped else 'canonical'}, "
+            f"{'dataset-temperature' if self.balanced else 'sample'} balancing"
         )
 
     # ------------------------------------------------------------------
@@ -365,10 +527,30 @@ class OpenSetPixelHead(nn.Module):
     # ------------------------------------------------------------------
     def canonical_labels(self, open_set: Tensor) -> Tensor:
         """``[B, H, W, 1, 1]`` raw ids -> ``[B, H, W]`` canonical ids (-1 = none)."""
+        return self.labels(open_set)[1]
+
+    def labels(self, open_set: Tensor) -> tuple[Tensor, Tensor]:
+        """``[B, H, W, 1, 1]`` raw ids -> ``[B, H, W]`` global and canonical ids.
+
+        Both are -1 where the pixel is unlabeled or its class was removed.
+        """
         ids = open_set[..., 0, 0].round().long()
         valid = (ids >= 0) & (ids < self.num_global)
-        canon = self.global_to_canonical[ids.clamp(0, self.num_global - 1)]
-        return torch.where(valid, canon, torch.full_like(canon, -1))
+        safe = ids.clamp(0, self.num_global - 1)
+        canon = self.global_to_canonical[safe]
+        valid &= canon >= 0
+        none = torch.full_like(canon, -1)
+        return torch.where(valid, safe, none), torch.where(valid, canon, none)
+
+    def allowed_classes(self, target: Tensor, target_global: Tensor) -> Tensor:
+        """``[L, P, C]``: classes each drawn target competes with (padding: any row)."""
+        safe = target.clamp(min=0)
+        if not self.scoped:
+            return self.allowed[safe]
+        group = self.group_of_global[target_global.clamp(min=0)]
+        allowed = self.dataset_scope[group]
+        pooled = self.pooled_groups[group].unsqueeze(-1)
+        return allowed & (self.allowed[safe] | ~pooled)
 
     def regression_labels(self, open_set_regression: Tensor) -> tuple[Tensor, Tensor]:
         """``[B, H, W, 1, 2]`` -> 0-based dataset idx (-1 = none) and value in [0, 1]."""
@@ -416,7 +598,11 @@ class OpenSetPixelHead(nn.Module):
 
     @staticmethod
     def _sample_mean(per_pixel: Tensor, keep: Tensor) -> tuple[Tensor, Tensor]:
-        """Mean within each sample (``[L, P]``, masked by keep), then over samples."""
+        """Mean within each sample (``[L, P]``, masked by keep), then over samples.
+
+        With dataset-temperature balancing ``per_pixel`` is already weighted, so the
+        result is the weighted loss with the expected weight one (as the old probe).
+        """
         count = keep.sum(1)
         labeled = count > 0
         per_sample = (per_pixel * keep).sum(1) / count.clamp(min=1)
@@ -454,13 +640,15 @@ class OpenSetPixelHead(nn.Module):
     # Forward
     # ------------------------------------------------------------------
     def forward(
-        self, location_tokens: Tensor, batch: Any
+        self, location_tokens: Tensor, batch: Any, prefix: str = "open_set"
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """Weighted open-set loss and detached metrics for one microbatch.
 
         Args:
             location_tokens: ``[B, n_h, n_w, D]`` encoder location-token grid.
             batch: The ``MaskedOlmoEarthSample`` (label layers + masks).
+            prefix: Metric name prefix (one per head / view, e.g.
+                ``open_set_unmasked``); :func:`finalize_open_set_metrics` handles any.
         """
         b, n_h, n_w, _ = location_tokens.shape
         device = location_tokens.device
@@ -477,11 +665,12 @@ class OpenSetPixelHead(nn.Module):
                 f"open-set labels {h}x{w} are not a whole number of pixels per "
                 f"location token ({n_h}x{n_w})"
             )
-        cls = (
-            self.canonical_labels(open_set).flatten(1)
-            if open_set is not None
-            else torch.full((b, h * w), -1, dtype=torch.long, device=device)
-        )
+        if open_set is not None:
+            cls_global, cls = self.labels(open_set)
+            cls_global, cls = cls_global.flatten(1), cls.flatten(1)
+        else:
+            cls = torch.full((b, h * w), -1, dtype=torch.long, device=device)
+            cls_global = cls
         if open_set_reg is not None:
             reg_ds, reg_target = self.regression_labels(open_set_reg)
             reg_ds, reg_target = reg_ds.flatten(1), reg_target.flatten(1)
@@ -492,7 +681,7 @@ class OpenSetPixelHead(nn.Module):
         change_ok = self.change_sample_valid(batch)
         if change_ok is not None:
             sample_ok &= change_ok.to(device)
-        metrics["open_set/labeled_samples"] = sample_ok.sum().float()
+        metrics[f"{prefix}/labeled_samples"] = sample_ok.sum().float()
         # No host syncs: every sample keeps its row (fixed shapes); unusable samples
         # are simply unlabeled, so they draw no pixels and drop out of the means.
         unusable = ~sample_ok.unsqueeze(1)
@@ -511,26 +700,33 @@ class OpenSetPixelHead(nn.Module):
             if open_set is not None:
                 keep = cls_keep
                 target = cls.gather(1, cls_pix)  # [L, P], -1 on padding draws
-                safe = target.clamp(min=0)
+                target_global = cls_global.gather(1, cls_pix)
                 logits = F.linear(
                     cls_feats.float(), self.cls_head.weight, self.cls_head.bias
                 )
-                logits = logits.masked_fill(~self.allowed[safe], float("-inf"))
+                logits = logits.masked_fill(
+                    ~self.allowed_classes(target, target_global), float("-inf")
+                )
                 per_pixel = F.cross_entropy(
                     logits.flatten(0, 1),
                     target.flatten(),
                     ignore_index=-1,
                     reduction="none",
                 ).view(keep.shape)
+                if self.balanced:
+                    per_pixel = (
+                        per_pixel
+                        * self.class_balance_weight[target_global.clamp(min=0)]
+                    )
                 ce, n_ce = self._sample_mean(per_pixel, keep)
                 total = total + self.seg_loss_weight * ce
                 correct = (logits.argmax(-1) == target) & keep
                 # Sums, turned into ratios once per step by finalize_open_set_metrics
                 # (a microbatch without labels must not count as ce = 0).
-                metrics["open_set/ce_sum"] = (ce * n_ce).detach()
-                metrics["open_set/ce_samples"] = n_ce.detach().float()
-                metrics["open_set/ce_correct"] = correct.sum().float()
-                metrics["open_set/ce_pixels"] = keep.sum().float()
+                metrics[f"{prefix}/ce_sum"] = (ce * n_ce).detach()
+                metrics[f"{prefix}/ce_samples"] = n_ce.detach().float()
+                metrics[f"{prefix}/ce_correct"] = correct.sum().float()
+                metrics[f"{prefix}/ce_pixels"] = keep.sum().float()
             if open_set_reg is not None:
                 keep = reg_keep
                 ds = reg_ds.gather(1, reg_pix).clamp(min=0)
@@ -539,19 +735,21 @@ class OpenSetPixelHead(nn.Module):
                 preds = F.linear(feats, self.reg_head.weight, self.reg_head.bias)
                 pred = preds.gather(2, ds.unsqueeze(-1)).squeeze(-1)
                 per_pixel = (pred - target) ** 2
+                if self.balanced:
+                    per_pixel = per_pixel * self.reg_balance_weight[ds]
                 mse, n_mse = self._sample_mean(per_pixel, keep)
                 total = total + self.reg_loss_weight * mse
-                metrics["open_set/mse_sum"] = (mse * n_mse).detach()
-                metrics["open_set/mse_samples"] = n_mse.detach().float()
+                metrics[f"{prefix}/mse_sum"] = (mse * n_mse).detach()
+                metrics[f"{prefix}/mse_samples"] = n_mse.detach().float()
             loss = loss + self.loss_weight * total
         return loss, metrics
 
 
-# (ratio name, numerator sum, denominator) of the per-step open-set metrics.
+# (ratio name, numerator sum, denominator) suffixes of the per-step open-set metrics.
 _OPEN_SET_RATIOS = (
-    ("open_set/ce", "open_set/ce_sum", "open_set/ce_samples"),
-    ("open_set/acc", "open_set/ce_correct", "open_set/ce_pixels"),
-    ("open_set/mse", "open_set/mse_sum", "open_set/mse_samples"),
+    ("ce", "ce_sum", "ce_samples"),
+    ("acc", "ce_correct", "ce_pixels"),
+    ("mse", "mse_sum", "mse_samples"),
 )
 
 
@@ -564,11 +762,24 @@ def finalize_open_set_metrics(
     drawn pixels, ``mse`` over its regression samples. NaN (a gap in W&B) when the
     step had none on this rank, instead of a misleading 0. No host sync.
     """
-    for name, num, den in _OPEN_SET_RATIOS:
-        if num not in accumulator or den not in accumulator:
-            continue
-        n = counts.pop(num)
-        ratio = accumulator.pop(num) / accumulator[den]
-        # log_accumulated_extra_metrics divides by the count again.
-        accumulator[name] = ratio * n
-        counts[name] = n
+    prefixes = sorted(
+        {
+            k.rsplit("/", 1)[0]
+            for k in accumulator
+            if k.endswith(("/ce_sum", "/mse_sum"))
+        }
+    )
+    for prefix in prefixes:
+        for ratio_name, num_name, den_name in _OPEN_SET_RATIOS:
+            name, num, den = (
+                f"{prefix}/{ratio_name}",
+                f"{prefix}/{num_name}",
+                f"{prefix}/{den_name}",
+            )
+            if num not in accumulator or den not in accumulator:
+                continue
+            n = counts.pop(num)
+            ratio = accumulator.pop(num) / accumulator[den]
+            # log_accumulated_extra_metrics divides by the count again.
+            accumulator[name] = ratio * n
+            counts[name] = n

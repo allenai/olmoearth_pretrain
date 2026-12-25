@@ -23,6 +23,7 @@ from olmoearth_pretrain.nn.encodings import (
     mixed_3d_rope_cos_sin,
     resolve_position_encoding,
 )
+from olmoearth_pretrain.nn.moe import MoEMlp
 
 try:
     import flash_attn
@@ -747,7 +748,20 @@ class Block(nn.Module):
             )
         )
 
-        x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
+        h = self.norm2(x)
+        if isinstance(self.mlp, MoEMlp):
+            # Padded tokens (key-padding mask [B, N], True = real) are not routed.
+            token_mask = (
+                attn_mask
+                if attn_mask is not None
+                and attn_mask.dim() == 2
+                and attn_mask.shape == h.shape[:2]
+                else None
+            )
+            h = self.mlp(h, token_mask=token_mask)
+        else:
+            h = self.mlp(h)
+        x = x + self.drop_path(self.ls2(h))
         return x
 
     def apply_fsdp(self, **fsdp_kwargs: Any) -> None:
