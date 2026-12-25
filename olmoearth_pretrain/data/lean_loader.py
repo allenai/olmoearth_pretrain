@@ -2208,17 +2208,25 @@ class LeanDataLoader(DataLoaderBase):
         return raw
 
     def _alloc_side(self, bucket: LeanBucket, batch: int) -> dict[str, torch.Tensor]:
-        """Pinned ``[batch, P, S, T, C]`` buffers of every side layer (zeros)."""
+        """Pinned ``[batch, P, S, T, C]`` buffers of every side layer.
+
+        Zeros for the layers the bucket's source lacks; the others are left for the
+        reads to fill (every byte is written). Zeroed with numpy: ``torch.zeros`` fills
+        with an OpenMP parallel region, whose threads then spin and take CPU from the
+        training loop.
+        """
         src = self.source_of(bucket)
         pin = torch.cuda.is_available()
-        return {
-            name: torch.zeros(
+        out = {}
+        for name, (dtype, shape) in self.side_layers.items():
+            out[name] = torch.empty(
                 (batch, bucket.pixels, src.crop_px, *shape),
                 dtype=_TORCH_DTYPES[dtype],
                 pin_memory=pin,
             )
-            for name, (dtype, shape) in self.side_layers.items()
-        }
+            if name not in src.side_dirs:
+                out[name].numpy().fill(0)
+        return out
 
     def _side_valid(
         self, bucket: LeanBucket, rows: np.ndarray

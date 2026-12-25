@@ -158,10 +158,10 @@ host sync, no random draw. The logged ``train/<total loss>`` stays the v1.3 loss
 term is logged unweighted as ``osmlu/loss``, with ``osmlu/loss_<class>``,
 ``osmlu/pos_frac_<class>`` (the batch's weighted positive share), ``osmlu/skill``
 (``1 - loss / the batch prior's loss``, summed over classes), ``osmlu/valid_rows`` (the
-share of rows with any weight) and ``osmlu/valid_frac`` (the mean cell weight). A bucket whose source has no side layer gets all-invalid rows
-(zero term, zero head gradient). The head is training-only (final evals rebuild the
-model without it and load the checkpoint). With the option off the step is exactly the
-one before it existed.
+share of rows with any weight) and ``osmlu/valid_frac`` (the mean cell weight). A
+bucket whose source has no side layer gets all-invalid rows (zero term, zero head
+gradient). The head is training-only (final evals rebuild the model without it and load
+the checkpoint). With the option off the step is exactly the one before it existed.
 """
 
 from __future__ import annotations
@@ -494,7 +494,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             ``FR_OSM_LANDUSE`` sets both); one view only.
         osm_landuse_weight: Weight of its term (added to the v1.3 losses); default the
             v1.3 binary supervision heads' (``SUPERVISION_BASE_WEIGHT x
-            TASK_TYPE_WEIGHTS[BINARY_CLASSIFICATION]`` = 0.1, the OSM raster head's).
+            TASK_TYPE_WEIGHTS[BINARY_CLASSIFICATION]`` = 0.1, the OSM raster head's). At
+            the end of a 25 min ViT-S smoke the unweighted term's encoder gradient is
+            ~2x the v1.3 losses' (0.7-5.6x over 12 batches of 6 buckets at batch 64,
+            1.5-2.5x at 256; cosine ~0), so 0.1 makes it ~17% of the update and 0.3
+            ~40% (``runs/fr_osmlu_smoke1/grad_probe*.json`` in the fast-recipe folder).
         osm_landuse_classes: The head's classes, in output order (``osm_landuse.BITS``
             names). None: ``osm_landuse.DEFAULT_CLASSES`` (vineyard, orchard, olive,
             greenhouse, plant_nursery, allotments, farmland, meadow).
