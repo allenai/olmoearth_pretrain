@@ -8,7 +8,16 @@ grids and timesteps, the 64 px set included for the wide buckets), normalized by
 GPU batch assembler (run on the CPU), the encoder's band set selected, its random band
 dropout applied (S2 and Landsat), and resized to the base patch size by the patch
 embedding's own resize (:meth:`FlexiPatchEmbed._to_base_patch_size`). Missing timesteps
-are left out. Writes :func:`olmoearth_pretrain.nn.patch_whitening.save_stats` output.
+are left out (the compact sets hold no ``MISSING_VALUE`` pixel inside a present
+timestep, so every accumulated pixel-month is valid). Writes
+:func:`olmoearth_pretrain.nn.patch_whitening.save_stats` output.
+
+``--no-band-dropout``: skip the band dropout, i.e. the statistics of the inputs as the
+frozen target projection sees them (it runs in eval mode, so never drops bands). Use
+these for target whitening (``FR_PATCH_WHITEN=target``): statistics built with the
+dropout have every S2/Landsat channel direction inflated by the zeroed bands (a floor
+under the minor eigenvalues), so whitening the target with them leaves its minor
+spectral directions damped whatever the eps.
 
 No model weights are involved (the project's rules allow data statistics).
 
@@ -16,7 +25,7 @@ Usage::
 
     PYTHONPATH=. python scripts/fast_recipe/patch_whiten_stats.py \
         [--out .../fr_c32/stats/patch_whiten.npz] [--steps 160] [--batch 64] \
-        [--patches-per-step 4096] [--preset v13_like_wide]
+        [--patches-per-step 4096] [--preset v13_like_wide] [--no-band-dropout]
 """
 
 import argparse
@@ -47,6 +56,11 @@ def main() -> None:
     p.add_argument("--patches-per-step", type=int, default=4096)
     p.add_argument("--preset", default="v13_like_wide")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--no-band-dropout",
+        action="store_true",
+        help="skip the online encoder's band dropout (target-path statistics)",
+    )
     a = p.parse_args()
 
     # The lean builders read these: the bucket preset, and pread instead of a RAM load.
@@ -128,8 +142,9 @@ def main() -> None:
                 ok = valid[m.name].reshape(-1)  # [(B T)]
                 if not ok.any():
                     continue
-                dropout = embed.band_dropout_modalities is None or (
-                    m.name in embed.band_dropout_modalities
+                dropout = not a.no_band_dropout and (
+                    embed.band_dropout_modalities is None
+                    or m.name in embed.band_dropout_modalities
                 )
                 for idx in range(m.num_bandsets):
                     key = f"{m.name}__{idx}"
@@ -171,8 +186,14 @@ def main() -> None:
         "bucket_counts": bucket_counts,
         "base_patch_size": base,
         "patch_layout": "(p1, p2, c), c in the band set's order",
-        "input": "GpuBatchAssembler-normalized, band set selected, band dropout as "
-        "the online encoder (S2, Landsat), resized by FlexiPatchEmbed to the base size",
+        "band_dropout": not a.no_band_dropout,
+        "input": "GpuBatchAssembler-normalized, band set selected, "
+        + (
+            "no band dropout (as the frozen target sees it)"
+            if a.no_band_dropout
+            else "band dropout as the online encoder (S2, Landsat)"
+        )
+        + ", resized by FlexiPatchEmbed to the base size",
     }
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     save_stats(a.out, stats, meta)

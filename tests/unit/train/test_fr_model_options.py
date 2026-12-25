@@ -25,6 +25,7 @@ from olmoearth_pretrain.nn.patch_whitening import (
     random_frames,
     save_stats,
     whiten_patch_embed,
+    whiten_pixel_embed,
 )
 from olmoearth_pretrain.train.lean.buckets import LeanBucket
 from tests.unit.train.test_lean import (  # noqa: F401  (fixtures)
@@ -42,6 +43,8 @@ ENV = (
     "FR_PATCH_WHITEN_STATS",
     "FR_PATCH_WHITEN_K",
     "FR_PATCH_WHITEN_EPS",
+    "FR_PATCH_WHITEN_MODE",
+    "FR_PATCH_WHITEN_REST",
 )
 WHITENED = ("sentinel2_l2a", "sentinel1", "landsat")
 
@@ -263,6 +266,50 @@ def test_whitening_with_eps_and_rest_scale_stays_close() -> None:
     assert info["whitened_variance"] == pytest.approx(var.sum().item(), rel=0.05)
 
 
+@pytest.mark.parametrize("hidden", [[16], None])
+def test_pixel_whitening_outputs_the_mean_whitened_pixel(
+    hidden: list[int] | None,
+) -> None:
+    """Pixel mode: constant patches come out white; any patch as its mean pixel's map."""
+    p, c, dim = 4, 3, 64
+    torch.manual_seed(0)
+    module = FlexiPatchEmbed(
+        Modality.SENTINEL2_L2A,
+        p,
+        in_chans=c,
+        embedding_size=dim,
+        patch_embed_hidden_sizes=hidden,
+    ).double()
+    images = correlated_images(256, 16, c, seed=4).double()
+    patches = base_patches(images, p)
+    pixels = patches.reshape(-1, c)
+    stats = patch_stats(pixels, patches, p)
+    (frame,) = random_frames(dim, [c], torch.Generator().manual_seed(0))
+    info = whiten_pixel_embed(module, stats, frame, eps=0.0, rest_scale=0.0)
+    assert info["k"] == c and info["whitened_variance"] == pytest.approx(c)
+    # Every pixel as a constant base patch (a ps=1 token): identity covariance.
+    constant = pixels[:, None, None, :].expand(-1, p, p, c)
+    with torch.no_grad():
+        out = module(constant).reshape(-1, dim)
+    coords = out @ frame
+    torch.testing.assert_close(
+        coords.mean(0), torch.zeros(c, dtype=torch.float64), atol=1e-8, rtol=0
+    )
+    torch.testing.assert_close(
+        torch.cov(coords.T), torch.eye(c, dtype=torch.float64), atol=1e-6, rtol=0
+    )
+    torch.testing.assert_close(out, coords @ frame.T, atol=1e-8, rtol=0)
+    # A textured patch: the map of its mean pixel.
+    w_c = torch.from_numpy(
+        stats.pixel_evecs / np.sqrt(stats.pixel_evals)[None, :]
+    ).T  # [C, C]
+    mean_pixel = images.reshape(-1, 16 // p, p, 16 // p, p, c).mean((2, 4))
+    expected = (mean_pixel - torch.from_numpy(stats.pixel_mean)) @ w_c.T @ frame.T
+    with torch.no_grad():
+        textured = module(images)
+    torch.testing.assert_close(textured, expected, atol=1e-8, rtol=0)
+
+
 def test_stats_round_trip(tmp_path: Path) -> None:
     """save_stats / load_stats keep every field."""
     images = correlated_images(32, 8, 2, seed=3)
@@ -348,12 +395,77 @@ def test_patch_whiten_option(
         build_tiny()
 
 
-def test_real_stats_whiten_the_small_model() -> None:
-    """The stats file on Weka loads and whitens the ViT-S model (skipped without it)."""
+def test_patch_whiten_pixel_mode_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR_PATCH_WHITEN_MODE=pixel changes only the target's whitening.
+
+    ``patch`` (or unset) is the default map bit for bit; ``pixel`` gives the target
+    another map and leaves the online encoder as it was (default init with ``target``,
+    the patch map with ``both``); FR_PATCH_WHITEN_REST=0 leaves only the map, of rank
+    C; the mode needs a whitened target.
+    """
+    monkeypatch.setenv(
+        "FR_PATCH_WHITEN_STATS", str(fake_stats_file(tmp_path / "s.npz"))
+    )
+    default = build_tiny().state_dict()
+    for whiten in ("target", "both"):
+        monkeypatch.setenv("FR_PATCH_WHITEN", whiten)
+        monkeypatch.delenv("FR_PATCH_WHITEN_MODE", raising=False)
+        patch_map = build_tiny()
+        monkeypatch.setenv("FR_PATCH_WHITEN_MODE", "patch")
+        assert differing(patch_map, build_tiny()) == set()
+        monkeypatch.setenv("FR_PATCH_WHITEN_MODE", "pixel")
+        pixel = build_tiny()
+        changed = differing(patch_map, pixel)
+        assert changed == {
+            f"target_encoder.patch_embeddings.per_modality_embeddings.{m}.{m}__0.{part}"
+            for m in WHITENED
+            for part in ("proj.weight", "proj.bias")
+        }
+        if whiten == "target":
+            online = {
+                n for n in differing(pixel, patch_map) if n.startswith("encoder.")
+            }
+            assert online == set()
+            state = pixel.state_dict()
+            assert all(
+                torch.equal(state[n], default[n])
+                for n in default
+                if n.startswith("encoder.")
+            )
+    monkeypatch.setenv("FR_PATCH_WHITEN", "target")
+    monkeypatch.setenv("FR_PATCH_WHITEN_REST", "0")
+    module = build_tiny().target_encoder.patch_embeddings.per_modality_embeddings[
+        "sentinel2_l2a"
+    ]["sentinel2_l2a__0"]
+    c = module.pixel_proj[0].in_features
+    assert torch.linalg.matrix_rank(module.proj.weight.double()) == c
+    assert torch.equal(module.proj.bias, torch.zeros_like(module.proj.bias))
+    monkeypatch.setenv("FR_PATCH_WHITEN", "1")
+    with pytest.raises(ValueError, match="FR_PATCH_WHITEN_MODE"):
+        build_tiny()
+    monkeypatch.setenv("FR_PATCH_WHITEN", "target")
+    monkeypatch.setenv("FR_PATCH_WHITEN_MODE", "pixels")
+    with pytest.raises(ValueError, match="FR_PATCH_WHITEN_MODE"):
+        build_tiny()
+
+
+@pytest.mark.parametrize(
+    "name,mode",
+    [
+        ("PATCH_WHITEN_STATS", "patch"),
+        ("PATCH_WHITEN_STATS_NODROP", "patch"),
+        ("PATCH_WHITEN_STATS_NODROP", "pixel"),
+    ],
+)
+def test_real_stats_whiten_the_small_model(name: str, mode: str) -> None:
+    """The stats files on Weka load and whiten the ViT-S model (skipped without them)."""
     sys.path.insert(0, str(FAST_RECIPE))
     import recipe_common as rc
 
-    if not Path(rc.PATCH_WHITEN_STATS).exists():
+    path = getattr(rc, name)
+    if not Path(path).exists():
         pytest.skip("no patch-whitening stats on this machine")
     import lean_bench
 
@@ -364,12 +476,53 @@ def test_real_stats_whiten_the_small_model() -> None:
     model = rc.build_v13_sized_model_config(
         common, "small_shallow_decoder", 384
     ).build()
-    info = whiten_patch_embeddings(
-        model.encoder.patch_embeddings, rc.PATCH_WHITEN_STATS
-    )
+    info = whiten_patch_embeddings(model.encoder.patch_embeddings, path, mode=mode)
     assert set(info) == {f"{m}__0" for m in WHITENED}
-    for summary in info.values():
-        assert summary["k"] == 128 and 5 < summary["whitened_variance"] <= 128
+    channels = {"sentinel2_l2a__0": 12, "sentinel1__0": 2, "landsat__0": 11}
+    for key, summary in info.items():
+        k = 128 if mode == "patch" else channels[key]
+        assert summary["k"] == k and 1 < summary["whitened_variance"] <= k
+
+
+def test_target_whitening_from_stats_env_in_the_module_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR_PATCH_WHITEN=target + FR_PATCH_WHITEN_STATS through lean_v13_small's builder.
+
+    The builder the in-job eval rebuilds the model with (it inherits the environment):
+    the given file whitens the target, the online encoder stays bitwise at its default
+    init. The no-band-dropout stats give another S2 and Landsat target than the default
+    file, and the same Sentinel-1 one (it never had band dropout).
+    """
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    paths = (rc.PATCH_WHITEN_STATS, rc.PATCH_WHITEN_STATS_NODROP)
+    if not all(Path(path).exists() for path in paths):
+        pytest.skip("no patch-whitening stats on this machine")
+    import lean_bench
+    import lean_v13_small
+
+    common = lean_bench.common_components("t")
+
+    def build() -> nn.Module:
+        torch.manual_seed(0)
+        return lean_v13_small.build_model_config(common).build()
+
+    default = build()
+    monkeypatch.setenv("FR_PATCH_WHITEN", "target")
+    monkeypatch.setenv("FR_PATCH_WHITEN_EPS", "0.1")
+    built = {}
+    for path in paths:
+        monkeypatch.setenv("FR_PATCH_WHITEN_STATS", path)
+        built[path] = build()
+        changed = differing(default, built[path])
+        assert changed and all(n.startswith("target_encoder.") for n in changed)
+    assert (
+        differing(*built.values())
+        == {n for n in changed if ".sentinel1." not in n}
+        != set()
+    )
 
 
 # ------------------------------------------------------------------ lean step

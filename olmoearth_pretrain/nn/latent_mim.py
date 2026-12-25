@@ -362,9 +362,27 @@ class LatentMIMConfig(Config):
     # Also whiten the target encoder's patch embeddings (its frozen projection is the
     # latent-MIM target when projection_only_target).
     patch_whiten_target: bool = False
+    # How the target's patch embeddings are whitened: "patch" (the patch-space map, as
+    # the online encoder's) or "pixel" (the mean channel-whitened pixel of each patch;
+    # nn/patch_whitening.py pixel mode). The online encoder always uses "patch".
+    patch_whiten_target_mode: str = "patch"
+    # Scale of the default init kept on top of the whitening map (both encoders).
+    patch_whiten_rest_scale: float = 0.1
 
     def validate(self) -> None:
         """Validate the configuration."""
+        if self.patch_whiten_target_mode not in ("patch", "pixel"):
+            raise ValueError(
+                "patch_whiten_target_mode must be patch or pixel, got "
+                f"{self.patch_whiten_target_mode!r}"
+            )
+        if self.patch_whiten_target_mode != "patch" and not (
+            self.patch_whiten_stats is not None and self.patch_whiten_target
+        ):
+            raise ValueError(
+                "patch_whiten_target_mode only applies with patch_whiten_stats and "
+                "patch_whiten_target"
+            )
         if (
             self.encoder_config.supported_modalities
             != self.decoder_config.supported_modalities
@@ -466,19 +484,26 @@ class LatentMIMConfig(Config):
 
             embeddings = []
             if self.patch_whiten_online:
-                embeddings.append(model.encoder.patch_embeddings)
+                embeddings.append((model.encoder.patch_embeddings, "patch"))
             if self.patch_whiten_target:
-                embeddings.append(model.target_encoder.patch_embeddings)
+                embeddings.append(
+                    (
+                        model.target_encoder.patch_embeddings,
+                        self.patch_whiten_target_mode,
+                    )
+                )
             if not embeddings:
                 raise ValueError(
                     "patch_whiten_stats is set but neither patch_whiten_online nor "
                     "patch_whiten_target"
                 )
-            for patch_embeddings in embeddings:
+            for patch_embeddings, mode in embeddings:
                 whiten_patch_embeddings(
                     patch_embeddings,
                     self.patch_whiten_stats,
                     k=self.patch_whiten_k,
                     eps=self.patch_whiten_eps,
+                    rest_scale=self.patch_whiten_rest_scale,
+                    mode=mode,
                 )
         return model

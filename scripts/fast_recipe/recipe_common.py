@@ -83,6 +83,10 @@ COMPACT_CROP_PX = 32
 # Patch-whitening statistics of the lean training data (FR_PATCH_WHITEN; built by
 # patch_whiten_stats.py with the v13_like_wide buckets).
 PATCH_WHITEN_STATS = f"{COMPACT_C32}/stats/patch_whiten.npz"
+# The same without the online encoder's band dropout (patch_whiten_stats.py
+# --no-band-dropout): the inputs as the frozen target sees them, for FR_PATCH_WHITEN=target
+# (FR_PATCH_WHITEN_STATS=<this>). Not the default, so earlier runs keep their targets.
+PATCH_WHITEN_STATS_NODROP = f"{COMPACT_C32}/stats/patch_whiten_nodrop.npz"
 
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
@@ -114,7 +118,18 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     set, ``FR_PATCH_WHITEN_EPS`` (0.1 x the mean eigenvalue); ``FR_PATCH_WHITEN=both``
     also whitens the frozen target projection (which changes the latent-MIM targets),
     ``FR_PATCH_WHITEN=target`` whitens only the target projection (whitened targets,
-    the online encoder at its default init).
+    the online encoder at its default init). The default statistics were built with the
+    online encoder's band dropout, which the frozen target never sees: they leave the
+    target's S2/Landsat spectrum far from white (effective rank ~3 of 12 at ps=1) and
+    make ``FR_PATCH_WHITEN_EPS`` a no-op. For target whitening give
+    ``FR_PATCH_WHITEN_STATS`` :data:`PATCH_WHITEN_STATS_NODROP` (eps then matters; 0.1
+    whitens best), and check a new stats/eps pair with ``patch_whiten_spectrum.py``.
+    ``FR_PATCH_WHITEN_MODE=pixel`` (with ``both`` or ``target``): the target's patch
+    embeddings output the mean channel-whitened pixel of each patch instead of the
+    patch-space map (``patch``, the default): a whiter channel spectrum, no spatial
+    whitening; its eps is relative to the C pixel eigenvalues (use ~0.001-0.003, not
+    0.1). ``FR_PATCH_WHITEN_REST`` (0.1): the scale of the default init kept on top of
+    the whitening map.
     ``FR_POOLER_CONTENT_Q=1``: content-conditioned AttentionPooler location queries
     (``AttentionPoolerConfig.content_query``): a zero-initialized MLP of each query
     cell's encoder-visible S2/S1/Landsat values in 12 calendar-month slots is added to
@@ -162,6 +177,20 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
             config.patch_whiten_k = int(os.environ["FR_PATCH_WHITEN_K"])
         if os.environ.get("FR_PATCH_WHITEN_EPS"):
             config.patch_whiten_eps = float(os.environ["FR_PATCH_WHITEN_EPS"])
+        if os.environ.get("FR_PATCH_WHITEN_REST"):
+            config.patch_whiten_rest_scale = float(os.environ["FR_PATCH_WHITEN_REST"])
+    mode = os.environ.get("FR_PATCH_WHITEN_MODE", "")
+    if mode not in ("", "patch"):
+        if mode != "pixel":
+            raise ValueError(
+                f"FR_PATCH_WHITEN_MODE must be patch or pixel, got {mode!r}"
+            )
+        if not config.patch_whiten_target:
+            raise ValueError(
+                "FR_PATCH_WHITEN_MODE=pixel whitens the target: set FR_PATCH_WHITEN to "
+                "target or both"
+            )
+        config.patch_whiten_target_mode = mode
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
