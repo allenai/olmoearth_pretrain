@@ -27,7 +27,11 @@ windows, the same series and the same labels:
 ## Evals
 
 Every eval gives one label per window. Regression evals are scored with R2,
-the classification eval (burn risk) with the F1 of the burned class.
+the classification eval (burn risk) with the average PRAUC: the area under the
+precision-recall curve, computed once with "burned" and once with "not burned"
+as the positive class, then averaged (`prauc` in
+`olmoearth_pretrain/evals/metrics.py`, the value the in-loop evals log). A
+random scorer gets 0.50 whatever the share of burned windows.
 
 | Eval (`tasks.json`) | Label | Train / val / test windows |
 |---|---|---|

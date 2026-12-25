@@ -1,7 +1,7 @@
 """The weather-reference table, from the result files of the three scripts.
 
-One row per eval of ``tasks.json``, scored on the eval's metric (R2, or F1 of
-the positive class for a classification eval). Columns:
+One row per eval of ``tasks.json``, scored on the eval's metric (R2, or the
+PRAUC averaged over the classes for a classification eval). Columns:
 
 * Pretrained, reference recipe: for each of the recipe's three pretraining
   runs, the probe learning rate with the best val score is kept; the cell is

@@ -63,10 +63,11 @@ def metric(entry: DirectRslearnTaskEntry) -> str:
         entry: Eval entry.
 
     Returns:
-        ``r2`` for regression, ``f1_class_1`` (F1 of the positive class) for
-        classification: keys of ``olmoearth_pretrain.evals.metrics`` results.
+        ``r2`` for regression, ``prauc`` (area under the precision-recall
+        curve, averaged over the classes) for classification: keys of
+        ``olmoearth_pretrain.evals.metrics`` results.
     """
-    return "r2" if entry.task_type == "regression" else "f1_class_1"
+    return "r2" if entry.task_type == "regression" else "prauc"
 
 
 def load(name: str, root: Path = ROOT) -> dict[str, Split]:
