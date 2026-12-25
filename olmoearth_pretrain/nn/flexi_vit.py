@@ -38,6 +38,7 @@ from olmoearth_pretrain.nn.flexi_patch_embed import (
     FlexiPatchEmbed,
     FlexiPatchReconstruction,
 )
+from olmoearth_pretrain.nn.moe import MoEConfig, MoEMlp
 from olmoearth_pretrain.nn.pooling import PoolingType, pool_unmasked_tokens
 from olmoearth_pretrain.nn.tokenization import TokenizationConfig
 from olmoearth_pretrain.nn.utils import get_cumulative_sequence_lengths
@@ -1987,6 +1988,7 @@ class Encoder(FlexiVitBase):
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
         conv_skip_config: ConvSkipConfig | None = None,
+        moe_config: MoEConfig | None = None,
     ):
         """Initialize the encoder.
 
@@ -2050,6 +2052,9 @@ class Encoder(FlexiVitBase):
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
             conv_skip_config: If set, add a pixel-resolution conv skip path
                 (``self.conv_skip``, see ``nn/conv_skip.py``); not run by ``forward``.
+            moe_config: If set, the MLPs of the listed encoder blocks become top-k
+                routed mixtures of experts (``nn/moe.py``); the AttentionPooler stays
+                dense.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2074,6 +2079,22 @@ class Encoder(FlexiVitBase):
             rope_temporal_base=rope_temporal_base,
             rope_temporal_coordinate_scale=rope_temporal_coordinate_scale,
         )
+        self.moe_config = moe_config
+        if moe_config is not None:
+            moe_config.validate(depth)
+            for i in moe_config.layer_indices(depth):
+                dense = self.blocks[i].mlp
+                self.blocks[i].mlp = MoEMlp(
+                    in_features=embedding_size,
+                    hidden_features=dense.fc1.out_features,
+                    num_experts=moe_config.num_experts,
+                    top_k=moe_config.top_k,
+                    act_layer=type(dense.act),
+                    drop=dense.drop1.p,
+                    aux_loss_weight=moe_config.aux_loss_weight,
+                    z_loss_weight=moe_config.z_loss_weight,
+                    router_init_std=moe_config.router_init_std,
+                )
         self.num_register_tokens = num_register_tokens
         self.has_register_tokens = num_register_tokens > 0
         self.log_token_norm_stats = log_token_norm_stats
@@ -3410,9 +3431,19 @@ class EncoderConfig(Config):
     attention_pooler_config: AttentionPoolerConfig | None = None
     # Pixel-resolution conv skip path (see nn/conv_skip.py); None -> none.
     conv_skip_config: ConvSkipConfig | None = None
+    # Mixture-of-experts MLPs in some encoder blocks (see nn/moe.py); None -> dense.
+    moe_config: MoEConfig | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
+        if isinstance(self.moe_config, dict):
+            self.moe_config = MoEConfig(
+                **{
+                    k: v
+                    for k, v in self.moe_config.items()
+                    if k != Config.CLASS_NAME_FIELD
+                }
+            )
         if isinstance(self.tokenization_config, dict):
             self.tokenization_config = TokenizationConfig(**self.tokenization_config)
         if isinstance(self.conv_skip_config, dict):
@@ -3471,6 +3502,8 @@ class EncoderConfig(Config):
                 encoder_num_heads=self.num_heads,
                 position_encoding=self.position_encoding,
             )
+        if self.moe_config is not None:
+            self.moe_config.validate(self.depth)
         if self.rope_mixed_base <= 0:
             raise ValueError(
                 f"rope_mixed_base must be positive, got {self.rope_mixed_base}"
