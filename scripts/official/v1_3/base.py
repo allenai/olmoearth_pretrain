@@ -47,7 +47,8 @@ replicated DP + bf16 autocast with Linear weights cast once per step, per-block
 torch.compile (whole-forward compile is opt-in), and the decorrelated shape sampler:
 timesteps drawn independently of the grid, biased toward the full year, a token floor,
 uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
-budget.
+budget. Each training H5 file is copied to the node's local disk on first read
+(``H5_CACHE_DIR``).
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -75,7 +76,6 @@ from olmo_core.launch.beaker import BeakerEnvVar  # noqa: E402
 from olmo_core.train.common import Duration  # noqa: E402
 from v1_2.base import (  # noqa: E402
     PATCH_EMBED_HIDDEN_SIZES,
-    build_dataset_config,
     build_visualize_config,
 )
 from v1_2.base import (
@@ -83,6 +83,9 @@ from v1_2.base import (
 )
 from v1_2.base import (
     build_dataloader_config as _v1_2_build_dataloader_config,  # noqa: E402
+)
+from v1_2.base import (
+    build_dataset_config as _v1_2_build_dataset_config,  # noqa: E402
 )
 from v1_2.base import (
     build_size_model_config as _v1_2_build_size_model_config,  # noqa: E402
@@ -94,6 +97,7 @@ from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa
 
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
+from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
 from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
 from olmoearth_pretrain.internal.all_evals import (  # noqa: E402
     AEF_SUPPLEMENTAL_YEAR_ALIGNED,
@@ -227,6 +231,14 @@ SUBPATCH_OFFSET_LOSS_WEIGHT = 1.0
 # torch.compile's on-disk caches (Inductor graphs, Triton kernels): restarts and later
 # runs reuse the compiled kernels.
 COMPILE_CACHE_DIR = "/weka/dfive-default/olmoearth_pretrain/compile_cache/v1_3_rc"
+
+# --- data ------------------------------------------------------------------------------------
+# Node-local copy of each training H5 file, made the first time a worker reads it. The
+# first epoch then reads the set from Weka once and later epochs read local NVMe; without
+# it every epoch (300 of them) reads Weka. Every v1.3 full run so far has passed this
+# path. The set is ~5.4 TB: Jupiter nodes usually have ~13-15 TB free, but one node ran
+# out at ~3.9 TB on 2026-12-22 (OSError: No space left on device) and had to be relaunched.
+H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"  # nosec B108: node-local cache in a Beaker job
 
 # --- checkpoints -----------------------------------------------------------------------------
 # Ephemeral (overwritten) checkpoints every 2,500 steps instead of v1.2's 250. Each save
@@ -382,6 +394,13 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
 # =========================================================================================
 # Data + optimization
 # =========================================================================================
+
+
+def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
+    """v1.2 dataset, with each H5 file cached on the node's local disk (H5_CACHE_DIR)."""
+    config = _v1_2_build_dataset_config(common)
+    config.cache_dir = H5_CACHE_DIR
+    return config
 
 
 def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConfig:
