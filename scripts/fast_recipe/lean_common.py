@@ -153,6 +153,20 @@ each step's samples, 1.0; the snapshot forward is its main cost),
 CUDA graphs with the others before step 1, the default; ``switch``: at the switch). The
 step logs ``self_target/active`` and, after the switch, ``self_target/loss`` (unweighted).
 
+Nonlinear-phenology target (default off; ``LeanLatentMIMTrainModuleConfig.pheno_*``,
+:mod:`olmoearth_pretrain.train.lean.phenology`, ``research/crop_gap_diagnosis.md`` H1):
+``FR_PHENO_TARGET=1`` gives the loader every stored slot's validity and month
+(``timeline_inputs``), the model a zero-initialized head on the location tokens
+(``recipe_common.apply_model_options``; ``FR_PHENO_HIDDEN``, default 256, 0 = linear),
+and adds the head's masked MSE against 100 standardized phenology descriptors of each
+location cell's pixels over their whole stored timeline (monthly NDVI / red-edge / NDMI /
+SWIR ratio / S1 curves, green-up / peak / harvest timing, amplitude, ...).
+``FR_PHENO_W`` (weight, 0.3), ``FR_PHENO_STATS`` (the statistics, default
+``recipe_common.PHENO_STATS``), ``FR_PHENO_CLOUD`` (``cloud_snow``, the default, ``cloud``
+or ``off``: optical observations treated as missing), ``FR_PHENO_MIN_MONTHS`` (6: valid
+calendar months a pixel's phenology scalars need). The step logs ``pheno/loss``
+(unweighted), ``pheno/loss_<group>`` and ``pheno/valid_frac``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -341,6 +355,7 @@ def build_dataloader_config(
         ),
         fast_mock_batches=_env_flag("FR_LEAN_FAST_MOCK", False),
         local_io_threads=local_io_threads(),
+        timeline_inputs=rc.pheno_target_on(),
     )
 
 
@@ -446,6 +461,7 @@ def build_train_module_config(
         drop_cloudy_targets=cloudy_targets_setting(),
         **view_settings(num_views, view_contrast),
         **self_target_settings(),
+        **pheno_settings(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -475,6 +491,20 @@ def self_target_settings() -> dict[str, Any]:
         self_target_tau=float(os.environ.get("FR_SELF_TARGET_TAU") or 0.1),
         self_target_batch_frac=float(os.environ.get("FR_SELF_TARGET_FRAC") or 1.0),
         self_target_capture=os.environ.get("FR_SELF_TARGET_CAPTURE") or "startup",
+    )
+
+
+def pheno_settings() -> dict[str, Any]:
+    """The train module's phenology-target fields from ``FR_PHENO_*``."""
+    on = rc.pheno_target_on()
+    return dict(
+        pheno_target=on,
+        pheno_weight=float(os.environ.get("FR_PHENO_W") or 0.3),
+        pheno_stats=(os.environ.get("FR_PHENO_STATS") or rc.PHENO_STATS)
+        if on
+        else None,
+        pheno_cloud=os.environ.get("FR_PHENO_CLOUD") or "cloud_snow",
+        pheno_min_months=int(os.environ.get("FR_PHENO_MIN_MONTHS") or 6),
     )
 
 

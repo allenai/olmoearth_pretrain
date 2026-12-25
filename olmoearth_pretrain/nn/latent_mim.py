@@ -106,6 +106,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
         aux_target_head: nn.Module | None = None,
+        pheno_head: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -128,6 +129,9 @@ class LatentMIM(nn.Module, DistributedMixins):
                 second target (the lean train module's self-snapshot target; see
                 :func:`build_aux_target_head`). Training-only, like the supervision
                 head; ``forward`` does not run it.
+            pheno_head: Optional head that maps the location tokens to per-cell
+                phenology targets (the lean train module's ``pheno_target``; see
+                :func:`build_pheno_head`). Training-only; ``forward`` does not run it.
         """
         super().__init__()
         self.encoder = encoder
@@ -136,6 +140,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.supervision_head = supervision_head
         self.location_token_distillation_head = location_token_distillation_head
         self.aux_target_head = aux_target_head
+        self.pheno_head = pheno_head
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -319,6 +324,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.location_token_distillation_head, **fsdp_config)
         if self.aux_target_head is not None:
             fully_shard(self.aux_target_head, **fsdp_config)
+        if self.pheno_head is not None:
+            fully_shard(self.pheno_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -363,6 +370,32 @@ def build_aux_target_head(input_dim: int, output_dim: int) -> nn.Module:
     return head
 
 
+def build_pheno_head(input_dim: int, hidden_dim: int, output_dim: int) -> nn.Module:
+    """A zero-initialized head from the location tokens to the phenology targets.
+
+    ``LayerNorm -> Linear(input_dim, hidden_dim) -> GELU -> Linear(hidden_dim,
+    output_dim)``, or ``LayerNorm -> Linear(input_dim, output_dim)`` with
+    ``hidden_dim = 0``. The last Linear's weight and bias are zero, so the head predicts
+    0 at init and its loss sends no gradient into the location tokens on the first step;
+    the hidden Linear is Xavier-uniform with a zero bias. Built from a forked RNG, so the
+    caller's RNG state (and every module built after it) is unchanged.
+    """
+    with torch.random.fork_rng(devices=[]):
+        layers: list[nn.Module] = [nn.LayerNorm(input_dim)]
+        last_dim = input_dim
+        if hidden_dim > 0:
+            hidden = nn.Linear(input_dim, hidden_dim)
+            nn.init.xavier_uniform_(hidden.weight)
+            nn.init.zeros_(hidden.bias)
+            layers += [hidden, nn.GELU()]
+            last_dim = hidden_dim
+        out = nn.Linear(last_dim, output_dim)
+        nn.init.zeros_(out.weight)
+        nn.init.zeros_(out.bias)
+        layers.append(out)
+    return nn.Sequential(*layers)
+
+
 @dataclass
 class LatentMIMConfig(Config):
     """Configuration for the Latent Predictor."""
@@ -402,6 +435,12 @@ class LatentMIMConfig(Config):
     # (``LatentMIM.aux_target_head``; the lean self-snapshot target sets it to the
     # encoder's output width). None: no head.
     aux_target_head_dim: int | None = None
+    # Output width of a zero-initialized head on the location tokens for per-cell
+    # phenology targets (``LatentMIM.pheno_head``; the lean module's pheno_target sets
+    # it to ``phenology.PHENO_DIM``). None: no head.
+    pheno_head_dim: int | None = None
+    # Its hidden width (0: a linear head).
+    pheno_head_hidden: int = 256
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -464,6 +503,11 @@ class LatentMIMConfig(Config):
                 "the supervision heads read the location-token grid, so "
                 "supervision_head_config requires the encoder AttentionPooler"
             )
+        if self.pheno_head_dim is not None and not encoder_uses_location_tokens:
+            raise ValueError(
+                "pheno_head_dim: the phenology head reads the location tokens, so it "
+                "requires the encoder AttentionPooler"
+            )
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
             if (
@@ -514,6 +558,14 @@ class LatentMIMConfig(Config):
             aux_target_head = build_aux_target_head(
                 decoder_output_dim, self.aux_target_head_dim
             )
+        pheno_head = None
+        if self.pheno_head_dim is not None:
+            assert self.encoder_config.attention_pooler_config is not None
+            pheno_head = build_pheno_head(
+                self.encoder_config.attention_pooler_config.pooler_dim,
+                self.pheno_head_hidden,
+                self.pheno_head_dim,
+            )
         model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -522,6 +574,7 @@ class LatentMIMConfig(Config):
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
             aux_target_head=aux_target_head,
+            pheno_head=pheno_head,
         )
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings

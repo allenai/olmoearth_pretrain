@@ -42,7 +42,9 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 ``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
 ``FR_SELF_TARGET_AT=<f>`` (the head for the lean path's self-snapshot target;
 ``lean_common`` reads the rest of ``FR_SELF_TARGET_*``), ``FR_SUP_CLASS_BALANCE=<power>``
-(class-balanced CDL supervision loss, :func:`apply_sup_class_balance`).
+(class-balanced CDL supervision loss, :func:`apply_sup_class_balance`), ``FR_PHENO_TARGET=1`` (+
+``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
+the rest of ``FR_PHENO_*``).
 QK-norm, the activation and the content queries change the model, so final-eval jobs
 need them too (see :func:`apply_model_options`).
 """
@@ -99,6 +101,9 @@ PATCH_WHITEN_STATS = f"{COMPACT_C32}/stats/patch_whiten.npz"
 # --no-band-dropout): the inputs as the frozen target sees them, for FR_PATCH_WHITEN=target
 # (FR_PATCH_WHITEN_STATS=<this>). Not the default, so earlier runs keep their targets.
 PATCH_WHITEN_STATS_NODROP = f"{COMPACT_C32}/stats/patch_whiten_nodrop.npz"
+# Per-feature statistics of the phenology targets on the lean training data
+# (FR_PHENO_TARGET; built by pheno_stats.py).
+PHENO_STATS = f"{COMPACT_C32}/stats/pheno_stats.npz"
 
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
@@ -169,6 +174,11 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     ``FR_SUP_CLASS_BALANCE=<power>`` (:func:`apply_sup_class_balance`): class-balanced
     weights in the CDL supervision head's cross-entropy. Training only (a loss
     weighting; no parameter or checkpoint key changes).
+    ``FR_PHENO_TARGET=1`` (:func:`pheno_target_on`): the model gets the zero-initialized
+    head on the location tokens that the lean path's phenology target trains
+    (``LatentMIMConfig.pheno_head_dim``; ``FR_PHENO_HIDDEN``, default 256, its hidden
+    width, 0 a linear head; built from a forked RNG). Training only, as the self-target
+    head.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -215,6 +225,13 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         config.aux_target_head_dim = (
             encoder.output_embedding_size or encoder.embedding_size
         )
+    if pheno_target_on():
+        from olmoearth_pretrain.train.lean.phenology import PHENO_DIM
+
+        config.pheno_head_dim = PHENO_DIM
+        hidden = os.environ.get("FR_PHENO_HIDDEN", "").strip()
+        if hidden:
+            config.pheno_head_hidden = int(hidden)
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -306,6 +323,11 @@ def self_target_at() -> float | None:
     if not 0.0 <= at < 1.0:
         raise ValueError(f"FR_SELF_TARGET_AT must be in [0, 1), got {value!r}")
     return at
+
+
+def pheno_target_on() -> bool:
+    """``FR_PHENO_TARGET``: the lean path's nonlinear-phenology target (unset/0: off)."""
+    return _env_on("FR_PHENO_TARGET")
 
 
 def _model_set_overrides() -> list[tuple[str, object]]:
