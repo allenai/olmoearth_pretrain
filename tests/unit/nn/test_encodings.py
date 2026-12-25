@@ -15,6 +15,8 @@ from olmoearth_pretrain.nn.encodings import (
     apply_2d_mixed_rope,
     apply_3d_axial_rope,
     apply_3d_mixed_rope,
+    apply_rope_cos_sin,
+    axial_2d_rope_cos_sin,
     axial_3d_dim_split,
     get_1d_sincos_pos_encoding,
     get_2d_sincos_pos_encoding,
@@ -22,6 +24,8 @@ from olmoearth_pretrain.nn.encodings import (
     get_month_encoding_table,
     init_2d_mixed_rope_freqs,
     init_3d_mixed_rope_freqs,
+    mixed_3d_rope_cos_sin,
+    rotate_half,
     timestamps_to_days,
 )
 
@@ -498,6 +502,54 @@ def test_apply_3d_mixed_rope_rejects_freqs_shape_mismatch() -> None:
     freqs = init_3d_mixed_rope_freqs(head_dim, num_heads=3)
     with pytest.raises(ValueError):
         apply_3d_mixed_rope(x, positions, freqs)
+
+
+def _rope_tables(
+    packed: bool, broadcast_heads: bool, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """An attention tensor and RoPE tables as the encoder and decoder build them."""
+    gen = torch.Generator().manual_seed(0)
+    b, h, n, d = 2, 3, 5, 8
+    if packed:
+        x = torch.randn(b * n, h, d, generator=gen)
+        positions = torch.randint(0, 7, (b * n, 3), generator=gen)
+    else:
+        # A (b n h d) layout permuted to (b h n d), as Attention.forward has it.
+        x = torch.randn(b, n, h, d, generator=gen).permute(0, 2, 1, 3)
+        positions = torch.randint(0, 7, (b, n, 3), generator=gen)
+    x = x.to(dtype)
+    if broadcast_heads:
+        cos, sin = axial_2d_rope_cos_sin(x, positions[..., 1:].float())
+    else:
+        freqs = init_3d_mixed_rope_freqs(head_dim=d, num_heads=h, base=10.0)
+        cos, sin = mixed_3d_rope_cos_sin(x, positions.float(), freqs)
+    return x, cos, sin
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("broadcast_heads", [False, True])
+def test_apply_rope_cos_sin_matches_rotate_half_bitwise(
+    dtype: torch.dtype, packed: bool, broadcast_heads: bool
+) -> None:
+    """The pairwise rotation equals ``x * cos + rotate_half(x) * sin`` bit for bit.
+
+    Also its gradient with respect to ``x``; the tables' gradients may only differ
+    in reduction order where the tables broadcast over heads.
+    """
+    x, cos, sin = _rope_tables(packed, broadcast_heads, dtype)
+    tensors = [t.detach().clone().requires_grad_(True) for t in (x, cos, sin)]
+    ref_tensors = [t.detach().clone().requires_grad_(True) for t in (x, cos, sin)]
+    out = apply_rope_cos_sin(*tensors)
+    rx, rcos, rsin = ref_tensors
+    ref = (rx * rcos) + (rotate_half(rx) * rsin)
+    assert torch.equal(out, ref)
+    grad = torch.randn(out.shape, generator=torch.Generator().manual_seed(1)).to(dtype)
+    out.backward(grad)
+    ref.backward(grad)
+    assert torch.equal(tensors[0].grad, ref_tensors[0].grad)
+    for got, want in zip(tensors[1:], ref_tensors[1:], strict=True):
+        torch.testing.assert_close(got.grad, want.grad)
 
 
 def test_apply_3d_axial_rope_temporal_base_changes_only_temporal_slice() -> None:
