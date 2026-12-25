@@ -125,6 +125,20 @@ same sample and month whose target cosine with its target exceeds ``c``; a token
 no negative is skipped (not its sample). The step logs
 ``pd_same_month/masked_negatives/<modality>`` and ``pd_same_month/skipped_rows/<modality>``.
 
+Self-snapshot deep target (default off; ``LeanLatentMIMTrainModuleConfig.self_target_*``,
+:mod:`olmoearth_pretrain.train.lean.self_target`): ``FR_SELF_TARGET_AT=<f>`` (e.g. 0.5) copies
+the online encoder into a frozen snapshot once the wall-clock training progress reaches
+``f`` and from then on adds a loss: a head on the decoder's predictions (built by
+``recipe_common.apply_model_options`` for the same variable) predicts, at each decoded
+S2/S1/Landsat token, the snapshot's output for it computed from the unmasked input.
+``FR_SELF_TARGET_W`` (weight, 1.0), ``FR_SELF_TARGET_DEPTH`` (snapshot blocks kept: the
+target layer; default all), ``FR_SELF_TARGET_AVG`` (mean of the last k kept blocks, each
+layer-normalized, data2vec; default 1: the encoder's final output), ``FR_SELF_TARGET_NORM``
+(``instance``, the default, or ``none``), ``FR_SELF_TARGET_LOSS`` (``pd``, the default, or
+``mse``), ``FR_SELF_TARGET_TAU`` (0.1), ``FR_SELF_TARGET_CAPTURE`` (``startup``: the extra
+CUDA graphs with the others before step 1, the default; ``switch``: at the switch). The
+step logs ``self_target/active`` and, after the switch, ``self_target/loss`` (unweighted).
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -410,6 +424,7 @@ def build_train_module_config(
         target_s1_multilook=int(os.environ.get("FR_TARGET_S1_MULTILOOK") or 1),
         drop_cloudy_targets=cloudy_targets_setting(),
         **view_settings(num_views, view_contrast),
+        **self_target_settings(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -424,6 +439,21 @@ def build_train_module_config(
         loss["same_month_threshold"] = threshold
         config.loss_config = LossConfig(loss_config=loss)
     return config
+
+
+def self_target_settings() -> dict[str, Any]:
+    """The train module's self-snapshot target fields from ``FR_SELF_TARGET_*``."""
+    depth = os.environ.get("FR_SELF_TARGET_DEPTH", "").strip()
+    return dict(
+        self_target_at=rc.self_target_at(),
+        self_target_weight=float(os.environ.get("FR_SELF_TARGET_W") or 1.0),
+        self_target_depth=int(depth) if depth else None,
+        self_target_layer_avg=int(os.environ.get("FR_SELF_TARGET_AVG") or 1),
+        self_target_norm=os.environ.get("FR_SELF_TARGET_NORM") or "instance",
+        self_target_loss=os.environ.get("FR_SELF_TARGET_LOSS") or "pd",
+        self_target_tau=float(os.environ.get("FR_SELF_TARGET_TAU") or 0.1),
+        self_target_capture=os.environ.get("FR_SELF_TARGET_CAPTURE") or "startup",
+    )
 
 
 def same_month_fn_threshold() -> float | None:

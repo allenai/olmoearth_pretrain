@@ -105,6 +105,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         supervision_head: SupervisionHead | None = None,
         location_token_distillation_head: LocationTokenDistillationHead | None = None,
         projection_only_target: bool = False,
+        aux_target_head: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -123,6 +124,10 @@ class LatentMIM(nn.Module, DistributedMixins):
                 instead of a full copy of the encoder. Only valid when all token
                 exit depths are 0 and the target is never EMA-updated
                 (ema_decay=(1.0, 1.0)).
+            aux_target_head: Optional head that maps the decoder's predictions to a
+                second target (the lean train module's self-snapshot target; see
+                :func:`build_aux_target_head`). Training-only, like the supervision
+                head; ``forward`` does not run it.
         """
         super().__init__()
         self.encoder = encoder
@@ -130,6 +135,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.reconstructor = reconstructor
         self.supervision_head = supervision_head
         self.location_token_distillation_head = location_token_distillation_head
+        self.aux_target_head = aux_target_head
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -311,6 +317,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.supervision_head, **fsdp_config)
         if self.location_token_distillation_head is not None:
             fully_shard(self.location_token_distillation_head, **fsdp_config)
+        if self.aux_target_head is not None:
+            fully_shard(self.aux_target_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -331,6 +339,28 @@ class LatentMIM(nn.Module, DistributedMixins):
             # compatibility check against a freshly built model.
             self.supervision_head.compile()
             logger.info("Applied torch.compile to the supervision head")
+
+
+def build_aux_target_head(input_dim: int, output_dim: int) -> nn.Module:
+    """A light MLP from the decoder's predictions to a second target's space.
+
+    ``LayerNorm -> Linear(input_dim, input_dim) -> GELU -> Linear(input_dim, output_dim)``
+    (the LayerNorm: the patch-discrimination loss leaves the predictions' scale free),
+    Linear weights Xavier-uniform and biases zero, as the decoder's. Built from a forked
+    RNG, so the caller's RNG state (and every module built after it) is unchanged.
+    """
+    with torch.random.fork_rng(devices=[]):
+        head = nn.Sequential(
+            nn.LayerNorm(input_dim),
+            nn.Linear(input_dim, input_dim),
+            nn.GELU(),
+            nn.Linear(input_dim, output_dim),
+        )
+        for module in head:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+    return head
 
 
 @dataclass
@@ -368,6 +398,10 @@ class LatentMIMConfig(Config):
     patch_whiten_target_mode: str = "patch"
     # Scale of the default init kept on top of the whitening map (both encoders).
     patch_whiten_rest_scale: float = 0.1
+    # Output width of a head on the decoder's predictions for a second target
+    # (``LatentMIM.aux_target_head``; the lean self-snapshot target sets it to the
+    # encoder's output width). None: no head.
+    aux_target_head_dim: int | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -471,6 +505,15 @@ class LatentMIMConfig(Config):
                     student_dims=attention_pooler_config.sorted_student_dims,
                 )
             )
+        aux_target_head = None
+        if self.aux_target_head_dim is not None:
+            decoder_output_dim = (
+                self.decoder_config.output_embedding_size
+                or self.decoder_config.encoder_embedding_size
+            )
+            aux_target_head = build_aux_target_head(
+                decoder_output_dim, self.aux_target_head_dim
+            )
         model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -478,6 +521,7 @@ class LatentMIMConfig(Config):
             supervision_head=supervision_head,
             location_token_distillation_head=location_token_distillation_head,
             projection_only_target=self.projection_only_target,
+            aux_target_head=aux_target_head,
         )
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings

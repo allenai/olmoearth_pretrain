@@ -39,7 +39,9 @@ when the config is built (they override the module's choice):
 Opt-in model options (all off by default; :func:`apply_model_options`, applied by
 :func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
 ``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``),
-``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``).
+``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
+``FR_SELF_TARGET_AT=<f>`` (the head for the lean path's self-snapshot target;
+``lean_common`` reads the rest of ``FR_SELF_TARGET_*``).
 QK-norm, the activation and the content queries change the model, so final-eval jobs
 need them too (see :func:`apply_model_options`).
 """
@@ -149,6 +151,11 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     checkpoint load would ignore the content-query weights of a model rebuilt without
     them, so ``checkpoint_sweep_evals`` refuses that mismatch (from the step's
     ``config.json``). The two init options need nothing.
+    ``FR_SELF_TARGET_AT=<f>`` (:func:`self_target_at`): the model gets the head the lean
+    path's self-snapshot target trains (``LatentMIMConfig.aux_target_head_dim`` = the
+    encoder's output width; built from a forked RNG, so every other weight is
+    initialized as without it). Training only: a model rebuilt without it loads the
+    checkpoint (the extra head is ignored).
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -191,6 +198,10 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
                 "target or both"
             )
         config.patch_whiten_target_mode = mode
+    if self_target_at() is not None:
+        config.aux_target_head_dim = (
+            encoder.output_embedding_size or encoder.embedding_size
+        )
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -205,6 +216,17 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     for path, value in _model_set_overrides():
         _set_dotted(config, path, value)
     return config
+
+
+def self_target_at() -> float | None:
+    """``FR_SELF_TARGET_AT``: the self-snapshot target's switch progress (unset/off: None)."""
+    value = os.environ.get("FR_SELF_TARGET_AT", "").strip()
+    if value.lower() in ("", "off", "none"):
+        return None
+    at = float(value)
+    if not 0.0 <= at < 1.0:
+        raise ValueError(f"FR_SELF_TARGET_AT must be in [0, 1), got {value!r}")
+    return at
 
 
 def _model_set_overrides() -> list[tuple[str, object]]:

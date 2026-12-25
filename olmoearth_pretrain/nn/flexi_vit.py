@@ -2533,6 +2533,12 @@ class Encoder(FlexiVitBase):
         # parameters get no gradient either way in eager mode; a compiled step would
         # give them zero gradients, and so weight decay).
         self.skip_project_aggregated = False
+        # Target-only, set on a frozen copy by the lean train module's self-snapshot
+        # target (``train/lean/self_target.py``; off by default): the output tokens are
+        # the mean of the last ``average_last_blocks`` blocks' outputs, each
+        # layer-normalized without an affine (data2vec's target), instead of the final
+        # norm of the last block's output. 1 (default) keeps the standard output.
+        self.average_last_blocks = 1
         if self.has_register_tokens:
             self.register_tokens = nn.Parameter(
                 torch.zeros(num_register_tokens, embedding_size)
@@ -2921,9 +2927,13 @@ class Encoder(FlexiVitBase):
 
         One method, so a compiled caller can run it as one opaque call (the lean train
         module's ``compile_glue``: the blocks keep their own compiled code). Returns the
-        tokens, the exited tokens and the last block's index.
+        tokens, the exited tokens and the last block's index. With
+        ``average_last_blocks > 1`` the returned tokens are that layer average.
         """
         i_blk = -1
+        average = self.average_last_blocks
+        first_averaged = len(self.blocks) - average
+        mean: Tensor | None = None
         for i_blk, blk in enumerate(self.blocks):
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
             if (exit_ids_seq is not None) and (i_blk > 0):
@@ -2950,6 +2960,11 @@ class Encoder(FlexiVitBase):
                 rope_positions=positions,
                 **block_kwargs,
             )
+            if average > 1 and i_blk >= first_averaged:
+                normed = F.layer_norm(tokens, tokens.shape[-1:]) / average
+                mean = normed if mean is None else mean + normed
+        if mean is not None:
+            tokens = mean
         return tokens, exited_tokens, i_blk
 
     def apply_attn(
@@ -3166,7 +3181,9 @@ class Encoder(FlexiVitBase):
             )
         # we apply the norm before we add the removed tokens,
         # so that the norm is only computed against "real" tokens
-        tokens = self.norm(tokens)
+        if self.average_last_blocks <= 1:
+            # (A layer average is already normalized per layer.)
+            tokens = self.norm(tokens)
         compact_tokens = tokens
         # we don't care about the mask returned by add_removed_tokens, since we will
         # just use the original, unclipped mask here
