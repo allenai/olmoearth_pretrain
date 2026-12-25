@@ -176,6 +176,18 @@ DIAG_TEACHER_BINS: tuple[tuple[str, ...], ...] = (
 )
 DIAG_TEACHER_TASKS: tuple[str, ...] = DIAG_TEACHER_BINS[0]
 
+# Crop-gap diagnostic (module scripts/fast_recipe/diag_crop_gap.py, or diag_crop_gap_ref.py
+# for base.py checkpoints): Canada coarse ps4 and PASTIS year-aligned ps4 / ps1 under the
+# official configs, dumping embeddings, inputs and probe predictions (2 jobs).
+CROP_GAP_BINS: tuple[tuple[str, ...], ...] = (
+    (
+        "canada_crops_coarse_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_knn_cropgap",
+        "pastis_year_aligned_ws16_ps4_sentinel1_sentinel2_landsat_cropgap",
+    ),
+    ("pastis_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat_cropgap",),
+)
+CROP_GAP_TASKS: tuple[str, ...] = CROP_GAP_BINS[0] + CROP_GAP_BINS[1]
+
 # Bin set -> (tasks scored, fit of the 32-config mean) for score.py --configs.
 SCREENS: dict[str, tuple[tuple[str, ...], tuple[float, float]]] = {
     "screen": (SCREEN_TASKS, SCREEN_FIT),
@@ -197,6 +209,7 @@ BIN_SETS = {
     "pastis": PASTIS_BINS,
     "screen2x": SCREEN2X_BINS,
     "diag_teacher": DIAG_TEACHER_BINS,
+    "crop_gap": CROP_GAP_BINS,
 }
 
 

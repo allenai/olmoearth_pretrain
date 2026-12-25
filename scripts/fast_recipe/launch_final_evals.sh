@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-case $BINS in all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x, screen3, pastis or diag_teacher"; exit 2 ;; esac
+case $BINS in all|one|pixel|screen|screen2|screen2x|screen3|pastis|diag_teacher|crop_gap) ;; *) echo "--bins must be all, one, pixel, screen, screen2, screen2x, screen3, pastis, diag_teacher or crop_gap"; exit 2 ;; esac
 
 PRIORITY=${PRIORITY:-urgent}
 CLUSTERS=${CLUSTERS:-[ai2/jupiter]}
@@ -75,7 +75,7 @@ CLUSTER1=$(echo "$CLUSTERS" | tr -d '[]' | cut -d, -f1)
 WANDB_PROJECT=${WANDB_PROJECT:-josiahs_fast_recipe}
 case $BINS in
   screen*|pastis) WANDB_GROUP=${WANDB_GROUP:-screen_evals} ;;
-  diag*) WANDB_GROUP=${WANDB_GROUP:-diag_evals} ;;
+  diag*|crop_gap) WANDB_GROUP=${WANDB_GROUP:-diag_evals} ;;
   *) WANDB_GROUP=${WANDB_GROUP:-final_evals} ;;
 esac
 SUFFIX=""; [ "$TEST" = true ] && SUFFIX=_test
@@ -137,7 +137,9 @@ echo "$(date -u +%FT%TZ) $MODE $PREFIX bins=$BINS${ONLY:+ only=$ONLY}${EVAL_NUM_
 i=0
 for tasks in "${LINES[@]}"; do
   if [ -n "$ONLY" ] && [[ ",$ONLY," != *",$i,"* ]]; then i=$((i + 1)); continue; fi
-  if [ "$BINS" = all ]; then name=${PREFIX}_p$i$SUFFIX; else name=${PREFIX}_$BINS$SUFFIX; fi
+  if [ "$BINS" = all ]; then name=${PREFIX}_p$i$SUFFIX
+  elif [ ${#LINES[@]} -gt 1 ]; then name=${PREFIX}_${BINS}_p$i$SUFFIX
+  else name=${PREFIX}_$BINS$SUFFIX; fi
   log=$LOG_DIR/$name.$MODE.log
   worker_overrides=""
   if [ -n "$EVAL_NUM_WORKERS" ]; then
