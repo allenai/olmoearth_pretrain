@@ -164,6 +164,8 @@ ARMS = {
     "r4": Arm(**{**CONTINUATION, "student_coupled": True}),
     "r5": Arm(**{**CONTINUATION, "keep_list": "kall"}),
     "r6": Arm(**{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 0.0}),
+    # Wave 2: R6 with 3x the head weight on the masked view.
+    "r8": Arm(**{**CONTINUATION, "masked_weight": 3.0, "unmasked_weight": 0.0}),
 }
 
 # Imagery the encoder sees (the masked view's encoder inputs): every training modality
