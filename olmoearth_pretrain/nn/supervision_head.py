@@ -47,7 +47,9 @@ class SupervisionModalityConfig(Config):
         weight: Loss weight for this modality.
         class_values: For classification only: list of normalized pixel values
             that map to class indices 0..N-1. Used to convert normalized targets
-            to integer class labels.
+            to integer class labels. They must be the class codes normalized the
+            way the dataset normalizes the modality (see
+            ``olmoearth_pretrain.data.normalize.normalize_class_codes``).
         norm_pix_loss: For regression only. If True, apply MAE-style per-patch
             normalization to the target before computing MSE (mean/var pooled
             over the (max_patch_size*max_patch_size*C) values in each patch).
@@ -64,6 +66,13 @@ class SupervisionModalityConfig(Config):
         mask_negatives: If True, negative targets are ignored like MISSING_VALUE. For
             non-negative targets whose unlabelled pixels carry a negative fill value
             (e.g. BlueTopo depth when it is also a decode target).
+        class_match_tolerance: For classification only. If set, a pixel whose
+            normalized value is farther than this from every entry of
+            ``class_values`` is treated as invalid (excluded from the loss) instead
+            of being assigned the nearest class. Use it so a nodata code that is not
+            in ``class_values`` (e.g. WorldCover 0) is ignored rather than learned
+            as a real class. None (default) keeps nearest-value matching for every
+            pixel.
     """
 
     task_type: str  # stored as str for OmegaConf compat; coerced to SupervisionTaskType in __post_init__
@@ -74,6 +83,7 @@ class SupervisionModalityConfig(Config):
     pos_weight: bool = False
     regression_loss_type: str = "mse"
     mask_negatives: bool = False
+    class_match_tolerance: float | None = None
 
     def __post_init__(self) -> None:
         """Validate and coerce task_type."""
@@ -269,7 +279,13 @@ def _compute_per_modality_losses(
 
         if cfg.task_type == SupervisionTaskType.CLASSIFICATION:
             class_values = supervision_head.get_class_values(name)
-            loss = _classification_loss(pred, raw_target, valid_mask, class_values)
+            loss = _classification_loss(
+                pred,
+                raw_target,
+                valid_mask,
+                class_values,
+                class_match_tolerance=cfg.class_match_tolerance,
+            )
         elif cfg.task_type == SupervisionTaskType.BINARY_CLASSIFICATION:
             loss = _binary_classification_loss(
                 pred, raw_target, valid_mask, pos_weight=cfg.pos_weight
@@ -339,17 +355,26 @@ def _classification_loss(
     raw_target: Tensor,
     valid_mask: Tensor,
     class_values: Tensor,
+    class_match_tolerance: float | None = None,
 ) -> Tensor:
     """Cross-entropy loss for single-band categorical modalities.
 
     Converts normalized float targets to integer class indices using
-    class_values as the lookup table (nearest-value matching).
+    class_values as the lookup table (nearest-value matching). With
+    ``class_match_tolerance``, pixels farther than that from every class value
+    are dropped from the loss.
     """
     class_values = class_values.to(dtype=raw_target.dtype)
     # raw_target: [B, H, W, 1] -> [B, H, W]
     target_vals = raw_target[..., 0]
     distances = (target_vals.unsqueeze(-1) - class_values).abs()
     target_indices = distances.argmin(dim=-1)  # [B, H, W]
+    if class_match_tolerance is not None:
+        min_distances = distances.min(dim=-1).values
+        # No early return when no pixel is left: _masked_mean gives 0 then, and a
+        # branch on valid_mask.any() would sync with the host every step (and break
+        # the graph under compile_model_forward).
+        valid_mask = valid_mask & (min_distances <= class_match_tolerance)
 
     loss = F.cross_entropy(
         pred.flatten(0, -2).float(), target_indices.flatten(), reduction="none"

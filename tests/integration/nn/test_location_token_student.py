@@ -334,7 +334,7 @@ def test_compile_warm_up_covers_both_sides_of_gram_max_tokens(
     torch._dynamo.reset()
     counters.clear()
     # compile_model_forward sets Dynamo config process-wide.
-    for name in ("recompile_limit", "specialize_float"):
+    for name in ("recompile_limit", "specialize_float", "automatic_dynamic_shapes"):
         monkeypatch.setattr(
             torch._dynamo.config, name, getattr(torch._dynamo.config, name)
         )
@@ -407,7 +407,7 @@ def test_finer_location_queries_share_the_main_graph(
     """
     torch._dynamo.reset()
     # compile_model_forward sets Dynamo config process-wide.
-    for name in ("recompile_limit", "specialize_float"):
+    for name in ("recompile_limit", "specialize_float", "automatic_dynamic_shapes"):
         monkeypatch.setattr(
             torch._dynamo.config, name, getattr(torch._dynamo.config, name)
         )
@@ -437,3 +437,56 @@ def test_finer_location_queries_share_the_main_graph(
     main_frames = counter.frame_count
     train_module.train_batch(data_loader.get_mock_batch(2, 1, 1), dry_run=True)
     assert counter.frame_count == main_frames == 1
+
+
+@pytest.mark.usefixtures("no_default_device_mode")
+def test_recompiles_keep_shared_sizes_as_one_symbol(
+    tmp_path: Path, setup_h5py_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Graphs compiled after a shape change trace the modalities' heights as one symbol.
+
+    Under automatic dynamic shapes, a recompile gives every size that changed since
+    the last compile its own symbol. The patch grid's max over the modalities'
+    heights then appears in every index expression downstream, and on the v1.3
+    recipe those graphs compiled 2-5x slower than the first.
+    """
+    torch._dynamo.reset()
+    # compile_model_forward sets Dynamo config process-wide.
+    for name in ("recompile_limit", "specialize_float", "automatic_dynamic_shapes"):
+        monkeypatch.setattr(
+            torch._dynamo.config, name, getattr(torch._dynamo.config, name)
+        )
+    model = _latent_mim_config(False, with_supervision=False).build()
+    loss_config = LossConfig(
+        loss_config={"type": "modality_patch_discrimination_masked_negatives_vec"}
+    )
+    train_module, data_loader = _compiled_train_module(
+        tmp_path, setup_h5py_dir, model, loss_config=loss_config
+    )
+    heights: list[tuple[str, str]] = []
+
+    def backend(gm: torch.fx.GraphModule, example_inputs: list) -> Callable:
+        inputs = {
+            n.target: n.meta.get("example_value")
+            for n in gm.graph.nodes
+            if n.op == "placeholder"
+        }
+        s2, worldcover = (
+            inputs.get("L_batch_sentinel2_l2a"),
+            inputs.get("L_batch_worldcover"),
+        )
+        if s2 is not None and worldcover is not None:
+            heights.append((str(s2.shape[1]), str(worldcover.shape[1])))
+        return gm.forward
+
+    train_module._forward_and_losses = torch.compile(  # type: ignore[method-assign]
+        type(train_module)._forward_and_losses.__get__(train_module),
+        dynamic=True,
+        backend=backend,
+    )
+    # Patch size 1, then 2: the second compile's heights differ from the first's.
+    train_module.train_batch(data_loader.get_mock_batch(1, 1, 1), dry_run=True)
+    train_module.train_batch(data_loader.get_mock_batch(2, 1, 2), dry_run=True)
+    assert len(heights) == 2, heights
+    for s2_height, worldcover_height in heights:
+        assert s2_height == worldcover_height, heights

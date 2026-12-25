@@ -47,7 +47,8 @@ replicated DP + bf16 autocast with Linear weights cast once per step, per-block
 torch.compile (whole-forward compile is opt-in), and the decorrelated shape sampler:
 timesteps drawn independently of the grid, biased toward the full year, a token floor,
 uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
-budget.
+budget. Each training H5 file is copied to the node's local disk on first read
+(``H5_CACHE_DIR``).
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -75,7 +76,6 @@ from olmo_core.launch.beaker import BeakerEnvVar  # noqa: E402
 from olmo_core.train.common import Duration  # noqa: E402
 from v1_2.base import (  # noqa: E402
     PATCH_EMBED_HIDDEN_SIZES,
-    build_dataset_config,
     build_visualize_config,
 )
 from v1_2.base import (
@@ -83,6 +83,9 @@ from v1_2.base import (
 )
 from v1_2.base import (
     build_dataloader_config as _v1_2_build_dataloader_config,  # noqa: E402
+)
+from v1_2.base import (
+    build_dataset_config as _v1_2_build_dataset_config,  # noqa: E402
 )
 from v1_2.base import (
     build_size_model_config as _v1_2_build_size_model_config,  # noqa: E402
@@ -94,6 +97,8 @@ from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa
 
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
+from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
+from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
 from olmoearth_pretrain.internal.all_evals import (  # noqa: E402
     AEF_SUPPLEMENTAL_YEAR_ALIGNED,
     EMBEDDING_EVAL_TASKS,
@@ -151,11 +156,18 @@ TASK_TYPE_WEIGHTS = {
     SupervisionTaskType.BINARY_CLASSIFICATION: 0.1,
     SupervisionTaskType.REGRESSION: 1.0,
 }
-WORLDCOVER_CLASS_VALUES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0]
+# ESA WorldCover class codes. Class values are the codes as the dataset normalizes them
+# (computed stats), so each code maps to its own class. Raw 0 is nodata: it matches no
+# class within half the smallest code gap (95 -> 100), so the head ignores it.
+_WORLDCOVER_CODES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
+WORLDCOVER_CLASS_VALUES = normalize_class_codes(Modality.WORLDCOVER, _WORLDCOVER_CODES)
+WORLDCOVER_CLASS_MATCH_TOLERANCE = (
+    min(b - a for a, b in zip(WORLDCOVER_CLASS_VALUES, WORLDCOVER_CLASS_VALUES[1:])) / 2
+)
 # USDA NASS CDL crop codes (public legend). Raw values are uint8 codes in [0, 255],
 # normalized as raw/200 by the CDL norm config (mean=100, std=50, std_multiplier=2 ->
-# min=0, max=200); if that config changes, this divisor must change with it. Codes
-# 81/88 are pipeline sentinels kept for head-dim compatibility with earlier checkpoints.
+# min=0, max=200). Codes 81/88 are pipeline sentinels kept for head-dim compatibility
+# with earlier checkpoints.
 _CDL_CODES = [
     *range(1, 7),
     *range(10, 15),
@@ -189,7 +201,7 @@ _CDL_CODES = [
     *range(204, 251),
     254,
 ]
-CDL_CLASS_VALUES = [code / 200 for code in _CDL_CODES]
+CDL_CLASS_VALUES = normalize_class_codes(Modality.CDL, _CDL_CODES)
 
 # --- shape sampler ------------------------------------------------------------------------
 # Encoder token budget per instance. With the maps excluded this fits the full 12 months
@@ -219,6 +231,23 @@ SUBPATCH_OFFSET_LOSS_WEIGHT = 1.0
 # torch.compile's on-disk caches (Inductor graphs, Triton kernels): restarts and later
 # runs reuse the compiled kernels.
 COMPILE_CACHE_DIR = "/weka/dfive-default/olmoearth_pretrain/compile_cache/v1_3_rc"
+
+# --- data ------------------------------------------------------------------------------------
+# Node-local copy of each training H5 file, made the first time a worker reads it. The
+# first epoch then reads the set from Weka once and later epochs read local NVMe; without
+# it every epoch (300 of them) reads Weka. Every v1.3 full run so far has passed this
+# path. The set is ~5.4 TB: Jupiter nodes usually have ~13-15 TB free, but one node ran
+# out at ~3.9 TB on 2026-12-22 (OSError: No space left on device) and had to be relaunched.
+H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"  # nosec B108: node-local cache in a Beaker job
+
+# --- checkpoints -----------------------------------------------------------------------------
+# Ephemeral (overwritten) checkpoints every 2,500 steps instead of v1.2's 250. Each save
+# blocks training about 2.3 s (async checkpointing stages the 2 GB state on the CPU first)
+# and slows the next ~10 steps, about 3.4 s in all: at 250 that was ~14 ms per step, ~2.5 h
+# of a 667,200-step run, and ~5 TB of Weka writes. A restart now loses at most 2,500
+# steps (~6 min), small next to the restart itself. Must stay below the 5,000-step
+# permanent save_interval.
+EPHEMERAL_SAVE_INTERVAL_STEPS = 2500
 
 # --- in-loop evals -------------------------------------------------------------------------
 LOOP_EVAL_CLUSTERS = ["ai2/jupiter", "ai2/ceres"]
@@ -303,6 +332,7 @@ def build_supervision_head_config(
             num_output_channels=len(WORLDCOVER_CLASS_VALUES),
             weight=_weight(SupervisionTaskType.CLASSIFICATION),
             class_values=WORLDCOVER_CLASS_VALUES,
+            class_match_tolerance=WORLDCOVER_CLASS_MATCH_TOLERANCE,
         ),
         "srtm": SupervisionModalityConfig(
             task_type=SupervisionTaskType.REGRESSION,
@@ -366,6 +396,13 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
 # =========================================================================================
 
 
+def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
+    """v1.2 dataset, with each H5 file cached on the node's local disk (H5_CACHE_DIR)."""
+    config = _v1_2_build_dataset_config(common)
+    config.cache_dir = H5_CACHE_DIR
+    return config
+
+
 def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConfig:
     """v1.2 dataloader, single masked view, decorrelated shape sampler."""
     config = _v1_2_build_dataloader_config(common)
@@ -420,8 +457,8 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     config.cast_linear_weights_once = True
     # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
     # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
-    # 9 min of compiling per job start (about 54 min on 8 GPUs with an empty compile
-    # cache). Production-length runs should pass
+    # 5 min of compiling per job start (about 30 min with an empty compile cache; both
+    # on 1 H100). Production-length runs should pass
     # --train_module.compile_model_forward=true (about 2.5 h faster over a full run).
     # Compile used to be off because it degraded training quality; those A/Bs predate
     # PR #600, which fixed Dynamo skipping RoPE, and a compiled 30k-step A/B since
@@ -505,6 +542,9 @@ def build_trainer_config(common: CommonComponents):
     # Keep every permanent checkpoint. olmo-core's default of 3 would delete a checkpoint
     # (5k-step saves) before its in-loop eval job (every 80k) reads it.
     config.callbacks["checkpointer"].max_checkpoints = None
+    config.callbacks[
+        "checkpointer"
+    ].ephemeral_save_interval = EPHEMERAL_SAVE_INTERVAL_STEPS
     return set_student_loop_evals(config, MODULE_PATH)
 
 

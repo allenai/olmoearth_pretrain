@@ -84,12 +84,26 @@ def resolve_position_encoding(
     return position_encoding
 
 
-# Cumulative days at the start of each month (non-leap year). Index by 0-based
-# month. Used to convert (day, month, year) timestamps to a calendar-day count.
+# Cumulative days at the start of each month (non-leap year), by 0-based month.
+# Reference values for _days_before_month, which computes them on the device.
 _DAYS_BEFORE_MONTH = torch.tensor(
     [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334],
     dtype=torch.float32,
 )
+
+
+def _days_before_month(month: torch.Tensor) -> torch.Tensor:
+    """``_DAYS_BEFORE_MONTH[month]`` computed on ``month``'s device.
+
+    Indexing the CPU table would copy it to the GPU on every forward, and a copy
+    from pageable memory makes the CPU wait for the GPU to finish all queued work.
+    With March as month 0, month ``k`` starts ``floor((153k + 2) / 5)`` days into
+    the year; shifting to January and wrapping by 365 gives the table exactly,
+    including Python-style negative months (-12..-1).
+    """
+    march_based = (month + 10) % 12
+    days_from_march = torch.div(153 * march_based + 2, 5, rounding_mode="floor")
+    return ((days_from_march - 306) % 365).to(torch.float32)
 
 
 def timestamps_to_days(
@@ -120,7 +134,7 @@ def timestamps_to_days(
     day = timestamps[..., 0].to(torch.float32)
     month = timestamps[..., 1].to(torch.long)
     year = timestamps[..., 2].to(torch.float32)
-    offsets = _DAYS_BEFORE_MONTH.to(timestamps.device)[month]
+    offsets = _days_before_month(month)
     return (year - anchor_year) * 365.25 + offsets + (day - 1.0)
 
 

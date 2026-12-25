@@ -1,10 +1,15 @@
 """Unit tests for different encodings of data."""
 
+from typing import Any
+
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from olmoearth_pretrain.nn.encodings import (
+    _DAYS_BEFORE_MONTH,
     PositionEncoding,
+    _days_before_month,
     apply_1d_rope,
     apply_2d_axial_rope,
     apply_2d_mixed_rope,
@@ -557,6 +562,49 @@ def test_timestamps_to_days_relative_deltas_match_calendar() -> None:
     # Gaps between (Jan15->Feb15) and (Feb15->Mar15) should be ~31 and ~28.
     assert deltas[0].item() == pytest.approx(31.0, abs=1.0)
     assert deltas[1].item() == pytest.approx(28.0, abs=1.0)
+
+
+def test_days_before_month_matches_table() -> None:
+    """The on-device formula gives the month table, negative months included."""
+    months = torch.arange(-12, 12)
+    assert torch.equal(_days_before_month(months), _DAYS_BEFORE_MONTH[months])
+
+
+class _HostTensorsToDevice(TorchDispatchMode):
+    """Records ops that take a CPU tensor (not a wrapped scalar) to another device."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ops: list[str] = []
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        out = func(*args, **(kwargs or {}))
+        inputs = [a for a in args if isinstance(a, torch.Tensor)]
+        outputs = out if isinstance(out, tuple | list) else [out]
+        if any(a.device.type == "cpu" and a.dim() > 0 for a in inputs) and any(
+            isinstance(o, torch.Tensor) and o.device.type != "cpu" for o in outputs
+        ):
+            self.ops.append(str(func))
+        return out
+
+
+def test_timestamps_to_days_copies_no_host_tensor_to_device() -> None:
+    """No CPU tensor is copied to the timestamps' device.
+
+    On CUDA, a copy from pageable host memory makes the CPU wait for every queued
+    kernel, once per forward pass.
+    """
+    timestamps = torch.zeros(2, 12, 3, dtype=torch.long, device="meta")
+    with _HostTensorsToDevice() as mode:
+        days = timestamps_to_days(timestamps)
+    assert days.device.type == "meta"
+    assert mode.ops == []
 
 
 def test_timestamps_to_days_rejects_bad_last_dim() -> None:
