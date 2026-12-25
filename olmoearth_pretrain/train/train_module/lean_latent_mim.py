@@ -869,6 +869,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         content_query = getattr(pooler, "content_query", None)
         if content_query is not None:
             content_query._draw_keep = torch._dynamo.disable(content_query._draw_keep)
+        # The decoder's location-core dropout (LatentMIMConfig.location_core_dims).
+        if getattr(self.model, "location_core_dims", None) is not None:
+            self.model._draw_location_core_only = torch._dynamo.disable(  # type: ignore[method-assign]
+                self.model._draw_location_core_only
+            )
         embeddings = getattr(self.model.encoder, "patch_embeddings", None)
         if embeddings is not None and hasattr(embeddings, "_draw_band_dropout_masks"):
             embeddings.separate_band_dropout_draws = True

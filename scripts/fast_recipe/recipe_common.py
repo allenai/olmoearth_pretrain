@@ -44,9 +44,12 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 ``lean_common`` reads the rest of ``FR_SELF_TARGET_*``), ``FR_SUP_CLASS_BALANCE=<power>``
 (class-balanced CDL supervision loss, :func:`apply_sup_class_balance`), ``FR_PHENO_TARGET=1`` (+
 ``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
-the rest of ``FR_PHENO_*``).
-QK-norm, the activation and the content queries change the model, so final-eval jobs
-need them too (see :func:`apply_model_options`).
+the rest of ``FR_PHENO_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
+``FR_LOCATION_CORE_DROPOUT`` / ``FR_DISTILL_TEACHER_DIMS`` (a protected location-token
+core, :func:`apply_location_core`; ``lean_v13_small_p768core.py`` sets them in its
+builder).
+QK-norm, the activation, the content queries and the student's input width change the
+model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
 import logging
@@ -244,8 +247,99 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         if os.environ.get("FR_POOLER_CONTENT_Q_DROP"):
             pooler.content_query_dropout = float(os.environ["FR_POOLER_CONTENT_Q_DROP"])
     apply_sup_class_balance(config)
+    apply_location_core(config)
     for path, value in _model_set_overrides():
         _set_dotted(config, path, value)
+    return config
+
+
+def _env_dims(name: str) -> tuple[bool, int | None]:
+    """``(set, value)`` of a width variable: an int, or 0 / none / off for None."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return False, None
+    if raw.lower() in ("0", "none", "off"):
+        return True, None
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive int or 0/none/off, got {raw!r}")
+    return True, value
+
+
+def set_location_core(
+    config: LatentMIMConfig,
+    core_dims: int | None,
+    core_dropout: float = 0.5,
+    distill_teacher_dims: int | None = None,
+) -> LatentMIMConfig:
+    """A protected ``core_dims``-wide core of the location tokens (a recipe's choice).
+
+    The detached student reads only the core
+    (``AttentionPoolerConfig.student_input_dims``), and per sample with probability
+    ``core_dropout`` the decoder sees only the core (``LatentMIMConfig.
+    location_core_dims`` / ``location_core_dropout``: the other dims multiplied by 0).
+    The supervision heads read every dim. ``distill_teacher_dims``: the student's
+    distillation target (``LocationTokenDistillationHeadConfig.teacher_dims``; None:
+    the full teacher, as without a core). ``core_dims=None``: all off.
+    """
+    pooler = config.encoder_config.attention_pooler_config
+    assert pooler is not None, "a location-token core needs an AttentionPooler"
+    pooler.student_input_dims = core_dims
+    config.location_core_dims = core_dims
+    config.location_core_dropout = core_dropout
+    if config.location_token_distillation_head_config is not None:
+        config.location_token_distillation_head_config.teacher_dims = (
+            distill_teacher_dims
+        )
+    return config
+
+
+def apply_location_core(config: LatentMIMConfig) -> LatentMIMConfig:
+    """The location-token core options from the environment (override the module's).
+
+    ``FR_STUDENT_INPUT_DIMS=<n>``: the detached student reads the first ``n`` dims of
+    the location tokens (``AttentionPoolerConfig.student_input_dims``; changes the
+    student's Linear, so final evals need it too).
+    ``FR_LOCATION_CORE_DIMS=<n>``: the decoder's nested dropout keeps the first ``n``
+    dims (``LatentMIMConfig.location_core_dims``); ``FR_LOCATION_CORE_DROPOUT=<p>``: its
+    per-sample probability (``location_core_dropout``, default 0.5). Training only (no
+    parameters).
+    ``FR_DISTILL_TEACHER_DIMS=<n>``: distil the student onto the teacher's first ``n``
+    dims (``LocationTokenDistillationHeadConfig.teacher_dims``). Training only (the
+    head is not in the encoder).
+    Each width also takes 0 / none / off (None: all dims, i.e. that part off). Unset:
+    the module's choice.
+
+    Only the student's input width changes the encoder: the in-job eval inherits the
+    environment, but ``launch_final_evals.sh`` rebuilds from the module alone, so a run
+    that changed it by environment needs ``EXTRA_OVERRIDES="--model.encoder_config.
+    attention_pooler_config.student_input_dims=<n>"`` (``null`` for none) there.
+    """
+    pooler = config.encoder_config.attention_pooler_config
+    given, dims = _env_dims("FR_STUDENT_INPUT_DIMS")
+    if given:
+        if pooler is None:
+            raise ValueError(
+                "FR_STUDENT_INPUT_DIMS needs a model with an AttentionPooler"
+            )
+        pooler.student_input_dims = dims
+    given, dims = _env_dims("FR_LOCATION_CORE_DIMS")
+    if given:
+        config.location_core_dims = dims
+    dropout = os.environ.get("FR_LOCATION_CORE_DROPOUT", "").strip()
+    if dropout:
+        config.location_core_dropout = float(dropout)
+        if config.location_core_dims is None and config.location_core_dropout > 0:
+            raise ValueError(
+                "FR_LOCATION_CORE_DROPOUT needs a core: FR_LOCATION_CORE_DIMS or a "
+                "module that sets one"
+            )
+    given, dims = _env_dims("FR_DISTILL_TEACHER_DIMS")
+    if given:
+        head = config.location_token_distillation_head_config
+        if head is None:
+            raise ValueError("FR_DISTILL_TEACHER_DIMS needs the distillation head")
+        head.teacher_dims = dims
     return config
 
 
@@ -372,11 +466,19 @@ def _set_dotted(obj: object, path: str, value: object) -> None:
 
 
 def build_v13_sized_model_config(
-    common: CommonComponents, size_name: str, pooler_dim: int
+    common: CommonComponents,
+    size_name: str,
+    pooler_dim: int,
+    location_core_dims: int | None = None,
+    location_core_dropout: float = 0.5,
+    distill_teacher_dims: int | None = None,
 ) -> LatentMIMConfig:
     """The v1.3 model (pooler + supervision heads + [128, 64] student) at another size.
 
-    With the environment's opt-in model options (:func:`apply_model_options`).
+    ``location_core_dims`` (+ ``location_core_dropout``, ``distill_teacher_dims``): a
+    protected location-token core (:func:`set_location_core`; None: off). With the
+    environment's opt-in model options (:func:`apply_model_options`), which may override
+    those.
     """
     config = v13.build_attention_pooler_model_config(
         common, pooler_dim=pooler_dim, size_name=size_name
@@ -391,6 +493,10 @@ def build_v13_sized_model_config(
             back_projection_hidden=v13.BACK_PROJECTION_HIDDEN
         )
     )
+    if location_core_dims is not None:
+        set_location_core(
+            config, location_core_dims, location_core_dropout, distill_teacher_dims
+        )
     return apply_model_options(config)
 
 

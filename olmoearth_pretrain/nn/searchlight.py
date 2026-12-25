@@ -607,8 +607,8 @@ def encoder_searchlight(
             "location_query_positions": location_query_positions,
         }
         if attention_pooler.student is not None:
-            location_token_output["student_location_tokens"] = attention_pooler.student(
-                location_tokens
+            location_token_output["student_location_tokens"] = (
+                attention_pooler.student_readout(location_tokens)
             )
 
     _BLOCK_MASKS.clear()  # free the tables (~0.5 GB per chunk and attention kind)

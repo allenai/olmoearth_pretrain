@@ -23,10 +23,16 @@ class LocationTokenDistillationHeadConfig(Config):
             2-layer MLP ``Linear(d, H) -> LayerNorm -> ReLU -> Linear(H, pooler_dim)``.
         gram_max_tokens: Max location tokens entering the Gram terms per microbatch
             (one random subsample shared across prefixes; bounds the O(n^2) matrices).
+        teacher_dims: If set, the distillation target is the first ``teacher_dims``
+            dims of the teacher location tokens (e.g. the core the student reads,
+            ``AttentionPoolerConfig.student_input_dims``) and the back-projections map
+            to that width. None (default): every dim, as before. Training only (the
+            head is not part of the encoder).
     """
 
     back_projection_hidden: int | None = None
     gram_max_tokens: int = 2048
+    teacher_dims: int | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -39,6 +45,8 @@ class LocationTokenDistillationHeadConfig(Config):
             raise ValueError(
                 f"gram_max_tokens must be positive, got {self.gram_max_tokens}"
             )
+        if self.teacher_dims is not None and self.teacher_dims <= 0:
+            raise ValueError(f"teacher_dims must be positive, got {self.teacher_dims}")
 
     def build(
         self, pooler_dim: int, student_dims: list[int]
@@ -51,11 +59,16 @@ class LocationTokenDistillationHeadConfig(Config):
             student_dims: The student's Matryoshka prefix widths, descending.
         """
         self.validate()
+        if self.teacher_dims is not None and self.teacher_dims > pooler_dim:
+            raise ValueError(
+                f"teacher_dims ({self.teacher_dims}) exceeds pooler_dim ({pooler_dim})"
+            )
         return LocationTokenDistillationHead(
             pooler_dim=pooler_dim,
             student_dims=student_dims,
             back_projection_hidden=self.back_projection_hidden,
             gram_max_tokens=self.gram_max_tokens,
+            teacher_dims=self.teacher_dims,
         )
 
 
@@ -76,20 +89,27 @@ class LocationTokenDistillationHead(nn.Module):
         student_dims: list[int],
         back_projection_hidden: int | None = None,
         gram_max_tokens: int = 2048,
+        teacher_dims: int | None = None,
     ) -> None:
-        """Initialize the head."""
+        """Initialize the head.
+
+        ``teacher_dims``: distil onto the teacher's first ``teacher_dims`` dims (None:
+        all ``pooler_dim``).
+        """
         super().__init__()
         self.student_dims = list(student_dims)
         self.gram_max_tokens = gram_max_tokens
+        self.teacher_dims = teacher_dims
+        target_dim = pooler_dim if teacher_dims is None else teacher_dims
 
         def head(prefix_dim: int) -> nn.Module:
             if back_projection_hidden is None:
-                return nn.Linear(prefix_dim, pooler_dim)
+                return nn.Linear(prefix_dim, target_dim)
             return nn.Sequential(
                 nn.Linear(prefix_dim, back_projection_hidden),
                 nn.LayerNorm(back_projection_hidden),
                 nn.ReLU(),
-                nn.Linear(back_projection_hidden, pooler_dim),
+                nn.Linear(back_projection_hidden, target_dim),
             )
 
         self.back_projections = nn.ModuleDict(
@@ -125,7 +145,10 @@ class LocationTokenDistillationHead(nn.Module):
             loss: Sum of the cosine and Gram terms across prefixes.
             metrics: Detached per-term, per-prefix values for logging.
         """
-        teacher = location_tokens.detach().float()
+        teacher = location_tokens.detach()
+        if self.teacher_dims is not None:
+            teacher = teacher[..., : self.teacher_dims]
+        teacher = teacher.float()
         student = student_location_tokens.float()
         metrics: dict[str, Tensor] = {}
         total = torch.zeros([], device=student.device, dtype=student.dtype)

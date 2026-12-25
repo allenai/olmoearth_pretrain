@@ -1853,6 +1853,7 @@ class AttentionPooler(nn.Module):
         student_dims: list[int] | None = None,
         student_output_norm: bool = False,
         mlp_activation: str = "gelu",
+        student_input_dims: int | None = None,
     ) -> None:
         """Initialize the AttentionPooler.
 
@@ -1898,6 +1899,10 @@ class AttentionPooler(nn.Module):
                 full student width; a prefix is then a slice of a normalized vector).
             mlp_activation: The read and self-attention blocks' MLP activation (the
                 encoder's).
+            student_input_dims: If set, the student reads only the first
+                ``student_input_dims`` dims of each location token (its Linear is
+                ``Linear(student_input_dims, max(student_dims))``), a protected core of
+                a wider grid. None (default): all ``pooler_dim`` dims.
         """
         super().__init__()
         self.pooler_dim = pooler_dim
@@ -1993,13 +1998,38 @@ class AttentionPooler(nn.Module):
         # Matryoshka prefixes of its output.
         self.student_dims: list[int] | None = None
         self.student: nn.Sequential | None = None
+        if student_input_dims is not None:
+            if not student_dims:
+                raise ValueError("student_input_dims needs a student (student_dims)")
+            if not 0 < student_input_dims <= pooler_dim:
+                raise ValueError(
+                    f"student_input_dims must be in (0, pooler_dim={pooler_dim}], "
+                    f"got {student_input_dims}"
+                )
+        self.student_input_dims = student_input_dims
         if student_dims:
             self.student_dims = sorted(set(student_dims), reverse=True)
             student_dim = self.student_dims[0]
-            student_layers: list[nn.Module] = [nn.Linear(pooler_dim, student_dim)]
+            student_layers: list[nn.Module] = [
+                nn.Linear(
+                    pooler_dim if student_input_dims is None else student_input_dims,
+                    student_dim,
+                )
+            ]
             if student_output_norm:
                 student_layers.append(nn.LayerNorm(student_dim))
             self.student = nn.Sequential(*student_layers)
+
+    def student_readout(self, location_tokens: Tensor) -> Tensor:
+        """The student's readout of ``[..., pooler_dim]`` location tokens.
+
+        Reads the first ``student_input_dims`` dims when set (all otherwise). Does not
+        detach: :meth:`forward` passes a detached grid.
+        """
+        assert self.student is not None, "this AttentionPooler has no student"
+        if self.student_input_dims is not None:
+            location_tokens = location_tokens[..., : self.student_input_dims]
+        return self.student(location_tokens)
 
     def _apply_layers(
         self,
@@ -2204,7 +2234,9 @@ class AttentionPooler(nn.Module):
         )
         # The student reads a detached copy: its losses train the student alone.
         student_location_tokens = (
-            self.student(location_tokens.detach()) if self.student is not None else None
+            self.student_readout(location_tokens.detach())
+            if self.student is not None
+            else None
         )
         return location_tokens, location_query_positions, student_location_tokens
 
@@ -2264,6 +2296,12 @@ class AttentionPoolerConfig(Config):
         content_query_hidden: Hidden width of the content MLP.
         content_query_dropout: Training only: probability, per sample, of dropping the
             content term (so the pooler cannot rely on the raw spectra alone).
+        student_input_dims: If set, the detached student reads only the first
+            ``student_input_dims`` dims of each location token: a protected core of a
+            wider grid (with ``LatentMIMConfig.location_core_dims``, the decoder's view
+            is kept on the same core). Changes the student's Linear, so a job that
+            rebuilds the model (evals) needs the same setting. None (default): all
+            ``pooler_dim`` dims, as before.
     """
 
     pooler_dim: int
@@ -2276,6 +2314,7 @@ class AttentionPoolerConfig(Config):
     content_query: bool = False
     content_query_hidden: int = 256
     content_query_dropout: float = 0.25
+    student_input_dims: int | None = None
 
     def resolved_num_heads(self, encoder_num_heads: int) -> int:
         """Heads for the bottleneck blocks (the encoder's when unset)."""
@@ -2317,6 +2356,14 @@ class AttentionPoolerConfig(Config):
                     "student_dims must be a non-empty list of positive ints, got "
                     f"{self.student_dims}"
                 )
+        if self.student_input_dims is not None:
+            if not self.student_dims:
+                raise ValueError("student_input_dims needs a student (student_dims)")
+            if not 0 < self.student_input_dims <= self.pooler_dim:
+                raise ValueError(
+                    "student_input_dims must be in (0, pooler_dim="
+                    f"{self.pooler_dim}], got {self.student_input_dims}"
+                )
         if self.content_query:
             if self.content_query_hidden <= 0:
                 raise ValueError(
@@ -2355,6 +2402,7 @@ class AttentionPoolerConfig(Config):
             student_dims=self.sorted_student_dims,
             student_output_norm=self.student_output_norm,
             mlp_activation=mlp_activation,
+            student_input_dims=self.student_input_dims,
         )
 
     def build_content_query(

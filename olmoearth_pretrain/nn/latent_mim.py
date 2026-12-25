@@ -107,6 +107,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         projection_only_target: bool = False,
         aux_target_head: nn.Module | None = None,
         pheno_head: nn.Module | None = None,
+        location_core_dims: int | None = None,
+        location_core_dropout: float = 0.0,
     ):
         """Initialize the Latent MIM Style.
 
@@ -132,6 +134,13 @@ class LatentMIM(nn.Module, DistributedMixins):
             pheno_head: Optional head that maps the location tokens to per-cell
                 phenology targets (the lean train module's ``pheno_target``; see
                 :func:`build_pheno_head`). Training-only; ``forward`` does not run it.
+            location_core_dims: With ``location_core_dropout``: the protected core of
+                the location tokens, their first ``location_core_dims`` dims (see
+                :meth:`_location_core_dropout`). None: off.
+            location_core_dropout: Training only: per sample, the probability that the
+                decoder sees only the core (the other dims multiplied by 0). The
+                supervision heads, the student and the losses on the location tokens
+                read all dims. 0: off.
         """
         super().__init__()
         self.encoder = encoder
@@ -141,6 +150,16 @@ class LatentMIM(nn.Module, DistributedMixins):
         self.location_token_distillation_head = location_token_distillation_head
         self.aux_target_head = aux_target_head
         self.pheno_head = pheno_head
+        if location_core_dims is not None and location_core_dims <= 0:
+            raise ValueError(
+                f"location_core_dims must be positive, got {location_core_dims}"
+            )
+        if not 0.0 <= location_core_dropout <= 1.0:
+            raise ValueError(
+                f"location_core_dropout must be in [0, 1], got {location_core_dropout}"
+            )
+        self.location_core_dims = location_core_dims
+        self.location_core_dropout = float(location_core_dropout)
         if projection_only_target:
             self.target_encoder: nn.Module = FrozenTargetProjection(self.encoder)
         else:
@@ -156,6 +175,43 @@ class LatentMIM(nn.Module, DistributedMixins):
         super().train(mode)
         self.target_encoder.eval()
         return self
+
+    def _draw_location_core_only(
+        self, batch: int, device: torch.device
+    ) -> torch.Tensor:
+        """``[B]`` bool: the samples whose decoder sees only the location-token core.
+
+        One method, so a compiled caller can leave the random draw to eager code.
+        """
+        return torch.rand(batch, device=device) < self.location_core_dropout
+
+    def _location_core_dropout(self, location_tokens: torch.Tensor) -> torch.Tensor:
+        """Nested dropout of the decoder's location tokens (training only).
+
+        For a random ``location_core_dropout`` share of the samples, dims
+        ``location_core_dims:`` of every location token are multiplied by 0, so the
+        core alone must carry the latent-MIM task for them. A per-sample multiply
+        (static shapes, no host sync; drawn on the tokens' device). The identity in
+        eval mode or when off.
+        """
+        core = self.location_core_dims
+        if (
+            not self.training
+            or core is None
+            or self.location_core_dropout <= 0
+            or core >= location_tokens.shape[-1]
+        ):
+            return location_tokens
+        batch = location_tokens.shape[0]
+        core_only = self._draw_location_core_only(batch, location_tokens.device)
+        is_core = (
+            torch.arange(location_tokens.shape[-1], device=location_tokens.device)
+            < core
+        )
+        # [B, D]: 1 on the core, 0 elsewhere for the core-only samples.
+        keep = is_core | ~core_only[:, None]
+        shape = (batch,) + (1,) * (location_tokens.dim() - 2) + (keep.shape[-1],)
+        return location_tokens * keep.view(shape).to(location_tokens.dtype)
 
     def forward(
         self,
@@ -258,13 +314,18 @@ class LatentMIM(nn.Module, DistributedMixins):
             )
         if skip_unused_outputs:
             decoder_kwargs["decoded_only_output"] = True
+        # The encoder hands back the location-token grid as [B, n_h, n_w, D]; it is
+        # otherwise visible only inside decoder_kwargs.
+        location_tokens = decoder_kwargs.get("location_tokens")
+        if location_tokens is not None and self.location_core_dims is not None:
+            # Only the decoder's view: the heads below read every dim.
+            decoder_kwargs["location_tokens"] = self._location_core_dropout(
+                location_tokens
+            )
         decoded = self.decoder(
             latent, timestamps=x.timestamps, patch_size=patch_size, **decoder_kwargs
         )
 
-        # The encoder hands back the location-token grid as [B, n_h, n_w, D]; it is
-        # otherwise visible only inside decoder_kwargs.
-        location_tokens = decoder_kwargs.get("location_tokens")
         supervision_preds = None
         if self.supervision_head is not None:
             if location_tokens is None:
@@ -441,6 +502,12 @@ class LatentMIMConfig(Config):
     pheno_head_dim: int | None = None
     # Its hidden width (0: a linear head).
     pheno_head_hidden: int = 256
+    # Nested dropout of the decoder's location tokens (training only; no parameters):
+    # per sample, with probability location_core_dropout, the decoder sees only the
+    # first location_core_dims dims (the rest multiplied by 0). The supervision heads,
+    # the student and the location-token losses read all dims. None / 0: off.
+    location_core_dims: int | None = None
+    location_core_dropout: float = 0.5
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -502,6 +569,23 @@ class LatentMIMConfig(Config):
             raise ValueError(
                 "the supervision heads read the location-token grid, so "
                 "supervision_head_config requires the encoder AttentionPooler"
+            )
+        if self.location_core_dims is not None:
+            pooler_config = self.encoder_config.attention_pooler_config
+            if pooler_config is None:
+                raise ValueError(
+                    "location_core_dims: the nested dropout acts on the location "
+                    "tokens, so it requires the encoder AttentionPooler"
+                )
+            if not 0 < self.location_core_dims < pooler_config.pooler_dim:
+                raise ValueError(
+                    "location_core_dims must be in (0, pooler_dim="
+                    f"{pooler_config.pooler_dim}), got {self.location_core_dims}"
+                )
+        if not 0.0 <= self.location_core_dropout <= 1.0:
+            raise ValueError(
+                "location_core_dropout must be in [0, 1], got "
+                f"{self.location_core_dropout}"
             )
         if self.pheno_head_dim is not None and not encoder_uses_location_tokens:
             raise ValueError(
@@ -575,6 +659,12 @@ class LatentMIMConfig(Config):
             projection_only_target=self.projection_only_target,
             aux_target_head=aux_target_head,
             pheno_head=pheno_head,
+            location_core_dims=self.location_core_dims,
+            location_core_dropout=(
+                self.location_core_dropout
+                if self.location_core_dims is not None
+                else 0.0
+            ),
         )
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings
