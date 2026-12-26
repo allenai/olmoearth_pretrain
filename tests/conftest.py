@@ -63,11 +63,15 @@ def create_geotiff(
     resolution: float,
     crs: str,
     num_bands: int,
+    low: int = 0,
 ) -> None:
-    """Create a GeoTIFF file with specified resolution and size."""
+    """Create a GeoTIFF file with specified resolution and size.
+
+    Values are random integers in [low, 255).
+    """
     generator = np.random.default_rng(42)
     transform = from_origin(0, 0, resolution, resolution)
-    data = generator.integers(0, 255, (num_bands, height, width), dtype=np.uint8)
+    data = generator.integers(low, 255, (num_bands, height, width), dtype=np.uint8)
     with rasterio.open(
         file_path,
         "w",
@@ -105,8 +109,9 @@ def prepare_samples_and_supported_modalities() -> tuple[
         create_geotiff(sentinel2_l2a_10m_path, 256, 256, 10, crs, 4 * 12)
         create_geotiff(sentinel2_l2a_20m_path, 128, 128, 20, crs, 6 * 12)
         create_geotiff(sentinel2_l2a_40m_path, 64, 64, 40, crs, 2 * 12)
-        # Create one S1 tile
-        create_geotiff(sentinel1_10m_path, 256, 256, 10, crs, 2 * 12)
+        # Create one S1 tile. Values start at 1: backscatter <= 0 is GRD edge noise,
+        # which the h5 converter leaves out (SENTINEL1_EDGE_NOISE_MAX_LINEAR).
+        create_geotiff(sentinel1_10m_path, 256, 256, 10, crs, 2 * 12, low=1)
         # Create one WorldCover tile
         create_geotiff(worldcover_path, 256, 256, 10, crs, 1 * 1)
         # Create one OpenStreetMap tile
