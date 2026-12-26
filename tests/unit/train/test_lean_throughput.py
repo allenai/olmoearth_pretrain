@@ -163,6 +163,15 @@ def test_fa3_padded_varlen_matches_flash_attn_2() -> None:
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
+@pytest.fixture
+def nondeterministic() -> object:
+    """CuBLAS backward under tests/conftest.py's deterministic mode needs this off."""
+    prev = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(False)
+    yield
+    torch.use_deterministic_algorithms(prev)
+
+
 @needs_cuda
 def test_rope_kernel_matches_reference_tables() -> None:
     """Fused 3D RoPE-Mixed: outputs, q/k and frequency gradients vs the reference."""
@@ -210,7 +219,7 @@ def test_rope_kernel_matches_reference_tables() -> None:
 
 @needs_cuda
 @pytest.mark.parametrize("fused", [False, True])
-def test_rope_kernel_attention_matches(fused: bool) -> None:
+def test_rope_kernel_attention_matches(fused: bool, nondeterministic: object) -> None:
     """The encoder-style padded varlen self-attention with rope_kernel on vs off."""
     if attention.flash_attn is None:
         pytest.skip("needs flash-attn 2")

@@ -18,6 +18,8 @@ to Inductor, safe in CUDA graphs).
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -28,47 +30,36 @@ except ImportError:  # pragma: no cover - CPU-only installs
     triton = None
     tl = None
 
-BLOCK_M = 64
+# Rows per program and warps (FR_ROPE_BLOCK / FR_ROPE_WARPS override them, for tuning).
+BLOCK_M = int(os.environ.get("FR_ROPE_BLOCK", 64))
+NUM_WARPS = int(os.environ.get("FR_ROPE_WARPS", 4))
 
 if triton is not None:
 
     @triton.jit
-    def _rotate(
-        src, dst, off, o_off, cos, sin, mask2, BLOCK: tl.constexpr, HALF: tl.constexpr
-    ):
-        """Rotate one head's ``[BLOCK, 2 * HALF]`` rows (pairs interleaved)."""
-        x = tl.load(src + off, mask=mask2, other=0.0).to(tl.float32)
-        x_even, x_odd = tl.split(tl.reshape(x, (BLOCK, HALF, 2)))
-        out_even = x_even * cos - x_odd * sin
-        out_odd = x_odd * cos + x_even * sin
-        out = tl.reshape(tl.join(out_even, out_odd), (BLOCK, 2 * HALF))
-        tl.store(dst + o_off, out.to(dst.dtype.element_ty), mask=mask2)
-
-    @triton.jit
-    def _unrotate(
-        g_ptrs,
-        x_ptrs,
-        d_ptrs,
-        cos,
-        sin,
-        cos32,
-        sin32,
-        mask2,
-        BLOCK: tl.constexpr,
+    def _angles(
+        pos_ptr,
+        freq_ptr,
+        rows,
+        row_mask,
+        h,
+        NUM_HEADS: tl.constexpr,
         HALF: tl.constexpr,
     ):
-        """Store one head's input gradient; return its angle gradient ``[BLOCK, HALF]``."""
-        g = tl.load(g_ptrs, mask=mask2, other=0.0).to(tl.float32)
-        x = tl.load(x_ptrs, mask=mask2, other=0.0).to(tl.float32)
-        g_even, g_odd = tl.split(tl.reshape(g, (BLOCK, HALF, 2)))
-        x_even, x_odd = tl.split(tl.reshape(x, (BLOCK, HALF, 2)))
-        dx_even = g_even * cos + g_odd * sin
-        dx_odd = g_odd * cos - g_even * sin
-        dx = tl.reshape(tl.join(dx_even, dx_odd), (BLOCK, 2 * HALF))
-        tl.store(d_ptrs, dx.to(d_ptrs.dtype.element_ty), mask=mask2)
-        grad_cos = g_even * x_even + g_odd * x_odd
-        grad_sin = g_odd * x_even - g_even * x_odd
-        return grad_sin * cos32 - grad_cos * sin32
+        """``[BLOCK, HALF]`` fp32 angles of head ``h`` for ``rows``; and (t, r, c)."""
+        pairs = tl.arange(0, HALF)
+        t = tl.load(pos_ptr + rows * 3 + 0, mask=row_mask, other=0.0)
+        r = tl.load(pos_ptr + rows * 3 + 1, mask=row_mask, other=0.0)
+        c = tl.load(pos_ptr + rows * 3 + 2, mask=row_mask, other=0.0)
+        f_t = tl.load(freq_ptr + (0 * NUM_HEADS + h) * HALF + pairs)
+        f_r = tl.load(freq_ptr + (1 * NUM_HEADS + h) * HALF + pairs)
+        f_c = tl.load(freq_ptr + (2 * NUM_HEADS + h) * HALF + pairs)
+        angle = (
+            t[:, None] * f_t[None, :]
+            + r[:, None] * f_r[None, :]
+            + c[:, None] * f_c[None, :]
+        )
+        return angle, t, r, c
 
     @triton.jit
     def _rope3d_fwd_kernel(
@@ -86,31 +77,27 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        h = tl.program_id(1)
         rows = pid * BLOCK + tl.arange(0, BLOCK)
         row_mask = rows < m_size
-        t = tl.load(pos_ptr + rows * 3 + 0, mask=row_mask, other=0.0)
-        r = tl.load(pos_ptr + rows * 3 + 1, mask=row_mask, other=0.0)
-        c = tl.load(pos_ptr + rows * 3 + 2, mask=row_mask, other=0.0)
-        pairs = tl.arange(0, HALF)
-        cols = tl.arange(0, 2 * HALF)
         mask2 = row_mask[:, None]
-        for h in tl.static_range(NUM_HEADS):
-            f_t = tl.load(freq_ptr + (0 * NUM_HEADS + h) * HALF + pairs)
-            f_r = tl.load(freq_ptr + (1 * NUM_HEADS + h) * HALF + pairs)
-            f_c = tl.load(freq_ptr + (2 * NUM_HEADS + h) * HALF + pairs)
-            angle = (
-                t[:, None] * f_t[None, :]
-                + r[:, None] * f_r[None, :]
-                + c[:, None] * f_c[None, :]
-            )
-            cos = tl.cos(angle).to(qo_ptr.dtype.element_ty).to(tl.float32)
-            sin = tl.sin(angle).to(qo_ptr.dtype.element_ty).to(tl.float32)
-            head = h * 2 * HALF
-            q_off = rows[:, None] * stride_q + head + cols[None, :]
-            k_off = rows[:, None] * stride_k + head + cols[None, :]
-            o_off = rows[:, None] * (NUM_HEADS * 2 * HALF) + head + cols[None, :]
-            _rotate(q_ptr, qo_ptr, q_off, o_off, cos, sin, mask2, BLOCK, HALF)
-            _rotate(k_ptr, ko_ptr, k_off, o_off, cos, sin, mask2, BLOCK, HALF)
+        angle, t, r, c = _angles(pos_ptr, freq_ptr, rows, row_mask, h, NUM_HEADS, HALF)
+        cos = tl.cos(angle).to(qo_ptr.dtype.element_ty).to(tl.float32)
+        sin = tl.sin(angle).to(qo_ptr.dtype.element_ty).to(tl.float32)
+        even = h * 2 * HALF + 2 * tl.arange(0, HALF)[None, :]
+        o_even = rows[:, None] * (NUM_HEADS * 2 * HALF) + even
+        # q, then k: pairs (even, odd) rotated in fp32, rounded once.
+        q_even = rows[:, None] * stride_q + even
+        x_e = tl.load(q_ptr + q_even, mask=mask2, other=0.0).to(tl.float32)
+        x_o = tl.load(q_ptr + q_even + 1, mask=mask2, other=0.0).to(tl.float32)
+        dt = qo_ptr.dtype.element_ty
+        tl.store(qo_ptr + o_even, (x_e * cos - x_o * sin).to(dt), mask=mask2)
+        tl.store(qo_ptr + o_even + 1, (x_o * cos + x_e * sin).to(dt), mask=mask2)
+        k_even = rows[:, None] * stride_k + even
+        x_e = tl.load(k_ptr + k_even, mask=mask2, other=0.0).to(tl.float32)
+        x_o = tl.load(k_ptr + k_even + 1, mask=mask2, other=0.0).to(tl.float32)
+        tl.store(ko_ptr + o_even, (x_e * cos - x_o * sin).to(dt), mask=mask2)
+        tl.store(ko_ptr + o_even + 1, (x_o * cos + x_e * sin).to(dt), mask=mask2)
 
     @triton.jit
     def _rope3d_bwd_kernel(
@@ -133,67 +120,63 @@ if triton is not None:
         BLOCK: tl.constexpr,
     ):
         pid = tl.program_id(0)
+        h = tl.program_id(1)
         rows = pid * BLOCK + tl.arange(0, BLOCK)
         row_mask = rows < m_size
-        t = tl.load(pos_ptr + rows * 3 + 0, mask=row_mask, other=0.0)
-        r = tl.load(pos_ptr + rows * 3 + 1, mask=row_mask, other=0.0)
-        c = tl.load(pos_ptr + rows * 3 + 2, mask=row_mask, other=0.0)
-        pairs = tl.arange(0, HALF)
-        cols = tl.arange(0, 2 * HALF)
         mask2 = row_mask[:, None]
-        for h in tl.static_range(NUM_HEADS):
-            f_t = tl.load(freq_ptr + (0 * NUM_HEADS + h) * HALF + pairs)
-            f_r = tl.load(freq_ptr + (1 * NUM_HEADS + h) * HALF + pairs)
-            f_c = tl.load(freq_ptr + (2 * NUM_HEADS + h) * HALF + pairs)
-            angle = (
-                t[:, None] * f_t[None, :]
-                + r[:, None] * f_r[None, :]
-                + c[:, None] * f_c[None, :]
-            )
-            cos32 = tl.cos(angle)
-            sin32 = tl.sin(angle)
-            cos = cos32.to(dq_ptr.dtype.element_ty).to(tl.float32)
-            sin = sin32.to(dq_ptr.dtype.element_ty).to(tl.float32)
-            head = h * 2 * HALF
-            o_off = rows[:, None] * (NUM_HEADS * 2 * HALF) + head + cols[None, :]
-            d_angle = _unrotate(
-                gq_ptr + rows[:, None] * stride_gq + head + cols[None, :],
-                q_ptr + rows[:, None] * stride_q + head + cols[None, :],
-                dq_ptr + o_off,
-                cos,
-                sin,
-                cos32,
-                sin32,
-                mask2,
-                BLOCK,
-                HALF,
-            )
-            d_angle += _unrotate(
-                gk_ptr + rows[:, None] * stride_gk + head + cols[None, :],
-                k_ptr + rows[:, None] * stride_k + head + cols[None, :],
-                dk_ptr + o_off,
-                cos,
-                sin,
-                cos32,
-                sin32,
-                mask2,
-                BLOCK,
-                HALF,
-            )
-            d_angle = tl.where(mask2, d_angle, 0.0)
-            base = pid * 3 * NUM_HEADS * HALF
-            tl.store(
-                partial_ptr + base + (0 * NUM_HEADS + h) * HALF + pairs,
-                tl.sum(t[:, None] * d_angle, axis=0),
-            )
-            tl.store(
-                partial_ptr + base + (1 * NUM_HEADS + h) * HALF + pairs,
-                tl.sum(r[:, None] * d_angle, axis=0),
-            )
-            tl.store(
-                partial_ptr + base + (2 * NUM_HEADS + h) * HALF + pairs,
-                tl.sum(c[:, None] * d_angle, axis=0),
-            )
+        angle, t, r, c = _angles(pos_ptr, freq_ptr, rows, row_mask, h, NUM_HEADS, HALF)
+        cos32 = tl.cos(angle)
+        sin32 = tl.sin(angle)
+        dt = dq_ptr.dtype.element_ty
+        cos = cos32.to(dt).to(tl.float32)
+        sin = sin32.to(dt).to(tl.float32)
+        even = h * 2 * HALF + 2 * tl.arange(0, HALF)[None, :]
+        o_even = rows[:, None] * (NUM_HEADS * 2 * HALF) + even
+        # q
+        g_e = tl.load(gq_ptr + rows[:, None] * stride_gq + even, mask=mask2, other=0.0)
+        g_o = tl.load(
+            gq_ptr + rows[:, None] * stride_gq + even + 1, mask=mask2, other=0.0
+        )
+        x_e = tl.load(q_ptr + rows[:, None] * stride_q + even, mask=mask2, other=0.0)
+        x_o = tl.load(
+            q_ptr + rows[:, None] * stride_q + even + 1, mask=mask2, other=0.0
+        )
+        g_e, g_o = g_e.to(tl.float32), g_o.to(tl.float32)
+        x_e, x_o = x_e.to(tl.float32), x_o.to(tl.float32)
+        tl.store(dq_ptr + o_even, (g_e * cos + g_o * sin).to(dt), mask=mask2)
+        tl.store(dq_ptr + o_even + 1, (g_o * cos - g_e * sin).to(dt), mask=mask2)
+        grad_cos = g_e * x_e + g_o * x_o
+        grad_sin = g_o * x_e - g_e * x_o
+        # k
+        g_e = tl.load(gk_ptr + rows[:, None] * stride_gk + even, mask=mask2, other=0.0)
+        g_o = tl.load(
+            gk_ptr + rows[:, None] * stride_gk + even + 1, mask=mask2, other=0.0
+        )
+        x_e = tl.load(k_ptr + rows[:, None] * stride_k + even, mask=mask2, other=0.0)
+        x_o = tl.load(
+            k_ptr + rows[:, None] * stride_k + even + 1, mask=mask2, other=0.0
+        )
+        g_e, g_o = g_e.to(tl.float32), g_o.to(tl.float32)
+        x_e, x_o = x_e.to(tl.float32), x_o.to(tl.float32)
+        tl.store(dk_ptr + o_even, (g_e * cos + g_o * sin).to(dt), mask=mask2)
+        tl.store(dk_ptr + o_even + 1, (g_o * cos - g_e * sin).to(dt), mask=mask2)
+        grad_cos += g_e * x_e + g_o * x_o
+        grad_sin += g_o * x_e - g_e * x_o
+        d_angle = tl.where(mask2, grad_sin * cos32 - grad_cos * sin32, 0.0)
+        pairs = tl.arange(0, HALF)
+        base = pid * 3 * NUM_HEADS * HALF
+        tl.store(
+            partial_ptr + base + (0 * NUM_HEADS + h) * HALF + pairs,
+            tl.sum(t[:, None] * d_angle, axis=0),
+        )
+        tl.store(
+            partial_ptr + base + (1 * NUM_HEADS + h) * HALF + pairs,
+            tl.sum(r[:, None] * d_angle, axis=0),
+        )
+        tl.store(
+            partial_ptr + base + (2 * NUM_HEADS + h) * HALF + pairs,
+            tl.sum(c[:, None] * d_angle, axis=0),
+        )
 
 
 def _check(q: Tensor, k: Tensor, positions: Tensor, freqs: Tensor) -> None:
@@ -218,7 +201,7 @@ def _rope_fwd(
     q_out = torch.empty((m, heads, dim), dtype=q.dtype, device=q.device)
     k_out = torch.empty((m, heads, dim), dtype=k.dtype, device=k.device)
     if m:
-        grid = (triton.cdiv(m, BLOCK_M),)
+        grid = (triton.cdiv(m, BLOCK_M), heads)
         _rope3d_fwd_kernel[grid](
             q,
             k,
@@ -232,6 +215,7 @@ def _rope_fwd(
             NUM_HEADS=heads,
             HALF=dim // 2,
             BLOCK=BLOCK_M,
+            num_warps=NUM_WARPS,
         )
     return q_out, k_out
 
@@ -264,11 +248,12 @@ def _rope_bwd(
     dq = torch.empty((m, heads, dim), dtype=q.dtype, device=q.device)
     dk = torch.empty((m, heads, dim), dtype=k.dtype, device=k.device)
     blocks = triton.cdiv(m, BLOCK_M) if m else 0
-    partial = torch.zeros(
+    # Every (block, head) program writes its slice: empty unless there are none.
+    partial = (torch.empty if blocks else torch.zeros)(
         (max(blocks, 1), 3, heads, dim // 2), dtype=torch.float32, device=q.device
     )
     if m:
-        _rope3d_bwd_kernel[(blocks,)](
+        _rope3d_bwd_kernel[(blocks, heads)](
             grad_q,
             grad_k,
             q,
@@ -286,6 +271,7 @@ def _rope_bwd(
             NUM_HEADS=heads,
             HALF=dim // 2,
             BLOCK=BLOCK_M,
+            num_warps=NUM_WARPS,
         )
     return dq, dk, partial.sum(0)
 
