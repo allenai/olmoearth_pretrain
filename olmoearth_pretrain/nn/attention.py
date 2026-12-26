@@ -29,6 +29,13 @@ try:
 except ImportError:
     flash_attn = None
 
+try:
+    # FlashAttention-3 (Hopper), the ``flash_attn_3`` wheel; opt-in per Attention module
+    # (``Attention.fa3``), see :func:`fa3_attention`.
+    import flash_attn_interface as flash_attn_3
+except ImportError:
+    flash_attn_3 = None
+
 logger = getLogger(__name__)
 
 
@@ -139,6 +146,7 @@ def padded_varlen_attention(
     max_seqlen_k: int,
     softmax_scale: float,
     dropout_p: float = 0.0,
+    fa3: bool = False,
 ) -> torch.Tensor:
     """Attention over padded ``[B, H, N, d]`` tensors, run as flash-attn varlen segments.
 
@@ -150,6 +158,8 @@ def padded_varlen_attention(
     from the masked one, which is harmless when, as in the encoder, padded rows never
     reach a valid row or a loss (then they get zero gradient either way, and pass none
     on). Under autocast the inputs are cast to the autocast dtype, as SDPA's are.
+    ``fa3``: run FlashAttention-3's varlen kernel instead of flash-attn 2's (the same
+    segments, so the same result up to float rounding; no dropout).
 
     Returns:
         ``[B, H, Nq, d]`` (a transposed view of a ``[B, Nq, H, d]`` tensor).
@@ -164,11 +174,31 @@ def padded_varlen_attention(
         return _segment_masked_attention(
             q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale, dropout_p
         )
-    if flash_attn is None:
-        raise RuntimeError("padded varlen attention needs flash-attn")
 
     def flat(t: torch.Tensor, n: int) -> torch.Tensor:
         return t.transpose(1, 2).reshape(b * n, h, d).to(dtype)
+
+    if fa3:
+        if flash_attn_3 is None:
+            raise RuntimeError(
+                "fa3 needs the flash_attn_3 wheel (flash_attn_interface)"
+            )
+        if dropout_p != 0.0:
+            raise ValueError("fa3 attention has no dropout")
+        out = flash_attn_3.flash_attn_varlen_func(
+            flat(q, nq),
+            flat(k, nk),
+            flat(v, nk),
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=False,
+        )
+        return out.view(b, nq, h, d).transpose(1, 2)
+    if flash_attn is None:
+        raise RuntimeError("padded varlen attention needs flash-attn")
 
     out = flash_attn.flash_attn_varlen_func(
         flat(q, nq),
@@ -183,6 +213,35 @@ def padded_varlen_attention(
         causal=False,
     )
     return out.view(b, nq, h, d).transpose(1, 2)
+
+
+def fa3_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float
+) -> torch.Tensor:
+    """Unmasked attention over ``[B, H, N, d]`` tensors with FlashAttention-3.
+
+    What ``F.scaled_dot_product_attention(q, k, v)`` computes (scale ``1/sqrt(d)``),
+    up to float rounding. Under autocast the inputs are cast to the autocast dtype, as
+    SDPA's are.
+
+    Returns:
+        ``[B, H, Nq, d]`` (a transposed view of a ``[B, Nq, H, d]`` tensor).
+    """
+    if flash_attn_3 is None:
+        raise RuntimeError("fa3 needs the flash_attn_3 wheel (flash_attn_interface)")
+    dtype = q.dtype
+    if torch.is_autocast_enabled(q.device.type):
+        dtype = torch.get_autocast_dtype(q.device.type)
+    out = flash_attn_3.flash_attn_func(
+        q.transpose(1, 2).to(dtype),
+        k.transpose(1, 2).to(dtype),
+        v.transpose(1, 2).to(dtype),
+        softmax_scale=softmax_scale,
+        causal=False,
+    )
+    if isinstance(out, tuple):
+        out = out[0]
+    return out.transpose(1, 2)
 
 
 def _segment_masked_attention(
@@ -229,6 +288,11 @@ class Attention(nn.Module):
     """
 
     fast_attn: Final[bool]
+
+    fa3: bool = False
+    """Opt-in (set on the instance): FlashAttention-3 for the unmasked SDPA calls and the
+    padded varlen segments (:func:`fa3_attention`). Same math up to float rounding; no
+    dropout."""
 
     def __init__(
         self,
@@ -388,7 +452,16 @@ class Attention(nn.Module):
                 *varlen_segments,
                 softmax_scale=self.scale,
                 dropout_p=self.attn_drop.p if self.training else 0.0,
+                fa3=self.fa3,
             )
+        elif (
+            self.fa3
+            and attn_mask is None
+            and q.is_cuda
+            and not self.use_flash_attn
+            and self.attn_drop.p == 0.0
+        ):
+            x = fa3_attention(q, k, v, self.scale)
         elif self.use_flash_attn:
             x = dispatch_flash_attn(
                 q,

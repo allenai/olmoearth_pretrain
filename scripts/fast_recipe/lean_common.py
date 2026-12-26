@@ -56,6 +56,10 @@ compiled calls and every random draw eager: the default path's random numbers an
 with most of ``FR_LEAN_STATIC``'s gain; it compiles per bucket too, so point
 ``FR_INDUCTOR_CACHE`` at a persistent dir to reuse it).
 
+Throughput options (default off; ``research/throughput_v2.md``): ``FR_LEAN_FA3=1``
+(FlashAttention-3 for every attention call; needs the ``flash_attn_3`` wheel),
+``FR_BLOCK_COMPILE=max-autotune|cdt`` (Inductor options for the per-block compile).
+
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
 :mod:`olmoearth_pretrain.train.lean.curriculum`) makes the bucket probabilities a function
@@ -776,6 +780,8 @@ def build_train_module_config(
         async_input_copy=_env_flag("FR_LEAN_ASYNC_H2D", False),
         glue_rewrites=_env_flag("FR_LEAN_GLUE", False),
         compile_glue=_env_flag("FR_LEAN_COMPILE_GLUE", False),
+        fa3_attention=_env_flag("FR_LEAN_FA3", False),
+        block_compile_mode=os.environ.get("FR_BLOCK_COMPILE") or None,
         s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
         time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),
         target_s1_multilook=int(os.environ.get("FR_TARGET_S1_MULTILOOK") or 1),

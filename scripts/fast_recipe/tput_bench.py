@@ -38,7 +38,6 @@ import lean_common as lc  # noqa: E402
 import lean_speed_bench as lsb  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from upath import UPath  # noqa: E402
 
 log = logging.getLogger("tput_bench")
 
@@ -88,6 +87,11 @@ def main() -> None:
     p.add_argument("--mixed-warmup", type=int, default=30)
     p.add_argument("--profile-steps", type=int, default=40)
     p.add_argument("--attrib-buckets", default="", help="bucket indices for attrib")
+    p.add_argument(
+        "--eagerops-buckets",
+        default="",
+        help="bucket indices: GPU time of one eager step by launching op and shapes",
+    )
     p.add_argument("--only-buckets", default=None, help="replay only these indices")
     p.add_argument("--trace", action="store_true", help="export the mixed trace")
     p.add_argument("--out", required=True)
@@ -225,6 +229,43 @@ def main() -> None:
             ann.remove()
         sync()
 
+    if args.eagerops_buckets:
+        for i in [int(x) for x in args.eagerops_buckets.split(",")]:
+            entry = results["buckets"][str(buckets[i])]
+            state = load_inputs(i)
+            module._step(state)
+            sync()
+            with profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                record_shapes=True,
+            ) as prof:
+                module._step(state)
+                sync()
+            ops: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
+            total = 0.0
+            for evt in prof.events():
+                if not evt.kernels:
+                    continue
+                ms = sum(k.duration for k in evt.kernels) / 1e3
+                total += ms
+                cats = sorted({lsb.kernel_category(k.name) for k in evt.kernels})
+                parent = evt.cpu_parent.name if evt.cpu_parent is not None else ""
+                key = (
+                    f"{parent[:60]} > {evt.name[:80]} {str(evt.input_shapes)[:140]} "
+                    f"[{','.join(cats)}]"
+                )
+                ops[key][0] += ms
+                ops[key][1] += 1
+            entry["eagerops_total_ms"] = total
+            entry["eagerops"] = [
+                {"op": k, "ms": v[0], "calls": v[1]}
+                for k, v in sorted(ops.items(), key=lambda kv: -kv[1][0])[:80]
+            ]
+            entry["eagerops_families"] = families(lsb.device_activities(prof), 1)
+            del prof
+            log.info(f"eagerops {buckets[i]}: {total:.1f} ms")
+            save()
+
     torch.cuda.empty_cache()
     t0 = time.monotonic()
     for state in module._states.values():
@@ -281,7 +322,11 @@ def main() -> None:
                 f"{ {k: round(v, 2) for k, v in list(entry['families'].items())[:8]} }"
             )
             save()
-        done = [i for i in range(len(buckets)) if "step_ms" in results["buckets"][str(buckets[i])]]
+        done = [
+            i
+            for i in range(len(buckets))
+            if "step_ms" in results["buckets"][str(buckets[i])]
+        ]
         w = probs[done] / probs[done].sum()
         ent = [results["buckets"][str(buckets[i])] for i in done]
         mean: dict[str, Any] = {
@@ -305,7 +350,9 @@ def main() -> None:
         mean["kernels_per_step"] = float(
             np.dot(w, [e["kernels"]["kernels_per_step"] for e in ent])
         )
-        mean["gpu_busy_ms"] = float(np.dot(w, [e["busy"].get("busy_ms", 0) / 3 for e in ent]))
+        mean["gpu_busy_ms"] = float(
+            np.dot(w, [e["busy"].get("busy_ms", 0) / 3 for e in ent])
+        )
         results["weighted_mean"] = mean
         log.info(f"weighted mean: {json.dumps(mean)[:2500]}")
         save()

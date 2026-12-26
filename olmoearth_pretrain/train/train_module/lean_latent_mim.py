@@ -435,6 +435,13 @@ HEAD_SUM_METRICS: dict[str, tuple[str, ...]] = {
 }
 
 
+# block_compile_mode: torch.compile keyword arguments per mode name.
+BLOCK_COMPILE_MODES: dict[str, dict[str, Any]] = {
+    "max-autotune": {"mode": "max-autotune-no-cudagraphs"},
+    "cdt": {"options": {"coordinate_descent_tuning": True}},
+}
+
+
 @dataclass
 class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     """Config of :class:`LeanLatentMIMTrainModule`.
@@ -539,6 +546,19 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             parameters zero gradients). Fuses most of the eager glue as
             ``compile_static_forward`` does; it also compiles per bucket (the glue
             dominates that time), so use a persistent Inductor cache.
+        fa3_attention: Speed-up, same math up to float rounding (default off): every
+            attention module runs FlashAttention-3 (the ``flash_attn_3`` wheel, Hopper)
+            for its unmasked attention (the pooler's self-attention, the decoder's
+            cross-attention) and its padded varlen segments (with
+            ``flash_varlen_attention``), instead of SDPA's flash kernel / flash-attn 2.
+            Needs zero attention dropout.
+        block_compile_mode: Speed-up, same math up to float rounding (default None:
+            the per-block ``torch.compile(dynamic=True)`` as is): re-apply each
+            transformer block's compile with Inductor options, one of
+            :data:`BLOCK_COMPILE_MODES` (``"max-autotune"``: Triton GEMM templates
+            with fused epilogues, benchmarked against cuBLAS, plus coordinate-descent
+            tuning; ``"cdt"``: coordinate-descent tuning of the fused kernels only).
+            Longer cold compile (cached in the Inductor cache).
         s2_only_prob: S2-only encoder dropout (changes training; default 0, off): the
             probability, per sample with Sentinel-2 data, that the online encoder sees
             only its Sentinel-2 tokens. Sentinel-2 then takes an encode role, and its
@@ -686,6 +706,8 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     async_input_copy: bool = False
     glue_rewrites: bool = False
     compile_glue: bool = False
+    fa3_attention: bool = False
+    block_compile_mode: str | None = None
     s2_only_prob: float = 0.0
     time_block: int = 0
     target_s1_multilook: int = 1
@@ -795,6 +817,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         async_input_copy: bool = False,
         glue_rewrites: bool = False,
         compile_glue: bool = False,
+        fa3_attention: bool = False,
+        block_compile_mode: str | None = None,
         s2_only_prob: float = 0.0,
         time_block: int = 0,
         target_s1_multilook: int = 1,
@@ -868,6 +892,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.flash_varlen_attention = flash_varlen_attention
         if flash_varlen_attention:
             self._enable_flash_varlen_attention()
+        self.fa3_attention = fa3_attention
+        if fa3_attention:
+            self._enable_fa3_attention()
+        self.block_compile_mode = block_compile_mode
+        if block_compile_mode is not None:
+            self._recompile_blocks(block_compile_mode)
         self.graph_owned_grads = graph_owned_grads
         self.async_input_copy = async_input_copy and self.cuda_graphs
         self._copy_stream: Any = None
@@ -1524,6 +1554,44 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if self.device.type == "cuda" and attention.flash_attn is None:
             raise ValueError("flash_varlen_attention needs flash-attn installed")
         encoder.padded_varlen_attn = True
+
+    def _enable_fa3_attention(self) -> None:
+        """Turn on FlashAttention-3 in every attention module (see the config)."""
+        from olmoearth_pretrain.nn import attention
+
+        if self.device.type == "cuda" and attention.flash_attn_3 is None:
+            raise ValueError(
+                "fa3_attention needs the flash_attn_3 wheel (flash_attn_interface)"
+            )
+        count = 0
+        for module in self.model.modules():
+            if isinstance(module, attention.Attention):
+                if module.attn_drop.p != 0.0:
+                    raise ValueError("fa3_attention needs zero attention dropout")
+                module.fa3 = True
+                count += 1
+        if count == 0:
+            raise ValueError("fa3_attention: the model has no attention modules")
+        logger.info(f"fa3_attention: FlashAttention-3 in {count} attention modules")
+
+    def _recompile_blocks(self, mode: str) -> None:
+        """Re-apply every transformer block's compile with ``mode``'s Inductor options."""
+        from olmoearth_pretrain.nn.attention import Block
+
+        if mode not in BLOCK_COMPILE_MODES:
+            raise ValueError(
+                f"block_compile_mode must be one of {sorted(BLOCK_COMPILE_MODES)}, "
+                f"got {mode!r}"
+            )
+        blocks = [m for m in self.model.modules() if isinstance(m, Block)]
+        compiled = [b for b in blocks if b._compiled_call_impl is not None]
+        if not compiled:
+            raise ValueError(
+                "block_compile_mode needs the per-block compile (compile_model on CUDA)"
+            )
+        for block in compiled:
+            block.compile(dynamic=True, **BLOCK_COMPILE_MODES[mode])
+        logger.info(f"block_compile_mode {mode!r}: {len(compiled)} blocks")
 
     def _init_views(
         self,
