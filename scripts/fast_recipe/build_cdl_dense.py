@@ -1,61 +1,76 @@
 #!/usr/bin/env python3
-r"""Build CDL crop labels in the shared EUCROP legend: E-US-A and CDL-DENSE (CPU, model-free).
+r"""Build CDL crop labels in the shared EUCROP legend: CDL-DENSE and E-US-A (CPU, model-free).
 
-``research/v2_levers/crops_canada_pastis/report.md`` (fast-recipe folder) levers #2 and
-#3 ("E-US-A"): the Canada crop evals are decided by rare classes (barley, oats, canola,
-potatoes, berries, pulses, tree fruit, vegetables) that the main sets' random windows
-barely hold. The USDA NASS Cropland Data Layer of the US samples holds them; this script
-maps its **crop codes** into the EuroCrops legend
+``research/v2_levers/crops_canada_pastis/report.md`` (fast-recipe folder) lever #2 and
+its leakage review (``research/v2_levers.md``, critic section 4, "Build 2. CDL-DENSE
+v2"): the Canada crop evals are decided by rare classes (barley, oats, canola, potatoes,
+berries, pulses, tree fruit, vegetables) that the main sets' random windows barely hold.
+The USDA NASS Cropland Data Layer of the US samples holds them; this script maps its
+**crop codes** (1-61, 66-77, 204-254) into the EuroCrops legend
 (:mod:`olmoearth_pretrain.train.lean.eucrop_legend`, ``cdl_tables``) so the existing
-shared ``eucrop`` head learns from both sources. CDL's non-crop (NLCD-derived) classes,
-double crops and generic codes are 255 (ignore).
+shared ``eucrop`` head learns from both sources. CDL's non-crop classes (176 and 62-65,
+111-195: NLCD-derived), double crops and generic codes are 255 (ignore).
 
 Two products, both side layers in the ``eucrop`` format of ``build_eucrop.py``
 (``(N, crop, crop, 1, 3)`` uint8: fine class, coarse group, edge = 255; ``valid.npy``,
 ``stats/eucrop_px.npz``, ``eval_distance_km.npz``, ``meta.json``):
 
-* **E-US-A** (``mainlayers``): a side layer for every row of a main compact set
+* **CDL-DENSE** (``pass1`` .. ``layers``, the priority): crop-dense 32 px windows of the
+  main (#705, ``osm_sampling_h5_20261219``) H5 set's CONUS samples as a new extra-row set
+  (``build_compact_crops --plan-file``) with its side layer. 32 px only: a 64 px set
+  would cost 4x the bytes per row on disk and in every job's node-local cache.
+* **E-US-A** (``mainlayers``, a rider): a side layer for every row of a main compact set
   (``fr_c32``, ``fr_c64``) from the row's stored ``cdl`` crop; rows without CDL (outside
   the US) are 255 and invalid. Read with ``FR_EUCROP_DIR`` / ``FR_EUCROP_DIR_WIDE``.
-* **CDL-DENSE** (``pass1`` .. ``layers``): crop-dense US windows of the main H5 set and
-  of the ``candidates`` H5 set as new extra-row sets (``build_compact_crops
-  --plan-file``; one plan per source), with their side layers.
 
-Masks (every product; sample level, from the 128 px H5 sample footprint, which holds the
-row's window): the footprint within ``CANADA_KM`` (10 km, ground distance, box to box) of
-any window of the four Canada crop evals (coarse / fine, catalog / year-aligned, all
-splits; boxes from their ``metadata.json``); within ``KEEPOUT_KM`` (2 km) of an LCMAP
-land-use, US-trees or GLANCE eval window (``eval_windows.json``); the CDL year's growing
-season (April-September) not covered by at least ``MIN_SEASON_MONTHS`` months of the
-row's 12-month timeline (the CDL is the window year's map). CDL-DENSE also refuses main-H5
-samples that are rows of the main sets (``fr_c32``, ``fr_c64``: no duplicate rows), and
-``candidates`` samples whose footprint overlaps a main-set row's sample or a chosen
-main-H5 CDL-DENSE sample (or a higher-priority candidates sample).
+The ``candidates`` H5 set (a May 2026 acquisition) stays out until its provenance is
+confirmed (``pass1`` / ``geometry`` accept ``--src cand``; ``select`` reads only the
+``--sources`` given, default ``main``).
+
+Masks (every product; from the 128 px H5 sample footprint, which holds the row's window;
+ground distance, box to box, to every window of every split of each eval):
+
+* within ``CANADA_KM`` (10 km) of a Canada crops window (coarse and fine, catalog and
+  year-aligned): the row is invalid (all channels);
+* within ``KEEPOUT_KM`` (2 km) of a window of LCMAP land use, GLANCE, Descals, Ethiopia
+  crops, Africa crop mask or PASTIS: the row is invalid;
+* within ``KEEPOUT_KM`` of a US-trees window: only annual crop codes keep a label; every
+  perennial code (the tree crops 66, 67, 70, 71, 74, 75, 76, 210, 218, 220, 223 among
+  them) is 255. The waiver for annual codes: US trees' label space is tree genera, which
+  annual crop labels cannot reveal;
+* m-eurosat has no geolocation (its patches carry placeholder transforms): no keep-out;
+* the CDL year's growing season (April-September) covered by fewer than
+  ``MIN_SEASON_MONTHS`` months of the row's timeline: invalid (the CDL is the map of the
+  window's year, ``10_cdl.csv``);
+* CDL-DENSE refuses samples that are rows of the main sets (``fr_c32``, ``fr_c64``: no
+  duplicate rows).
+
+Eval windows (``evalgeo``): the Canada windows from the eval datasets' own
+``metadata.json``, every eval's windows (both copies) as rings from
+``research/eucrop_audit/v2b/eval_geometry_v2b.json``, and ``eval_windows.json`` (PASTIS
+and the rest), merged per eval.
 
 Steps (each writes into ``--work`` and refuses to redo a finished step):
 
-1. ``evalgeo``: the eval window boxes (Canada from the eval datasets, the others from
-   ``eval_windows.json``) -> ``eval_boxes.npz``.
-2. ``pass1 --src main|cand``: every CONUS sample's ``timestamps`` and ``cdl`` (one small
-   read; ``candidates`` also its ``sample_id`` attribute) -> ``<src>_pass1.npz`` and the
-   128 px CDL tiles ``<src>_cdl.npy``.
-3. ``geometry --src``: footprints (main: the #705 grid, ``h5_sample_grid.npz``;
-   candidates: ``10_cdl.csv`` bounds by ``sample_id``), CDL year (``10_cdl.csv``), season
-   coverage, eval distances, main-set membership -> ``<src>_geo.npz``.
+1. ``evalgeo`` -> ``eval_boxes.npz``.
+2. ``pass1 --src main``: every CONUS sample's ``timestamps`` and ``cdl`` (one small
+   read) -> ``main_pass1.npz`` and the 128 px CDL tiles ``main_cdl.npy``.
+3. ``geometry --src main``: footprints (the #705 grid, ``h5_sample_grid.npz``), CDL year
+   (``10_cdl.csv``), season coverage, eval distances, main-set membership ->
+   ``main_geo.npz``.
 4. ``select``: rarity weights from the eligible tiles; per sample the 32 px window with
    the largest rarity-weighted crop score among windows with >= ``TIER_A_PX`` (50%)
-   labelled pixels, else >= ``TIER_B_PX`` (25%), and the 64 px window around it with the
-   largest score; priority = the 64 px score x ``NORTH_BOOST`` north of ``NORTH_LAT``.
-   Rows in a seeded random order -> ``plan64_main.npz``, ``plan64_cand.npz``.
-5. ``build_compact_crops --plan-file plan64_<src>.npz --sub-out ...`` (the CDL is a stored
-   modality: no raw side).
-6. ``layers --src --set name=<set>:<side>``: the side layers of the built sets.
+   labelled pixels (``--tiers AB``: else >= ``TIER_B_PX``, 25%); priority = score x
+   ``NORTH_BOOST`` north of ``NORTH_LAT`` (used by ``--target``). Rows in a seeded random
+   order -> ``plan32_main.npz``; the counts before and after each mask -> ``select.json``.
+5. ``build_compact_crops --plan-file plan32_main.npz --crop-px 32`` (the CDL is a stored
+   modality holding raw CDL codes: no raw side).
+6. ``layers --src main --set name=<set>:<side>``: the side layer of the built set.
 7. ``mainlayers --set name=<set>:<side>``: E-US-A.
 8. ``mergestats --out F --part <side>:<step share> ...``: class counts for class
-   balancing over several labelled sets (``FR_EUCROP_STATS``), each set's per-row class
-   pixels weighted by its share of the steps.
-9. ``rowsgeo --out F --set name=<set>:<side>:<plan|main>``: one row per labelled row
-   (source sample, year, window and footprint lon/lat, distances) for the leakage audit.
+   balancing over several labelled sets (``FR_EUCROP_STATS``).
+9. ``rowsgeo --out F --set name=<set>:<side>:<eusa|main>``: one record per labelled row
+   (source sample, years, window and footprint lon/lat, distances) for the leakage audit.
 
 Runs in the repo venv (numpy, pandas, h5py + hdf5plugin, pyproj, scipy); the legend module
 is loaded from its file, so the workers do not import torch.
@@ -63,15 +78,13 @@ is loaded from its file, so the workers do not import torch.
 Usage::
 
     build_cdl_dense.py evalgeo --work W
-    build_cdl_dense.py pass1 --work W --src main --procs 64
-    build_cdl_dense.py pass1 --work W --src cand --procs 64
+    build_cdl_dense.py pass1 --work W --src main --procs 48
     build_cdl_dense.py geometry --work W --src main
-    build_cdl_dense.py geometry --work W --src cand
-    build_cdl_dense.py select --work W
+    build_cdl_dense.py select --work W --procs 48
     python -m olmoearth_pretrain.dataset.build_compact_crops --source <main H5> \
-        --plan-file W/plan64_main.npz --out fr_cd64 --crop-px 64 --tile-px 128 \
-        --sub-out fr_cd32 --sub-crop-px 32 --workers 64 --chunk-rows 64
-    build_cdl_dense.py layers --work W --src main --set fr_cd64=<set>:<side> ...
+        --plan-file W/plan32_main.npz --out fr_cd32 --crop-px 32 --tile-px 128 \
+        --workers 60 --chunk-rows 128
+    build_cdl_dense.py layers --work W --src main --set fr_cd32=<set>:<set>_eucrop
     build_cdl_dense.py mainlayers --work W --set fr_c32=<fr_c32>:<side> ...
 """
 
@@ -114,6 +127,7 @@ CDL_CSV = {
     "cand": "/weka/dfive-default/helios/dataset/candidates/10_cdl.csv",
 }
 EVAL_WINDOWS = f"{FAST}/research/big_levers_data/label_maps/data/eval_windows.json"
+EVAL_GEOMETRY_V2B = f"{FAST}/research/eucrop_audit/v2b/eval_geometry_v2b.json"
 EVAL_ROOT = "/weka/dfive-default/olmoearth/eval_datasets"
 CANADA_EVALS = (
     "canada_crops_coarse_year_aligned",
@@ -121,7 +135,17 @@ CANADA_EVALS = (
     "canada_crops_fine_year_aligned",
     "canada_crops_fine",
 )
-KEEPOUT_EVALS = ("lcmap_lu", "us_trees", "glance")
+US_TREES = "us_trees"
+# Evals whose 2 km keep-out invalidates the whole row.
+KEEPOUT_EVALS = (
+    "lcmap_lu",
+    "glance",
+    "descals",
+    "ethiopia_crops",
+    "africa_crop_mask",
+    "pastis",
+)
+NO_GEOLOCATION = {"m-eurosat": "no geolocation, keep-out not applied"}
 MAIN_SETS = (f"{FAST}/datasets/fr_c32", f"{FAST}/datasets/fr_c64")
 FORMAT_VERSION = 1
 LAYER = "eucrop"
@@ -135,6 +159,7 @@ PIXEL_M = 10.0
 EARTH_KM = 6371.0088
 SEASON_MONTHS = tuple(range(3, 9))  # April .. September (H5 months are 0-based)
 MIN_SEASON_MONTHS = 4
+PLAN_PX = 32
 TIER_A_PX = 512  # labelled pixels of the 32 px window (50%)
 TIER_B_PX = 256  # (25%)
 NORTH_LAT = 41.5
@@ -142,6 +167,12 @@ NORTH_BOOST = 1.5
 RARITY_CLIP = (0.2, 10.0)
 SEED = 20261227
 FOOTPRINT_TOL_KM = 1.5
+US_TREES_WAIVER = (
+    "within 2 km of a US-trees window only annual CDL crop codes keep a label: US "
+    "trees' label space is tree genera, not annual crops; every perennial code (the "
+    "tree crops 66, 67, 70, 71, 74, 75, 76, 210, 218, 220, 223 of rule L4 among them, "
+    "plus other orchards, vines, berries and perennial forage) is 255 there"
+)
 
 
 def load_legend() -> Any:
@@ -206,6 +237,7 @@ def boxes_lonlat(
     """Centre and ``[n, 4]`` corner lon/lat of ``size`` px squares at pixel (x0, y0).
 
     Pixels are 10 m of the UTM zone; pixel row = -northing / 10 (rslearn's convention).
+    Corners NW, NE, SE, SW.
     """
     from pyproj import Transformer
 
@@ -283,7 +315,7 @@ def box_distance_km(
 
 
 def nearest_box_km(
-    fp: dict[str, np.ndarray],
+    fp: dict[str, Any],
     boxes: dict[str, np.ndarray],
     exact_km: float = EXACT_KM,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -369,6 +401,23 @@ def majority_year(timestamps: np.ndarray, num: np.ndarray) -> np.ndarray:
     return out
 
 
+def eval_distances(work: str, fp: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Box-to-box km from each footprint to the nearest window of every eval group."""
+    return {
+        g: nearest_box_km(fp, load_boxes(work, g))[0]
+        for g in ("canada", US_TREES, *KEEPOUT_EVALS)
+    }
+
+
+def mask_flags(dist: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """``canada_ok``, ``keepout_ok`` (all row-level evals) and ``near_us_trees``."""
+    return {
+        "canada_ok": dist["canada"] > CANADA_KM,
+        "keepout_ok": np.all([dist[g] > KEEPOUT_KM for g in KEEPOUT_EVALS], axis=0),
+        "near_us_trees": dist[US_TREES] <= KEEPOUT_KM,
+    }
+
+
 # --------------------------------------------------------------------------- windows
 
 
@@ -397,47 +446,32 @@ def _argmax_near(
     return int(i), int(j)
 
 
-def choose_windows(
+def choose_window(
     fine: np.ndarray, weight: np.ndarray, ignore: int = 255
 ) -> dict[str, Any] | None:
-    """The 32 px and 64 px windows of a 128 px tile of fine classes (None: no window).
+    """The 32 px window of a 128 px tile of fine classes (None: no window).
 
-    32 px: the largest rarity-weighted score (``weight[class]`` summed over labelled
-    pixels) among windows with >= ``TIER_A_PX`` labelled pixels, else >= ``TIER_B_PX``;
-    64 px: the window holding it with the largest score (ties to the one centred on it).
+    The largest rarity-weighted score (``weight[class]`` summed over labelled pixels)
+    among windows with >= ``TIER_A_PX`` labelled pixels (tier A), else >= ``TIER_B_PX``
+    (tier B); ties to the window nearest the tile centre.
     """
     labelled = fine != ignore
     w = np.where(labelled, weight[np.where(labelled, fine, 0)], 0.0)
-    n32 = window_sums(labelled, 32)
-    s32 = window_sums(w, 32)
-    mid = ((fine.shape[0] - 32) / 2, (fine.shape[1] - 32) / 2)
-    tier = None
-    for name, px in (("A", TIER_A_PX), ("B", TIER_B_PX)):
+    n32 = window_sums(labelled, PLAN_PX)
+    s32 = window_sums(w, PLAN_PX)
+    mid = ((fine.shape[0] - PLAN_PX) / 2, (fine.shape[1] - PLAN_PX) / 2)
+    for tier, px in (("A", TIER_A_PX), ("B", TIER_B_PX)):
         ok = n32 >= px
         if ok.any():
-            tier = name
-            break
-    if tier is None:
-        return None
-    h32, w32 = _argmax_near(s32, ok, mid)
-    s64 = window_sums(w, 64)
-    lo = (max(0, h32 - 32), max(0, w32 - 32))
-    hi = (min(fine.shape[0] - 64, h32), min(fine.shape[1] - 64, w32))
-    ok64 = np.zeros_like(s64, bool)
-    ok64[lo[0] : hi[0] + 1, lo[1] : hi[1] + 1] = True
-    h64, w64 = _argmax_near(s64, ok64, (h32 - 16, w32 - 16))
-    n64 = window_sums(labelled, 64)
-    return {
-        "tier": tier,
-        "h32": h32,
-        "w32": w32,
-        "h64": h64,
-        "w64": w64,
-        "n32": int(n32[h32, w32]),
-        "n64": int(n64[h64, w64]),
-        "s32": float(s32[h32, w32]),
-        "s64": float(s64[h64, w64]),
-    }
+            h, w0 = _argmax_near(s32, ok, mid)
+            return {
+                "tier": tier,
+                "h": h,
+                "w": w0,
+                "n": int(n32[h, w0]),
+                "score": float(s32[h, w0]),
+            }
+    return None
 
 
 # --------------------------------------------------------------------------- evalgeo
@@ -459,20 +493,15 @@ def _read_window_meta(path: str) -> tuple[str, list[float], float, float, str] |
     )
 
 
-def _boxes_from_bounds(
+def _corners_from_bounds(
     crs: list[str], bounds: np.ndarray, xres: np.ndarray, yres: np.ndarray
-) -> dict[str, np.ndarray]:
-    """Centre / corner lon/lat and half-diagonal of rslearn pixel-bound boxes."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """``[n, 4]`` corner lon/lat of rslearn pixel-bound boxes (bounds x0, y0, x1, y1)."""
     from pyproj import Transformer
 
     n = len(crs)
-    out = {
-        "lon": np.zeros(n),
-        "lat": np.zeros(n),
-        "corners_lon": np.zeros((n, 4)),
-        "corners_lat": np.zeros((n, 4)),
-        "half_diag_km": np.zeros(n),
-    }
+    lon = np.zeros((n, 4))
+    lat = np.zeros((n, 4))
     crs_arr = np.array(crs)
     for c in np.unique(crs_arr):
         m = crs_arr == c
@@ -480,77 +509,115 @@ def _boxes_from_bounds(
         b = bounds[m]
         xs = (b[:, 0] * xres[m], b[:, 2] * xres[m])
         ys = (b[:, 1] * yres[m], b[:, 3] * yres[m])
-        lo, la = tr.transform((xs[0] + xs[1]) / 2, (ys[0] + ys[1]) / 2)
-        out["lon"][m], out["lat"][m] = lo, la
         for k, (i, j) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1))):
-            lo, la = tr.transform(xs[i], ys[j])
-            out["corners_lon"][m, k], out["corners_lat"][m, k] = lo, la
-        out["half_diag_km"][m] = np.hypot(xs[1] - xs[0], ys[1] - ys[0]) / 2000.0
-    return out
+            lon[m, k], lat[m, k] = tr.transform(xs[i], ys[j])
+    return lon, lat
+
+
+def boxes_from_corners(lon: np.ndarray, lat: np.ndarray) -> dict[str, np.ndarray]:
+    """Boxes (centre, corners, half-diagonal km) from ``[n, 4]`` corner lon/lat.
+
+    Exact duplicates (corners equal to 1e-5 degrees) are merged.
+    """
+    key = np.round(np.c_[lon, lat], 5)
+    _, first = np.unique(key, axis=0, return_index=True)
+    first = np.sort(first)
+    lon, lat = lon[first], lat[first]
+    clon, clat = lon.mean(1), lat.mean(1)
+    centre = unit_xyz(clat, clon)
+    half = np.zeros(len(lon))
+    for k in range(4):
+        half = np.maximum(
+            half,
+            km_of_chord(
+                np.linalg.norm(unit_xyz(lat[:, k], lon[:, k]) - centre, axis=1)
+            ),
+        )
+    return {
+        "lon": clon,
+        "lat": clat,
+        "corners_lon": lon,
+        "corners_lat": lat,
+        "half_diag_km": half,
+    }
 
 
 def step_evalgeo(args: argparse.Namespace) -> None:
-    """Eval window boxes: the four Canada crop evals and the keep-out evals."""
+    """Eval window boxes per group: Canada (4 datasets), US trees, each keep-out eval."""
     path = os.path.join(args.work, "eval_boxes.npz")
     refuse_existing(path)
     started = time.time()
-    arrays: dict[str, np.ndarray] = {}
-    summary: dict[str, Any] = {}
-    recs: list[tuple[str, tuple[str, list[float], float, float, str]]] = []
+    corners: dict[str, list[tuple[np.ndarray, np.ndarray]]] = collections.defaultdict(
+        list
+    )
+    summary: dict[str, Any] = {"sources": {}, "per_dataset": {}}
+    # Canada: the eval datasets' own metadata (every window, every split).
     for ds in CANADA_EVALS:
         paths = sorted(
             glob.glob(os.path.join(EVAL_ROOT, ds, "windows", "*", "*", "metadata.json"))
         )
         with ThreadPoolExecutor(32) as ex:
-            got = list(ex.map(_read_window_meta, paths))
-        got = [g for g in got if g is not None]
-        summary[ds] = {
+            got = [g for g in ex.map(_read_window_meta, paths) if g is not None]
+        lon, lat = _corners_from_bounds(
+            [g[0] for g in got],
+            np.array([g[1] for g in got]),
+            np.array([g[2] for g in got]),
+            np.array([g[3] for g in got]),
+        )
+        corners["canada"].append((lon, lat))
+        summary["per_dataset"][f"{ds} (metadata.json)"] = {
             "windows": len(got),
             "splits": dict(collections.Counter(g[4] for g in got)),
         }
-        recs += [(ds, g) for g in got]
-    # One box per distinct (crs, bounds, resolution) over the four datasets.
-    seen: dict[tuple, int] = {}
-    keep = []
-    for ds, (crs, b, xr, yr, split) in recs:
-        key = (crs, tuple(b), xr, yr)
-        if key not in seen:
-            seen[key] = len(keep)
-            keep.append((ds, crs, b, xr, yr, split))
-    crs = [k[1] for k in keep]
-    bounds = np.array([k[2] for k in keep])
-    xres = np.array([k[3] for k in keep])
-    yres = np.array([k[4] for k in keep])
-    boxes = _boxes_from_bounds(crs, bounds, xres, yres)
-    for key, value in boxes.items():
-        arrays[f"canada_{key}"] = value
-    arrays["canada_dataset"] = np.array([k[0] for k in keep])
-    summary["canada_distinct_boxes"] = len(keep)
-    summary["canada_box_px"] = sorted(
-        {(float(b[2] - b[0]), float(b[3] - b[1])) for b in bounds}
-    )
+    summary["sources"]["canada_metadata"] = [
+        os.path.join(EVAL_ROOT, d) for d in CANADA_EVALS
+    ]
+    # Every eval's rings (both copies) from the v2b audit geometry.
+    with open(EVAL_GEOMETRY_V2B) as f:
+        v2b = json.load(f)
+    for key, recs in v2b.items():
+        if not isinstance(recs, list):
+            continue
+        base = key.replace("_year_aligned", "")
+        group = "canada" if base.startswith("canada_crops") else base
+        if group in NO_GEOLOCATION:
+            summary["per_dataset"][f"{key} (v2b)"] = NO_GEOLOCATION[group]
+            continue
+        rings = np.array([r["ring"][:4] for r in recs], np.float64)
+        corners[group].append((rings[:, :, 0], rings[:, :, 1]))
+        summary["per_dataset"][f"{key} (v2b)"] = {"windows": len(recs)}
+    summary["sources"]["v2b"] = EVAL_GEOMETRY_V2B
+    # eval_windows.json (PASTIS and the year-aligned copies of the rest).
     with open(EVAL_WINDOWS) as f:
         windows = json.load(f)
-    for name in KEEPOUT_EVALS:
-        rows = windows[name]
+    for name, rows in windows.items():
+        group = "canada" if name.startswith("canada_crops") else name
         b = np.array([r[6] for r in rows], np.float64)
-        boxes = _boxes_from_bounds(
+        lon, lat = _corners_from_bounds(
             [str(r[5]) for r in rows],
             b,
             np.full(len(rows), PIXEL_M),
             np.full(len(rows), -PIXEL_M),
         )
+        corners[group].append((lon, lat))
+        summary["per_dataset"][f"{name} (eval_windows.json)"] = {"windows": len(rows)}
+    summary["sources"]["eval_windows"] = EVAL_WINDOWS
+    arrays = {}
+    for group in ("canada", US_TREES, *KEEPOUT_EVALS):
+        if group not in corners:
+            raise ValueError(f"no windows for eval group {group}")
+        boxes = boxes_from_corners(
+            np.concatenate([c[0] for c in corners[group]]),
+            np.concatenate([c[1] for c in corners[group]]),
+        )
         for key, value in boxes.items():
-            arrays[f"{name}_{key}"] = value
-        summary[name] = {
-            "windows": len(rows),
-            "box_px": sorted({(float(x[2] - x[0]), float(x[3] - x[1])) for x in b}),
+            arrays[f"{group}_{key}"] = value
+        summary[group] = {
+            "distinct_boxes": len(boxes["lat"]),
+            "half_diag_km_max": float(boxes["half_diag_km"].max()),
         }
+    summary["no_geolocation"] = NO_GEOLOCATION
     np.savez(path, **arrays)
-    summary["sources"] = {
-        "canada": [os.path.join(EVAL_ROOT, d) for d in CANADA_EVALS],
-        "keepout": EVAL_WINDOWS,
-    }
     summary["seconds"] = time.time() - started
     save_json(path.replace(".npz", ".json"), summary)
     print(json.dumps(summary, indent=1, default=_json_default))
@@ -726,13 +793,11 @@ def cand_footprints(sample_id: np.ndarray) -> tuple[dict[str, np.ndarray], np.nd
     c["year"] = pd.to_datetime(c["start_time"]).dt.year
     if c["sample_id"].duplicated().any():
         raise ValueError(f"{CDL_CSV['cand']}: duplicate sample_id")
-    if not (
-        (c.bounds_right - c.bounds_left == SAMPLE_PX)
-        & (c.bounds_top - c.bounds_bottom == SAMPLE_PX)
-    ).all():
+    size_ok = (c.bounds_right - c.bounds_left == SAMPLE_PX) & (
+        c.bounds_top - c.bounds_bottom == SAMPLE_PX
+    )
+    if not size_ok.all():
         raise ValueError(f"{CDL_CSV['cand']}: a window is not {SAMPLE_PX} px")
-    if not ((c.x_resolution == PIXEL_M) & (c.y_resolution == -PIXEL_M)).all():
-        raise ValueError(f"{CDL_CSV['cand']}: not 10 m")
     m = pd.DataFrame({"sample_id": sample_id}).merge(c, how="left", on="sample_id")
     found = m["crs"].notna().to_numpy()
     epsg = np.array(
@@ -752,7 +817,7 @@ def cand_footprints(sample_id: np.ndarray) -> tuple[dict[str, np.ndarray], np.nd
 
 
 def step_geometry(args: argparse.Namespace) -> None:
-    """Footprints, CDL years, season coverage, eval distances, main-set overlap."""
+    """Footprints, CDL years, season coverage, eval distances, main-set membership."""
     src = args.src
     path = os.path.join(args.work, f"{src}_geo.npz")
     refuse_existing(path)
@@ -781,40 +846,19 @@ def step_geometry(args: argparse.Namespace) -> None:
     off_km[~found] = np.nan
     if np.nanmax(off_km) > FOOTPRINT_TOL_KM:
         raise ValueError(
-            f"{src}: a footprint centre is {np.nanmax(off_km):.2f} km from its latlon"
+            f"{src}: a footprint is {np.nanmax(off_km):.2f} km off its latlon"
         )
-    fpd = {
-        "epsg": fp["epsg"],
-        "x0": fp["x0"],
-        "y0": fp["y0"],
-        "size": SAMPLE_PX,
-        "lat": geo["lat"],
-        "lon": geo["lon"],
-    }
-    dist = {}
-    for group in ("canada", *KEEPOUT_EVALS):
-        dist[group], _ = nearest_box_km(fpd, load_boxes(args.work, group))
-        dist[group][~found] = 0.0
-        print(f"{src} {group}: {time.time() - started:.0f}s", flush=True)
+    fpd = {"epsg": fp["epsg"], "x0": fp["x0"], "y0": fp["y0"], "size": SAMPLE_PX,
+           "lat": geo["lat"], "lon": geo["lon"]}  # fmt: skip
+    dist = eval_distances(args.work, fpd)
+    for value in dist.values():
+        value[~found] = 0.0
     months = season_months(p1["timestamps"][sel], p1["num_timestamps"][sel], cdl_year)
     img_year = majority_year(p1["timestamps"][sel], p1["num_timestamps"][sel])
-    main_src = main_set_sources()
     if src == "main":
-        in_main = np.isin(index, main_src)
-        main_overlap_km = np.where(in_main, 0.0, np.inf).astype(np.float32)
+        in_main = np.isin(index, main_set_sources())
     else:
-        # Footprint overlap with any main-set row's sample (same place, any year).
-        ll = np.load(os.path.join(MAIN_SOURCE, "latlon_distribution.npy"))[main_src]
-        conus = conus_mask(ll[:, 0], ll[:, 1])
-        ms = main_src[conus]
-        mfp = main_footprints(ms)
-        mbox = boxes_lonlat(mfp["epsg"], mfp["x0"], mfp["y0"], SAMPLE_PX)
-        mbox["half_diag_km"] = np.full(
-            len(ms), SAMPLE_PX * PIXEL_M * math.sqrt(2) / 2000.0
-        )
-        main_overlap_km, _ = nearest_box_km(fpd, mbox, exact_km=5.0)
-        main_overlap_km[~found] = 0.0
-        in_main = main_overlap_km <= 0.0
+        in_main = np.zeros(len(sel), bool)  # candidates are not selected (provenance)
     np.savez(
         path,
         pass1_pos=sel,
@@ -833,12 +877,10 @@ def step_geometry(args: argparse.Namespace) -> None:
         img_year=img_year,
         season_months=months,
         in_main_sets=in_main,
-        main_overlap_km=main_overlap_km,
         **{f"dist_{k}_km": v for k, v in dist.items()},
     )
+    flags = mask_flags(dist)
     year_ok = found & (cdl_year > 0) & (months >= MIN_SEASON_MONTHS)
-    canada_ok = dist["canada"] > CANADA_KM
-    keep_ok = np.all([dist[g] > KEEPOUT_KM for g in KEEPOUT_EVALS], axis=0)
     summary = {
         "src": src,
         "with_cdl": len(sel),
@@ -848,19 +890,15 @@ def step_geometry(args: argparse.Namespace) -> None:
         "cdl_year_eq_img_year": int((cdl_year == img_year).sum()),
         "season_months_counts": dict(collections.Counter(months.tolist())),
         "year_ok": int(year_ok.sum()),
-        "canada_within_10km": int((~canada_ok & found).sum()),
         "canada_within_km": {
             f"{k:g}": int(((dist["canada"] <= k) & found).sum()) for k in (2, 5, 10, 25)
         },
-        **{
-            f"{g}_within_2km": int(((dist[g] <= KEEPOUT_KM) & found).sum())
-            for g in KEEPOUT_EVALS
+        "within_2km": {
+            g: int(((dist[g] <= KEEPOUT_KM) & found).sum())
+            for g in (US_TREES, *KEEPOUT_EVALS)
         },
-        "keepout_any_2km": int((~keep_ok & found).sum()),
+        "keepout_any_2km": int((~flags["keepout_ok"] & found).sum()),
         "in_main_sets": int(in_main.sum()),
-        "eligible_before_windows": int(
-            (year_ok & canada_ok & keep_ok & ~in_main).sum()
-        ),
         "seconds": time.time() - started,
     }
     save_json(path.replace(".npz", ".json"), summary)
@@ -872,287 +910,232 @@ def step_geometry(args: argparse.Namespace) -> None:
 _W: dict[str, Any] = {}
 
 
-def _w_init(tiles_path: str, fine_lut: np.ndarray, weight: np.ndarray | None) -> None:
+def _w_init(
+    tiles_path: str, lut: np.ndarray, lut_near: np.ndarray, weight: np.ndarray
+) -> None:
     _W["tiles"] = np.load(tiles_path, mmap_mode="r")
-    _W["fine"] = fine_lut
+    _W["lut"] = lut
+    _W["lut_near"] = lut_near
     _W["weight"] = weight
 
 
-def _w_hist(positions: np.ndarray) -> np.ndarray:
+def _w_fine(pos: int, near: bool) -> np.ndarray:
+    return (_W["lut_near"] if near else _W["lut"])[np.asarray(_W["tiles"][pos])]
+
+
+def _w_hist(item: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    positions, near = item
     k = len(_W["weight"])
     out = np.zeros((len(positions), k), np.int64)
-    for j, p in enumerate(positions):
-        f = _W["fine"][np.asarray(_W["tiles"][p])]
+    for j, (p, nr) in enumerate(zip(positions, near)):
+        f = _w_fine(int(p), bool(nr))
         out[j] = np.bincount(f[f != 255].ravel(), minlength=k)[:k]
     return out
 
 
-def _w_windows(positions: np.ndarray) -> list[dict[str, Any] | None]:
+def _w_windows(item: tuple[np.ndarray, np.ndarray]) -> list[dict[str, Any] | None]:
+    positions, near = item
     out = []
-    for p in positions:
-        f = _W["fine"][np.asarray(_W["tiles"][p])]
-        r = choose_windows(f, _W["weight"])
+    k = len(_W["weight"])
+    for p, nr in zip(positions, near):
+        f = _w_fine(int(p), bool(nr))
+        r = choose_window(f, _W["weight"])
         if r is not None:
-            k = len(_W["weight"])
-            w64 = f[r["h64"] : r["h64"] + 64, r["w64"] : r["w64"] + 64]
-            w32 = f[r["h32"] : r["h32"] + 32, r["w32"] : r["w32"] + 32]
-            r["hist64"] = np.bincount(w64[w64 != 255], minlength=k)[:k]
-            r["hist32"] = np.bincount(w32[w32 != 255], minlength=k)[:k]
+            win = f[r["h"] : r["h"] + PLAN_PX, r["w"] : r["w"] + PLAN_PX]
+            r["hist"] = np.bincount(win[win != 255], minlength=k)[:k]
         out.append(r)
     return out
 
 
-def dedupe_overlaps(fp: dict[str, np.ndarray], priority: np.ndarray) -> np.ndarray:
-    """Keep mask: greedy by priority, drop a footprint overlapping a kept one."""
-    from scipy.spatial import cKDTree
-
-    n = len(priority)
-    keep = np.ones(n, bool)
-    if n < 2:
-        return keep
-    pts = unit_xyz(fp["lat"], fp["lon"])
-    reach = SAMPLE_PX * PIXEL_M * math.sqrt(2) / 1000.0 * 1.01 + 0.05
-    pairs = cKDTree(pts).query_pairs(r=float(chord_of_km(reach)), output_type="ndarray")
-    if not len(pairs):
-        return keep
-    a, b = pairs[:, 0], pairs[:, 1]
-    x0 = fp["x0"][a].astype(np.float64) * PIXEL_M
-    y0 = fp["y0"][a].astype(np.float64) * PIXEL_M
-    span = SAMPLE_PX * PIXEL_M
-    box = np.stack([x0, -(y0 + span), x0 + span, -y0], axis=1)
-    d = box_distance_km(fp["epsg"][a], box, fp["corners_lon"][b], fp["corners_lat"][b])
-    over = d <= 0.0
-    a, b = a[over], b[over]
-    order = np.argsort(-priority, kind="stable")
-    rank = np.empty(n, np.int64)
-    rank[order] = np.arange(n)
-    hi = np.where(rank[a] < rank[b], a, b)
-    lo = np.where(rank[a] < rank[b], b, a)
-    neighbours: dict[int, list[int]] = collections.defaultdict(list)
-    for h, low in zip(hi.tolist(), lo.tolist()):
-        neighbours[h].append(low)
-    for i in order.tolist():
-        if keep[i]:
-            for j in neighbours.get(i, ()):
-                keep[j] = False
-    return keep
+def _pool_map(fn: Any, tiles: str, luts: tuple, weight: np.ndarray, pos: np.ndarray,
+              near: np.ndarray, procs: int, per: int) -> list:  # fmt: skip
+    parts = max(1, len(pos) // per)
+    items = list(zip(np.array_split(pos, parts), np.array_split(near, parts)))
+    with get_context("fork").Pool(
+        procs, initializer=_w_init, initargs=(tiles, *luts, weight)
+    ) as pool:
+        return pool.map(fn, items)
 
 
 def step_select(args: argparse.Namespace) -> None:
-    """Eligible samples, rarity weights, windows, priority and the two plans."""
-    out_paths = {src: os.path.join(args.work, f"plan64_{src}.npz") for src in SOURCES}
+    """Eligible samples, rarity weights, windows, priority and the 32 px plan(s)."""
+    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    out_paths = {
+        src: os.path.join(args.work, f"plan{PLAN_PX}_{src}.npz") for src in sources
+    }
     for p in out_paths.values():
         refuse_existing(p)
     started = time.time()
     legend = load_legend()
     t = legend.cdl_tables()
+    lut = t["fine"]
+    lut_near = np.where(t["annual"], t["fine"], legend.IGNORE).astype(np.uint8)
+    luts = (lut, lut_near)
     kf = len(legend.FINE_CLASSES)
-    geo = {
-        src: dict(np.load(os.path.join(args.work, f"{src}_geo.npz"))) for src in SOURCES
-    }
-    elig = {}
-    masks = {}
-    for src, g in geo.items():
-        year_ok = (
-            g["found"] & (g["cdl_year"] > 0) & (g["season_months"] >= MIN_SEASON_MONTHS)
-        )
-        canada_ok = g["dist_canada_km"] > CANADA_KM
-        keep_ok = np.all(
-            [g[f"dist_{e}_km"] > KEEPOUT_KM for e in KEEPOUT_EVALS], axis=0
-        )
-        not_main = ~g["in_main_sets"]
-        elig[src] = year_ok & canada_ok & keep_ok & not_main
-        masks[src] = {
-            "with_cdl": len(year_ok),
-            "refused_year": int((~year_ok).sum()),
-            "refused_canada_10km": int((year_ok & ~canada_ok).sum()),
-            "refused_keepout_2km": int((year_ok & canada_ok & ~keep_ok).sum()),
-            "refused_in_main_sets": int(
-                (year_ok & canada_ok & keep_ok & ~not_main).sum()
-            ),
-            "eligible": int(elig[src].sum()),
-        }
-    # Rarity weights from the eligible tiles of both sources.
-    hist = {}
-    for src in SOURCES:
-        pos = geo[src]["pass1_pos"][elig[src]]
-        tiles_path = os.path.join(args.work, f"{src}_cdl.npy")
-        with get_context("fork").Pool(
-            args.procs,
-            initializer=_w_init,
-            initargs=(tiles_path, t["fine"], np.ones(kf)),
-        ) as pool:
-            parts = pool.map(_w_hist, np.array_split(pos, max(1, len(pos) // 512)))
-        hist[src] = np.concatenate(parts) if parts else np.zeros((0, kf), np.int64)
-        print(f"{src}: tile histograms {time.time() - started:.0f}s", flush=True)
-    px = sum(h.sum(0) for h in hist.values()).astype(np.float64)
-    present = px > 0
-    weight = np.ones(kf)
-    weight[present] = np.sqrt(px[present].sum() / (present.sum() * px[present]))
-    weight = np.clip(weight, *RARITY_CLIP)
-    chosen: dict[str, dict[str, np.ndarray]] = {}
-    for src in SOURCES:
-        g = geo[src]
-        cand_rows = np.flatnonzero(elig[src])
-        pos = g["pass1_pos"][cand_rows]
-        tiles_path = os.path.join(args.work, f"{src}_cdl.npy")
-        with get_context("fork").Pool(
-            args.procs, initializer=_w_init, initargs=(tiles_path, t["fine"], weight)
-        ) as pool:
-            parts = pool.map(_w_windows, np.array_split(pos, max(1, len(pos) // 256)))
-        res = [r for part in parts for r in part]
-        got = np.array([r is not None for r in res], bool)
-        rows = cand_rows[got]
-        res = [r for r in res if r is not None]
-        c = {
-            key: np.array([r[key] for r in res])
-            for key in ("tier", "h32", "w32", "h64", "w64", "n32", "n64", "s32", "s64")
-        }
-        c["hist64"] = np.array([r["hist64"] for r in res]).reshape(-1, kf)
-        c["hist32"] = np.array([r["hist32"] for r in res]).reshape(-1, kf)
-        c["geo_row"] = rows
-        north = g["lat"][rows] >= NORTH_LAT
-        c["priority"] = c["s64"] * np.where(north, NORTH_BOOST, 1.0)
-        masks[src]["no_window_25pct"] = int((~got).sum())
-        masks[src]["tier_A"] = int((c["tier"] == "A").sum())
-        masks[src]["tier_B"] = int((c["tier"] == "B").sum())
-        chosen[src] = c
-        print(f"{src}: windows {time.time() - started:.0f}s", flush=True)
     tiers = set(args.tiers)
-    for src in SOURCES:
-        c = chosen[src]
-        keep = np.isin(c["tier"], list(tiers))
-        chosen[src] = {k: v[keep] for k, v in c.items()}
-    # candidates vs the chosen main samples, then among themselves.
-    gm, gc = geo["main"], geo["cand"]
-    cm, cc = chosen["main"], chosen["cand"]
-    mrow = cm["geo_row"]
-    mbox = {
-        "lat": gm["lat"][mrow], "lon": gm["lon"][mrow],
-        "corners_lon": gm["corners_lon"][mrow], "corners_lat": gm["corners_lat"][mrow],
-        "half_diag_km": np.full(len(mrow), SAMPLE_PX * PIXEL_M * math.sqrt(2) / 2000.0),
-    }  # fmt: skip
-    crow = cc["geo_row"]
-    cfp = {
-        k: gc[k][crow]
-        for k in ("epsg", "x0", "y0", "lat", "lon", "corners_lon", "corners_lat")
-    }
-    cfp["size"] = SAMPLE_PX
-    d_main, _ = nearest_box_km(cfp, mbox, exact_km=5.0)
-    keep_c = d_main > 0.0
-    masks["cand"]["refused_overlap_chosen_main"] = int((~keep_c).sum())
-    sub = {k: v[keep_c] for k, v in cfp.items() if k != "size"}
-    keep_self = dedupe_overlaps(sub, cc["priority"][keep_c])
-    masks["cand"]["refused_overlap_other_cand"] = int((~keep_self).sum())
-    idx = np.flatnonzero(keep_c)[keep_self]
-    chosen["cand"] = {k: v[idx] for k, v in cc.items()}
-    if args.target:
-        for src in SOURCES:
-            c = chosen[src]
-            if len(c["priority"]) > args.target:
-                top = np.argsort(-c["priority"], kind="stable")[: args.target]
-                chosen[src] = {k: v[np.sort(top)] for k, v in c.items()}
-    rng = np.random.default_rng(args.seed)
     summary: dict[str, Any] = {
-        "masks": masks,
-        "rarity_weight": {n: float(w) for n, w in zip(legend.FINE_CLASSES, weight)},
-        "eligible_tile_fine_px": {n: int(v) for n, v in zip(legend.FINE_CLASSES, px)},
         "tiers": sorted(tiers),
         "seed": args.seed,
         "rules": rules_text(),
     }
-    for src in SOURCES:
-        c = chosen[src]
+    geo, elig, near = {}, {}, {}
+    for src in sources:
+        g = dict(np.load(os.path.join(args.work, f"{src}_geo.npz")))
+        dist = {k: g[f"dist_{k}_km"] for k in ("canada", US_TREES, *KEEPOUT_EVALS)}
+        f = mask_flags(dist)
+        year_ok = (
+            g["found"] & (g["cdl_year"] > 0) & (g["season_months"] >= MIN_SEASON_MONTHS)
+        )
+        geo[src] = g
+        near[src] = f["near_us_trees"]
+        elig[src] = year_ok & f["canada_ok"] & f["keepout_ok"] & ~g["in_main_sets"]
+        summary[src] = {
+            "steps": {
+                "with_cdl": len(year_ok),
+                "year_matched": int(year_ok.sum()),
+                "and_outside_canada_10km": int((year_ok & f["canada_ok"]).sum()),
+                "and_outside_keepout_2km": int(
+                    (year_ok & f["canada_ok"] & f["keepout_ok"]).sum()
+                ),
+                "and_not_in_main_sets": int(elig[src].sum()),
+            },
+            "eligible_near_us_trees": int((elig[src] & near[src]).sum()),
+        }
+    # Rarity weights from the eligible tiles (the US-trees rule applied).
+    px = np.zeros(kf)
+    for src in sources:
+        rows = np.flatnonzero(elig[src])
+        tiles = os.path.join(args.work, f"{src}_cdl.npy")
+        parts = _pool_map(_w_hist, tiles, luts, np.ones(kf), geo[src]["pass1_pos"][rows],
+                          near[src][rows], args.procs, 512)  # fmt: skip
+        if parts:
+            px += np.concatenate(parts).sum(0)
+    present = px > 0
+    weight = np.ones(kf)
+    weight[present] = np.sqrt(px[present].sum() / (present.sum() * px[present]))
+    weight = np.clip(weight, *RARITY_CLIP)
+    summary["rarity_weight"] = {
+        n: float(w) for n, w in zip(legend.FINE_CLASSES, weight)
+    }
+    summary["eligible_tile_fine_px"] = {
+        n: int(v) for n, v in zip(legend.FINE_CLASSES, px)
+    }
+    rng = np.random.default_rng(args.seed)
+    for src in sources:
         g = geo[src]
-        order = rng.permutation(len(c["priority"]))
+        tiles = os.path.join(args.work, f"{src}_cdl.npy")
+        year_ok = (
+            g["found"] & (g["cdl_year"] > 0) & (g["season_months"] >= MIN_SEASON_MONTHS)
+        )
+        # Pre-mask yield: windows of every year-matched sample, no eval mask, no dedupe.
+        pre_rows = np.flatnonzero(year_ok)
+        pre = _pool_map(_w_windows, tiles, luts, weight, g["pass1_pos"][pre_rows],
+                        np.zeros(len(pre_rows), bool), args.procs, 256)  # fmt: skip
+        pre = [r for part in pre for r in part]
+        pre_tier = np.array([r["tier"] if r is not None else "-" for r in pre])
+        cand_rows = np.flatnonzero(elig[src])
+        res = _pool_map(_w_windows, tiles, luts, weight, g["pass1_pos"][cand_rows],
+                        near[src][cand_rows], args.procs, 256)  # fmt: skip
+        res = [r for part in res for r in part]
+        post_tier = np.array([r["tier"] if r is not None else "-" for r in res])
+        keep = np.array([r is not None and r["tier"] in tiers for r in res], bool)
+        rows = cand_rows[keep]
+        res = [r for r, k in zip(res, keep) if k]
+        c = {
+            key: np.array([r[key] for r in res])
+            for key in ("tier", "h", "w", "n", "score")
+        }
+        c["hist"] = np.array([r["hist"] for r in res]).reshape(-1, kf)
+        north = g["lat"][rows] >= NORTH_LAT
+        c["priority"] = c["score"] * np.where(north, NORTH_BOOST, 1.0)
+        if args.target and len(rows) > args.target:
+            top = np.sort(np.argsort(-c["priority"], kind="stable")[: args.target])
+            rows = rows[top]
+            c = {k: v[top] for k, v in c.items()}
+        order = rng.permutation(len(rows))
+        rows = rows[order]
         c = {k: v[order] for k, v in c.items()}
-        r = c["geo_row"]
+        steps = summary[src]["steps"]
+        steps["pre_mask_tier_A_windows"] = int((pre_tier == "A").sum())
+        steps["pre_mask_tier_B_windows"] = int((pre_tier == "B").sum())
+        steps["post_mask_tier_A_windows"] = int((post_tier == "A").sum())
+        steps["post_mask_tier_B_windows"] = int((post_tier == "B").sum())
+        steps["rows"] = len(rows)
         np.savez(
             out_paths[src],
-            source_index=g["index"][r].astype(np.int64),
-            crop_hw=np.stack([c["h64"], c["w64"]], 1).astype(np.int16),
-            sub_crop_hw=np.stack([c["h32"], c["w32"]], 1).astype(np.int16),
-            crop_px=64,
-            sub_crop_px=32,
+            source_index=g["index"][rows].astype(np.int64),
+            crop_hw=np.stack([c["h"], c["w"]], 1).astype(np.int16),
+            crop_px=PLAN_PX,
             tile_px=SAMPLE_PX,
             seed=args.seed,
             num_source=int(os.path.basename(SOURCES[src])),
             source=SOURCES[src],
-            geo_row=r,
-            sample_id=g["sample_id"][r],
-            epsg=g["epsg"][r],
-            x0=g["x0"][r],
-            y0=g["y0"][r],
-            lat=g["lat"][r],
-            lon=g["lon"][r],
-            cdl_year=g["cdl_year"][r],
-            img_year=g["img_year"][r],
-            season_months=g["season_months"][r],
-            dist_canada_km=g["dist_canada_km"][r],
-            **{f"dist_{e}_km": g[f"dist_{e}_km"][r] for e in KEEPOUT_EVALS},
+            geo_row=rows,
+            sample_id=g["sample_id"][rows],
+            epsg=g["epsg"][rows],
+            x0=g["x0"][rows],
+            y0=g["y0"][rows],
+            lat=g["lat"][rows],
+            lon=g["lon"][rows],
+            cdl_year=g["cdl_year"][rows],
+            img_year=g["img_year"][rows],
+            season_months=g["season_months"][rows],
+            near_us_trees=near[src][rows],
+            **{
+                f"dist_{k}_km": g[f"dist_{k}_km"][rows]
+                for k in ("canada", US_TREES, *KEEPOUT_EVALS)
+            },
             tier=c["tier"],
             priority=c["priority"],
-            n32=c["n32"],
-            n64=c["n64"],
-            hist32=c["hist32"],
-            hist64=c["hist64"],
+            labelled_px=c["n"],
+            hist=c["hist"],
         )
-        north = g["lat"][r] >= NORTH_LAT
-        summary[src] = {
-            "plan": out_paths[src],
-            "rows": len(r),
-            "tier_A": int((c["tier"] == "A").sum()),
-            "tier_B": int((c["tier"] == "B").sum()),
-            "north_41.5": int(north.sum()),
-            "cdl_years": dict(collections.Counter(g["cdl_year"][r].tolist())),
-            "fine32_px": {
-                n: int(v) for n, v in zip(legend.FINE_CLASSES, c["hist32"].sum(0))
-            },
-            "fine64_px": {
-                n: int(v) for n, v in zip(legend.FINE_CLASSES, c["hist64"].sum(0))
-            },
-            "labelled_frac32": float(c["n32"].sum() / max(1, len(r) * 1024)),
-            "labelled_frac64": float(c["n64"].sum() / max(1, len(r) * 4096)),
-            "min_dist_km": {
-                "canada": float(g["dist_canada_km"][r].min()) if len(r) else None,
-                **{
-                    e: float(g[f"dist_{e}_km"][r].min()) if len(r) else None
-                    for e in KEEPOUT_EVALS
+        summary[src].update(
+            {
+                "plan": out_paths[src],
+                "rows": len(rows),
+                "north_41.5": int((g["lat"][rows] >= NORTH_LAT).sum()),
+                "near_us_trees_rows": int(near[src][rows].sum()),
+                "cdl_years": dict(collections.Counter(g["cdl_year"][rows].tolist())),
+                "fine_px": {
+                    n: int(v) for n, v in zip(legend.FINE_CLASSES, c["hist"].sum(0))
                 },
-            },
-        }
+                "labelled_frac": float(c["n"].sum() / max(1, len(rows) * PLAN_PX**2)),
+                "min_dist_km": {
+                    k: float(g[f"dist_{k}_km"][rows].min()) if len(rows) else None
+                    for k in ("canada", US_TREES, *KEEPOUT_EVALS)
+                },
+            }
+        )
     summary["seconds"] = time.time() - started
     save_json(os.path.join(args.work, "select.json"), summary)
-    print(
-        json.dumps(
-            {k: v for k, v in summary.items() if k not in ("rules",)},
-            indent=1,
-            default=_json_default,
-        )[:6000]
-    )
+    print(json.dumps({k: v for k, v in summary.items() if k != "rules"}, indent=1,
+                     default=_json_default)[:8000])  # fmt: skip
 
 
 def rules_text() -> list[str]:
     """The masks and window rules, for meta.json."""
     return [
-        f"CONUS samples with a cdl raster (bbox lat {CONUS[0]}-{CONUS[1]}, lon {CONUS[2]}-{CONUS[3]})",
-        f"refused: 128 px sample footprint within {CANADA_KM} km (ground distance, box to "
-        "box) of any window of the Canada crop evals ("
+        "#705 (osm_sampling_h5_20261219) CONUS samples with a cdl raster; the "
+        "candidates H5 set is left out until its provenance is confirmed",
+        f"row invalid: 128 px sample footprint within {CANADA_KM} km (ground distance, box "
+        "to box) of any window of the Canada crop evals ("
         + ", ".join(CANADA_EVALS)
         + "; all splits)",
-        f"refused: footprint within {KEEPOUT_KM} km (box to box) of an LCMAP land-use, "
-        "US-trees or GLANCE eval window (eval_windows.json, all splits)",
-        f"refused: fewer than {MIN_SEASON_MONTHS} of the CDL year's April-September months "
-        "in the row's timeline (CDL year from 10_cdl.csv)",
-        "CDL-DENSE main H5: refused samples that are rows of fr_c32 or fr_c64 (no duplicate rows)",
-        "CDL-DENSE candidates: refused footprints overlapping a fr_c32 / fr_c64 row's "
-        "sample, a chosen main-H5 CDL-DENSE sample or a higher-priority candidates sample",
-        "labels: CDL crop codes only (eucrop_legend.cdl_tables); non-crop / NLCD-derived, "
-        "double-crop and generic codes are 255",
-        f"windows: 32 px with >= {TIER_A_PX} labelled px (tier A) else >= {TIER_B_PX} (tier B), "
-        "largest rarity-weighted score (weight sqrt(P / (K P_k)) per fine class, clipped "
-        f"{RARITY_CLIP}); 64 px around it with the largest score; priority x{NORTH_BOOST} "
-        f"north of {NORTH_LAT} N",
+        f"row invalid: footprint within {KEEPOUT_KM} km (box to box) of a window of "
+        + ", ".join(KEEPOUT_EVALS)
+        + " (all splits, both copies)",
+        f"US trees: {US_TREES_WAIVER}",
+        "m-eurosat: " + NO_GEOLOCATION["m-eurosat"],
+        f"row invalid: fewer than {MIN_SEASON_MONTHS} of the CDL year's April-September "
+        "months in the row's timeline (CDL year from 10_cdl.csv)",
+        "CDL-DENSE: refused samples that are rows of fr_c32 or fr_c64 (no duplicate rows)",
+        "labels: CDL crop codes 1-61, 66-77, 204-254 only (eucrop_legend.cdl_tables); 176, "
+        "62-65, 111-195 (NLCD-derived), double-crop and generic codes are 255",
+        f"windows: 32 px with >= {TIER_A_PX} labelled px (tier A; tier B >= {TIER_B_PX} "
+        "only if selected), largest rarity-weighted score (weight sqrt(P / (K P_k)) per "
+        f"fine class over the eligible tiles, clipped {RARITY_CLIP}); priority "
+        f"x{NORTH_BOOST} north of {NORTH_LAT} N (only for --target)",
     ]
 
 
@@ -1167,10 +1150,12 @@ def _write_side(
     rows: np.ndarray,
     codes_of: Any,
     lat: np.ndarray,
+    near: np.ndarray,
 ) -> dict[str, np.ndarray]:
     """``eucrop.npy`` for ``n`` rows (255 everywhere but ``rows``) and its counts.
 
-    ``codes_of(a, b)``: the raw CDL codes ``[b - a, crop, crop]`` of ``rows[a:b]``.
+    ``codes_of(a, b)``: the raw CDL codes ``[b - a, crop, crop]`` of ``rows[a:b]``;
+    ``lat`` / ``near``: per entry of ``rows``, its latitude and US-trees flag.
     """
     kf, kc = len(legend.FINE_CLASSES), len(legend.COARSE_CLASSES)
     os.makedirs(os.path.join(side_dir, "stats"), exist_ok=True)
@@ -1181,9 +1166,6 @@ def _write_side(
     step = max(1, 2**22 // (crop * crop))
     for a in range(0, n, step):
         layer[a : a + step] = legend.IGNORE
-    fine_px = np.zeros(kf, np.int64)
-    coarse_px = np.zeros(kc, np.int64)
-    fine_rows = np.zeros(kf, np.int64)
     row_fine = np.zeros(n, np.int32)
     row_coarse = np.zeros(n, np.int32)
     row_fine_frac = np.zeros((n, kf), np.float32)
@@ -1191,7 +1173,9 @@ def _write_side(
     for a in range(0, len(rows), step):
         r = rows[a : a + step]
         codes = codes_of(a, a + len(r))
-        fine, coarse = legend.cdl_side_labels(codes, lat[a : a + len(r)])
+        fine, coarse = legend.cdl_side_labels(
+            codes, lat[a : a + len(r)], near[a : a + len(r)]
+        )
         block = np.full(
             (len(r), crop, crop, 1, legend.NUM_CHANNELS), legend.IGNORE, np.uint8
         )
@@ -1201,26 +1185,17 @@ def _write_side(
             layer[r[0] : r[-1] + 1] = block
         else:
             layer[r] = block
-        fv = fine != legend.IGNORE
-        cv = coarse != legend.IGNORE
-        fine_px += np.bincount(fine[fv], minlength=kf)
-        coarse_px += np.bincount(coarse[cv], minlength=kc)
-        row_fine[r] = fv.reshape(len(r), -1).sum(1)
-        row_coarse[r] = cv.reshape(len(r), -1).sum(1)
+        row_fine[r] = (fine != legend.IGNORE).reshape(len(r), -1).sum(1)
+        row_coarse[r] = (coarse != legend.IGNORE).reshape(len(r), -1).sum(1)
         cflat = coarse.reshape(len(r), -1)
         for k in range(kc):
             row_coarse_hist[r, k] = (cflat == k).sum(1)
         flat = fine.reshape(len(r), -1)
         for k in range(kf):
-            cnt = (flat == k).sum(1)
-            row_fine_frac[r, k] = cnt / float(crop * crop)
-            fine_rows[k] += int((cnt > 0).sum())
+            row_fine_frac[r, k] = (flat == k).sum(1) / float(crop * crop)
     layer.flush()
     del layer
     return {
-        "fine_px": fine_px,
-        "coarse_px": coarse_px,
-        "fine_rows": fine_rows,
         "row_fine_px": row_fine,
         "row_coarse_px": row_coarse,
         "row_fine_frac": row_fine_frac,
@@ -1291,6 +1266,9 @@ def _finish_side(
         "legend_cdl": legend.cdl_legend_records(),
         "cdl_spring_north_lat": legend.CDL_SPRING_NORTH_LAT,
         "rules": rules_text(),
+        "us_trees_waiver": US_TREES_WAIVER,
+        "no_geolocation": NO_GEOLOCATION,
+        "spec": "research/v2_levers.md critic section 4, Build 2. CDL-DENSE v2 (L1, L3, L4, F3)",
         **extra_meta,
         "summary": {
             "valid_rows": int(valid.sum()),
@@ -1303,7 +1281,7 @@ def _finish_side(
             "eval_distance_km_min_valid": {
                 k: float(v[valid].min())
                 for k, v in dists.items()
-                if k.startswith("dist_") and valid.any()
+                if k.startswith(("dist_", "win_")) and valid.any()
             },  # fmt: skip
         },
         "build": {
@@ -1334,23 +1312,11 @@ def window_geometry(
     return out
 
 
-def window_distances(
-    work: str, win: dict[str, np.ndarray], crop: int
-) -> dict[str, np.ndarray]:
-    """Box-to-box km from each row's window to the eval groups' nearest window."""
-    fpd = {"epsg": win["epsg"], "x0": win["wx0"], "y0": win["wy0"], "size": crop,
-           "lat": win["lat"], "lon": win["lon"]}  # fmt: skip
-    return {
-        f"win_{g}_km": nearest_box_km(fpd, load_boxes(work, g))[0]
-        for g in ("canada", *KEEPOUT_EVALS)
-    }
-
-
 def step_layers(args: argparse.Namespace) -> None:
     """Side layers of built CDL-DENSE sets (from their stored cdl crops)."""
     legend = load_legend()
     src = args.src
-    plan = dict(np.load(os.path.join(args.work, f"plan64_{src}.npz")))
+    plan = dict(np.load(os.path.join(args.work, f"plan{PLAN_PX}_{src}.npz")))
     for item in args.set:
         name, dirs = item.split("=", 1)
         set_dir, side_dir = dirs.split(":")
@@ -1360,29 +1326,33 @@ def step_layers(args: argparse.Namespace) -> None:
         n, crop = int(meta["num_rows"]), int(meta["crop_px"])
         si = np.load(os.path.join(set_dir, "index", "source_index.npy"))
         hw = np.load(os.path.join(set_dir, "index", "crop_hw.npy")).astype(np.int64)
-        want_hw = plan["crop_hw"] if crop == 64 else plan["sub_crop_hw"]
-        if not np.array_equal(si, plan["source_index"]) or not np.array_equal(
-            hw, want_hw
+        if (
+            crop != PLAN_PX
+            or not np.array_equal(si, plan["source_index"])
+            or not np.array_equal(hw, plan["crop_hw"])
         ):
-            raise ValueError(f"{set_dir}: rows / windows are not plan64_{src}'s")
+            raise ValueError(f"{set_dir}: rows / windows are not plan{PLAN_PX}_{src}'s")
         present = np.load(os.path.join(set_dir, "index", "present.npy"))[
             :, _cdl_column(meta)
         ]
         row_ok = np.load(os.path.join(set_dir, "index", "valid.npy"))
         cdl = np.load(os.path.join(set_dir, "cdl.npy"), mmap_mode="r")
-        rows = np.arange(n)
+        near = plan["near_us_trees"].astype(bool)
         counts = _write_side(
-            side_dir, n, crop, legend, rows,
-            lambda a, b: np.asarray(cdl[a:b, :, :, 0, 0]), plan["lat"],
+            side_dir, n, crop, legend, np.arange(n),
+            lambda a, b: np.asarray(cdl[a:b, :, :, 0, 0]), plan["lat"], near,
         )  # fmt: skip
         win = window_geometry(plan["epsg"], plan["x0"], plan["y0"], hw, crop)
-        wd = window_distances(args.work, win, crop)
+        wfp = {"epsg": win["epsg"], "x0": win["wx0"], "y0": win["wy0"], "size": crop,
+               "lat": win["lat"], "lon": win["lon"]}  # fmt: skip
+        wd = {f"win_{k}_km": v for k, v in eval_distances(args.work, wfp).items()}
+        sd = {k: plan[f"dist_{k}_km"] for k in ("canada", US_TREES, *KEEPOUT_EVALS)}
+        f = mask_flags(sd)
         year_ok = plan["season_months"] >= MIN_SEASON_MONTHS
-        sample_ok = (plan["dist_canada_km"] > CANADA_KM) & np.all(
-            [plan[f"dist_{e}_km"] > KEEPOUT_KM for e in KEEPOUT_EVALS], axis=0
-        )
-        if not (year_ok.all() and sample_ok.all()):
+        if not (year_ok.all() and f["canada_ok"].all() and f["keepout_ok"].all()):
             raise ValueError(f"{name}: plan rows inside a mask")
+        if not np.array_equal(f["near_us_trees"], near):
+            raise ValueError(f"{name}: US-trees flags differ from the plan's")
         win_ok = (wd["win_canada_km"] > CANADA_KM) & np.all(
             [wd[f"win_{e}_km"] > KEEPOUT_KM for e in KEEPOUT_EVALS], axis=0
         )
@@ -1391,8 +1361,11 @@ def step_layers(args: argparse.Namespace) -> None:
         valid = row_ok & present & (counts["row_fine_px"] > 0)
         dists = {
             **wd,
-            "dist_canada_km": plan["dist_canada_km"],
-            **{f"dist_{e}_km": plan[f"dist_{e}_km"] for e in KEEPOUT_EVALS},
+            **{f"dist_{k}_km": v for k, v in sd.items()},
+            "near_us_trees": near,
+            "cdl_year": plan["cdl_year"],
+            "img_year": plan["img_year"],
+            "season_months": plan["season_months"],
             "lat": win["lat"].astype(np.float32),
             "lon": win["lon"].astype(np.float32),
         }
@@ -1401,11 +1374,12 @@ def step_layers(args: argparse.Namespace) -> None:
             {
                 "product": "CDL-DENSE",
                 "source": str(plan["source"]),
-                "plan": os.path.join(os.path.abspath(args.work), f"plan64_{src}.npz"),
+                "plan": os.path.join(os.path.abspath(args.work), f"plan{PLAN_PX}_{src}.npz"),
                 "rows_checked_after_build": {
                     "cdl_present": int(present.sum()),
                     "row_valid": int(row_ok.sum()),
                     "windows_in_mask": int((~win_ok).sum()),
+                    "near_us_trees_rows": int(near.sum()),
                 },
                 "cdl_years": dict(collections.Counter(plan["cdl_year"].tolist())),
             },
@@ -1444,27 +1418,28 @@ def step_mainlayers(args: argparse.Namespace) -> None:
         sgeo = boxes_lonlat(fp["epsg"], fp["x0"], fp["y0"], SAMPLE_PX)
         fpd = {"epsg": fp["epsg"], "x0": fp["x0"], "y0": fp["y0"], "size": SAMPLE_PX,
                "lat": sgeo["lat"], "lon": sgeo["lon"]}  # fmt: skip
-        sd = {
-            g: nearest_box_km(fpd, load_boxes(args.work, g))[0]
-            for g in ("canada", *KEEPOUT_EVALS)
-        }
+        sd = eval_distances(args.work, fpd)
+        f = mask_flags(sd)
         print(f"{name}: distances {time.time() - started:.0f}s", flush=True)
         cdl = np.load(os.path.join(set_dir, "cdl.npy"), mmap_mode="r")
         counts = _write_side(
             side_dir, n, crop, legend, rows,
             lambda a, b: np.asarray(cdl[rows[a:b], :, :, 0, 0]), sgeo["lat"],
+            f["near_us_trees"],
         )  # fmt: skip
         year_ok = (cdl_year > 0) & (months >= MIN_SEASON_MONTHS)
-        canada_ok = sd["canada"] > CANADA_KM
-        keep_ok = np.all([sd[g] > KEEPOUT_KM for g in KEEPOUT_EVALS], axis=0)
         labelled = counts["row_fine_px"][rows] > 0
-        ok = row_ok[rows] & year_ok & canada_ok & keep_ok & labelled
+        ok = row_ok[rows] & year_ok & f["canada_ok"] & f["keepout_ok"] & labelled
         valid = np.zeros(n, bool)
         valid[rows] = ok
         win = window_geometry(fp["epsg"], fp["x0"], fp["y0"], hw[rows], crop)
-        full = lambda v, fill: _scatter(n, rows, v, fill)  # noqa: E731
+
+        def full(v: np.ndarray, fill: Any) -> np.ndarray:
+            return _scatter(n, rows, v, fill)
+
         dists = {
-            **{f"dist_{g}_km": full(sd[g], np.inf) for g in ("canada", *KEEPOUT_EVALS)},
+            **{f"dist_{g}_km": full(v, np.inf) for g, v in sd.items()},
+            "near_us_trees": full(f["near_us_trees"], False),
             "cdl_year": full(cdl_year, -1),
             "img_year": full(img_year, -1),
             "season_months": full(months, -1),
@@ -1472,25 +1447,26 @@ def step_mainlayers(args: argparse.Namespace) -> None:
             "lon": full(win["lon"].astype(np.float32), np.nan),
             "us_row": present,
         }
-        refused = {
+        steps = {
             "us_rows": len(rows),
             "row_invalid": int((~row_ok[rows]).sum()),
-            "refused_year": int((~year_ok).sum()),
-            "refused_canada_10km": int((year_ok & ~canada_ok).sum()),
-            "refused_keepout_2km": int((year_ok & canada_ok & ~keep_ok).sum()),
-            **{
-                f"{g}_within_2km": int((sd[g] <= KEEPOUT_KM).sum())
-                for g in KEEPOUT_EVALS
+            "year_matched": int(year_ok.sum()),
+            "and_outside_canada_10km": int((year_ok & f["canada_ok"]).sum()),
+            "and_outside_keepout_2km": int(
+                (year_ok & f["canada_ok"] & f["keepout_ok"]).sum()
+            ),
+            "and_a_labelled_pixel": int(ok.sum()),
+            "valid_near_us_trees": int((ok & f["near_us_trees"]).sum()),
+            "within_2km": {
+                g: int((sd[g] <= KEEPOUT_KM).sum()) for g in (US_TREES, *KEEPOUT_EVALS)
             },
-            "no_crop_pixel": int((year_ok & canada_ok & keep_ok & ~labelled).sum()),
-            "valid": int(valid.sum()),
         }
         side_meta = _finish_side(
             side_dir, set_dir, meta, legend, counts, valid, dists,
             {
                 "product": "E-US-A",
                 "source": meta["source"],
-                "rows": refused,
+                "rows": steps,
                 "cdl_years_valid": dict(collections.Counter(cdl_year[ok].tolist())),
                 "note": "rows without CDL (outside the US) are 255 and invalid",
             },
@@ -1516,9 +1492,10 @@ def _scatter(n: int, rows: np.ndarray, values: np.ndarray, fill: Any) -> np.ndar
 def step_mergestats(args: argparse.Namespace) -> None:
     """Class counts over several labelled sets, each weighted by its share of the steps.
 
-    Per set: its valid rows' class pixels per row (``stats/eucrop_px.npz``) x its step
-    share, i.e. the expected class pixels per step; summed. ``class_balance_weights`` is
-    scale-free, so only the ratios matter.
+    Per set: its valid rows' class pixels (``stats/eucrop_px.npz``) over all its rows
+    (rows are drawn uniformly; invalid ones add nothing) x its step share, i.e. the
+    expected class pixels per step; summed. ``class_balance_weights`` is scale-free, so
+    only the ratios matter.
     """
     legend = load_legend()
     refuse_existing(args.out)
@@ -1531,14 +1508,10 @@ def step_mergestats(args: argparse.Namespace) -> None:
             names = tuple(str(x) for x in f["fine_classes"])
             if names != tuple(legend.FINE_CLASSES):
                 raise ValueError(f"{side}: not the legend's classes")
-            rows = (
-                int(f["num_valid_rows"])
-                if "num_valid_rows" in f.files
-                else int(f["num_rows"])
-            )
+            rows = int(f["num_rows"])
             fine += float(share) * f["fine_px"] / max(rows, 1)
             coarse += float(share) * f["coarse_px"] / max(rows, 1)
-        parts.append({"side": side, "share": float(share), "valid_rows": rows})
+        parts.append({"side": side, "share": float(share), "rows": rows})
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     np.savez(
         args.out,
@@ -1548,9 +1521,9 @@ def step_mergestats(args: argparse.Namespace) -> None:
         coarse_classes=np.array(legend.COARSE_CLASSES),
         parts=json.dumps(parts),
     )
+    share = np.round(fine / fine.sum(), 4).tolist()
     print(json.dumps({"out": args.out, "parts": parts,
-                      "fine_share": dict(zip(legend.FINE_CLASSES, np.round(fine / fine.sum(), 4).tolist()))},
-                     indent=1))  # fmt: skip
+                      "fine_share": dict(zip(legend.FINE_CLASSES, share))}, indent=1))  # fmt: skip
 
 
 def step_rowsgeo(args: argparse.Namespace) -> None:
@@ -1568,19 +1541,17 @@ def step_rowsgeo(args: argparse.Namespace) -> None:
         hw = np.load(os.path.join(set_dir, "index", "crop_hw.npy")).astype(np.int64)
         valid = np.load(os.path.join(side_dir, "valid.npy"))
         d = dict(np.load(os.path.join(side_dir, "eval_distance_km.npz")))
-        if kind == "main":
+        if kind == "eusa":  # E-US-A: the valid rows of a main set
             rows = np.flatnonzero(valid)
             fp = main_footprints(si[rows])
             sample_id = np.full(len(rows), -1, np.int64)
-            cdl_year, img_year = d["cdl_year"][rows], d["img_year"][rows]
-            src_name = "main"
-        else:
-            plan = dict(np.load(os.path.join(args.work, f"plan64_{kind}.npz")))
+            src_name = MAIN_SOURCE
+        else:  # a CDL-DENSE set built from plan32_<kind>.npz: every row
+            plan = dict(np.load(os.path.join(args.work, f"plan{PLAN_PX}_{kind}.npz")))
             rows = np.arange(len(si))
             fp = {"epsg": plan["epsg"], "x0": plan["x0"], "y0": plan["y0"]}
             sample_id = plan["sample_id"]
-            cdl_year, img_year = plan["cdl_year"], plan["img_year"]
-            src_name = kind
+            src_name = SOURCES[kind]
         win = window_geometry(fp["epsg"], fp["x0"], fp["y0"], hw[rows], crop)
         sgeo = boxes_lonlat(fp["epsg"], fp["x0"], fp["y0"], SAMPLE_PX)
         cols["set"].append(np.full(len(rows), name))
@@ -1588,9 +1559,10 @@ def step_rowsgeo(args: argparse.Namespace) -> None:
         cols["row"].append(rows)
         cols["valid"].append(valid[rows])
         cols["source_index"].append(si[rows])
-        cols["sample_id"].append(sample_id)
-        cols["cdl_year"].append(np.asarray(cdl_year))
-        cols["img_year"].append(np.asarray(img_year))
+        cols["sample_id"].append(np.asarray(sample_id))
+        cols["cdl_year"].append(np.asarray(d["cdl_year"])[rows])
+        cols["img_year"].append(np.asarray(d["img_year"])[rows])
+        cols["near_us_trees"].append(np.asarray(d["near_us_trees"])[rows])
         cols["crop_px"].append(np.full(len(rows), crop))
         cols["epsg"].append(np.asarray(fp["epsg"]))
         cols["win_x0"].append(win["wx0"])
@@ -1603,7 +1575,7 @@ def step_rowsgeo(args: argparse.Namespace) -> None:
         cols["sample_lon"].append(sgeo["lon"])
         cols["sample_corners_lon"].append(sgeo["corners_lon"])
         cols["sample_corners_lat"].append(sgeo["corners_lat"])
-        for g in ("canada", *KEEPOUT_EVALS):
+        for g in ("canada", US_TREES, *KEEPOUT_EVALS):
             cols[f"sample_dist_{g}_km"].append(np.asarray(d[f"dist_{g}_km"])[rows])
         print(f"{name}: {len(rows)} rows", flush=True)
     out = {k: np.concatenate(v) for k, v in cols.items()}
@@ -1613,11 +1585,12 @@ def step_rowsgeo(args: argparse.Namespace) -> None:
         readme=np.array(
             "One record per labelled row (CDL-DENSE: every row; E-US-A: valid rows). "
             "lat/lon/corners: the row's stored window (corners NW, NE, SE, SW); "
-            "sample_*: its 128 px H5 sample footprint; source_index: H5 sample index of "
-            "the set's source (main: osm_sampling #705 1139100, cand: candidates 693942); "
-            "sample_id: candidates sample_id attribute (-1 main); cdl_year: CDL map year; "
-            "img_year: majority year of the 12 timestamps; sample_dist_*: box-to-box km "
-            "from the sample footprint to the nearest eval window."
+            "sample_*: its 128 px H5 sample footprint; source_index: sample index in the "
+            "#705 H5 set (osm_sampling_h5_20261219, 1139100 samples); cdl_year: CDL map "
+            "year (10_cdl.csv); img_year: majority year of the 12 timestamps; "
+            "near_us_trees: within 2 km of a US-trees window (only annual codes labelled); "
+            "sample_dist_*: box-to-box km from the sample footprint to the nearest eval "
+            "window of that group (canada = coarse + fine, catalog + year-aligned)."
         ),
     )
     print(json.dumps({k: list(v.shape) for k, v in out.items()}))
@@ -1633,14 +1606,19 @@ def main() -> None:
     )  # fmt: skip
     p.add_argument("--work", required=True)
     p.add_argument("--src", choices=sorted(SOURCES))
+    p.add_argument("--sources", default="main", help="select: comma-separated sources")
     p.add_argument("--procs", type=int, default=32)
     p.add_argument("--limit", type=int, default=0, help="pass1: random subset (pilot)")
     p.add_argument("--seed", type=int, default=SEED)
     p.add_argument(
-        "--tiers", default="AB", help="select: A (>= 50%%) and/or B (>= 25%%)"
+        "--tiers", default="A", help="select: A (>= 50%%) and/or B (>= 25%%)"
     )
     p.add_argument("--target", type=int, default=0, help="select: max rows per source")
-    p.add_argument("--set", action="append", help="name=<set dir>:<side dir>[:kind]")
+    p.add_argument(
+        "--set",
+        action="append",
+        help="name=<set dir>:<side dir> (rowsgeo: name=<set>:<side>:<eusa|main>)",
+    )
     p.add_argument("--part", action="append", help="mergestats: <side dir>:<share>")
     p.add_argument("--out", help="mergestats / rowsgeo output file")
     p.add_argument("--git-commit", default=None)

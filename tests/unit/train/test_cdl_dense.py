@@ -163,8 +163,8 @@ def test_cdl_side_labels() -> None:
     assert {r["cdl_code"]: r["fine"] for r in records}[43] == "potatoes"
 
 
-def test_choose_windows() -> None:
-    """Tier A (>= 50% labelled) first, rarity-weighted, the 64 px window around it."""
+def test_choose_window() -> None:
+    """Tier A (>= 50% labelled) first, rarity-weighted; tier B (>= 25%) only below it."""
     ig = legend.IGNORE
     weight = np.ones(len(legend.FINE_CLASSES))
     rare = legend.FINE_CLASSES.index("potatoes")
@@ -173,20 +173,68 @@ def test_choose_windows() -> None:
     tile[0:32, 0:32] = 0  # a dense common block
     tile[80:112, 80:112] = 0  # another one ...
     tile[80:96, 80:112] = rare  # ... half rare: the higher score
-    r = builder.choose_windows(tile, weight)
+    r = builder.choose_window(tile, weight)
     assert r is not None and r["tier"] == "A"
-    assert (r["h32"], r["w32"]) == (80, 80)
-    assert r["h64"] <= r["h32"] <= r["h64"] + 32
-    assert r["w64"] <= r["w32"] <= r["w64"] + 32
-    assert r["n32"] == 1024
-    # Only sparse labels: tier B (25%), none below it.
+    assert (r["h"], r["w"]) == (80, 80) and r["n"] == 1024
     sparse = np.full((128, 128), ig, np.uint8)
-    sparse[10:42, 10:42][::2, :] = 0  # 512 of 1024 in its best window ... minus edges
-    sparse[10:42, 10:42][::2, ::2] = ig  # 256
-    r = builder.choose_windows(sparse, weight)
-    assert r is not None and r["tier"] == "B" and r["n32"] == 256
+    sparse[10:42, 10:42][::2, :] = 0
+    sparse[10:42, 10:42][::2, ::2] = ig  # 256 labelled px in the best window
+    r = builder.choose_window(sparse, weight)
+    assert r is not None and r["tier"] == "B" and r["n"] == 256
     sparse[10:42, 10:42][::2, 1::4] = ig
-    assert builder.choose_windows(sparse, weight) is None
+    assert builder.choose_window(sparse, weight) is None
+
+
+def test_us_trees_rule_keeps_annual_codes_only() -> None:
+    """Near a US-trees window: annual codes keep their labels, perennial ones are 255."""
+    t = legend.cdl_tables()
+    assert set(legend.CDL_TREE_CROPS) == {
+        66,
+        67,
+        70,
+        71,
+        74,
+        75,
+        76,
+        210,
+        218,
+        220,
+        223,
+    }
+    assert set(legend.CDL_TREE_CROPS) <= set(legend.CDL_PERENNIAL)
+    labelled = (t["fine"] != legend.IGNORE) | (t["coarse_north"] != legend.IGNORE)
+    assert set(legend.CDL_PERENNIAL) <= set(np.flatnonzero(labelled).tolist())
+    assert not t["annual"][legend.CDL_PERENNIAL].any()
+    assert (
+        t["annual"] == (labelled & ~np.isin(np.arange(256), legend.CDL_PERENNIAL))
+    ).all()
+    for code in (1, 5, 21, 23, 24, 28, 31, 42, 43, 53, 61, 205, 227):
+        assert t["annual"][code], code
+    codes = np.array(sorted(legend.CDL_NAMES), np.uint8)[None, None, :]
+    codes = np.repeat(codes, 2, axis=0)  # row 0 near US trees, row 1 not
+    fine, coarse = legend.cdl_side_labels(codes, 45.0, np.array([True, False]))
+    far_fine, far_coarse = legend.cdl_side_labels(codes[1], 45.0)
+    np.testing.assert_array_equal(fine[1], far_fine)
+    np.testing.assert_array_equal(coarse[1], far_coarse)
+    annual = t["annual"][codes[0]]
+    np.testing.assert_array_equal(fine[0][annual], far_fine[annual])
+    assert (fine[0][~annual] == legend.IGNORE).all()
+    assert (coarse[0][~annual] == legend.IGNORE).all()
+    tree = np.isin(codes[0], legend.CDL_TREE_CROPS)
+    assert tree.sum() == len(legend.CDL_TREE_CROPS)
+    assert (fine[0][tree] == legend.IGNORE).all() and (
+        coarse[0][tree] == legend.IGNORE
+    ).all()
+
+
+def test_eval_boxes_merge_duplicates() -> None:
+    """Boxes from corners: duplicates merged, centre and half-diagonal per box."""
+    fp = builder.boxes_lonlat(np.full(3, 32615), np.array([50000, 50000, 50100]),
+                              np.full(3, -450000), 32)  # fmt: skip
+    boxes = builder.boxes_from_corners(fp["corners_lon"], fp["corners_lat"])
+    assert len(boxes["lat"]) == 2
+    assert abs(boxes["half_diag_km"][0] - 0.32 * np.sqrt(2) / 2) < 1e-3
+    assert abs(boxes["lat"][0] - fp["lat"][0]) < 1e-4
 
 
 def test_box_distances() -> None:
@@ -274,6 +322,7 @@ def test_side_layer_feeds_the_loader(
     cdl = np.load(cd / "cdl.npy", mmap_mode="r")
     lat = np.where(np.arange(n) % 2 == 0, 45.0, 35.0)
     rows = np.arange(n)
+    near = np.arange(n) % 3 == 0
     counts = builder._write_side(
         str(side),
         n,
@@ -282,6 +331,7 @@ def test_side_layer_feeds_the_loader(
         rows,
         lambda a, b: np.asarray(cdl[a:b, :, :, 0, 0]),
         lat,
+        near,
     )
     valid = counts["row_fine_px"] > 0
     valid[::5] = False
@@ -311,7 +361,7 @@ def test_side_layer_feeds_the_loader(
         for r, row in enumerate(b.data.rows):
             if not present[r]:
                 continue
-            fine, coarse = legend.cdl_side_labels(raw[r], lat[row])
+            fine, coarse = legend.cdl_side_labels(raw[r], lat[row], near[row])
             np.testing.assert_array_equal(x[r, :, :, 0, 0], fine)
             np.testing.assert_array_equal(x[r, :, :, 0, 1], coarse)
             seen += 1

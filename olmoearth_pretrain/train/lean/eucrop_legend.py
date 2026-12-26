@@ -40,8 +40,10 @@ NLCD-derived), double crops and the generic codes (other small grains, other cro
 wheat and rye are winter cereals and spring wheat a spring cereal; barley, durum and oats
 are spring cereals north of :data:`CDL_SPRING_NORTH_LAT` (their US acreage there is
 spring-sown) and season-unknown (coarse 255) south of it. The CDL is an annual map of
-the window's year, so every code is annual (the builder keeps only rows whose imagery
-covers the CDL year's growing season).
+the window's year (the builder keeps only rows whose imagery covers the CDL year's
+growing season). Within 2 km of a US-trees eval window only annual crop codes keep a
+label (:data:`CDL_PERENNIAL` codes, the tree crops :data:`CDL_TREE_CROPS` among them,
+are 255 there): that eval's label space is tree genera.
 """
 
 from __future__ import annotations
@@ -527,6 +529,19 @@ CDL_IGNORED: list[int] = [
     111, 112, 121, 122, 123, 124, 131, 141, 142, 143, 152, 176, 190, 195,
     225, 226, 228, *range(230, 242), 254,  # double crops
 ]  # fmt: skip
+# Crop codes that are not annual: orchards, nuts, citrus, olives, vines, berries,
+# Christmas trees, other tree crops, sugarcane and perennial forage / herbs / sod.
+# Near a US-trees eval window only annual codes keep a label (cdl_side_labels
+# ``near_us_trees``): that eval's labels are tree genera, which annual crops cannot
+# reveal; tree crops (CDL_TREE_CROPS) could.
+CDL_PERENNIAL: list[int] = [
+    14, 36, 37, 45, 55, 56, 57, 58, 59, 60,
+    66, 67, 68, 69, 70, 71, 72, 74, 75, 76, 77,
+    204, 207, 210, 211, 212, 215, 217, 218, 220, 221, 223, 242, 250,
+]  # fmt: skip
+# The tree-crop codes the leakage review (research/v2_levers.md, critic section 4,
+# build 2, rule L4) requires to be 255 within 2 km of a US-trees window; all perennial.
+CDL_TREE_CROPS: list[int] = [66, 67, 70, 71, 74, 75, 76, 210, 218, 220, 223]
 
 
 def _code_lut(
@@ -550,7 +565,9 @@ def cdl_tables() -> dict[str, np.ndarray]:
 
     ``fine`` / ``coarse``: uint8 class index or 255 (``coarse`` south of
     :data:`CDL_SPRING_NORTH_LAT`); ``coarse_north``: the coarse groups north of it
-    (barley, durum and oats spring cereals); ``crop``: bool, a code with a fine class.
+    (barley, durum and oats spring cereals); ``crop``: bool, a code with a fine class;
+    ``annual``: bool, a code with a fine or coarse class that is not
+    :data:`CDL_PERENNIAL`.
     """
     fine = _code_lut(CDL_FINE, FINE_CLASSES)
     coarse = _code_lut(CDL_COARSE, COARSE_CLASSES)
@@ -559,21 +576,30 @@ def cdl_tables() -> dict[str, np.ndarray]:
         if coarse[code] != IGNORE:
             raise ValueError(f"CDL code {code} has a coarse group in both tables")
         coarse_north[code] = COARSE_CLASSES.index("spring_cereal")
+    if not set(CDL_TREE_CROPS) <= set(CDL_PERENNIAL):
+        raise ValueError("a tree-crop code is not in CDL_PERENNIAL")
+    annual = (fine != IGNORE) | (coarse_north != IGNORE)
+    annual[CDL_PERENNIAL] = False
     return {
         "fine": fine,
         "coarse": coarse,
         "coarse_north": coarse_north,
         "crop": fine != IGNORE,
+        "annual": annual,
     }
 
 
 def cdl_side_labels(
-    codes: np.ndarray, lat: float | np.ndarray
+    codes: np.ndarray,
+    lat: float | np.ndarray,
+    near_us_trees: bool | np.ndarray = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(fine, coarse)`` uint8 labels of a raster of raw CDL codes (255: ignore).
 
     ``lat``: the row's latitude (a float, or one per leading-axis row), which picks
-    the coarse table (:data:`CDL_SPRING_NORTH_LAT`).
+    the coarse table (:data:`CDL_SPRING_NORTH_LAT`). ``near_us_trees`` (a bool, or one
+    per leading-axis row): the row is within the US-trees keep-out, where only annual
+    codes keep a label (every perennial code, the tree crops among them, is 255).
     """
     t = cdl_tables()
     ids = np.asarray(codes)
@@ -585,6 +611,13 @@ def cdl_side_labels(
         north = north.reshape(north.shape + (1,) * (ids.ndim - north.ndim))
     fine = t["fine"][ids]
     coarse = np.where(north, t["coarse_north"][ids], t["coarse"][ids]).astype(np.uint8)
+    near = np.asarray(near_us_trees, dtype=bool)
+    if near.ndim:
+        near = near.reshape(near.shape + (1,) * (ids.ndim - near.ndim))
+    drop = near & ~t["annual"][ids]
+    if drop.any():
+        fine = np.where(drop, IGNORE, fine).astype(np.uint8)
+        coarse = np.where(drop, IGNORE, coarse).astype(np.uint8)
     return fine, coarse
 
 
@@ -606,6 +639,8 @@ def cdl_legend_records() -> list[dict[str, object]]:
             "fine": name("fine", code, FINE_CLASSES),
             "coarse": name("coarse", code, COARSE_CLASSES),
             "coarse_north": name("coarse_north", code, COARSE_CLASSES),
+            "annual": bool(t["annual"][code]),
+            "tree_crop": code in CDL_TREE_CROPS,
         }
         for code, cdl_name in sorted(CDL_NAMES.items())
     ]
