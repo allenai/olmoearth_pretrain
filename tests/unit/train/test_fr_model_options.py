@@ -112,6 +112,115 @@ def test_options_off_leave_the_model_unchanged(monkeypatch: pytest.MonkeyPatch) 
     assert config.patch_whiten_stats is None
 
 
+# ------------------------------------------------------------------ env booleans
+
+# Every boolean FR_* option of the recipe builders (cleared by the env tests).
+BOOL_ENV = (
+    "FR_QK_NORM",
+    "FR_POOLER_CONTENT_Q",
+    "FR_PHENO_TARGET",
+    "FR_OSM_LANDUSE",
+    "FR_ENVCTX",
+    "FR_EUCROP",
+    "FR_LEAN_SKIP_UNUSED",
+    "FR_LEAN_STATIC",
+    "FR_LEAN_DROP_CLOUDY_TARGETS",
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        *[(v, True) for v in ("1", "true", "True", "TRUE", "on", "yes", " 1 ")],
+        *[(v, False) for v in ("", "0", "false", "False", "off", "no", "none", "NONE")],
+    ],
+)
+def test_env_bool_values(monkeypatch: pytest.MonkeyPatch, raw: str, want: bool) -> None:
+    """The strict parser: on and off words (any case), whatever the default."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    monkeypatch.setenv("FR_TEST_FLAG", raw)
+    assert rc.env_bool("FR_TEST_FLAG", False) is want
+    assert rc.env_bool("FR_TEST_FLAG", True) is want
+
+
+@pytest.mark.parametrize("raw", ["2", "y", "enable", "off1", "-1"])
+def test_env_bool_rejects_other_values(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Anything else raises; unset is the default."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    monkeypatch.delenv("FR_TEST_FLAG", raising=False)
+    assert rc.env_bool("FR_TEST_FLAG", True) and not rc.env_bool("FR_TEST_FLAG")
+    monkeypatch.setenv("FR_TEST_FLAG", raw)
+    with pytest.raises(ValueError, match="FR_TEST_FLAG"):
+        rc.env_bool("FR_TEST_FLAG")
+
+
+@pytest.mark.parametrize("off", ["none", "no", "off", "false"])
+def test_off_words_build_no_option(monkeypatch: pytest.MonkeyPatch, off: str) -> None:
+    """``FR_PHENO_TARGET=none`` etc.: no head, no QK-norm, no content queries."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import lean_common as lc
+    import recipe_common as rc
+
+    for name in BOOL_ENV:
+        monkeypatch.setenv(name, off)
+    common = lean_bench.common_components("t")
+    config = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192)
+    assert config.pheno_head_dim is None and config.landuse_head_dim is None
+    assert config.envctx_head_dim is None and config.eucrop_head_dim is None
+    assert not config.encoder_config.qk_norm
+    assert config.encoder_config.attention_pooler_config is not None
+    assert not config.encoder_config.attention_pooler_config.content_query
+    fields: Any = lc.build_train_module_config(common, 8, 1e-4, 10)
+    assert not fields.pheno_target and not fields.osm_landuse
+    assert not fields.envctx and not fields.eucrop
+    assert not fields.skip_unused_tokens and not fields.compile_static_forward
+    assert fields.drop_cloudy_targets == "off"
+    assert not lc.build_dataloader_config(common, 8).timeline_inputs
+
+
+def test_on_words_and_bad_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On words turn the flags on; a value that is neither raises at config build."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import lean_common as lc
+    import recipe_common as rc
+
+    for name in BOOL_ENV:
+        monkeypatch.delenv(name, raising=False)
+    common = lean_bench.common_components("t")
+    monkeypatch.setenv("FR_LEAN_SKIP_UNUSED", "yes")
+    monkeypatch.setenv("FR_LEAN_STATIC", "true")
+    monkeypatch.setenv("FR_LEAN_DROP_CLOUDY_TARGETS", "on")
+    fields: Any = lc.build_train_module_config(common, 8, 1e-4, 10)
+    assert fields.skip_unused_tokens and fields.compile_static_forward
+    assert fields.drop_cloudy_targets == "cloud_snow"
+    monkeypatch.setenv("FR_LEAN_DROP_CLOUDY_TARGETS", "cloud")
+    assert lc.cloudy_targets_setting() == "cloud"
+    monkeypatch.setenv("FR_LEAN_DROP_CLOUDY_TARGETS", "clouds")
+    with pytest.raises(ValueError, match="FR_LEAN_DROP_CLOUDY_TARGETS"):
+        lc.cloudy_targets_setting()
+    monkeypatch.setenv("FR_PHENO_TARGET", "2")
+    with pytest.raises(ValueError, match="FR_PHENO_TARGET"):
+        rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192)
+    monkeypatch.delenv("FR_PHENO_TARGET")
+    monkeypatch.setenv("FR_LEAN_GLUE", "maybe")
+    with pytest.raises(ValueError, match="FR_LEAN_GLUE"):
+        lc.build_train_module_config(common, 8, 1e-4, 10)
+    monkeypatch.delenv("FR_LEAN_GLUE")
+    monkeypatch.setenv("FR_PATCH_WHITEN", "off")
+    monkeypatch.setenv("FR_ZERO_INIT_PROJ", "no")
+    config = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192)
+    assert config.patch_whiten_stats is None
+    assert config.encoder_config.zero_init_proj == "none"
+
+
 @pytest.mark.parametrize("mode", ["1", "all"])
 def test_zero_init_proj_gives_identity_blocks(
     monkeypatch: pytest.MonkeyPatch, mode: str

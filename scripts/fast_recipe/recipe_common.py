@@ -119,8 +119,42 @@ DEFAULT_BUDGET_S = 4 * 3600 - 420
 RESERVE_S = 240
 
 
+# The values of a boolean environment variable (case-insensitive, stripped). An empty
+# value is off, as unset is for the opt-in options.
+ENV_OFF = ("", "0", "false", "off", "no", "none")
+ENV_ON = ("1", "true", "on", "yes")
+
+
+def env_is_off(raw: str) -> bool:
+    """Whether a raw environment value is one of :data:`ENV_OFF` (case-insensitive).
+
+    For the options that take other values when on (``FR_PATCH_WHITEN=both``, ...).
+    """
+    return raw.strip().lower() in ENV_OFF
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    """A boolean environment variable: :data:`ENV_ON` on, :data:`ENV_OFF` off.
+
+    Unset: ``default``. Anything else raises (a typo or ``2`` must not turn an option
+    on or off silently).
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ENV_OFF:
+        return False
+    if value in ENV_ON:
+        return True
+    raise ValueError(
+        f"{name} must be one of {', '.join(ENV_ON)} (on) or "
+        f"{', '.join(ENV_OFF[1:])} (off; or empty), got {raw!r}"
+    )
+
+
 def _env_on(name: str) -> bool:
-    return os.environ.get(name, "") not in ("", "0", "false", "False")
+    return env_bool(name, False)
 
 
 def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
@@ -207,7 +241,9 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     if _env_on("FR_QK_NORM"):
         encoder.qk_norm = decoder.qk_norm = True
     zero_init = os.environ.get("FR_ZERO_INIT_PROJ", "")
-    if zero_init not in ("", "0"):
+    # Off: the boolean off words; on: exactly 1 or all (yes/true are refused).
+    if not env_is_off(zero_init):
+        zero_init = zero_init.strip()
         if zero_init not in ("1", "all"):
             raise ValueError(f"FR_ZERO_INIT_PROJ must be 1 or all, got {zero_init!r}")
         mode = "all" if zero_init == "all" else "self_attn"
@@ -216,7 +252,9 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     if activation:
         encoder.mlp_activation = decoder.mlp_activation = activation
     whiten = os.environ.get("FR_PATCH_WHITEN", "")
-    if whiten not in ("", "0"):
+    # Off: the boolean off words; on: exactly 1, both or target.
+    if not env_is_off(whiten):
+        whiten = whiten.strip()
         if whiten not in ("1", "both", "target"):
             raise ValueError(
                 f"FR_PATCH_WHITEN must be 1, both or target, got {whiten!r}"
@@ -297,7 +335,7 @@ def _env_dims(name: str) -> tuple[bool, int | None]:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return False, None
-    if raw.lower() in ("0", "none", "off"):
+    if env_is_off(raw):
         return True, None
     value = int(raw)
     if value <= 0:
@@ -422,7 +460,7 @@ def apply_sup_class_balance(config: LatentMIMConfig) -> LatentMIMConfig:
     and ``supervision/cdl_unweighted``. Unset, empty or 0: unchanged.
     """
     value = os.environ.get("FR_SUP_CLASS_BALANCE", "").strip()
-    if value.lower() in ("", "0", "off", "none"):
+    if env_is_off(value):
         return config
     power = float(value)
     if power <= 0:
@@ -686,7 +724,7 @@ def weight_ema_callback(spec: str | None = None) -> WeightEMACallback | None:
     saved to ``<save_folder>/raw/step<N>`` (evaluable like any step dir).
     """
     spec = os.environ.get("FR_EMA", spec or "").strip()
-    if spec.lower() in ("", "0", "off", "none"):
+    if env_is_off(spec):
         return None
     if spec.endswith("s"):
         return WeightEMACallback(half_life_s=float(spec[:-1]), save_raw_weights=True)

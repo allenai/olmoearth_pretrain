@@ -588,15 +588,16 @@ def build_dataloader_config(
 
 def cloudy_targets_setting() -> str:
     """``FR_LEAN_DROP_CLOUDY_TARGETS``: ``off`` (unset/0), ``cloud_snow`` (1) or ``cloud``."""
-    value = os.environ.get("FR_LEAN_DROP_CLOUDY_TARGETS", "").strip()
-    if value in ("", "0", "off", "false", "False"):
+    raw = os.environ.get("FR_LEAN_DROP_CLOUDY_TARGETS", "")
+    value = raw.strip().lower()
+    if rc.env_is_off(value):
         return "off"
-    if value in ("1", "true", "True", "cloud_snow"):
+    if value in (*rc.ENV_ON, "cloud_snow"):
         return "cloud_snow"
     if value == "cloud":
         return "cloud"
     raise ValueError(
-        f"FR_LEAN_DROP_CLOUDY_TARGETS must be 0, 1, cloud_snow or cloud, got {value!r}"
+        f"FR_LEAN_DROP_CLOUDY_TARGETS must be 0, 1, cloud_snow or cloud, got {raw!r}"
     )
 
 
@@ -626,8 +627,8 @@ def decode_unused_settings() -> dict[str, Any]:
 
 
 def _env_flag(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
-    return default if value is None else value not in ("0", "", "false", "False")
+    """A boolean ``FR_*`` flag (``recipe_common.env_bool``: strict; unset: ``default``)."""
+    return rc.env_bool(name, default)
 
 
 def view_settings(
@@ -699,7 +700,7 @@ def build_train_module_config(
     )
     config = LeanLatentMIMTrainModuleConfig(
         **fields,
-        compile_static_forward=os.environ.get("FR_LEAN_STATIC", "0") == "1",
+        compile_static_forward=_env_flag("FR_LEAN_STATIC", False),
         skip_unused_tokens=_env_flag("FR_LEAN_SKIP_UNUSED", False),
         supervision_direct=_env_flag("FR_LEAN_SUP_DIRECT", False),
         flash_varlen_attention=_env_flag("FR_LEAN_FLASH_VARLEN", False),
@@ -814,7 +815,7 @@ def eucrop_settings() -> dict[str, Any]:
 def same_month_fn_threshold() -> float | None:
     """``FR_PD_SAME_MONTH_FN``: the same-month false-negative cosine (unset/0/off: None)."""
     value = os.environ.get("FR_PD_SAME_MONTH_FN", "").strip()
-    if value in ("", "0", "off"):
+    if rc.env_is_off(value):
         return None
     threshold = float(value)
     if not 0.0 < threshold <= 1.0:
