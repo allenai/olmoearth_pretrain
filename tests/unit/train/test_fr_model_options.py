@@ -729,3 +729,31 @@ def test_fast_trainer_arms_the_budget_watchdog(
         + callback.watchdog_save_timeout_s
         == callback.reserve_s
     )
+
+
+def test_removed_self_target_option_only_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """FR_SELF_TARGET_AT (removed, code review S3): a warning, no head, no fields."""
+    import dataclasses
+    import logging
+
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import lean_common as lc
+    import recipe_common as rc
+
+    from olmoearth_pretrain.train.train_module.lean_latent_mim import (
+        LeanLatentMIMTrainModuleConfig,
+    )
+
+    monkeypatch.setenv("FR_SELF_TARGET_AT", "0.5")
+    common = lean_bench.common_components("t")
+    with caplog.at_level(logging.WARNING):
+        config = rc.build_v13_sized_model_config(common, "tiny_shallow_decoder", 192)
+        fields = lc.build_train_module_config(common, 8, 1e-4, 10)
+    assert config.aux_target_head_dim is None
+    assert "FR_SELF_TARGET_AT='0.5' is ignored" in caplog.text
+    names = {f.name for f in dataclasses.fields(LeanLatentMIMTrainModuleConfig)}
+    assert not any(n.startswith("self_target") for n in names)
+    assert isinstance(fields, LeanLatentMIMTrainModuleConfig)

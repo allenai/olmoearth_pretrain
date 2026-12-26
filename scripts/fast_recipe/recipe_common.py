@@ -43,8 +43,7 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 :func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
 ``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``),
 ``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
-``FR_SELF_TARGET_AT=<f>`` (the head for the lean path's self-snapshot target;
-``lean_common`` reads the rest of ``FR_SELF_TARGET_*``), ``FR_SUP_CLASS_BALANCE=<power>``
+``FR_SUP_CLASS_BALANCE=<power>``
 (class-balanced CDL supervision loss, :func:`apply_sup_class_balance`), ``FR_PHENO_TARGET=1`` (+
 ``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
 the rest of ``FR_PHENO_*``), ``FR_OSM_LANDUSE=1`` (+ ``FR_OSM_LANDUSE_CLASSES``,
@@ -217,11 +216,6 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     checkpoint load would ignore the content-query weights of a model rebuilt without
     them, so ``checkpoint_sweep_evals`` refuses that mismatch (from the step's
     ``config.json``). The two init options need nothing.
-    ``FR_SELF_TARGET_AT=<f>`` (:func:`self_target_at`): the model gets the head the lean
-    path's self-snapshot target trains (``LatentMIMConfig.aux_target_head_dim`` = the
-    encoder's output width; built from a forked RNG, so every other weight is
-    initialized as without it). Training only: a model rebuilt without it loads the
-    checkpoint (the extra head is ignored).
     ``FR_SUP_CLASS_BALANCE=<power>`` (:func:`apply_sup_class_balance`): class-balanced
     weights in the CDL supervision head's cross-entropy. Training only (a loss
     weighting; no parameter or checkpoint key changes).
@@ -292,10 +286,7 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
                 "target or both"
             )
         config.patch_whiten_target_mode = mode
-    if self_target_at() is not None:
-        config.aux_target_head_dim = (
-            encoder.output_embedding_size or encoder.embedding_size
-        )
+    warn_removed_options()
     if pheno_target_on():
         from olmoearth_pretrain.train.lean.phenology import PHENO_DIM
 
@@ -499,15 +490,22 @@ def apply_sup_class_balance(config: LatentMIMConfig) -> LatentMIMConfig:
     return config
 
 
-def self_target_at() -> float | None:
-    """``FR_SELF_TARGET_AT``: the self-snapshot target's switch progress (unset/off: None)."""
-    value = os.environ.get("FR_SELF_TARGET_AT", "").strip()
-    if value.lower() in ("", "off", "none"):
-        return None
-    at = float(value)
-    if not 0.0 <= at < 1.0:
-        raise ValueError(f"FR_SELF_TARGET_AT must be in [0, 1), got {value!r}")
-    return at
+# Options of features removed in the code-review cleanup (recorded as no gain; git tag
+# fr-pre-cleanup has their code): setting one only logs a warning, so that evals of old
+# runs, whose environment may still name them, rebuild the same model (each was
+# training-only: the old checkpoints load without it).
+REMOVED_OPTIONS = {"FR_SELF_TARGET_AT": "the self-snapshot deep target"}
+
+
+def warn_removed_options() -> None:
+    """Log a warning for each :data:`REMOVED_OPTIONS` variable set (to anything on)."""
+    for name, what in REMOVED_OPTIONS.items():
+        raw = os.environ.get(name)
+        if raw is not None and not env_is_off(raw):
+            logger.warning(
+                f"{name}={raw!r} is ignored: {what} was removed (code review S3; git "
+                "tag fr-pre-cleanup has it)"
+            )
 
 
 def pheno_target_on() -> bool:

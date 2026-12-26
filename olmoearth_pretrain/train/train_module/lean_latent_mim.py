@@ -123,27 +123,8 @@ its ``n`` valid tokens, a cost offset (the supervision heads read the map pixels
 the masks, so they are unchanged). With ``f = 0`` and ``g = 1`` the step is exactly the
 one before the options.
 
-Opt-in self-snapshot deep target (``self_target_at = f``, default None: off; recipes:
-``FR_SELF_TARGET_AT``; :mod:`~olmoearth_pretrain.train.lean.self_target`): once the
-wall-clock training progress (:func:`~olmoearth_pretrain.train.time_budget.time_budget_progress`)
-reaches ``f``, the online encoder's weights are copied into a frozen snapshot encoder,
-and from that step on the model's ``aux_target_head`` maps the decoder's prediction of
-every decoded S2/S1/Landsat token to the snapshot's (instance-normalized) output token
-computed from the unmasked input; the term, weighted ``self_target_weight``, is added to
-every v1.3 loss (:meth:`LeanLatentMIMTrainModule._self_target_term`). It runs after the
-forward and v1.3 losses (``_forward_and_losses``, untouched: with ``compile_glue`` the
-self step reuses the base step's compiled graph, no second compile per bucket), as
-eager glue around the snapshot's per-block compiled blocks, inside the step's CUDA
-graph. Each bucket has a second step with the term ("self" variant; the same static
-inputs, its own graph and metric vector), captured with the others before step 1
-(``self_target_capture="startup"``) or on the bucket's first step after the switch
-(``"switch"``); the switch copies the online weights into the snapshot's (persistent)
-weights in place and changes which graph replays. Before the switch the head gets no
-gradient (``grad=None``: the optimizer skips it), so the steps are those of the run
-without the option. The logged ``train/<total loss>`` stays the v1.3 losses (the term
-is logged unweighted as ``self_target/loss``), and every step logs
-``self_target/active``. The snapshot is not part of the model (nor of checkpoints); the
-head is (``LatentMIMConfig.aux_target_head_dim``).
+The self-snapshot deep target (``self_target_at``, ``FR_SELF_TARGET_AT``), recorded as no
+gain, was removed in the code-review cleanup (its code: git tag ``fr-pre-cleanup``).
 
 Opt-in nonlinear-phenology target (``pheno_target``, default off; recipes:
 ``FR_PHENO_TARGET``; :mod:`~olmoearth_pretrain.train.lean.phenology`): the batch also
@@ -241,8 +222,8 @@ from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from olmoearth_pretrain.data.lean_loader import LeanBatch, LeanDataLoader, LeanRawBatch
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue, _modalities
-from olmoearth_pretrain.nn.flexi_vit import Encoder, TokensAndMasks
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, MaskValue
+from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
 from olmoearth_pretrain.nn.pixel_targets import multilook_db
 from olmoearth_pretrain.train.lean.buckets import (
@@ -300,23 +281,9 @@ from olmoearth_pretrain.train.lean.phenology import (
     PhenologyTargets,
     masked_mse,
 )
-from olmoearth_pretrain.train.lean.self_target import (
-    SELF_TARGET_CAPTURES,
-    SELF_TARGET_LOSSES,
-    SELF_TARGET_NORMS,
-    build_snapshot_encoder,
-    decoded_rows,
-    instance_norm_stats,
-    rows_mse,
-    snapshot_copy_pairs,
-)
 from olmoearth_pretrain.train.loss import ModalityPatchDiscriminationMaskedNegativesVec
 from olmoearth_pretrain.train.masking import RandomTimeWithDecodeMaskingStrategy
-from olmoearth_pretrain.train.time_budget import (
-    TimeBudgetCallback,
-    seconds_since_job_start,
-    time_budget_progress,
-)
+from olmoearth_pretrain.train.time_budget import seconds_since_job_start
 from olmoearth_pretrain.train.train_module.latent_mim import (
     LatentMIMTrainModule,
     LatentMIMTrainModuleConfig,
@@ -569,29 +536,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         map_decode_frac: Partial map decoding (changes training; default 1, off): each
             decode-only modality decodes a random ``ceil(g * n)`` of a sample's ``n``
             valid tokens (drawn after the other mask draws); smaller bounds.
-        self_target_at: Self-snapshot deep target (changes training after the switch;
-            default None, off; see the module docstring and
-            :mod:`~olmoearth_pretrain.train.lean.self_target`): the wall-clock training
-            progress in ``[0, 1)`` (the ``TimeBudgetCallback``'s, published after each
-            step) at which the online encoder is copied into the frozen snapshot and
-            the term starts (0: from the first step). Needs the model built with
-            ``aux_target_head_dim`` = the encoder's output width (the recipes'
-            ``FR_SELF_TARGET_AT`` sets both).
-        self_target_weight: Weight of the term (added to the v1.3 losses).
-        self_target_depth: Snapshot blocks kept (None: all): the target layer.
-        self_target_layer_avg: Target = mean of the last this many kept blocks' outputs,
-            each layer-normalized without affine (data2vec); 1: the encoder's final norm
-            of the last kept block.
-        self_target_norm: ``"instance"`` (each channel standardized over each sample's
-            valid tokens of the modality; data2vec 2.0) or ``"none"``.
-        self_target_loss: ``"pd"`` (patch discrimination, as the base loss) or ``"mse"``.
-        self_target_tau: The patch discrimination's temperature.
-        self_target_batch_frac: The term on the first ``round(f * B)`` samples of each
-            step's ``B`` only (at least 1; the batch order is random): the snapshot
-            forward, its main cost, shrinks with it. 1.0 (default): every sample.
-        self_target_capture: ``"startup"`` (capture the self steps' graphs with the
-            others, before step 1) or ``"switch"`` (each on its bucket's first step
-            after the switch). Either way the compile and capture time is in the budget.
         pheno_target: Nonlinear-phenology target (changes training; default False; see
             the module docstring and :mod:`~olmoearth_pretrain.train.lean.phenology`).
             Needs the model built with ``pheno_head_dim = PHENO_DIM`` and a loader with
@@ -682,15 +626,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     decode_unused: float = 0.0
     decode_unused_kind: str = "both"
     map_decode_frac: float = 1.0
-    self_target_at: float | None = None
-    self_target_weight: float = 1.0
-    self_target_depth: int | None = None
-    self_target_layer_avg: int = 1
-    self_target_norm: str = "instance"
-    self_target_loss: str = "pd"
-    self_target_tau: float = 0.1
-    self_target_batch_frac: float = 1.0
-    self_target_capture: str = "startup"
     pheno_target: bool = False
     pheno_weight: float = 0.3
     pheno_stats: str | None = None
@@ -734,10 +669,6 @@ class _BucketState:
     graph: torch.cuda.CUDAGraph | None = None
     # graph_owned_grads: the gradients the step's backward produced (the graph's own).
     grads: list[Tensor] | None = None
-    # The self-snapshot target's step (its inputs are the base step's) and the
-    # parameters its backward gives gradients (None: the first bucket's).
-    self_target: bool = False
-    grad_params: list[nn.Parameter] | None = None
     # async_input_copy: inputs copied (side stream) / last replay done (main stream).
     inputs_ready: Any = None
     replayed: Any = None
@@ -802,15 +733,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         decode_unused: float = 0.0,
         decode_unused_kind: str = "both",
         map_decode_frac: float = 1.0,
-        self_target_at: float | None = None,
-        self_target_weight: float = 1.0,
-        self_target_depth: int | None = None,
-        self_target_layer_avg: int = 1,
-        self_target_norm: str = "instance",
-        self_target_loss: str = "pd",
-        self_target_tau: float = 0.1,
-        self_target_batch_frac: float = 1.0,
-        self_target_capture: str = "startup",
         pheno_target: bool = False,
         pheno_weight: float = 0.3,
         pheno_stats: str | None = None,
@@ -847,24 +769,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 "the lean train module masks on the GPU with the random_time_with_decode "
                 f"rules; got {type(self.masking_strategy).__name__}"
             )
-        # Before any of the options below patch the encoder: the snapshot is a copy.
-        self._init_self_target(
-            self_target_at,
-            self_target_weight,
-            self_target_depth,
-            self_target_layer_avg,
-            self_target_norm,
-            self_target_loss,
-            self_target_tau,
-            self_target_batch_frac,
-            self_target_capture,
-            compile_blocks=bool(kwargs.get("compile_model"))
-            and torch.cuda.is_available(),
-            unsupported={
-                "num_views=2": num_views != 1,
-                "compile_static_forward": compile_static_forward,
-            },
-        )
         self.cuda_graphs = cuda_graphs and self.device.type == "cuda"
         self.truncate_loss_to_decoded = truncate_loss_to_decoded
         self.graph_warmup_steps = graph_warmup_steps
@@ -1330,92 +1234,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             f"{coarse_w.min():.2f}..{coarse_w.max():.2f}"
         )
 
-    def _init_self_target(
-        self,
-        at: float | None,
-        weight: float,
-        depth: int | None,
-        layer_avg: int,
-        norm: str,
-        loss: str,
-        tau: float,
-        batch_frac: float,
-        capture: str,
-        compile_blocks: bool,
-        unsupported: dict[str, bool],
-    ) -> None:
-        """Check the self-snapshot target settings; with it on, build the snapshot."""
-        self.self_target_at = at
-        self.self_target_weight = float(weight)
-        self.self_target_norm = norm
-        self.self_target_loss = loss
-        self.self_target_capture = capture
-        self.self_target_batch_frac = float(batch_frac)
-        self.snapshot_encoder: Encoder | None = None
-        self._self_target_active = False
-        self._self_states: dict[int, _BucketState] = {}
-        # The model's aux target head (gradients only in the self steps) and, without
-        # graph_owned_grads, its persistent gradient buffers.
-        self._head_params: list[nn.Parameter] = []
-        self._head_ids: frozenset[int] = frozenset()
-        self._head_grads: list[Tensor] | None = None
-        self._snapshot_pairs: tuple[list[Tensor], list[Tensor]] = ([], [])
-        self._self_target_pd: ModalityPatchDiscriminationMaskedNegativesVec | None = (
-            None
-        )
-        if at is None:
-            return
-        if not 0.0 <= at < 1.0:
-            raise ValueError(f"self_target_at must be in [0, 1), got {at}")
-        if norm not in SELF_TARGET_NORMS:
-            raise ValueError(f"self_target_norm must be one of {SELF_TARGET_NORMS}")
-        if loss not in SELF_TARGET_LOSSES:
-            raise ValueError(f"self_target_loss must be one of {SELF_TARGET_LOSSES}")
-        if capture not in SELF_TARGET_CAPTURES:
-            raise ValueError(
-                f"self_target_capture must be one of {SELF_TARGET_CAPTURES}"
-            )
-        if weight <= 0 or tau <= 0:
-            raise ValueError("self_target_weight and self_target_tau must be > 0")
-        if not 0.0 < batch_frac <= 1.0:
-            raise ValueError(
-                f"self_target_batch_frac must be in (0, 1], got {batch_frac}"
-            )
-        for name, on in unsupported.items():
-            if on:
-                raise ValueError(f"the self-snapshot target does not support {name}")
-        encoder = self.model.encoder
-        head = getattr(self.model, "aux_target_head", None)
-        if head is None:
-            raise ValueError(
-                "the self-snapshot target needs the model built with "
-                "aux_target_head_dim (recipes: FR_SELF_TARGET_AT sets it)"
-            )
-        width = encoder.output_embedding_size or encoder.embedding_size
-        linears = [m for m in head.modules() if isinstance(m, nn.Linear)]
-        if not linears or linears[-1].out_features != width:
-            raise ValueError(
-                f"the aux target head must output the encoder's width ({width})"
-            )
-        self.snapshot_encoder = build_snapshot_encoder(
-            encoder, depth, layer_avg, compile_blocks=compile_blocks
-        )
-        self._snapshot_pairs = snapshot_copy_pairs(self.snapshot_encoder, encoder)
-        self._head_params = list(head.parameters())
-        self._head_ids = frozenset(id(p) for p in self._head_params)
-        if loss == "pd":
-            # The base loss's patch discrimination on the S2/S1/Landsat tokens (no
-            # same-target negative masking, which v1.3 applies to the maps only).
-            self._self_target_pd = ModalityPatchDiscriminationMaskedNegativesVec(
-                tau=tau, mask_negatives_for_modalities=[]
-            )
-        blocks = len(self.snapshot_encoder.blocks)
-        logger.info(
-            f"self target: snapshot at progress {at} of {blocks}/{len(encoder.blocks)} "
-            f"blocks (layer average {layer_avg}, norm {norm}, loss {loss}, weight "
-            f"{weight}, batch fraction {batch_frac}, capture {capture})"
-        )
-
     def _enable_compile_glue(self) -> None:
         """``compile_glue``: opaque block stacks and eager draws, then compile the rest."""
         opaque = 0
@@ -1504,8 +1322,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if self.device.type == "cuda" and attention.flash_attn is None:
             raise ValueError("flash_varlen_attention needs flash-attn installed")
         encoder.padded_varlen_attn = True
-        if self.snapshot_encoder is not None:
-            self.snapshot_encoder.padded_varlen_attn = True
 
     def _init_views(
         self,
@@ -1740,13 +1556,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         OlmoEarthTrainModule.pre_train(self)
         if self.trainer.training_complete or self._loader is None:
             return
-        if self.self_target_at is not None and self.self_target_at > 0:
-            callbacks = getattr(self.trainer, "callbacks", {}) or {}
-            if not any(isinstance(c, TimeBudgetCallback) for c in callbacks.values()):
-                logger.warning(
-                    "self target: no TimeBudgetCallback publishes the training "
-                    f"progress, so self_target_at={self.self_target_at} never triggers"
-                )
         if self.capture_all_buckets_in_pre_train:
             self.prepare_all_buckets()
 
@@ -1765,24 +1574,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._loader.prefetch_mock_batches(pending)
         for i in pending:
             self._states[i] = self._warm_up(i)
-        if self.snapshot_encoder is not None and (
-            self.self_target_capture == "startup" or self._self_target_active
-        ):
-            # The self-snapshot target's steps, on the same static inputs.
-            for i in range(len(self._loader.buckets)):
-                if i not in self._self_states:
-                    self._self_states[i] = self._warm_up(i, base=self._states[i])
         warmed = time.monotonic()
-        all_states = [*self._states.values(), *self._self_states.values()]
+        all_states = list(self._states.values())
         if self.cuda_graphs:
             torch.cuda.empty_cache()
             for state in all_states:
                 if state.graph is None:
                     self._capture(state)
-        if not self._self_target_active:
-            self._release_head_grads()
         report = {
-            str(state.bucket) + ("+self" if state.self_target else ""): {
+            str(state.bucket): {
                 "mock_s": state.mock_s,
                 "warmup_s": state.warmup_s,
                 "capture_s": state.capture_s,
@@ -1804,12 +1604,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         return report
 
     def _state(self, bucket_index: int) -> _BucketState:
-        """The bucket's step: after the self-target switch, its self variant."""
-        if self._self_target_active:
-            return self._self_state(bucket_index)
-        return self._base_state(bucket_index)
-
-    def _base_state(self, bucket_index: int) -> _BucketState:
+        """The bucket's step (warmed up and captured on first use)."""
         state = self._states.get(bucket_index)
         if state is None:
             state = self._warm_up(bucket_index)
@@ -1818,48 +1613,27 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._states[bucket_index] = state
         return state
 
-    def _self_state(self, bucket_index: int) -> _BucketState:
-        """The bucket's self-snapshot target step (warmed up and captured on first use)."""
-        state = self._self_states.get(bucket_index)
-        if state is None:
-            state = self._warm_up(bucket_index, base=self._base_state(bucket_index))
-            if self.cuda_graphs:
-                self._capture(state)
-            self._self_states[bucket_index] = state
-        return state
-
-    def _warm_up(
-        self, bucket_index: int, base: _BucketState | None = None
-    ) -> _BucketState:
-        """Static inputs, bounds and eager warm-up steps (compiling) of one bucket.
-
-        ``base``: warm up the bucket's self-snapshot target step instead, on the base
-        step's static inputs.
-        """
+    def _warm_up(self, bucket_index: int) -> _BucketState:
+        """Static inputs, bounds and eager warm-up steps (compiling) of one bucket."""
         assert self._loader is not None
         bucket = self._loader.buckets[bucket_index]
-        if base is not None:
-            state = _BucketState(
-                bucket=bucket, bounds=base.bounds, inputs=base.inputs, self_target=True
-            )
-        else:
-            mock_start = time.monotonic()
-            template = self._loader.get_mock_batch(bucket_index)
-            mock_s = time.monotonic() - mock_start
-            inputs = {
-                k: v.to(self.device, non_blocking=True).clone()
-                for k, v in template.data.tensors().items()
-            }
-            state = _BucketState(
-                bucket=bucket,
-                bounds=self.bounds_for(bucket),
-                inputs=inputs,
-                mock_s=mock_s,
-            )
-            logger.info(
-                f"lean: bucket {bucket} bounds {state.bounds} (mock batch "
-                f"{mock_s:.1f}s, inputs {time.monotonic() - mock_start - mock_s:.1f}s)"
-            )
+        mock_start = time.monotonic()
+        template = self._loader.get_mock_batch(bucket_index)
+        mock_s = time.monotonic() - mock_start
+        inputs = {
+            k: v.to(self.device, non_blocking=True).clone()
+            for k, v in template.data.tensors().items()
+        }
+        state = _BucketState(
+            bucket=bucket,
+            bounds=self.bounds_for(bucket),
+            inputs=inputs,
+            mock_s=mock_s,
+        )
+        logger.info(
+            f"lean: bucket {bucket} bounds {state.bounds} (mock batch "
+            f"{mock_s:.1f}s, inputs {time.monotonic() - mock_start - mock_s:.1f}s)"
+        )
         start = time.monotonic()
         if self.cuda_graphs:
             side = torch.cuda.Stream(device=self.device)
@@ -1872,14 +1646,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         else:
             self._step(state)
         state.warmup_s = time.monotonic() - start
-        if state.self_target:
-            self._check_self_grads(state)
-        else:
-            self._check_grads(bucket)
-        logger.info(
-            f"lean: bucket {bucket}{' (self target)' if state.self_target else ''}: "
-            f"warm-up {state.warmup_s:.1f}s"
-        )
+        self._check_grads(bucket)
+        logger.info(f"lean: bucket {bucket}: warm-up {state.warmup_s:.1f}s")
         return state
 
     def _capture(self, state: _BucketState) -> None:
@@ -1896,19 +1664,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         torch.cuda.synchronize(self.device)
         state.graph = graph
         state.capture_s = time.monotonic() - start
-        logger.info(
-            f"lean: bucket {state.bucket}"
-            f"{' (self target)' if state.self_target else ''}: capture "
-            f"{state.capture_s:.1f}s"
-        )
+        logger.info(f"lean: bucket {state.bucket}: capture {state.capture_s:.1f}s")
 
     def _check_grads(self, bucket: LeanBucket) -> None:
         """Fix the persistent gradient buffers after the first warm-up."""
         params = [p for p in self.model.parameters() if p.requires_grad]
-        # The self-snapshot target's aux head has gradients only in its own steps.
-        with_grad = [
-            p for p in params if p.grad is not None and id(p) not in self._head_ids
-        ]
+        with_grad = [p for p in params if p.grad is not None]
         if self._grad_params is None:
             # Fresh contiguous buffers outside any graph pool (the warm-up's gradients
             # may be views into buffers allocated on the side stream). With
@@ -1936,67 +1697,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 f"first bucket did not, and none for {missing} that it did; every "
                 "bucket must train the same parameters"
             )
-
-    def _check_self_grads(self, state: _BucketState) -> None:
-        """A self-target step trains the first bucket's parameters plus the head.
-
-        Without ``graph_owned_grads``, the head gets persistent gradient buffers too
-        (made after its first warm-up, outside any graph pool).
-        """
-        assert self._grad_params is not None
-        params = [p for p in self.model.parameters() if p.requires_grad]
-        got = {id(p) for p in params if p.grad is not None}
-        want = {id(p) for p in self._grad_params} | self._head_ids
-        if got != want:
-            raise RuntimeError(
-                f"bucket {state.bucket}: the self-target step produced gradients for "
-                f"{len(got - want)} unexpected parameters and none for "
-                f"{len(want - got)} expected ones"
-            )
-        if self._head_grads is None and not self.graph_owned_grads:
-            self._head_grads = [
-                torch.zeros_like(p, memory_format=torch.contiguous_format)
-                for p in self._head_params
-            ]
-            for p, g in zip(self._head_params, self._head_grads):
-                p.grad = g
-        state.grad_params = [*self._grad_params, *self._head_params]
-
-    def _release_head_grads(self) -> None:
-        """Before the switch: the aux head has no gradient, so the optimizer skips it."""
-        for p in self._head_params:
-            p.grad = None
-
-    def start_self_target(self) -> None:
-        """Copy the online encoder into the snapshot; the self-target steps from now on."""
-        if self.snapshot_encoder is None:
-            raise RuntimeError("the self-snapshot target is off (self_target_at None)")
-        if self._self_target_active:
-            return
-        dst, src = self._snapshot_pairs
-        with torch.no_grad():
-            torch._foreach_copy_(dst, src)
-        self._self_target_active = True
-        trainer = getattr(self, "_trainer", None)
-        step = getattr(trainer, "global_step", None)
-        since = seconds_since_job_start()
-        logger.info(
-            f"self target: snapshot of the online encoder taken before step "
-            f"{None if step is None else step + 1} (progress "
-            f"{time_budget_progress():.3f}"
-            + ("" if since is None else f", {since:.0f} s after job start")
-            + f"); {len(self._self_states)} self-target steps prepared"
-        )
-
-    def _maybe_start_self_target(self) -> None:
-        """Switch once the published training progress reaches ``self_target_at``."""
-        at = self.self_target_at
-        if (
-            at is not None
-            and not self._self_target_active
-            and time_budget_progress() >= at
-        ):
-            self.start_self_target()
 
     # ------------------------------------------------------------------ step
 
@@ -2182,24 +1882,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if self._shared_resize is not None:
             # Shared within one step only.
             self._shared_resize.clear()
-        grad_params = (
-            state.grad_params if state.grad_params is not None else self._grad_params
-        )
+        grad_params = self._grad_params
         if self.graph_owned_grads:
             # The backward writes fresh gradients (no zero fill, no accumulate).
             for p in grad_params or []:
                 p.grad = None
-            if state.self_target:
-                for p in self._head_params:
-                    p.grad = None
         elif self._grads and self.grad_accum_steps == 1:
             torch._foreach_zero_(self._grads)
-        if state.self_target and self._head_grads is not None:
-            # The aux head's persistent buffers (without graph_owned_grads).
-            for p, g in zip(self._head_params, self._head_grads):
-                p.grad = g
-            if self.grad_accum_steps == 1:
-                torch._foreach_zero_(self._head_grads)
         bucket = state.bucket
         inputs = state.inputs
         raw = {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")}
@@ -2253,7 +1942,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             else contextlib.nullcontext()
         )
         contrast: tuple[Tensor, Tensor] | None = None
-        self_term: Tensor | None = None
         aux_out: list[Any] = []
         try:
             with attention:
@@ -2270,10 +1958,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                     else:
                         loss, latent, decoded, extra_metrics, aux_out = (
                             self._aux_forward(sample, state, aux_targets, inputs)
-                        )
-                    if state.self_target:
-                        self_term = self._self_target_term(
-                            sample, decoded, state.bounds, bucket.patch_size
                         )
                 else:
                     loss, latent, extra_metrics, contrast = self._views_forward(
@@ -2293,10 +1977,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             loss = loss + self.contrast_weight * contrast_loss
             metrics[f"train/contrast_{self.view_contrast}"] = contrast_loss.detach()
             metrics[f"contrast/{self.view_contrast}_top1"] = contrast_top1
-        if self_term is not None:
-            # Logged unweighted.
-            loss = loss + self.self_target_weight * self_term
-            metrics["self_target/loss"] = self_term.detach()
         for aux, out in zip(self.aux_terms, aux_out):
             # Each head's weighted term(s) join the loss; logged unweighted.
             loss, aux_metrics = aux.add_to_loss(loss, out)
@@ -2645,105 +2325,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 only = only & ~encoded(unit.modality)
         return only.float().mean()
 
-    def _self_target_term(
-        self,
-        sample: MaskedOlmoEarthSample,
-        decoded: TokensAndMasks,
-        bounds: TokenBounds,
-        patch_size: int,
-    ) -> Tensor:
-        """The self-snapshot target term (unweighted), summed over S2/S1/Landsat.
-
-        The frozen snapshot encodes the step's batch unmasked (every present token of
-        the encodable modalities visible, the decode-only maps left out; the bucket's
-        static bound on the tokens) under the model's autocast and without gradients.
-        Per modality, the decoded tokens (``decoded``'s masks: after the v1.3 forward's
-        target restrictions) are gathered (the modality's decode bound of them, decoded
-        first): the aux target head maps the decoder's predictions there, and the
-        target is the snapshot's output token, instance-normalized with statistics over
-        all the sample's valid tokens of the modality (``self_target_norm``). Scored as
-        ``self_target_loss`` (the patch discrimination over each sample's decoded
-        tokens, or their mean squared error), the modalities' terms summed. With
-        ``self_target_batch_frac < 1``, on the batch's first samples only.
-        """
-        snapshot = self.snapshot_encoder
-        head = self.model.aux_target_head
-        assert snapshot is not None and head is not None
-        rows = decoded.batch_size
-        keep = max(1, round(self.self_target_batch_frac * rows))
-        if keep < rows:
-            sample = type(sample)(
-                **{
-                    k: v[:keep] if v is not None else None
-                    for k, v in sample._asdict().items()
-                }
-            )
-            decoded = TokensAndMasks(
-                **{
-                    k: v[:keep] if v is not None else None
-                    for k, v in decoded._asdict().items()
-                }
-            )
-        encodable = {unit.modality for unit in self._encodable}
-        names = [n for n in _modalities(sample) if n in encodable]
-        unmasked = sample.unmask()
-        dropped: dict[str, None] = {}
-        for name in _modalities(unmasked):
-            if name not in encodable:
-                dropped[name] = None
-                dropped[MaskedOlmoEarthSample.get_masked_modality_name(name)] = None
-        target_input = type(unmasked)(**{**unmasked._asdict(), **dropped})
-        device_type = torch.device(self.device).type
-        autocast = torch.autocast(
-            device_type,
-            dtype=self.autocast_precision,
-            enabled=self.autocast_precision is not None,
-        )
-        with torch.no_grad():
-            with autocast:
-                output = snapshot(
-                    target_input,
-                    patch_size=patch_size,
-                    max_length=sum(bounds.tokens_per_modality[n] for n in names),
-                )
-        snapshot_tokens = output["tokens_and_masks"]
-        total: Tensor | None = None
-        for name in names:
-            mask_name = MaskedOlmoEarthSample.get_masked_modality_name(name)
-            tokens = getattr(snapshot_tokens, name)
-            batch_size, dim = tokens.shape[0], tokens.shape[-1]
-            tokens = tokens.reshape(batch_size, -1, dim).float()
-            masks = getattr(decoded, mask_name).reshape(batch_size, -1)
-            bound = (
-                bounds.decoded_per_modality[name]
-                if self.truncate_loss_to_decoded
-                else masks.shape[1]
-            )
-            order = decoded_rows(masks, bound)
-            targets = tokens.gather(1, order[..., None].expand(-1, -1, dim))
-            if self.self_target_norm == "instance":
-                valid = getattr(snapshot_tokens, mask_name).reshape(batch_size, -1)
-                mean, rstd = instance_norm_stats(
-                    tokens, valid != MaskValue.MISSING.value
-                )
-                targets = (targets - mean) * rstd
-            preds = getattr(decoded, name)
-            preds = preds.reshape(batch_size, -1, preds.shape[-1])
-            preds = preds.gather(1, order[..., None].expand(-1, -1, preds.shape[-1]))
-            with autocast:
-                preds = head(preds)
-            row_masks = masks.gather(1, order)
-            with torch.autocast(device_type, enabled=False):
-                if self._self_target_pd is not None:
-                    value = self._self_target_pd._compute_modality_loss_parallel(
-                        preds.float(), row_masks, targets, name
-                    )
-                else:
-                    value = rows_mse(preds.float(), targets, row_masks)
-            total = value if total is None else total + value
-        assert total is not None
-        return total
-
     def _views_forward(
         self, sample: MaskedOlmoEarthSample, state: _BucketState
     ) -> tuple[
@@ -2838,7 +2419,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
         if not dry_run:
             self.update_target_encoder()
-            self._maybe_start_self_target()
         self.model.train()
         state, values = self._run_batch(data, dry_run)
         if dry_run:
@@ -2847,9 +2427,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         for i, name in enumerate(state.metric_names):
             reduce_type = ReduceType.mean if name.startswith("train/") else None
             self.trainer.record_metric(name, values[i], reduce_type)
-        if self.self_target_at is not None:
-            # Host value: whether this step had the self-snapshot target.
-            self.trainer.record_metric("self_target/active", float(state.self_target))
         loader = self._loader
         if loader is not None and loader.dataset.loading:
             # Background RAM load still running: its progress (host value).
@@ -2925,16 +2502,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if self.async_input_copy:
                 state.replayed.record(torch.cuda.current_stream(self.device))
             if self.graph_owned_grads:
-                grad_params = (
-                    state.grad_params
-                    if state.grad_params is not None
-                    else self._grad_params
-                )
-                assert grad_params is not None and state.grads is not None
-                for p, g in zip(grad_params, state.grads):
-                    p.grad = g
-            elif state.self_target and self._head_grads is not None:
-                for p, g in zip(self._head_params, self._head_grads):
+                assert self._grad_params is not None and state.grads is not None
+                for p, g in zip(self._grad_params, state.grads):
                     p.grad = g
         else:
             self._step(state)
@@ -2981,10 +2550,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 f"steps {k} per optimizer step"
             )
         state = self._state(data.bucket_index)
-        if not state.self_target:
-            # (No-op without the option.) A self step's warm-up may have left the aux
-            # head gradients; before the switch the optimizer must skip it.
-            self._release_head_grads()
         if k == 1:
             self._replay(state, data.tensors())
             if dry_run:
@@ -2993,8 +2558,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             return state, state.out.clone()
         assert self._grads is not None
         torch._foreach_zero_(self._grads)
-        if state.self_target and self._head_grads is not None:
-            torch._foreach_zero_(self._head_grads)
         total: Tensor | None = None
         for tensors in data.microbatches():
             self._replay(state, tensors)
