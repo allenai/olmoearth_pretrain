@@ -745,10 +745,8 @@ def country_buffer_mask(
     return shapely.contains_xy(grown, lon, lat)
 
 
-def load_evaldist(
-    path: str, parent_meta: dict, required: list[str]
-) -> tuple[np.ndarray, dict]:
-    """The eval-distance layer of a set; checks parent, rows and columns."""
+def check_evaldist(path: str, parent_meta: dict, required: list[str]) -> dict:
+    """The eval-distance layer's meta.json; checks parent, rows and columns."""
     meta = json.load(open(os.path.join(path, "meta.json")))
     if meta["parent_build_id"] != parent_meta["build_id"]:
         raise ValueError(f"{path}: parent_build_id {meta['parent_build_id']} != parent")
@@ -761,6 +759,14 @@ def load_evaldist(
         raise ValueError(
             f"{path}: no column for {missing} (need the 9-column EVD-v2 layer)"
         )
+    return meta
+
+
+def load_evaldist(
+    path: str, parent_meta: dict, required: list[str]
+) -> tuple[np.ndarray, dict]:
+    """The eval-distance layer of a set (:func:`check_evaldist`) and its array."""
+    meta = check_evaldist(path, parent_meta, required)
     arr = np.load(os.path.join(path, meta["array"]["file"]), mmap_mode="r")
     return np.asarray(arr), meta
 
@@ -1347,9 +1353,12 @@ def main() -> None:
         sets.append(
             (name, parent, out, evaldist.get(name, parent.rstrip("/") + "_evaldist"))
         )
-    for _, _, out, _ in sets:
+    required = sorted(json.load(open(args.eval_windows)))
+    for _, parent, out, ed in sets:
         if os.path.exists(out) and any(os.scandir(out)):
             raise FileExistsError(f"{out} exists and is not empty")
+        # Fail before writing anything if an eval-distance layer is not ready.
+        check_evaldist(ed, json.load(open(os.path.join(parent, "meta.json"))), required)
 
     t0 = time.time()
     rasters = {}
