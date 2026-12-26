@@ -85,6 +85,8 @@ OFF_STEP_CASES = [
     ("ps2_g4_t12_q2", "c0_block3_s2only"),
     ("ps2_g4_t12_q2_f0.6_all", "c0_block3_s2only"),
 ]
+# Intra-op threads of the step digests (see off_step_digests).
+DIGEST_THREADS = 4
 STEP_FLAGS: dict[str, dict[str, Any]] = {
     "c0": dict(C0_FLAGS),
     "c0_block3_s2only": {**C0_FLAGS, "time_block": 3, "s2_only_prob": 0.5},
@@ -94,7 +96,8 @@ STEP_FLAGS: dict[str, dict[str, Any]] = {
 # josiah/fast-recipe head this branch starts from), computed with the helpers below:
 # the token masks and the draw after them per OFF_MASK_CASES entry, the bounds of every
 # bucket of every preset (plus three extra buckets), and one lean step (metric names,
-# values, named gradients) per OFF_STEP_CASES entry.
+# values, named gradients; DIGEST_THREADS intra-op threads, full fp32 matmuls) per
+# OFF_STEP_CASES entry.
 GOLDEN_MASKS = {
     (4, 12, 0, 0.0, False): "4e78a4254a3662e0",
     (4, 12, 0, 0.0, True): "c0b166e19c680d2f",
@@ -109,12 +112,12 @@ GOLDEN_MASKS = {
 }
 GOLDEN_BOUNDS = "3a0c4f86740dbe3e"
 GOLDEN_STEPS = {
-    ("ps1_g4_t12_q1", "c0"): "b69cbc5effd15f99",
-    ("ps3_g8_t6_q3", "c0"): "f90ece3fdd424b6d",
-    ("ps4_g4_t12_q1_f0.6_all", "c0"): "fe39fa9ac61a2964",
-    ("ps4_g16_t2_q4_f0.25@wide", "c0"): "eaa1c380413f04ab",
-    ("ps2_g4_t12_q2", "c0_block3_s2only"): "be5f664696c135b5",
-    ("ps2_g4_t12_q2_f0.6_all", "c0_block3_s2only"): "de03173fe711b78b",
+    ("ps1_g4_t12_q1", "c0"): "5989d329b901c471",
+    ("ps3_g8_t6_q3", "c0"): "f61f8df35fcbb79c",
+    ("ps4_g4_t12_q1_f0.6_all", "c0"): "33d910b70e51edde",
+    ("ps4_g16_t2_q4_f0.25@wide", "c0"): "acad68397b46fa6f",
+    ("ps2_g4_t12_q2", "c0_block3_s2only"): "2abc36888534fc37",
+    ("ps2_g4_t12_q2_f0.6_all", "c0_block3_s2only"): "f8d27597212beb89",
 }
 # The options at their off values (a non-default kind too: it must not matter).
 OFF_MODULE_OPTIONS: dict[str, Any] = {
@@ -225,21 +228,34 @@ def step_digest(module: Any, batch: Any, index: int) -> str:
 def off_step_digests(
     dirs: tuple[Path, Path], **options: Any
 ) -> dict[tuple[str, str], str]:
-    """Step digests of :data:`OFF_STEP_CASES` (``options``: extra module flags)."""
+    """Step digests of :data:`OFF_STEP_CASES` (``options``: extra module flags).
+
+    With :data:`DIGEST_THREADS` intra-op threads (CPU reductions split by the thread
+    count, so the bits depend on it, not on the machine's core count, here) and full
+    fp32 matmuls (set after the module build: the recipe imports set "medium").
+    """
     loader = preset_loader(dirs, PRESET)
     names = [str(b) for b in loader.buckets]
     out = {}
-    for flags_name in dict.fromkeys(f for _, f in OFF_STEP_CASES):
-        (module,) = lean_modules(loader, {**STEP_FLAGS[flags_name], **options})
-        for bucket_name, f in OFF_STEP_CASES:
-            if f != flags_name:
-                continue
-            index = names.index(bucket_name)
-            batch = forced_batch(loader, index, step=1)
-            out[(bucket_name, flags_name)] = step_digest(module, batch, index)
-            assert not any(
-                n.startswith("pd_kind") for n in module._states[index].metric_names
-            )
+    threads = torch.get_num_threads()
+    precision = torch.get_float32_matmul_precision()
+    torch.set_num_threads(DIGEST_THREADS)
+    try:
+        for flags_name in dict.fromkeys(f for _, f in OFF_STEP_CASES):
+            (module,) = lean_modules(loader, {**STEP_FLAGS[flags_name], **options})
+            torch.set_float32_matmul_precision("highest")
+            for bucket_name, f in OFF_STEP_CASES:
+                if f != flags_name:
+                    continue
+                index = names.index(bucket_name)
+                batch = forced_batch(loader, index, step=1)
+                out[(bucket_name, flags_name)] = step_digest(module, batch, index)
+                assert not any(
+                    n.startswith("pd_kind") for n in module._states[index].metric_names
+                )
+    finally:
+        torch.set_num_threads(threads)
+        torch.set_float32_matmul_precision(precision)
     return out
 
 
