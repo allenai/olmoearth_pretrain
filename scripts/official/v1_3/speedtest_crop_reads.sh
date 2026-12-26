@@ -7,8 +7,10 @@
 #   2. baseline: the v1.3 recipe (scripts/official/v1_3/base.py, whole-forward compile)
 #      on the plain copy with the full read, STEPS steps.
 #   3. crop16: the same on the 16x16 copy with --dataset.read_crop_only=true.
-# Checkpoints are saved every 250 steps as in a full run, so each arm shows whether its
-# data queue drains between saves. W&B project josiahs_v1_3_profile.
+# Ephemeral checkpoints follow base.py (every 2,500 steps since #695). The 2026-12-18 test
+# saved every 250 steps, as full runs then did, to show whether each arm's data queue drains
+# between saves: pass --trainer.callbacks.checkpointer.ephemeral_save_interval=250 for that.
+# W&B project josiahs_v1_3_profile.
 set -uo pipefail
 STEPS=${STEPS:-12000}
 STAMP=${STAMP:-$(date -u +%Y%m%d)}
@@ -48,6 +50,7 @@ run_arm() {
   echo "=== $arm end $(date -u +%FT%TZ) rc=$?"
 }
 
-run_arm baseline orig
+# The baseline reads whole arrays; base.py reads only the crop by default.
+run_arm baseline orig --dataset.read_crop_only=false
 run_arm crop16 c16 --dataset.read_crop_only=true
 echo "=== done $(date -u +%FT%TZ)"
