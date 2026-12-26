@@ -1173,6 +1173,50 @@ def test_builder_gaps_and_reads(tmp_path: Path) -> None:
     assert check["not_daily_from_first"] == []
 
 
+def test_window_cache_of_a_limited_run_is_never_reused(tmp_path: Path) -> None:
+    """A --limit-windows table lives at its own path and only serves the same limit."""
+    path = str(tmp_path / "era5_windows.npz")
+    assert builder.window_cache_path(path, 0) == path
+    limited = builder.window_cache_path(path, 5)
+    assert limited == str(tmp_path / "era5_windows.limit5.npz")
+    keys = np.array([[32631, 5, -7], [32631, 6, -7]])
+    n, d = len(keys), len(builder.FEATURE_NAMES)
+    table = dict(
+        status=np.array([builder.OK, builder.READ_ERROR], np.int8),
+        first=np.zeros(n, np.int64),
+        filled=np.zeros(n, np.int32),
+        feats=np.zeros((n, d), np.float32),
+        monthly=np.zeros((n, len(builder.ERA5_VARS), 12), np.float32),
+    )
+
+    def save(where: str, limit: int, names: list[str] = builder.FEATURE_NAMES) -> None:
+        np.savez(
+            where,
+            keys=keys,
+            feature_names=np.array(names),
+            era5_vars=np.array(builder.ERA5_VARS),
+            info=np.array(json.dumps({"limit_windows": limit})),
+            **table,
+        )
+
+    assert builder.load_window_cache(path, keys, 0) is None
+    save(limited, 5)
+    got = builder.load_window_cache(limited, keys, 5)
+    assert got is not None and got[1]["limit_windows"] == 5
+    np.testing.assert_array_equal(got[0]["status"], table["status"])
+    # The same table under the full build's path (e.g. an old test run) is refused.
+    save(path, 5)
+    with pytest.raises(SystemExit, match="limit-windows 5"):
+        builder.load_window_cache(path, keys, 0)
+    save(path, 0)
+    assert builder.load_window_cache(path, keys, 0) is not None
+    with pytest.raises(SystemExit, match="other windows"):
+        builder.load_window_cache(path, keys[:1], 0)
+    save(path, 0, names=[*builder.FEATURE_NAMES[:-1], "other"])
+    with pytest.raises(SystemExit, match="other windows or features"):
+        builder.load_window_cache(path, keys, 0)
+
+
 # ------------------------------------------------------------------ the built layers
 
 SETS = ["fr_c32", "fr_c64", "fr_c32x2"]

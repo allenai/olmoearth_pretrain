@@ -61,7 +61,11 @@ imported)::
         --window-cache <dir>/era5_windows.npz [--procs 16 --threads 12]
 
 ``--window-cache``: the per-window feature table (read once, ~285k windows); reused if
-it exists, so building another set later reads no ERA5 file.
+it exists, so building another set later reads no ERA5 file. A table built with
+``--limit-windows k`` (a test run: every window past the first k is invalid) is saved
+as ``<cache>.limit<k>.npz`` instead (:func:`window_cache_path`), and a table is reused
+only by a run with the same limit (:func:`load_window_cache`), so a full build never
+reads a test run's table.
 """
 
 from __future__ import annotations
@@ -512,6 +516,41 @@ def normalization(
     return mean, np.sqrt(np.maximum(var, 1e-12)), int(total)
 
 
+def window_cache_path(path: str, limit_windows: int) -> str:
+    """The window table's path: ``path``, or ``<path stem>.limit<k>.npz`` for a test run."""
+    if not limit_windows:
+        return path
+    stem = path[: -len(".npz")] if path.endswith(".npz") else path
+    return f"{stem}.limit{limit_windows}.npz"
+
+
+def load_window_cache(
+    path: str, keys: np.ndarray, limit_windows: int
+) -> tuple[dict[str, np.ndarray], dict[str, Any]] | None:
+    """A saved window table (its arrays and info) if ``path`` exists, else None.
+
+    Refused (SystemExit) if it was built for other windows or features, or with
+    another ``--limit-windows`` than this run's (a test table marks every window past
+    its limit invalid: a full build would write zero targets for those rows).
+    """
+    if not os.path.exists(path):
+        return None
+    cache = dict(np.load(path))
+    if not np.array_equal(cache["keys"], keys) or list(cache["feature_names"]) != list(
+        FEATURE_NAMES
+    ):
+        raise SystemExit(f"{path} was built for other windows or features")
+    info = json.loads(str(cache["info"]))
+    built_limit = int(info.get("limit_windows") or 0)
+    if built_limit != limit_windows:
+        raise SystemExit(
+            f"{path} was built with --limit-windows {built_limit}, this run has "
+            f"{limit_windows}: delete it or give another --window-cache"
+        )
+    table = {k: cache[k] for k in ("status", "first", "filled", "feats", "monthly")}
+    return table, info
+
+
 def main() -> None:
     """Read the windows (or the cache), then write each set's row layers."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -547,17 +586,10 @@ def main() -> None:
     sample_window = sample_window.reshape(-1)
     print(f"{len(sample_keys)} H5 samples in {len(keys)} windows", flush=True)
 
-    if os.path.exists(a.window_cache):
-        cache = dict(np.load(a.window_cache))
-        if (
-            not np.array_equal(cache["keys"], keys)
-            or list(cache["feature_names"]) != FEATURE_NAMES
-        ):
-            raise SystemExit(
-                f"{a.window_cache} was built for other windows or features"
-            )
-        table = {k: cache[k] for k in ("status", "first", "filled", "feats", "monthly")}
-        cache_info = json.loads(str(cache["info"]))
+    a.window_cache = window_cache_path(a.window_cache, a.limit_windows)
+    cached = load_window_cache(a.window_cache, keys, a.limit_windows)
+    if cached is not None:
+        table, cache_info = cached
         print(f"window table from {a.window_cache}", flush=True)
     else:
         todo = keys if not a.limit_windows else keys[: a.limit_windows]
