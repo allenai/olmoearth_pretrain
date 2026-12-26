@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import lean_common as lc  # noqa: E402
+import recipe_common as rc  # noqa: E402
 from recipe_common import v13  # noqa: E402
 
 from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
@@ -28,8 +29,10 @@ WARMUP = 2000
 
 
 def build_model_config(common: CommonComponents):
-    """The v1.3 model (ViT-B)."""
-    return v13.build_model_config(common)
+    """The v1.3 model (ViT-B), with the environment's opt-in heads (EuroCrops, ...)."""
+    return rc.build_v13_sized_model_config(
+        common, v13.ENCODER_SIZE_NAME, v13.POOLER_DIM
+    )
 
 
 def build_train_module_config(common: CommonComponents):
