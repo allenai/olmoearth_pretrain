@@ -11,6 +11,20 @@ Example::
 
     python -m olmoearth_pretrain.dataset.build_compact_crops --source SRC_H5_DIR
         --out OUT_DIR --num-rows 650000 --crop-px 32 --workers 64
+
+Opt-in (default off; without them the build is the one before they existed):
+
+* ``--plan-file PLAN.npz``: the rows' source samples (``source_index``) and windows
+  (``crop_hw``, top-left pixels in the tile) come from this file instead of the seeded
+  draw (e.g. windows chosen from the labels, ``scripts/fast_recipe/build_eucrop.py``).
+* ``--sub-out DIR --sub-crop-px P``: from the same reads, also write a second set of
+  ``P`` px windows (the plan's ``sub_crop_hw``, each inside its row's window), row for
+  row (needs ``--plan-file``). Its ``meta.json`` names the main set (``sub_of``).
+* ``--raw-side NAME``: also store the crop of the H5 dataset ``NAME`` (a single-band
+  static map that is not a modality, e.g. ``eurocrops``) in its source dtype as
+  ``raw_side/NAME.npy`` ``(rows, crop, crop, 1, 1)`` with ``raw_side/NAME_present.npy``
+  (in both sets). It is not a modality: loaders do not read it; side-layer builders
+  derive training-only labels from it.
 """
 
 from __future__ import annotations
@@ -49,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 PLAN_FNAME = "plan.npz"
 PARTS_DIRNAME = "parts"
+RAW_SIDE_DIRNAME = "raw_side"
 
 # The v1.3 training modalities: the encoded multitemporal ones and the decode-only maps.
 DEFAULT_MODALITIES = [
@@ -76,6 +91,8 @@ SOURCE_DTYPES = {
 }
 # Narrower stored dtypes. Each value is checked to convert back exactly (rows that do
 # not are marked invalid), except float16, whose rounding error is recorded instead.
+# Source dtypes of the H5 datasets --raw-side may store (others: float32).
+RAW_SIDE_DTYPES = {"eurocrops": "uint16"}
 DEFAULT_STORAGE_DTYPES = {
     Modality.SENTINEL1.name: "float16",
     Modality.SRTM.name: "int16",
@@ -161,8 +178,14 @@ def _read_sample(
     bufs: dict[str, np.ndarray],
     index: dict[str, np.ndarray],
     stats: dict[str, Any],
+    raw: dict[str, np.ndarray] | None = None,
+    raw_present: dict[str, np.ndarray] | None = None,
 ) -> str | None:
-    """Read one sample's crop into row k of the chunk buffers; an error string if invalid."""
+    """Read one sample's crop into row k of the chunk buffers; an error string if invalid.
+
+    ``raw`` / ``raw_present`` (``--raw-side``): buffers for the crops of further H5
+    datasets, stored as they are.
+    """
     crop_px: int = _JOB["crop_px"]
     tile_px: int = _JOB["tile_px"]
     layouts: list[_ModalityLayout] = _JOB["layouts"]
@@ -230,6 +253,15 @@ def _read_sample(
                     return f"{layout.name}: no mask and {num_steps} timesteps"
                 bufs[layout.name][k] = converted
                 index["filled"][k, j, :] = True
+        for name in raw or {}:
+            assert raw is not None and raw_present is not None
+            if name not in h5file:
+                continue
+            dataset = h5file[name]
+            if dataset.shape[:2] != (tile_px, tile_px) or dataset.shape[2:] != (1, 1):
+                return f"raw side {name} shape {dataset.shape}"
+            raw[name][k] = dataset[crop_h : crop_h + crop_px, crop_w : crop_w + crop_px]
+            raw_present[name][k] = True
     return error
 
 
@@ -249,6 +281,20 @@ def _empty_index(num: int, num_modalities: int, num_mt: int) -> dict[str, np.nda
     }
 
 
+def _pwrite_rows(path: str, data: np.ndarray, start: int) -> None:
+    """Write ``data`` as rows ``start ..`` of the .npy file at ``path``."""
+    offset, _, _ = _npy_data_offset(path)
+    row_bytes = data[0].nbytes
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        view = memoryview(np.ascontiguousarray(data)).cast("B")
+        pos = 0
+        while pos < len(view):
+            pos += os.pwrite(fd, view[pos:], offset + start * row_bytes + pos)
+    finally:
+        os.close(fd)
+
+
 def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
     """Build rows [start, stop): read, write the arrays, save the part file."""
     start, stop = bounds
@@ -258,6 +304,7 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
     layouts: list[_ModalityLayout] = _JOB["layouts"]
     source_index: np.ndarray = _JOB["source_index"]
     crop_hw: np.ndarray = _JOB["crop_hw"]
+    raw_side: dict[str, np.dtype] = _JOB.get("raw_side") or {}
     num = stop - start
     bufs = {
         layout.name: np.zeros(
@@ -266,6 +313,11 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
         )
         for layout in layouts
     }
+    raw = {
+        name: np.zeros((num, crop_px, crop_px, 1, 1), dtype=dtype)
+        for name, dtype in raw_side.items()
+    }
+    raw_present = {name: np.zeros(num, dtype=bool) for name in raw_side}
     index = _empty_index(num, len(layouts), len(_JOB["multitemporal"]))
     stats: dict[str, Any] = {
         "f16_max_abs_err": 0.0,
@@ -292,6 +344,7 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
                     bufs,
                     index,
                     stats,
+                    **({"raw": raw, "raw_present": raw_present} if raw_side else {}),
                 )
                 break
             except Exception as e:  # noqa: BLE001 - recorded per row
@@ -301,23 +354,45 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
             index["valid"][k] = False
             errors.append({"row": row, "source_index": src, "error": error})
     write_started = time.time()
-    for layout in layouts:
-        path = os.path.join(out_dir, modality_fname(layout.name))
-        offset, _, _ = _npy_data_offset(path)
-        data = bufs[layout.name]
-        row_bytes = data[0].nbytes
-        fd = os.open(path, os.O_WRONLY)
-        try:
-            view = memoryview(np.ascontiguousarray(data)).cast("B")
-            pos = 0
-            while pos < len(view):
-                pos += os.pwrite(fd, view[pos:], offset + start * row_bytes + pos)
-        finally:
-            os.close(fd)
-    part = os.path.join(out_dir, PARTS_DIRNAME, f"{start:09d}.npz")
-    tmp = part + f".tmp{os.getpid()}.npz"
-    np.savez(tmp, start=start, stop=stop, **index)
-    os.replace(tmp, part)
+    sets = [(out_dir, crop_px, bufs, raw, index)]
+    sub = _JOB.get("sub")
+    if sub is not None:
+        # The sub-window set, sliced from the same reads (the window is inside).
+        sub_px: int = sub["crop_px"]
+        sub_hw: np.ndarray = sub["crop_hw"][start:stop]
+        dh = sub_hw[:, 0].astype(np.int64) - crop_hw[start:stop, 0]
+        dw = sub_hw[:, 1].astype(np.int64) - crop_hw[start:stop, 1]
+
+        def window(a: np.ndarray, k: int) -> np.ndarray:
+            return a[k, dh[k] : dh[k] + sub_px, dw[k] : dw[k] + sub_px]
+
+        sub_bufs = {
+            name: np.stack([window(a, k) for k in range(num)])
+            for name, a in bufs.items()
+        }
+        sub_raw = {
+            name: np.stack([window(a, k) for k in range(num)])
+            for name, a in raw.items()
+        }
+        sub_index = {key: value.copy() for key, value in index.items()}
+        sub_index["crop_hw"] = sub_hw.astype(np.int16)
+        sets.append((sub["out_dir"], sub_px, sub_bufs, sub_raw, sub_index))
+    for set_dir, _, set_bufs, set_raw, set_index in sets:
+        for layout in layouts:
+            _pwrite_rows(
+                os.path.join(set_dir, modality_fname(layout.name)),
+                set_bufs[layout.name],
+                start,
+            )
+        for name, data in set_raw.items():
+            _pwrite_rows(
+                os.path.join(set_dir, RAW_SIDE_DIRNAME, f"{name}.npy"), data, start
+            )
+        part = os.path.join(set_dir, PARTS_DIRNAME, f"{start:09d}.npz")
+        tmp = part + f".tmp{os.getpid()}.npz"
+        extra = {f"raw_present_{name}": v for name, v in raw_present.items()}
+        np.savez(tmp, start=start, stop=stop, **set_index, **extra)
+        os.replace(tmp, part)
     return {
         "start": start,
         "stop": stop,
@@ -337,6 +412,9 @@ def plan(args: argparse.Namespace) -> tuple[np.ndarray, np.ndarray]:
     seeded permutation of the pairs. Either way any prefix of the rows is a uniform
     random subset.
     """
+    if getattr(args, "plan_file", None):
+        source_index, crop_hw, _ = plan_from_file(args)
+        return source_index, crop_hw
     path = os.path.join(args.out, PLAN_FNAME)
     windows = args.windows_per_sample
     if os.path.exists(path):
@@ -387,34 +465,134 @@ def plan(args: argparse.Namespace) -> tuple[np.ndarray, np.ndarray]:
     return source_index, crop_hw
 
 
+def plan_from_file(
+    args: argparse.Namespace,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """``--plan-file``: rows, windows (and sub windows) from the file, checked.
+
+    Saves the plan as the set's ``plan.npz`` (and the sub set's, with its windows as
+    ``crop_hw``); a resumed build must name the same file contents.
+    """
+    with np.load(args.plan_file) as f:
+        saved = {key: f[key] for key in f.files}
+    source_index = saved["source_index"].astype(np.int64)
+    crop_hw = saved["crop_hw"].astype(np.int16)
+    n = len(source_index)
+    if crop_hw.shape != (n, 2):
+        raise ValueError(f"{args.plan_file}: crop_hw shape {crop_hw.shape}")
+    if "crop_px" in saved and int(saved["crop_px"]) != args.crop_px:
+        raise ValueError(
+            f"{args.plan_file} is for {int(saved['crop_px'])} px, not {args.crop_px}"
+        )
+    max_window = args.tile_px - args.crop_px
+    if crop_hw.min() < 0 or crop_hw.max() > max_window:
+        raise ValueError(f"{args.plan_file}: a window is outside the tile")
+    if args.num_rows is not None and args.num_rows != n:
+        raise ValueError(f"{args.plan_file} has {n} rows, not {args.num_rows}")
+    sub_hw = None
+    if args.sub_out:
+        if "sub_crop_hw" not in saved:
+            raise ValueError(f"--sub-out needs sub_crop_hw in {args.plan_file}")
+        sub_hw = saved["sub_crop_hw"].astype(np.int16)
+        if "sub_crop_px" in saved and int(saved["sub_crop_px"]) != args.sub_crop_px:
+            raise ValueError(f"{args.plan_file}: sub_crop_px is not {args.sub_crop_px}")
+        rel = sub_hw.astype(np.int64) - crop_hw
+        if (
+            sub_hw.shape != (n, 2)
+            or rel.min() < 0
+            or (rel.max() > args.crop_px - args.sub_crop_px)
+        ):
+            raise ValueError(f"{args.plan_file}: a sub window is outside its window")
+    for out, hw, px in [(args.out, crop_hw, args.crop_px)] + (
+        [(args.sub_out, sub_hw, args.sub_crop_px)] if args.sub_out else []
+    ):
+        path = os.path.join(out, PLAN_FNAME)
+        content = dict(
+            plan_file=os.path.abspath(args.plan_file),
+            crop_px=px,
+            num_source=int(saved.get("num_source", -1)),
+            windows_per_sample=1,
+            seed=int(saved.get("seed", -1)),
+            source_index=source_index,
+            crop_hw=hw,
+        )
+        if os.path.exists(path):
+            with np.load(path) as old:
+                if not (
+                    np.array_equal(old["source_index"], source_index)
+                    and np.array_equal(old["crop_hw"], hw)
+                    and int(old["crop_px"]) == px
+                ):
+                    raise ValueError(f"{path} was made with another plan")
+        else:
+            os.makedirs(out, exist_ok=True)
+            np.savez(path, **content)
+    return source_index, crop_hw, sub_hw
+
+
+def _create_arrays(
+    out: str,
+    num_rows: int,
+    crop_px: int,
+    layouts: list[_ModalityLayout],
+    raw_side: dict[str, np.dtype],
+) -> None:
+    """The set's (and raw side) .npy files, made empty, or checked when they exist."""
+    files = [
+        (
+            os.path.join(out, modality_fname(layout.name)),
+            (num_rows, crop_px, crop_px, layout.num_timesteps, layout.num_bands),
+            layout.storage_dtype,
+        )
+        for layout in layouts
+    ]
+    if raw_side:
+        os.makedirs(os.path.join(out, RAW_SIDE_DIRNAME), exist_ok=True)
+    files += [
+        (
+            os.path.join(out, RAW_SIDE_DIRNAME, f"{name}.npy"),
+            (num_rows, crop_px, crop_px, 1, 1),
+            np.dtype(dtype),
+        )
+        for name, dtype in raw_side.items()
+    ]
+    for path, shape, dtype in files:
+        if os.path.exists(path):
+            _, existing_shape, existing_dtype = _npy_data_offset(path)
+            if existing_shape != shape or existing_dtype != dtype:
+                raise ValueError(
+                    f"{path} exists with {existing_shape} {existing_dtype}"
+                )
+            continue
+        array = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=shape)
+        del array
+
+
 def build(args: argparse.Namespace) -> None:
     """Build (or resume) the set, then finalize it."""
+    if args.sub_out and not args.plan_file:
+        raise ValueError("--sub-out needs --plan-file (the sub windows)")
     os.makedirs(os.path.join(args.out, PARTS_DIRNAME), exist_ok=True)
+    if args.sub_out:
+        os.makedirs(os.path.join(args.sub_out, PARTS_DIRNAME), exist_ok=True)
     storage_dtypes = dict(DEFAULT_STORAGE_DTYPES)
     for item in args.storage_dtype or []:
         name, dtype = item.split("=")
         storage_dtypes[name] = dtype
     layouts = _layouts(args.modalities, storage_dtypes)
-    source_index, crop_hw = plan(args)
+    raw_side = {
+        name: np.dtype(RAW_SIDE_DTYPES.get(name, "float32"))
+        for name in (args.raw_side or [])
+    }
+    sub_hw = None
+    if args.plan_file:
+        source_index, crop_hw, sub_hw = plan_from_file(args)
+    else:
+        source_index, crop_hw = plan(args)
     num_rows = len(source_index)
-    for layout in layouts:
-        path = os.path.join(args.out, modality_fname(layout.name))
-        shape = (
-            num_rows,
-            args.crop_px,
-            args.crop_px,
-            layout.num_timesteps,
-            layout.num_bands,
-        )
-        if os.path.exists(path):
-            _, existing_shape, dtype = _npy_data_offset(path)
-            if existing_shape != shape or dtype != layout.storage_dtype:
-                raise ValueError(f"{path} exists with {existing_shape} {dtype}")
-            continue
-        array = np.lib.format.open_memmap(
-            path, mode="w+", dtype=layout.storage_dtype, shape=shape
-        )
-        del array
+    _create_arrays(args.out, num_rows, args.crop_px, layouts, raw_side)
+    if args.sub_out:
+        _create_arrays(args.sub_out, num_rows, args.sub_crop_px, layouts, raw_side)
     job = dict(
         out_dir=args.out,
         source=args.source,
@@ -425,11 +603,24 @@ def build(args: argparse.Namespace) -> None:
         source_index=source_index,
         crop_hw=crop_hw,
     )
+    if raw_side:
+        job["raw_side"] = raw_side
+    if args.sub_out:
+        job["sub"] = dict(
+            out_dir=args.sub_out, crop_px=args.sub_crop_px, crop_hw=sub_hw
+        )
     done = {
         int(name.split(".")[0])
         for name in os.listdir(os.path.join(args.out, PARTS_DIRNAME))
         if name.endswith(".npz") and ".tmp" not in name
     }
+    if args.sub_out:
+        # A chunk is done when both sets have its part file.
+        done &= {
+            int(name.split(".")[0])
+            for name in os.listdir(os.path.join(args.sub_out, PARTS_DIRNAME))
+            if name.endswith(".npz") and ".tmp" not in name
+        }
     chunks = [
         (start, min(start + args.chunk_rows, num_rows))
         for start in range(0, num_rows, args.chunk_rows)
@@ -459,17 +650,46 @@ def build(args: argparse.Namespace) -> None:
                 )
     build_seconds = time.time() - started
     finalize(args, layouts, build_seconds)
+    if args.sub_out:
+        finalize(
+            args,
+            layouts,
+            build_seconds,
+            out=args.sub_out,
+            crop_px=args.sub_crop_px,
+            log_dir=args.out,
+            sub_of=args.out,
+        )
 
 
 def finalize(
-    args: argparse.Namespace, layouts: list[_ModalityLayout], build_seconds: float
+    args: argparse.Namespace,
+    layouts: list[_ModalityLayout],
+    build_seconds: float,
+    out: str | None = None,
+    crop_px: int | None = None,
+    log_dir: str | None = None,
+    sub_of: str | None = None,
 ) -> None:
-    """Gather the part files into the index arrays and write meta.json."""
-    source_index, _ = plan(args)
+    """Gather the part files into the index arrays and write meta.json.
+
+    ``out`` / ``crop_px`` (default ``--out`` / ``--crop-px``): the set to finalize (the
+    sub-window set of ``--sub-out``, whose build log is the main set's, ``log_dir``).
+    """
+    out = args.out if out is None else out
+    crop_px = args.crop_px if crop_px is None else crop_px
+    log_dir = out if log_dir is None else log_dir
+    if args.plan_file:
+        with np.load(os.path.join(out, PLAN_FNAME)) as saved:
+            source_index = saved["source_index"]
+    else:
+        source_index, _ = plan(args)
     num_rows = len(source_index)
     multitemporal = [layout.name for layout in layouts if layout.multitemporal]
     index = _empty_index(num_rows, len(layouts), len(multitemporal))
-    parts_dir = os.path.join(args.out, PARTS_DIRNAME)
+    raw_names = list(args.raw_side or [])
+    raw_present = {name: np.zeros(num_rows, dtype=bool) for name in raw_names}
+    parts_dir = os.path.join(out, PARTS_DIRNAME)
     covered = np.zeros(num_rows, dtype=bool)
     for name in sorted(os.listdir(parts_dir)):
         if not name.endswith(".npz") or ".tmp" in name:
@@ -478,21 +698,28 @@ def finalize(
             start, stop = int(part["start"]), int(part["stop"])
             for key in INDEX_ARRAYS:
                 index[key][start:stop] = part[key]
+            for raw_name in raw_names:
+                raw_present[raw_name][start:stop] = part[f"raw_present_{raw_name}"]
             covered[start:stop] = True
     if not covered.all():
         raise RuntimeError(f"{(~covered).sum()} rows have no part file")
     if not np.array_equal(index["source_index"], source_index):
         raise RuntimeError("part files do not match the plan")
-    os.makedirs(os.path.join(args.out, INDEX_DIRNAME), exist_ok=True)
+    os.makedirs(os.path.join(out, INDEX_DIRNAME), exist_ok=True)
     for key in INDEX_ARRAYS:
-        np.save(os.path.join(args.out, INDEX_DIRNAME, f"{key}.npy"), index[key])
+        np.save(os.path.join(out, INDEX_DIRNAME, f"{key}.npy"), index[key])
+    for raw_name in raw_names:
+        np.save(
+            os.path.join(out, RAW_SIDE_DIRNAME, f"{raw_name}_present.npy"),
+            raw_present[raw_name],
+        )
 
     errors: list[dict[str, Any]] = []
     f16_max_abs_err = 0.0
     mask_count_mismatch = 0
     dtype_mismatch: dict[str, int] = {}
     read_s = write_s = 0.0
-    log_path = os.path.join(args.out, "build_log.jsonl")
+    log_path = os.path.join(log_dir, "build_log.jsonl")
     seen = set()
     if os.path.exists(log_path):
         with open(log_path) as f:
@@ -510,12 +737,12 @@ def finalize(
                     dtype_mismatch[name] = dtype_mismatch.get(name, 0) + count
                 read_s += result["read_s"]
                 write_s += result["write_s"]
-    with open(os.path.join(args.out, "errors.jsonl"), "w") as f:
+    with open(os.path.join(out, "errors.jsonl"), "w") as f:
         for error in errors:
             f.write(json.dumps(error) + "\n")
 
     bytes_per_row = {
-        layout.name: args.crop_px**2
+        layout.name: crop_px**2
         * layout.num_timesteps
         * layout.num_bands
         * layout.storage_dtype.itemsize
@@ -524,19 +751,19 @@ def finalize(
     meta = {
         "format_version": FORMAT_VERSION,
         "build_id": uuid.uuid4().hex,
-        "crop_px": args.crop_px,
+        "crop_px": crop_px,
         "tile_px": args.tile_px,
         "num_rows": num_rows,
         "num_valid_rows": int(index["valid"].sum()),
         "source": args.source,
-        "seed": args.seed,
+        "seed": None if args.plan_file else args.seed,
         "windows_per_sample": args.windows_per_sample,
         "modalities": [
             {
                 "name": layout.name,
                 "shape_per_row": [
-                    args.crop_px,
-                    args.crop_px,
+                    crop_px,
+                    crop_px,
                     layout.num_timesteps,
                     layout.num_bands,
                 ],
@@ -567,9 +794,22 @@ def finalize(
             "dtype_mismatch": dtype_mismatch,
         },
     }
-    with open(os.path.join(args.out, META_FNAME), "w") as f:
+    if args.plan_file:
+        meta["plan_file"] = os.path.abspath(args.plan_file)
+    if sub_of is not None:
+        meta["sub_of"] = os.path.abspath(sub_of)
+    if raw_names:
+        meta["raw_side"] = {
+            name: {
+                "file": f"{RAW_SIDE_DIRNAME}/{name}.npy",
+                "dtype": RAW_SIDE_DTYPES.get(name, "float32"),
+                "rows_present": int(raw_present[name].sum()),
+            }
+            for name in raw_names
+        }
+    with open(os.path.join(out, META_FNAME), "w") as f:
         json.dump(meta, f, indent=1)
-    logger.info(f"wrote {args.out}: {json.dumps(meta['checks'])}")
+    logger.info(f"wrote {out}: {json.dumps(meta['checks'])}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -596,6 +836,20 @@ def main(argv: list[str] | None = None) -> None:
         help="override a stored dtype, e.g. --storage-dtype srtm=int32",
     )
     parser.add_argument("--git-commit", default=None, help="recorded in meta.json")
+    parser.add_argument(
+        "--plan-file",
+        default=None,
+        help="npz with source_index and crop_hw (and sub_crop_hw) instead of the draw",
+    )
+    parser.add_argument(
+        "--sub-out", default=None, help="also write the plan's sub windows here"
+    )
+    parser.add_argument("--sub-crop-px", type=int, default=32)
+    parser.add_argument(
+        "--raw-side",
+        action="append",
+        help="also store this single-band H5 dataset's crop (raw_side/<name>.npy)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"

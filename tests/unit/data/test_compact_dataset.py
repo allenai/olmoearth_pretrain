@@ -355,6 +355,122 @@ def test_two_windows_per_sample(
         assert all(d == 0 for d in diffs.values()), diffs
 
 
+def test_plan_file_sub_out_and_raw_side(
+    h5_dir: Path,
+    compact_default: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--plan-file / --sub-out / --raw-side: the planned windows, read once.
+
+    The main set's rows are the H5 reader's at the planned windows; the sub set's rows
+    are the main rows' sub windows (same index arrays but crop_hw); the raw side crops
+    are the H5 dataset's, absent samples zeros with present False.
+    """
+    import shutil
+
+    src = tmp_path / "h5"
+    shutil.copytree(h5_dir, src)
+    raster = {}
+    for i in (0, 2, 3):
+        values = (
+            np.arange(TILE_PX * TILE_PX, dtype=np.uint16).reshape(TILE_PX, TILE_PX)
+            + 1000 * i
+        )
+        raster[i] = values
+        path = src / ConvertToH5py.sample_file_pattern.format(index=i)
+        with h5py.File(path, "a") as f:
+            f.create_dataset("eurocrops", data=values[:, :, None, None])
+    rng = np.random.default_rng(4)
+    n = len(SAMPLES)
+    order = rng.permutation(n)
+    crop_hw = rng.integers(0, TILE_PX - CROP_PX + 1, size=(n, 2))
+    sub = 8
+    sub_hw = crop_hw + rng.integers(0, CROP_PX - sub + 1, size=(n, 2))
+    plan_path = tmp_path / "plan.npz"
+    np.savez(
+        plan_path,
+        source_index=order,
+        crop_hw=crop_hw,
+        sub_crop_hw=sub_hw,
+        crop_px=CROP_PX,
+        sub_crop_px=sub,
+    )
+    out, sub_out = tmp_path / "main", tmp_path / "sub"
+    _build(
+        src,
+        out,
+        "--plan-file",
+        str(plan_path),
+        "--sub-out",
+        str(sub_out),
+        "--sub-crop-px",
+        str(sub),
+        "--raw-side",
+        "eurocrops",
+    )
+    main_index = {k: np.load(out / INDEX_DIRNAME / f"{k}.npy") for k in INDEX_ARRAYS}
+    sub_index = {k: np.load(sub_out / INDEX_DIRNAME / f"{k}.npy") for k in INDEX_ARRAYS}
+    assert np.array_equal(main_index["source_index"], order)
+    assert np.array_equal(main_index["crop_hw"], crop_hw)
+    assert np.array_equal(sub_index["crop_hw"], sub_hw)
+    for key in INDEX_ARRAYS:
+        if key != "crop_hw":
+            assert np.array_equal(main_index[key], sub_index[key]), key
+    for name in BUILD_MODALITIES:
+        a = np.load(out / modality_fname(name))
+        b = np.load(sub_out / modality_fname(name))
+        assert b.shape == (n, sub, sub, *a.shape[3:])
+        for r in range(n):
+            dh, dw = sub_hw[r] - crop_hw[r]
+            assert np.array_equal(b[r], a[r, dh : dh + sub, dw : dw + sub]), name
+    for root, px, hw in ((out, CROP_PX, crop_hw), (sub_out, sub, sub_hw)):
+        raw = np.load(root / "raw_side" / "eurocrops.npy")
+        present = np.load(root / "raw_side" / "eurocrops_present.npy")
+        assert raw.dtype == np.uint16 and raw.shape == (n, px, px, 1, 1)
+        for r, s in enumerate(order):
+            h, w = hw[r]
+            if s in raster:
+                assert present[r]
+                want = raster[s][h : h + px, w : w + px]
+                assert np.array_equal(raw[r, :, :, 0, 0], want)
+            else:
+                assert not present[r] and not raw[r].any()
+        meta = CompactCropDataset(root, TRAINING_MODALITIES).meta
+        assert meta["crop_px"] == px and meta["raw_side"]["eurocrops"]["rows_present"]
+    assert CompactCropDataset(sub_out, TRAINING_MODALITIES).meta["sub_of"] == str(out)
+    # The main rows are the H5 reader's at the planned windows.
+    compact = CompactCropDataset(out, TRAINING_MODALITIES)
+    compact.prepare()
+    h5 = OlmoEarthDataset(
+        h5py_dir=UPath(h5_dir),
+        training_modalities=TRAINING_MODALITIES,
+        dtype=np.float32,
+        read_crop_only=True,
+    )
+    for idx in range(len(compact)):
+        args = GetItemArgs(idx, 2, 8, 3072, budget_exclude_modalities=DECODE_ONLY)
+        diffs = _compare(compact, h5, args, idx, monkeypatch)
+        assert diffs.pop(S1) < 1e-3
+        assert all(d == 0 for d in diffs.values()), diffs
+    # Resuming with the same plan finishes; another plan is refused.
+    os.remove(out / build_compact_crops.PARTS_DIRNAME / f"{2:09d}.npz")
+    _build(src, out, "--plan-file", str(plan_path), "--sub-out", str(sub_out),
+           "--sub-crop-px", str(sub), "--raw-side", "eurocrops")  # fmt: skip
+    assert np.array_equal(np.load(out / INDEX_DIRNAME / "crop_hw.npy"), crop_hw)
+    np.savez(plan_path, source_index=order[::-1], crop_hw=crop_hw, sub_crop_hw=sub_hw)
+    with pytest.raises(ValueError, match="another plan"):
+        _build(src, out, "--plan-file", str(plan_path), "--sub-out", str(sub_out),
+               "--sub-crop-px", str(sub))  # fmt: skip
+    bad = tmp_path / "bad.npz"
+    np.savez(bad, source_index=order, crop_hw=crop_hw, sub_crop_hw=crop_hw + CROP_PX)
+    with pytest.raises(ValueError, match="sub window"):
+        _build(src, tmp_path / "x", "--plan-file", str(bad), "--sub-out",
+               str(tmp_path / "y"), "--sub-crop-px", str(sub))  # fmt: skip
+    with pytest.raises(ValueError, match="needs --plan-file"):
+        _build(src, tmp_path / "z", "--sub-out", str(tmp_path / "w"))
+
+
 def test_build_records_invalid_rows_and_prepare_filters(compact_default: Path) -> None:
     """The full-mask-but-short sample is invalid; prepare drops it and map-only rows."""
     compact = CompactCropDataset(compact_default, TRAINING_MODALITIES)

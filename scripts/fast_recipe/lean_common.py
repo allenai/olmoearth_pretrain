@@ -195,6 +195,31 @@ only pixels inside some OSM land-use / natural / leisure area count). The step l
 ``osmlu/loss`` (unweighted), ``osmlu/loss_<class>``, ``osmlu/pos_frac_<class>``,
 ``osmlu/skill``, ``osmlu/valid_rows`` and ``osmlu/valid_frac``.
 
+Extra rows (default off; ``LeanDataLoaderConfig.extra_rows``, :func:`extra_rows_spec`):
+``FR_LEAN_EXTRA_ROWS="<name>[=<dir>[+<dir>]]:<f>[,...]"`` adds compact sets as extra
+sources (``<name>`` for the first directory, ``<name>_wide`` for the second; read by
+``pread``, with the local copy if ``FR_LEAN_LOCAL_CACHE``) and gives each step whose
+bucket reads a set of the same crop width probability ``f`` of reading its rows from
+it instead (same bucket and CUDA graph, so no extra warm-up or capture). A bare name
+uses :data:`EXTRA_ROW_SETS` (``eucrop``: ``datasets/fr_ec32`` + ``datasets/fr_ec64``,
+the EuroCrops rows of ``build_eucrop.py``). Steps log ``lean/extra_rows``.
+
+EuroCrops crop-type supervision (default off; ``LeanLatentMIMTrainModuleConfig.eucrop*``,
+:mod:`olmoearth_pretrain.train.lean.eucrop`, ``research/big_levers.md`` lever #1):
+``FR_EUCROP=1`` reads the ``eucrop`` side layer (``<set>_eucrop``) with every extra-rows
+set, gives the model a zero-initialized head on the location tokens
+(``recipe_common.apply_model_options``; ``FR_EUCROP_HIDDEN``, default 0 = linear) and
+adds its class-balanced soft-target cross-entropies against each location cell's fine
+crop-class and coarse-group shares. ``FR_EUCROP_W`` (fine weight, 0.1),
+``FR_EUCROP_COARSE_W`` (0.05), ``FR_EUCROP_CB`` (class-balance power, 0.5; 0: off),
+``FR_EUCROP_CB_CAP`` (10), ``FR_EUCROP_STATS`` (class counts; default the first
+extra-rows set's ``<set>_eucrop/stats/eucrop_px.npz``), ``FR_EUCROP_DIR`` /
+``FR_EUCROP_DIR_WIDE`` (side layers for the main / wide sets; default none: their rows
+carry no labels). Steps log ``eucrop/loss_fine``, ``eucrop/loss_coarse`` (unweighted by
+the term weights), ``eucrop/loss_fine_unweighted``, ``eucrop/acc_fine``,
+``eucrop/acc_coarse``, ``eucrop/valid_rows`` and ``eucrop/valid_frac``. Without
+extra-rows sets (or ``FR_EUCROP_DIR``) the run is refused.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -228,6 +253,7 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     WIDE_SOURCE,
     LeanBucket,
 )
+from olmoearth_pretrain.train.lean.eucrop import EUCROP  # noqa: E402
 from olmoearth_pretrain.train.lean.osm_landuse import OSM_LANDUSE  # noqa: E402
 from olmoearth_pretrain.train.loss import LossConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
@@ -249,6 +275,15 @@ DEFAULT_RAM_ROWS = 200_000
 COMPACT_DIR_WIDE = os.environ.get(
     "FR_LEAN_COMPACT_DIR_WIDE", "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c64"
 )
+
+
+# FR_LEAN_EXTRA_ROWS names: the sets of a bare name (first: 32 px, then 64 px).
+EXTRA_ROW_SETS = {
+    "eucrop": (
+        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec32",
+        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec64",
+    ),
+}
 
 
 # FR_OSM_LANDUSE_W's default: the v1.3 binary supervision heads' weight (the OSM raster
@@ -316,6 +351,81 @@ def osm_landuse_side_layers(compact_dir: str, env: str) -> dict[str, str] | None
     return {OSM_LANDUSE: side_dir or os.path.normpath(compact_dir) + "_osmlu"}
 
 
+def eucrop_side_layers(compact_dir: str, env: str | None) -> dict[str, str] | None:
+    """``{"eucrop": <side dir>}`` for a set with ``FR_EUCROP`` on, else None.
+
+    ``env`` (``FR_EUCROP_DIR`` / ``FR_EUCROP_DIR_WIDE``: the main / wide set) names the
+    side directory, default none (those sets carry no labels); ``env`` None (an
+    extra-rows set): ``<compact_dir>_eucrop``.
+    """
+    if not rc.eucrop_on():
+        return None
+    if env is None:
+        return {EUCROP: os.path.normpath(compact_dir) + "_eucrop"}
+    side_dir = os.environ.get(env, "").strip()
+    if side_dir.lower() in ("", "none"):
+        return None
+    return {EUCROP: side_dir}
+
+
+def side_layers(
+    compact_dir: str, osm_env: str, eucrop_env: str | None
+) -> dict[str, str] | None:
+    """The set's side layers (OSM land use, EuroCrops), None without any."""
+    layers = {
+        **(osm_landuse_side_layers(compact_dir, osm_env) or {}),
+        **(eucrop_side_layers(compact_dir, eucrop_env) or {}),
+    }
+    return layers or None
+
+
+def extra_rows_spec() -> list[tuple[str, list[str], float]]:
+    """``FR_LEAN_EXTRA_ROWS``: ``[(name, [dir, ...], share)]`` (unset: empty)."""
+    raw = os.environ.get("FR_LEAN_EXTRA_ROWS", "").strip()
+    out = []
+    for item in filter(None, (x.strip() for x in raw.split(","))):
+        head, sep, share = item.rpartition(":")
+        if not sep:
+            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: no ':<share>'")
+        name, eq, dirs = head.partition("=")
+        name = name.strip()
+        if eq:
+            paths = [d.strip() for d in dirs.split("+") if d.strip()]
+        elif name in EXTRA_ROW_SETS:
+            paths = list(EXTRA_ROW_SETS[name])
+        else:
+            raise ValueError(
+                f"FR_LEAN_EXTRA_ROWS: {name!r} has no directories and is not one of "
+                f"{sorted(EXTRA_ROW_SETS)}"
+            )
+        if not name or not paths or len(paths) > 2:
+            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: one or two dirs")
+        out.append((name, paths, float(share)))
+    return out
+
+
+def build_extra_row_sources(
+    common: CommonComponents,
+) -> tuple[dict[str, CompactSourceConfig], dict[str, float]]:
+    """The ``FR_LEAN_EXTRA_ROWS`` sets as extra sources, and their step shares."""
+    sources: dict[str, CompactSourceConfig] = {}
+    shares: dict[str, float] = {}
+    for name, paths, share in extra_rows_spec():
+        for k, path in enumerate(paths):
+            key = name if k == 0 else f"{name}_wide"
+            if key in sources or key == WIDE_SOURCE:
+                raise ValueError(f"FR_LEAN_EXTRA_ROWS: source name {key!r} twice")
+            sources[key] = CompactSourceConfig(
+                compact_dir=path,
+                training_modalities=common.training_modalities,
+                **ram_load_settings(),
+                **local_cache_settings(),
+                side_layers=eucrop_side_layers(path, None),
+            )
+            shares[key] = share
+    return sources, shares
+
+
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
     ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
@@ -326,7 +436,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         in_memory=ram_rows > 0,
         **ram_load_settings(),
         **local_cache_settings(),
-        side_layers=osm_landuse_side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR"),
+        side_layers=side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR", "FR_EUCROP_DIR"),
     )
 
 
@@ -349,8 +459,8 @@ def build_extra_sources(
             in_memory=ram_rows > 0,
             **ram_load_settings(),
             **local_cache_settings(),
-            side_layers=osm_landuse_side_layers(
-                COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE"
+            side_layers=side_layers(
+                COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE", "FR_EUCROP_DIR_WIDE"
             ),
         )
     }
@@ -374,6 +484,10 @@ def build_dataloader_config(
     base = v13.build_dataloader_config(common)
     preset = os.environ.get("FR_LEAN_BUCKETS", "v13_like")
     accum = grad_accum_steps()
+    extra_sources = build_extra_sources(common, BUCKET_PRESETS[preset])
+    row_sources, extra_rows = build_extra_row_sources(common)
+    if row_sources:
+        extra_sources = {**(extra_sources or {}), **row_sources}
     return LeanDataLoaderConfig(
         work_dir=base.work_dir,
         global_batch_size=batch_size * accum,
@@ -398,7 +512,8 @@ def build_dataloader_config(
             if os.environ.get("FR_LEAN_CURRICULUM_STEPS")
             else None
         ),
-        extra_sources=build_extra_sources(common, BUCKET_PRESETS[preset]),
+        extra_sources=extra_sources,
+        extra_rows=extra_rows or None,
         row_weights=os.environ.get("FR_LEAN_ROW_WEIGHTS") or None,
         row_stats_path=os.environ.get("FR_LEAN_ROW_STATS") or None,
         crop_threshold=float(
@@ -518,6 +633,7 @@ def build_train_module_config(
         **self_target_settings(),
         **pheno_settings(),
         **osm_landuse_settings(),
+        **eucrop_settings(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -573,6 +689,28 @@ def osm_landuse_settings() -> dict[str, Any]:
         osm_landuse_weight=float(weight) if weight else OSM_LANDUSE_WEIGHT,
         osm_landuse_classes=rc.osm_landuse_classes() if on else None,
         osm_landuse_neg=os.environ.get("FR_OSM_LANDUSE_NEG", "").strip() or "all",
+    )
+
+
+def eucrop_settings() -> dict[str, Any]:
+    """The train module's EuroCrops fields from ``FR_EUCROP*``."""
+    on = rc.eucrop_on()
+    stats = os.environ.get("FR_EUCROP_STATS", "").strip() or None
+    if on and stats is None:
+        spec = extra_rows_spec()
+        if spec:
+            first = os.path.normpath(spec[0][1][0]) + "_eucrop"
+            stats = os.path.join(first, "stats", "eucrop_px.npz")
+    cap = os.environ.get("FR_EUCROP_CB_CAP", "").strip()
+    return dict(
+        eucrop=on,
+        eucrop_weight=float(os.environ.get("FR_EUCROP_W") or 0.1),
+        eucrop_coarse_weight=float(os.environ.get("FR_EUCROP_COARSE_W") or 0.05),
+        eucrop_stats=stats if on else None,
+        eucrop_class_balance=float(os.environ.get("FR_EUCROP_CB") or 0.5),
+        eucrop_class_balance_cap=(
+            None if cap.lower() in ("none", "off") else float(cap or 10.0)
+        ),
     )
 
 
