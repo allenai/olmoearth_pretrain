@@ -93,6 +93,11 @@ def main() -> None:
         help="bucket indices: GPU time of one eager step by launching op and shapes",
     )
     p.add_argument("--only-buckets", default=None, help="replay only these indices")
+    p.add_argument(
+        "--warm-buckets",
+        default=None,
+        help="warm up and capture only these indices (diagnosis; no mixed phase)",
+    )
     p.add_argument("--trace", action="store_true", help="export the mixed trace")
     p.add_argument("--out", required=True)
     p.add_argument(
@@ -188,8 +193,16 @@ def main() -> None:
 
     # Warm-ups (compile) of every bucket, then optional eager attribution, then captures.
     t0 = time.monotonic()
-    loader.prefetch_mock_batches(list(range(len(buckets))))
-    for i in range(len(buckets)):
+    warm = (
+        [int(x) for x in args.warm_buckets.split(",")]
+        if args.warm_buckets
+        else list(range(len(buckets)))
+    )
+    if args.warm_buckets:
+        args.mixed_steps = 0
+        args.only_buckets = args.only_buckets or args.warm_buckets
+    loader.prefetch_mock_batches(warm)
+    for i in warm:
         module._states[i] = module._warm_up(i)
     results["warmup_s"] = time.monotonic() - t0
     results["warmup_s_per_bucket"] = {

@@ -559,6 +559,12 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             with fused epilogues, benchmarked against cuBLAS, plus coordinate-descent
             tuning; ``"cdt"``: coordinate-descent tuning of the fused kernels only).
             Longer cold compile (cached in the Inductor cache).
+        fast_resize: Speed-up, same math up to float rounding (default off): the patch
+            embeddings' whole-image resize to the base patch size (bicubic, antialias)
+            runs as two fused tap sums with torch's own weights
+            (:func:`~olmoearth_pretrain.nn.flexi_patch_embed.separable_resize`) instead
+            of torch's antialias kernel, which is slow on many small images (the
+            encoder's and the target projection's resizes, ~4 ms per step).
         residual_bf16: Changes the numerics (default off): the residual stream of the
             encoder's, the pooler's and the decoder's block stacks runs in bf16 (cast at
             each stack's entry, back to the input dtype at its exit) instead of fp32,
@@ -713,6 +719,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     compile_glue: bool = False
     fa3_attention: bool = False
     block_compile_mode: str | None = None
+    fast_resize: bool = False
     residual_bf16: bool = False
     s2_only_prob: float = 0.0
     time_block: int = 0
@@ -825,6 +832,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         compile_glue: bool = False,
         fa3_attention: bool = False,
         block_compile_mode: str | None = None,
+        fast_resize: bool = False,
         residual_bf16: bool = False,
         s2_only_prob: float = 0.0,
         time_block: int = 0,
@@ -905,6 +913,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.block_compile_mode = block_compile_mode
         if block_compile_mode is not None:
             self._recompile_blocks(block_compile_mode)
+        self.fast_resize = fast_resize
+        if fast_resize:
+            self._enable_fast_resize()
         self.residual_bf16 = residual_bf16
         if residual_bf16:
             self._enable_residual_bf16()
@@ -1584,8 +1595,24 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             raise ValueError("fa3_attention: the model has no attention modules")
         logger.info(f"fa3_attention: FlashAttention-3 in {count} attention modules")
 
+    def _enable_fast_resize(self) -> None:
+        """The patch embeddings' resize as separable tap sums (see the config)."""
+        from olmoearth_pretrain.nn.flexi_patch_embed import FlexiPatchEmbed
+
+        embeds = [m for m in self.model.modules() if isinstance(m, FlexiPatchEmbed)]
+        if not embeds:
+            raise ValueError("fast_resize: the model has no FlexiPatchEmbed")
+        for module in embeds:
+            module.fast_resize = True
+        logger.info(f"fast_resize: {len(embeds)} patch embeddings")
+
     def _enable_residual_bf16(self) -> None:
         """bf16 residual streams in every block stack (see the config)."""
+        if self.autocast_precision != torch.bfloat16:
+            raise ValueError(
+                "residual_bf16 needs bf16 autocast (the blocks' fp32 weights meet bf16 "
+                "activations only through autocast)"
+            )
         stacks = [
             m
             for m in self.model.modules()

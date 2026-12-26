@@ -58,7 +58,8 @@ with most of ``FR_LEAN_STATIC``'s gain; it compiles per bucket too, so point
 
 Throughput options (default off; ``research/throughput_v2.md``): ``FR_LEAN_FA3=1``
 (FlashAttention-3 for every attention call; needs the ``flash_attn_3`` wheel),
-``FR_BLOCK_COMPILE=max-autotune|cdt`` (Inductor options for the per-block compile);
+``FR_BLOCK_COMPILE=max-autotune|cdt`` (Inductor options for the per-block compile),
+``FR_LEAN_FAST_RESIZE=1`` (the patch embeddings' resize as fused separable tap sums);
 ``FR_BF16_RESIDUAL=1`` changes the numerics (bf16 residual streams in the block stacks).
 
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
@@ -783,6 +784,7 @@ def build_train_module_config(
         compile_glue=_env_flag("FR_LEAN_COMPILE_GLUE", False),
         fa3_attention=_env_flag("FR_LEAN_FA3", False),
         block_compile_mode=os.environ.get("FR_BLOCK_COMPILE") or None,
+        fast_resize=_env_flag("FR_LEAN_FAST_RESIZE", False),
         residual_bf16=_env_flag("FR_BF16_RESIDUAL", False),
         s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
         time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),

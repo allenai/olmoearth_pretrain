@@ -4,9 +4,11 @@ Extended from: https://github.com/huggingface/pytorch-image-models/blob/main/tim
 by https://github.com/bwconrad/flexivit/
 """
 
+import functools
 import logging
 from collections.abc import Iterable
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -15,6 +17,67 @@ from torch import Tensor
 from olmoearth_pretrain.data.constants import ModalitySpec
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _resize_taps_cached(
+    in_size: int, out_size: int, mode: str, antialias: bool
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[float, ...], ...]]:
+    # The weights F.interpolate applies along one axis: its output on the identity
+    # (float64, CPU), as (index, weight) taps per output position, zero-padded. The
+    # other axis is kept at 2 -> 2 (the identity map): with a size-1 axis, torch's CPU
+    # kernel gives the other axis's weights of output position 0 everywhere.
+    eye = torch.eye(in_size, dtype=torch.float64).view(in_size, 1, in_size, 1)
+    eye = eye.expand(in_size, 1, in_size, 2).contiguous()
+    dense = F.interpolate(eye, size=(out_size, 2), mode=mode, antialias=antialias)
+    dense = dense[:, 0, :, 0].T  # [out, in]
+    nonzero = [torch.nonzero(row).flatten().tolist() for row in dense]
+    width = max(len(n) for n in nonzero)
+    index, weight = [], []
+    for row, cols in zip(dense, nonzero):
+        pad = width - len(cols)
+        last = cols[-1] if cols else 0
+        index.append(tuple(cols + [last] * pad))
+        weight.append(tuple([float(row[c]) for c in cols] + [0.0] * pad))
+    return tuple(index), tuple(weight)
+
+
+@torch.compiler.assume_constant_result
+def resize_taps(
+    in_size: int, out_size: int, mode: str, antialias: bool
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[float, ...], ...]]:
+    """``F.interpolate``'s per-axis taps: ``(index, weight)``, each ``[out][T]`` tuples.
+
+    Separable modes (``bilinear``, ``bicubic``, with or without antialias) apply, along
+    each axis, a fixed linear map from ``in_size`` to ``out_size`` positions; these are
+    its nonzero entries per output position (padded with zero weights). Plain Python
+    constants, so a compiled caller bakes them in (``assume_constant_result``).
+    """
+    return _resize_taps_cached(in_size, out_size, mode, antialias)
+
+
+def separable_resize(
+    x: Tensor, size: tuple[int, int], mode: str = "bicubic", antialias: bool = True
+) -> Tensor:
+    """``F.interpolate(x, size, mode=mode, antialias=antialias)`` as two tap sums.
+
+    ``x``: ``[..., H, W]``. The same weights as torch's kernel (:func:`resize_taps`),
+    summed over the width taps first, then the height taps, as torch's antialias kernel
+    nests them, so the result agrees to float rounding; written as gathers and small
+    sums, which Inductor fuses (torch's antialias kernel is slow on many small images).
+    """
+    in_h, in_w = x.shape[-2], x.shape[-1]
+    out_h, out_w = size
+    idx_w, w_w = resize_taps(in_w, out_w, mode, antialias)
+    idx_h, w_h = resize_taps(in_h, out_h, mode, antialias)
+    index_w = torch.tensor(idx_w, dtype=torch.long, device=x.device)
+    weight_w = torch.tensor(w_w, dtype=x.dtype, device=x.device)
+    index_h = torch.tensor(idx_h, dtype=torch.long, device=x.device)
+    weight_h = torch.tensor(w_h, dtype=x.dtype, device=x.device)
+    # [..., H, W] -> [..., H, out_w, Tw] -> [..., H, out_w]
+    rows = (x[..., index_w] * weight_w).sum(-1)
+    # [..., H, out_w] -> [..., out_h, Th, out_w] -> [..., out_h, out_w]
+    return (rows[..., index_h, :] * weight_h[..., None]).sum(-2)
 
 
 def _to_2tuple(x: int | tuple[int, ...]) -> tuple[int, int]:
@@ -157,6 +220,9 @@ class FlexiPatchEmbed(nn.Module):
         self.interpolation = interpolation
         self.antialias = antialias
         self.per_patch_resize = per_patch_resize
+        # Opt-in (set on the instance): the whole-image resize as
+        # separable_resize (same weights, float rounding).
+        self.fast_resize = False
 
     def _resolve_patch_size(
         self, patch_size: int | tuple[int, int] | None
@@ -268,12 +334,17 @@ class FlexiPatchEmbed(nn.Module):
                     shape[0] // req_patch_size[0] * self.base_patch_size[0],
                     shape[1] // req_patch_size[1] * self.base_patch_size[1],
                 )
-                x = F.interpolate(
-                    x,
-                    size=new_shape,
-                    mode=self.interpolation,
-                    antialias=self.antialias,
-                )
+                if self.fast_resize:
+                    x = separable_resize(
+                        x, new_shape, mode=self.interpolation, antialias=self.antialias
+                    )
+                else:
+                    x = F.interpolate(
+                        x,
+                        size=new_shape,
+                        mode=self.interpolation,
+                        antialias=self.antialias,
+                    )
         return x
 
     def forward_selected(
