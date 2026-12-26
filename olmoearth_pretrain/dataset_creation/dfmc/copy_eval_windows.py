@@ -6,11 +6,16 @@ Its probe eval used the 2,752 gravimetric windows with a complete 448-day ERA5
 history, marked ``oep_eval_train`` (1,845) and ``oep_eval_val`` (907: the
 original validation 514 and test 393 merged).
 
-This script copies those 2,752 windows into a new dataset with three splits of
-1,549 / 599 / 604. The 21 cells in ``MOVED_CELLS`` go from train to validation
-or test; they were chosen (2026-12-12, seed 0 of a random search over whole
-train cells) so that each split's DFMC distribution and US-state mix are close
-to those of all 2,752 windows. Whole cells move, so no site is in two splits.
+This script copies those windows into a new dataset with three splits of whole
+spatial cells, so no site is in two splits. The cells of each split are in
+``split_cells.json``, chosen by ``choose_split_cells.py`` (2026-12-25) so that
+each split's DFMC values, US states, months and years match those of all
+windows; every cell not listed for val or test goes to train. The window listed
+in ``dropped_windows`` (a 129.4 % reading) is left out: 2,751 windows, split
+1,534 / 609 / 608. Run on an existing copy, the script rewrites each window's
+split and removes dropped windows, so the copy always matches
+``split_cells.json``. (The first version, 2026-12-12, moved 21 train cells to
+val / test instead: 1,549 / 599 / 604.)
 
 In the copy, ``split`` holds the new split and ``split_original`` the source's;
 the ``oep_eval_*`` markers are dropped, since every window is in the eval. The
@@ -37,20 +42,7 @@ import numpy as np
 SOURCE = Path("/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000")
 OUT = Path("/weka/dfive-default/rslearn-eai/datasets/dfmc/h1000_grav_eval")
 GROUP = "spatial_split"
-MOVED_CELLS = {
-    "val": [
-        "EPSG:32611_272_-4232", "EPSG:32611_459_-3859", "EPSG:32612_418_-3919",
-        "EPSG:32613_341_-3419", "EPSG:32613_490_-4136",
-    ],
-    "test": [
-        "EPSG:32610_377_-4115", "EPSG:32610_408_-3430", "EPSG:32610_528_-4095",
-        "EPSG:32611_252_-3179", "EPSG:32611_364_-3853", "EPSG:32611_460_-3815",
-        "EPSG:32611_542_-3958", "EPSG:32612_220_-4187", "EPSG:32612_228_-4105",
-        "EPSG:32612_249_-4152", "EPSG:32612_312_-4003", "EPSG:32612_366_-4036",
-        "EPSG:32612_557_-2887", "EPSG:32613_234_-3835", "EPSG:32613_479_-4107",
-        "EPSG:32619_436_-3839",
-    ],
-}  # fmt: skip
+SPLIT_CELLS = Path(__file__).with_name("split_cells.json")
 EVAL_MARKERS = ("oep_eval_train", "oep_eval_val")
 
 
@@ -63,33 +55,39 @@ def in_eval(options: dict) -> bool:
     )
 
 
-def new_split(options: dict) -> str:
-    """The window's split after moving ``MOVED_CELLS``."""
-    for split, cells in MOVED_CELLS.items():
-        if options["split_cell"] in cells:
+def new_split(options: dict, split_cells: dict) -> str:
+    """The window's split: val or test if its cell is listed there, else train."""
+    for split in ("val", "test"):
+        if options["split_cell"] in split_cells[split]:
             return split
-    return options["split"]
+    return "train"
 
 
-def copy_window(src: Path, dst: Path) -> dict:
-    """Copy one window and rewrite its options; skip it if already copied.
+def copy_window(src: Path, dst: Path, split_cells: dict) -> dict:
+    """Copy one window with rewritten options, or update the split of a copied one.
 
     Args:
         src: Source window directory.
         dst: Destination window directory.
+        split_cells: The contents of ``split_cells.json``.
 
     Returns:
         The copied window's options.
     """
     if (dst / "metadata.json").exists():
-        return json.loads((dst / "metadata.json").read_text())["options"]
+        meta = json.loads((dst / "metadata.json").read_text())
+        split = new_split(meta["options"], split_cells)
+        if meta["options"]["split"] != split:
+            meta["options"]["split"] = split
+            (dst / "metadata.json").write_text(json.dumps(meta))
+        return meta["options"]
     tmp = dst.with_name(dst.name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.copytree(src, tmp)
     meta = json.loads((tmp / "metadata.json").read_text())
     options = meta["options"]
     options["split_original"] = options["split"]
-    options["split"] = new_split(options)
+    options["split"] = new_split(options, split_cells)
     for marker in EVAL_MARKERS:
         options.pop(marker, None)
     (tmp / "metadata.json").write_text(json.dumps(meta))
@@ -112,18 +110,23 @@ def main() -> None:
         path = source / "windows" / GROUP / name / "metadata.json"
         return json.loads(path.read_text())["options"]
 
+    split_cells = json.loads(SPLIT_CELLS.read_text())
+    dropped = set(split_cells["dropped_windows"])
     with ThreadPoolExecutor(args.workers) as pool:
         keep = [n for n, o in zip(names, pool.map(options_of, names)) if in_eval(o)]
+    keep = [n for n in keep if n not in dropped]
     print(f"{len(keep)} eval windows of {len(names)} in {source}")
 
     (out / "windows" / GROUP).mkdir(parents=True, exist_ok=True)
     (out / "meta").mkdir(exist_ok=True)
     shutil.copy(source / "config.json", out / "config.json")
+    for name in dropped:
+        shutil.rmtree(out / "windows" / GROUP / name, ignore_errors=True)
     jobs = [(source / "windows" / GROUP / n, out / "windows" / GROUP / n) for n in keep]
     with ThreadPoolExecutor(args.workers) as pool:
-        copied = list(pool.map(lambda j: copy_window(*j), jobs))
+        copied = list(pool.map(lambda j: copy_window(*j, split_cells), jobs))
 
-    summary: dict = {"source": str(source), "moved_cells": MOVED_CELLS, "splits": {}}
+    summary: dict = {"source": str(source), "split_cells": split_cells, "splits": {}}
     for split in ("train", "val", "test"):
         rows = [o for o in copied if o["split"] == split]
         values = np.array([float(o["dfmc_value"]) for o in rows])
