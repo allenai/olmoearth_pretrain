@@ -1,13 +1,14 @@
 """OlmoEarth v1.3: the AttentionPooler teacher with a distilled 128-d student.
 
 v1.3 is the v1.2 recipe (``scripts/official/v1_2/base.py``: hidden patch-embed
-projection, mixed 3D RoPE, decode-only map modalities) with two additions, per-pixel
-location queries, pixel MIM targets and a faster training stack. Everything below is
-what the released v1.3 Base checkpoint was trained with, as the run
-``v1_3_rc_ld1_pixtgt_pix512`` (W&B project ``20260921_perceiver_shapes``); the v1.2
-config is imported rather than copied so the two versions cannot drift apart silently.
-The one exception is the mixed RoPE base: v1.3 keeps 10000, which v1.2 later changed
-to 10, so it is set here.
+projection, mixed 3D RoPE, decode-only map modalities) with two additions and a
+faster training stack. The model and data settings below are what the release run
+``v1_3_rc_ld1_pixtgt_pix512`` (the ``OlmoEarth-v1_3-Base`` weights since 2026-10-13)
+trained with, plus the sub-patch offset loss of PR #630, which removes the 2-pixel
+tiling pattern that run's embeddings show. The full recipe was validated over the full
+667,200-step schedule against ``rpjc5up2`` (W&B ``20260921_perceiver_shapes``), the run
+PR #630 evaluated. The v1.2 config is imported rather than copied so the two versions
+cannot drift apart silently.
 
 **Aggregation -- the AttentionPooler** (``regbtl``). An attention-pooling read of
 the patch tokens into a grid of location tokens that is a purely spatial summary:
@@ -18,16 +19,20 @@ the patch tokens into a grid of location tokens that is a purely spatial summary
   recover their timestep from the additive slot-index + month encodings);
 * a single learned query cloned to match the patch grid at forward time, so
   windowing stays arbitrary;
-* one ``[read -> self-attn]`` layer with its own read projection;
-* per-pixel location queries: each batch draws a location-query patch size that
-  divides its patch size, uniformly among those whose query count fits a 512 budget
-  per sample (one query per token is always allowed); at inference the caller picks
-  it, e.g. one query per pixel;
+* interleaved reads with per-depth read projections, ``[read -> self-attn] x 1``;
 * ``pooler_dim=768`` with attention at ENCODER width (``attn_dim``), so
   the pooler width is purely the storage width;
 * location-token supervision: per-modality heads on the location tokens predict the
   decode-only map modalities (worldcover, srtm, openstreetmap, canopy height, cdl,
   worldcereal) at ``base_weight=1.0``, scaled 0.1x for the classification/BCE heads.
+
+**Pixel-resolution training.** Each rank batch draws a location-query patch size that
+divides its patch size, under a budget of 512 location queries per sample
+(``max_location_queries``); MIM targets are scored per pixel (``pixel_targets``); and
+the sub-patch offset loss (weight 1.0) penalizes the spread of a patch's sub-patch
+location tokens around their mean, relative to their overall variance, whenever the
+queries are finer than the patch. RoPE's mixed base is
+10000.0, the value the release run trained with (``v1_2/base.py`` uses 10.0).
 
 **Compaction -- the distilled student** (``proj128lin``). A detached per-cell
 ``Linear(768, 128)`` on the location tokens, ending in a LayerNorm (``stunorm``), trained
@@ -38,11 +43,12 @@ as it would without the student. The student IS the shipped embedding.
 **Training stack.** Single forward pass per batch with the plain LatentMIM train
 module (no instance-contrastive loss), fused AdamW, projection-only target encoder
 (valid because the v1.2 base uses all-zero token exits and ``ema_decay=(1.0, 1.0)``),
-pixel MIM targets (each masked token is scored on one uniformly drawn pixel of its
-patch, ``olmoearth_pretrain.nn.pixel_targets``),
-replicated DP + bf16 autocast, and the decorrelated shape sampler: timesteps drawn
-independently of the grid, biased toward the full year, a token floor, uniform
-patch sizes 1..8, and the decode-only maps excluded from the encoder token budget.
+replicated DP + bf16 autocast with Linear weights cast once per step, per-block
+torch.compile (whole-forward compile is opt-in), and the decorrelated shape sampler:
+timesteps drawn independently of the grid, biased toward the full year, a token floor,
+uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
+budget. Each training H5 file is copied to the node's local disk on first read
+(``H5_CACHE_DIR``).
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -66,15 +72,20 @@ from olmo_core.distributed.parallel import (  # noqa: E402
     DataParallelConfig,
     DataParallelType,
 )
+from olmo_core.launch.beaker import BeakerEnvVar  # noqa: E402
 from olmo_core.train.common import Duration  # noqa: E402
 from v1_2.base import (  # noqa: E402
     PATCH_EMBED_HIDDEN_SIZES,
-    build_common_components,
-    build_dataset_config,
     build_visualize_config,
 )
 from v1_2.base import (
+    build_common_components as _v1_2_build_common_components,  # noqa: E402
+)
+from v1_2.base import (
     build_dataloader_config as _v1_2_build_dataloader_config,  # noqa: E402
+)
+from v1_2.base import (
+    build_dataset_config as _v1_2_build_dataset_config,  # noqa: E402
 )
 from v1_2.base import (
     build_size_model_config as _v1_2_build_size_model_config,  # noqa: E402
@@ -86,12 +97,17 @@ from v1_2.base import build_trainer_config as _v1_2_build_trainer_config  # noqa
 
 from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.dataloader import OlmoEarthDataLoaderConfig  # noqa: E402
+from olmoearth_pretrain.data.dataset import OlmoEarthDatasetConfig  # noqa: E402
 from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
 from olmoearth_pretrain.internal.all_evals import (  # noqa: E402
     AEF_SUPPLEMENTAL_YEAR_ALIGNED,
     EMBEDDING_EVAL_TASKS,
 )
-from olmoearth_pretrain.internal.experiment import CommonComponents, main  # noqa: E402
+from olmoearth_pretrain.internal.experiment import (  # noqa: E402
+    CommonComponents,
+    SubCmd,
+    main,
+)
 from olmoearth_pretrain.nn.encodings import PositionEncoding  # noqa: E402
 from olmoearth_pretrain.nn.flexi_vit import AttentionPoolerConfig  # noqa: E402
 from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
@@ -119,11 +135,11 @@ POOLER_DIM = 768
 # Self-attention depth over the location tokens; with interleaving this is also the
 # number of cross-attention reads.
 POOLER_DEPTH = 1
-# Mixed 3D RoPE base for the encoder and decoder (v1.2 later moved to 10).
-ROPE_MIXED_BASE = 10000.0
 # The decoder cross-attends the spatial location tokens, so it runs 2D axial RoPE while
 # the encoder keeps 3D.
 DECODER_POSITION_ENCODING = PositionEncoding.AXIAL_2D_ROPE.value
+# The release run's RoPE-mixed base, in the encoder and decoder; v1_2/base.py has 10.0.
+ROPE_MIXED_BASE = 10000.0
 # Student widths: 128 with its first 64 dims trained as a self-sufficient Matryoshka
 # prefix (own back-projection and Gram term), so one artifact serves both by truncation.
 PROJECTION_DIMS = [128, 64]
@@ -202,9 +218,36 @@ TIME_PRIORITY_PROB = 0.5
 # naturally carry few timesteps.
 SAMPLED_HW_P_LIST = list(range(1, 17)) + [18, 20, 24, 28, 32]
 RANK_MICROBATCH_SIZE = 64
-# Per-sample location-query budget: the dataloader draws a location-query patch size
-# per batch whose query count fits it.
+
+# --- pixel-resolution training -------------------------------------------------------------
+# Location queries per sample; each rank batch draws a location-query patch size that
+# divides its patch size and keeps the sample under this budget.
 MAX_LOCATION_QUERIES = 512
+# The sub-patch offset loss (PR #630). It only fires when a batch's location queries are
+# finer than its patches.
+SUBPATCH_OFFSET_LOSS_WEIGHT = 1.0
+
+# --- compile ---------------------------------------------------------------------------------
+# torch.compile's on-disk caches (Inductor graphs, Triton kernels): restarts and later
+# runs reuse the compiled kernels.
+COMPILE_CACHE_DIR = "/weka/dfive-default/olmoearth_pretrain/compile_cache/v1_3_rc"
+
+# --- data ------------------------------------------------------------------------------------
+# Node-local copy of each training H5 file, made the first time a worker reads it. The
+# first epoch then reads the set from Weka once and later epochs read local NVMe; without
+# it every epoch (300 of them) reads Weka. Every v1.3 full run so far has passed this
+# path. The set is ~5.4 TB: Jupiter nodes usually have ~13-15 TB free, but one node ran
+# out at ~3.9 TB on 2026-12-22 (OSError: No space left on device) and had to be relaunched.
+H5_CACHE_DIR = "/tmp/olmoearth_h5_cache"  # nosec B108: node-local cache in a Beaker job
+
+# --- checkpoints -----------------------------------------------------------------------------
+# Ephemeral (overwritten) checkpoints every 2,500 steps instead of v1.2's 250. Each save
+# blocks training about 2.3 s (async checkpointing stages the 2 GB state on the CPU first)
+# and slows the next ~10 steps, about 3.4 s in all: at 250 that was ~14 ms per step, ~2.5 h
+# of a 667,200-step run, and ~5 TB of Weka writes. A restart now loses at most 2,500
+# steps (~6 min), small next to the restart itself. Must stay below the 5,000-step
+# permanent save_interval.
+EPHEMERAL_SAVE_INTERVAL_STEPS = 2500
 
 # --- in-loop evals -------------------------------------------------------------------------
 LOOP_EVAL_CLUSTERS = ["ai2/jupiter", "ai2/ceres"]
@@ -219,6 +262,18 @@ AEFTRIAL_LOOP_EVAL_NAMES = tuple(
     f"{dataset}_ws16_ps1_sentinel1_sentinel2_landsat_knn"
     for dataset in AEF_SUPPLEMENTAL_YEAR_ALIGNED
 ) + ("pastis_year_aligned_ws16_ps1_sentinel1_sentinel2_landsat",)
+
+
+def build_common_components(
+    script: str, cmd: SubCmd, run_name: str, cluster: str, overrides: list[str]
+) -> CommonComponents:
+    """v1.2's components, with torch.compile's caches on Weka (COMPILE_CACHE_DIR)."""
+    common = _v1_2_build_common_components(script, cmd, run_name, cluster, overrides)
+    if common.launch is not None and common.launch.weka_buckets:
+        common.launch.env_vars.append(
+            BeakerEnvVar(name="TORCHINDUCTOR_CACHE_DIR", value=COMPILE_CACHE_DIR)
+        )
+    return common
 
 
 # =========================================================================================
@@ -253,11 +308,11 @@ def build_attention_pooler_model_config(
     )
     decoder_config.use_attention_pooler = True
     decoder_config.pooler_dim = pooler_dim
-    encoder_config.rope_mixed_base = ROPE_MIXED_BASE
-    decoder_config.rope_mixed_base = ROPE_MIXED_BASE
 
     # The decoder cross-attends the spatial (2D) location tokens; the encoder stays 3D.
     decoder_config.position_encoding = DECODER_POSITION_ENCODING
+    encoder_config.rope_mixed_base = ROPE_MIXED_BASE
+    decoder_config.rope_mixed_base = ROPE_MIXED_BASE
 
     config.projection_only_target = True
     return config
@@ -341,6 +396,13 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
 # =========================================================================================
 
 
+def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
+    """v1.2 dataset, with each H5 file cached on the node's local disk (H5_CACHE_DIR)."""
+    config = _v1_2_build_dataset_config(common)
+    config.cache_dir = H5_CACHE_DIR
+    return config
+
+
 def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConfig:
     """v1.2 dataloader, single masked view, decorrelated shape sampler."""
     config = _v1_2_build_dataloader_config(common)
@@ -384,12 +446,24 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
         state_dict_load_opts=base.state_dict_load_opts,
     )
     config.optim_config.fused = True
-    # Replicated params with one coalesced fp32 gradient all-reduce per step. torch.compile
-    # is deliberately off: it degraded training quality on both the FSDP and DDP stacks.
+    # Replicated params with one coalesced fp32 gradient all-reduce per step.
     config.dp_config = DataParallelConfig(name=DataParallelType.ddp)
     config.autocast_precision = DType.bfloat16
     config.rank_microbatch_size = RANK_MICROBATCH_SIZE
     config.pixel_targets = True
+    config.subpatch_offset_loss_weight = SUBPATCH_OFFSET_LOSS_WEIGHT
+    # Speed only: same loss and gradients as plain bf16 autocast (see
+    # olmoearth_pretrain/train/cast_once.py); ~3% faster step in a same-run A/B.
+    config.cast_linear_weights_once = True
+    # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
+    # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
+    # 5 min of compiling per job start (about 30 min with an empty compile cache; both
+    # on 1 H100). Production-length runs should pass
+    # --train_module.compile_model_forward=true (about 2.5 h faster over a full run).
+    # Compile used to be off because it degraded training quality; those A/Bs predate
+    # PR #600, which fixed Dynamo skipping RoPE, and a compiled 30k-step A/B since
+    # matched eager within seed noise.
+    config.compile_model = True
     return config
 
 
@@ -427,6 +501,14 @@ def route_loop_evals_through_beaker(trainer_config, module_path: str, tasks: dic
     evaluator.run_as_beaker_job = True
     evaluator.beaker_eval_module_path = module_path
     evaluator.beaker_eval_clusters = list(LOOP_EVAL_CLUSTERS)
+    # The eval jobs rebuild the train module from module_path. Keep them uncompiled:
+    # evals never call model_forward, and compiled blocks would only shift their scores
+    # by rounding.
+    evaluator.beaker_eval_extra_overrides = [
+        *(evaluator.beaker_eval_extra_overrides or []),
+        "--train_module.compile_model=false",
+        "--train_module.compile_model_forward=false",
+    ]
     return trainer_config
 
 
@@ -460,6 +542,9 @@ def build_trainer_config(common: CommonComponents):
     # Keep every permanent checkpoint. olmo-core's default of 3 would delete a checkpoint
     # (5k-step saves) before its in-loop eval job (every 80k) reads it.
     config.callbacks["checkpointer"].max_checkpoints = None
+    config.callbacks[
+        "checkpointer"
+    ].ephemeral_save_interval = EPHEMERAL_SAVE_INTERVAL_STEPS
     return set_student_loop_evals(config, MODULE_PATH)
 
 
