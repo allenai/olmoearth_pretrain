@@ -198,6 +198,23 @@ the valid rows about their batch mean), ``envctx/r2_<group>``, ``envctx/valid_fr
 row layer gets all-invalid rows (zero terms, zero head gradient). The head is
 training-only (final evals rebuild the model without it and load the checkpoint). With
 the option off the step is exactly the one before it existed.
+
+Opt-in EuroCrops crop-type supervision (``eucrop``, default off; recipes: ``FR_EUCROP``;
+:mod:`~olmoearth_pretrain.train.lean.eucrop`, ``research/big_levers.md`` lever #1): the
+rows of the loader's EuroCrops sources (``datasets/fr_ec32`` / ``fr_ec64``, mixed in by
+the loader's ``extra_rows``) carry the ``eucrop`` side layer (each pixel's fine crop
+class and coarse group, 255 = ignore), and the step turns it into each location cell's
+class shares. The model's zero-initialized ``eucrop_head`` maps each location token to
+fine + coarse logits; the class-balanced soft-target cross-entropies (fine weighted
+``eucrop_weight``, coarse ``eucrop_coarse_weight``) are added to the v1.3 losses. Rows
+of sources without the layer (the main set) are invalid: zero term, zero head gradient.
+Static shapes, no host sync, no random draw. The logged ``train/<total loss>`` stays the
+v1.3 losses; the terms are logged unweighted as ``eucrop/loss_fine`` /
+``eucrop/loss_coarse`` (class-weighted), with ``eucrop/loss_fine_unweighted``,
+``eucrop/acc_fine`` / ``eucrop/acc_coarse`` (labelled pixels whose class is their cell's
+argmax), ``eucrop/valid_rows`` and ``eucrop/valid_frac`` (the share of pixels with a
+fine class). The head is training-only. With the option off the step is exactly the
+one before it existed.
 """
 
 from __future__ import annotations
@@ -237,6 +254,17 @@ from olmoearth_pretrain.train.lean.envctx import (
     head_dim,
     pool_tokens,
 )
+from olmoearth_pretrain.train.lean.eucrop import (
+    DEFAULT_CLASS_BALANCE,
+    DEFAULT_CLASS_BALANCE_CAP,
+    EUCROP,
+    EuCropTargets,
+    check_legend,
+    eucrop_ce,
+    load_class_weights,
+    split_logits,
+)
+from olmoearth_pretrain.train.lean.eucrop import head_dim as eucrop_head_dim
 from olmoearth_pretrain.train.lean.gpu_batch import (
     CLOUD_SNOW_BANDS,
     DEC,
@@ -580,6 +608,18 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         envctx_koppen_weight: Weight of the Koppen-Geiger cross-entropy (0: no Koppen
             term, and the head outputs the vector only).
         envctx_beta: The smooth-L1 transition (in standard deviations).
+        eucrop: EuroCrops crop-type supervision (changes training; default False; see
+            the module docstring and :mod:`~olmoearth_pretrain.train.lean.eucrop`).
+            Needs the model built with ``eucrop_head_dim = eucrop.head_dim()`` and a
+            loader source with the ``eucrop`` side layer (the recipes' ``FR_EUCROP``
+            with ``FR_LEAN_EXTRA_ROWS`` sets both); one view only.
+        eucrop_weight: Weight of the fine-class term (0.1: the CDL head's categorical
+            weight).
+        eucrop_coarse_weight: Weight of the coarse-group term.
+        eucrop_stats: The side layer's ``stats/eucrop_px.npz`` (class pixel counts) for
+            the class-balance weights; None: every class 1.
+        eucrop_class_balance: Class-balance power (``class_balance_weights``; 0: off).
+        eucrop_class_balance_cap: Largest class weight (in units of the mean).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -637,6 +677,12 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     envctx_weight: float = 0.1
     envctx_koppen_weight: float = 0.0
     envctx_beta: float = ENVCTX_DEFAULT_BETA
+    eucrop: bool = False
+    eucrop_weight: float = 0.1
+    eucrop_coarse_weight: float = 0.05
+    eucrop_stats: str | None = None
+    eucrop_class_balance: float = DEFAULT_CLASS_BALANCE
+    eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP
 
     def build(
         self,
@@ -729,6 +775,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         envctx_weight: float = 0.1,
         envctx_koppen_weight: float = 0.0,
         envctx_beta: float = ENVCTX_DEFAULT_BETA,
+        eucrop: bool = False,
+        eucrop_weight: float = 0.1,
+        eucrop_coarse_weight: float = 0.05,
+        eucrop_stats: str | None = None,
+        eucrop_class_balance: float = DEFAULT_CLASS_BALANCE,
+        eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -870,6 +922,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             envctx_beta,
             unsupported={"num_views=2": num_views != 1},
         )
+        self._init_eucrop(
+            eucrop,
+            eucrop_weight,
+            eucrop_coarse_weight,
+            eucrop_stats,
+            eucrop_class_balance,
+            eucrop_class_balance_cap,
+            unsupported={"num_views=2": num_views != 1},
+        )
         if glue_rewrites:
             self._enable_glue_rewrites()
         self.compile_glue = compile_glue
@@ -905,6 +966,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Static per bucket, as the glue; it draws nothing.
             self._landuse_targets = torch.compile(  # type: ignore[method-assign]
                 self._landuse_targets, dynamic=False
+            )
+        if self.eucrop and (compile_glue or compile_static_forward):
+            # Static per bucket, as the glue; it draws nothing.
+            self._eucrop_targets = torch.compile(  # type: ignore[method-assign]
+                self._eucrop_targets, dynamic=False
             )
 
     # ------------------------------------------------------------------ setup
@@ -1045,6 +1111,63 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         logger.info(
             f"climate-context term: weight {weight}, Koppen weight {koppen_weight}, "
             f"smooth-L1 beta {beta}"
+        )
+
+    def _init_eucrop(
+        self,
+        on: bool,
+        weight: float,
+        coarse_weight: float,
+        stats: str | None,
+        class_balance: float,
+        class_balance_cap: float | None,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the EuroCrops settings; with it on, build the target computer."""
+        self.eucrop = bool(on)
+        self.eucrop_weight = float(weight)
+        self.eucrop_coarse_weight = float(coarse_weight)
+        self._eucrop: EuCropTargets | None = None
+        if not on:
+            return
+        if weight < 0 or coarse_weight < 0 or weight + coarse_weight <= 0:
+            raise ValueError(
+                "eucrop_weight and eucrop_coarse_weight must be >= 0 with a positive "
+                f"sum, got {weight} and {coarse_weight}"
+            )
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(f"the EuroCrops term does not support {name}")
+        head = getattr(self.model, "eucrop_head", None)
+        if head is None:
+            raise ValueError(
+                "eucrop needs the model built with eucrop_head_dim (recipes: FR_EUCROP "
+                "sets it)"
+            )
+        linears = [m for m in head.modules() if isinstance(m, nn.Linear)]
+        if not linears or linears[-1].out_features != eucrop_head_dim():
+            raise ValueError(
+                f"the EuroCrops head must output {eucrop_head_dim()} values (fine + "
+                "coarse classes)"
+            )
+        if getattr(self.model.encoder, "attention_pooler", None) is None:
+            raise ValueError("the EuroCrops head reads the AttentionPooler's tokens")
+        fine_w, coarse_w = load_class_weights(stats, class_balance, class_balance_cap)
+        self._eucrop = EuCropTargets().to(self.device)
+        self._eucrop_fine_w = torch.tensor(
+            fine_w, dtype=torch.float32, device=self.device
+        )
+        self._eucrop_coarse_w = torch.tensor(
+            coarse_w, dtype=torch.float32, device=self.device
+        )
+        # _forward_and_losses returns the location tokens even without a
+        # distillation head.
+        self._wants_location_tokens = True
+        logger.info(
+            f"EuroCrops term: fine weight {weight}, coarse weight {coarse_weight}, "
+            f"class balance {class_balance} (cap {class_balance_cap}) from {stats}: "
+            f"fine weights {fine_w.min():.2f}..{fine_w.max():.2f}, coarse "
+            f"{coarse_w.min():.2f}..{coarse_w.max():.2f}"
         )
 
     def _init_self_target(
@@ -1386,6 +1509,21 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                         f"climate-context term: no {name} targets (all rows invalid) "
                         f"for {unlabeled}"
                     )
+        if self.eucrop:
+            labelled = [src for src in loader.sources() if EUCROP in src.side_dirs]
+            if not labelled:
+                raise ValueError(
+                    f"eucrop needs a loader source with the {EUCROP!r} side layer "
+                    "(CompactSourceConfig.side_layers; recipes: FR_EUCROP with "
+                    "FR_LEAN_EXTRA_ROWS)"
+                )
+            for src in labelled:
+                check_legend(src.side_meta[EUCROP])
+            logger.info(
+                "EuroCrops term: labels in "
+                f"{[src.compact_dir for src in labelled]}; every other source's rows "
+                "are invalid"
+            )
         self._loader = loader
 
     def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
@@ -1961,6 +2099,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 bucket.pixels,
                 bucket.query_patch_size,
             )
+        eucrop_targets: tuple[Tensor, Tensor] | None = None
+        if self.eucrop:
+            eucrop_targets = self._eucrop_targets(
+                inputs[f"side/{EUCROP}"],
+                inputs["col0"],
+                inputs[f"side_valid/{EUCROP}"],
+                bucket.pixels,
+                bucket.query_patch_size,
+            )
         self._active_bounds = state.bounds
         self._token_kinds = kinds
         attention = (
@@ -1972,12 +2119,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self_term: Tensor | None = None
         pheno: tuple[Tensor, dict[str, Tensor]] | None = None
         landuse: tuple[Tensor, dict[str, Tensor]] | None = None
+        eucrop: tuple[Tensor, Tensor, dict[str, Tensor]] | None = None
         try:
             with attention:
                 if self.num_views == 1:
                     if (
                         pheno_targets is None
                         and landuse_targets is None
+                        and eucrop_targets is None
                         and not self.envctx
                     ):
                         loss, latent, decoded, _, extra_metrics = self.model_forward(
@@ -1989,15 +2138,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                             max_length_of_decoded_tokens=state.bounds.decoder,
                         )
                     else:
-                        loss, latent, decoded, extra_metrics, pheno, landuse = (
+                        loss, latent, decoded, extra_metrics, pheno, landuse, eucrop = (
                             self._pheno_forward(
-                                sample,
-                                state,
-                                pheno_targets,
-                                landuse_targets,
+                                sample, state, pheno_targets, landuse_targets,
+                                eucrop_targets,
                                 **({"envctx_inputs": inputs} if self.envctx else {}),
                             )
-                        )
+                        )  # fmt: skip
                     if state.self_target:
                         self_term = self._self_target_term(
                             sample, decoded, state.bounds, bucket.patch_size
@@ -2042,6 +2189,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             if koppen_term is not None:
                 loss = loss + self.envctx_koppen_weight * koppen_term
             metrics.update(envctx_metrics)
+        if eucrop is not None:
+            # Logged unweighted (class-weighted CE, with accuracies and valid shares).
+            fine_term, coarse_term, eucrop_metrics = eucrop
+            loss = (
+                loss
+                + self.eucrop_weight * fine_term
+                + self.eucrop_coarse_weight * coarse_term
+            )
+            metrics.update(eucrop_metrics)
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -2117,6 +2273,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         state: _BucketState,
         targets: tuple[Tensor, Tensor] | None,
         landuse_targets: tuple[Tensor, Tensor] | None = None,
+        eucrop_targets: tuple[Tensor, Tensor] | None = None,
         envctx_inputs: dict[str, Tensor] | None = None,
     ) -> tuple[
         Tensor,
@@ -2125,15 +2282,18 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         dict[str, Any] | None,
         tuple[Tensor, dict[str, Tensor]] | None,
         tuple[Tensor, dict[str, Tensor]] | None,
+        tuple[Tensor, Tensor, dict[str, Tensor]] | None,
     ]:
         """:meth:`model_forward` (the same calls), plus the location-token head terms.
 
         Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics, and
         the unweighted phenology term with its metrics (:meth:`_pheno_term`; None
-        without ``targets``) and the unweighted OSM land-use term with its metrics
-        (:meth:`_landuse_term`; None without ``landuse_targets``). With
-        ``envctx_inputs`` (the step's static inputs) the climate-context terms go to
-        ``self._envctx_out`` (:meth:`_envctx_term`), which the step consumes.
+        without ``targets``), the unweighted OSM land-use term with its metrics
+        (:meth:`_landuse_term`; None without ``landuse_targets``) and the unweighted
+        EuroCrops fine and coarse terms with their metrics (:meth:`_eucrop_term`; None
+        without ``eucrop_targets``). With ``envctx_inputs`` (the step's static inputs)
+        the climate-context terms go to ``self._envctx_out`` (:meth:`_envctx_term`),
+        which the step consumes.
         """
         bucket = state.bucket
         loss, latent, decoded, _, extra_metrics, location_tokens = (
@@ -2166,6 +2326,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             None
             if landuse_targets is None
             else self._landuse_term(location_tokens[0], *landuse_targets),
+            None
+            if eucrop_targets is None
+            else self._eucrop_term(location_tokens[0], *eucrop_targets),
         )
 
     def _landuse_targets(
@@ -2259,6 +2422,73 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 inputs[f"row_valid/{KOPPEN}"] if koppen else None,
                 self.envctx_beta,
             )
+
+    def _eucrop_targets(
+        self,
+        side: Tensor,
+        col0: Tensor,
+        row_valid: Tensor,
+        pixels: int,
+        query_patch_size: int,
+    ) -> tuple[Tensor, Tensor]:
+        """The step's fine / coarse class shares per location cell (no grad).
+
+        From the batch's ``eucrop`` side-layer rows and their validity, on the bucket's
+        location-query grid. See
+        :class:`~olmoearth_pretrain.train.lean.eucrop.EuCropTargets`.
+        """
+        assert self._eucrop is not None
+        with torch.no_grad():
+            return self._eucrop(side, col0, row_valid, pixels, query_patch_size)
+
+    def _eucrop_term(
+        self, tokens: Tensor, fine: Tensor, coarse: Tensor
+    ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
+        """The crop-type head's fine and coarse CE (unweighted by the term weights).
+
+        Args:
+            tokens: ``[B, N, pooler_dim]`` location tokens (row-major cells).
+            fine: ``[B, N, K_fine]`` per-cell fine class shares.
+            coarse: ``[B, N, K_coarse]`` per-cell coarse group shares.
+        """
+        if tokens.shape[:2] != fine.shape[:2]:
+            raise ValueError(
+                f"{tokens.shape[1]} location tokens for {fine.shape[1]} "
+                "crop-type target cells"
+            )
+        head = self.model.eucrop_head
+        assert head is not None
+        device_type = torch.device(self.device).type
+        # The head runs under the model's autocast (as the other heads), the loss in
+        # fp32 (as the v1.3 losses).
+        with torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
+            logits = head(tokens)
+        with torch.autocast(device_type, enabled=False):
+            fine_logits, coarse_logits = split_logits(logits.float())
+            fine_term, fine_plain, fine_acc = eucrop_ce(
+                fine_logits, fine, self._eucrop_fine_w
+            )
+            coarse_term, _, coarse_acc = eucrop_ce(
+                coarse_logits, coarse, self._eucrop_coarse_w
+            )
+            labelled = fine.sum(-1)  # [B, N]
+            metrics = {
+                "eucrop/loss_fine": fine_term.detach(),
+                "eucrop/loss_coarse": coarse_term.detach(),
+                "eucrop/loss_fine_unweighted": fine_plain.detach(),
+                "eucrop/acc_fine": fine_acc,
+                "eucrop/acc_coarse": coarse_acc,
+                "eucrop/valid_rows": ((labelled + coarse.sum(-1)) > 0)
+                .any(1)
+                .float()
+                .mean(),
+                "eucrop/valid_frac": labelled.mean(),
+            }
+        return fine_term, coarse_term, metrics
 
     def _pheno_term(
         self, tokens: Tensor, targets: Tensor, valid: Tensor
@@ -2559,6 +2789,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 ]
             for name, value in bucket_values:
                 self.trainer.record_metric(name, float(value))
+        if loader is not None and loader.extra_rows:
+            # Extra rows on: whether this step read them (host value).
+            self.trainer.record_metric(
+                "lean/extra_rows", float(data.extra_rows is not None)
+            )
         if loader is not None and any(b.all_sensors for b in loader.buckets):
             # Full-sensor buckets in use: whether this step is one (host value).
             self.trainer.record_metric(

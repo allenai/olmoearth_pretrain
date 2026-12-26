@@ -197,6 +197,11 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     trains (``LatentMIMConfig.envctx_head_dim`` = the 48 values, plus 30 Koppen logits
     when :func:`envctx_koppen_weight` > 0; ``FR_ENVCTX_HIDDEN``, default 0, a linear
     head; built from a forked RNG). Training only, as the land-use head.
+    ``FR_EUCROP=1`` (:func:`eucrop_on`): the model gets the zero-initialized head on the
+    location tokens that the lean path's EuroCrops crop-type term trains
+    (``LatentMIMConfig.eucrop_head_dim`` = fine + coarse classes,
+    ``olmoearth_pretrain.train.lean.eucrop.head_dim``; ``FR_EUCROP_HIDDEN``, default 0,
+    a linear head; built from a forked RNG). Training only, as the land-use head.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -262,6 +267,13 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         hidden = os.environ.get("FR_ENVCTX_HIDDEN", "").strip()
         if hidden:
             config.envctx_head_hidden = int(hidden)
+    if eucrop_on():
+        from olmoearth_pretrain.train.lean.eucrop import head_dim as eucrop_head_dim
+
+        config.eucrop_head_dim = eucrop_head_dim()
+        hidden = os.environ.get("FR_EUCROP_HIDDEN", "").strip()
+        if hidden:
+            config.eucrop_head_hidden = int(hidden)
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -458,6 +470,11 @@ def pheno_target_on() -> bool:
 def osm_landuse_on() -> bool:
     """``FR_OSM_LANDUSE``: the lean path's OSM land-use term (unset/0: off)."""
     return _env_on("FR_OSM_LANDUSE")
+
+
+def eucrop_on() -> bool:
+    """``FR_EUCROP``: the lean path's EuroCrops crop-type term (unset/0: off)."""
+    return _env_on("FR_EUCROP")
 
 
 def osm_landuse_classes() -> list[str]:
