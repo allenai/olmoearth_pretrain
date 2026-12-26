@@ -110,6 +110,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         location_core_dims: int | None = None,
         location_core_dropout: float = 0.0,
         landuse_head: nn.Module | None = None,
+        envctx_head: nn.Module | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -145,6 +146,10 @@ class LatentMIM(nn.Module, DistributedMixins):
             landuse_head: Optional head that maps the location tokens to per-cell OSM
                 land-use logits (the lean train module's ``osm_landuse``; see
                 :func:`build_landuse_head`). Training-only; ``forward`` does not run it.
+            envctx_head: Optional head that maps the mean of each sample's location
+                tokens to its window's climate-context targets (the lean train module's
+                ``envctx``; see :func:`build_envctx_head`). Training-only; ``forward``
+                does not run it.
         """
         super().__init__()
         self.encoder = encoder
@@ -157,6 +162,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         # After the other heads (None registers nothing): without it the module tree
         # and parameter order are those before the option existed.
         self.landuse_head = landuse_head
+        # After the land-use head, for the same reason.
+        self.envctx_head = envctx_head
         if location_core_dims is not None and location_core_dims <= 0:
             raise ValueError(
                 f"location_core_dims must be positive, got {location_core_dims}"
@@ -396,6 +403,8 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.pheno_head, **fsdp_config)
         if self.landuse_head is not None:
             fully_shard(self.landuse_head, **fsdp_config)
+        if self.envctx_head is not None:
+            fully_shard(self.envctx_head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -479,6 +488,19 @@ def build_landuse_head(input_dim: int, hidden_dim: int, output_dim: int) -> nn.M
     return build_pheno_head(input_dim, hidden_dim, output_dim)
 
 
+def build_envctx_head(input_dim: int, hidden_dim: int, output_dim: int) -> nn.Module:
+    """A zero-initialized window-level head to the climate-context targets.
+
+    It reads the mean of a sample's location tokens (``[B, input_dim]``). The structure
+    of :func:`build_pheno_head` (``LayerNorm -> Linear(input_dim, output_dim)`` for
+    ``hidden_dim = 0``, the recipes' default), its last Linear zero: the head predicts 0
+    at init, and its loss sends no gradient into the location tokens on the first step.
+    Built from a forked RNG, so the caller's RNG state (and every module built after it)
+    is unchanged.
+    """
+    return build_pheno_head(input_dim, hidden_dim, output_dim)
+
+
 @dataclass
 class LatentMIMConfig(Config):
     """Configuration for the Latent Predictor."""
@@ -530,6 +552,13 @@ class LatentMIMConfig(Config):
     landuse_head_dim: int | None = None
     # Its hidden width (0: a linear head).
     landuse_head_hidden: int = 0
+    # Output width of a zero-initialized window-level head on the mean of the location
+    # tokens for the climate-context targets (``LatentMIM.envctx_head``; the lean
+    # module's envctx: the 48 z-scored values, then 30 Koppen logits if on). None: no
+    # head.
+    envctx_head_dim: int | None = None
+    # Its hidden width (0: a linear head).
+    envctx_head_hidden: int = 0
     # Nested dropout of the decoder's location tokens (training only; no parameters):
     # per sample, with probability location_core_dropout, the decoder sees only the
     # first location_core_dims dims (the rest multiplied by 0). The supervision heads,
@@ -620,6 +649,11 @@ class LatentMIMConfig(Config):
                 "pheno_head_dim: the phenology head reads the location tokens, so it "
                 "requires the encoder AttentionPooler"
             )
+        if self.envctx_head_dim is not None and not encoder_uses_location_tokens:
+            raise ValueError(
+                "envctx_head_dim: the climate-context head reads the location tokens, "
+                "so it requires the encoder AttentionPooler"
+            )
         if self.landuse_head_dim is not None and not encoder_uses_location_tokens:
             raise ValueError(
                 "landuse_head_dim: the land-use head reads the location tokens, so it "
@@ -691,6 +725,14 @@ class LatentMIMConfig(Config):
                 self.landuse_head_hidden,
                 self.landuse_head_dim,
             )
+        envctx_head = None
+        if self.envctx_head_dim is not None:
+            assert self.encoder_config.attention_pooler_config is not None
+            envctx_head = build_envctx_head(
+                self.encoder_config.attention_pooler_config.pooler_dim,
+                self.envctx_head_hidden,
+                self.envctx_head_dim,
+            )
         model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -707,6 +749,7 @@ class LatentMIMConfig(Config):
                 else 0.0
             ),
             landuse_head=landuse_head,
+            envctx_head=envctx_head,
         )
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings

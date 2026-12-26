@@ -181,6 +181,23 @@ share of rows with any weight) and ``osmlu/valid_frac`` (the mean cell weight). 
 bucket whose source has no side layer gets all-invalid rows (zero term, zero head
 gradient). The head is training-only (final evals rebuild the model without it and load
 the checkpoint). With the option off the step is exactly the one before it existed.
+
+Opt-in climate-context supervision (``envctx``, default off; recipes: ``FR_ENVCTX``;
+:mod:`~olmoearth_pretrain.train.lean.envctx`, lever #6 of ``research/big_levers.md``):
+the loader's sources carry the ``envctx`` row layer (each row's window's 48-value
+z-scored ERA5-Land climate vector, and its validity: False without ERA5-Land data,
+i.e. over water) and, with ``envctx_koppen_weight > 0``, the ``koppen`` row layer (the
+window centre's Koppen-Geiger class). The model's zero-initialized window-level
+``envctx_head`` maps the mean of each sample's location tokens to the vector (and 30
+Koppen logits after it); the smooth-L1 over the valid rows, weighted ``envctx_weight``,
+and the Koppen cross-entropy, weighted ``envctx_koppen_weight``, are added to the v1.3
+losses. Static shapes, no host sync, no random draw. The terms are logged unweighted
+as ``envctx/loss`` and ``envctx/koppen_loss``, with ``envctx/r2`` (``1 - SSE / SST`` of
+the valid rows about their batch mean), ``envctx/r2_<group>``, ``envctx/valid_frac``,
+``envctx/koppen_acc`` and ``envctx/koppen_valid_frac``. A bucket whose source has no
+row layer gets all-invalid rows (zero terms, zero head gradient). The head is
+training-only (final evals rebuild the model without it and load the checkpoint). With
+the option off the step is exactly the one before it existed.
 """
 
 from __future__ import annotations
@@ -207,6 +224,18 @@ from olmoearth_pretrain.train.lean.buckets import (
     LeanBucket,
     TokenBounds,
     token_bounds,
+)
+from olmoearth_pretrain.train.lean.envctx import (
+    DEFAULT_BETA as ENVCTX_DEFAULT_BETA,
+)
+from olmoearth_pretrain.train.lean.envctx import (
+    ENVCTX,
+    KOPPEN,
+    check_features,
+    check_koppen,
+    envctx_losses,
+    head_dim,
+    pool_tokens,
 )
 from olmoearth_pretrain.train.lean.gpu_batch import (
     CLOUD_SNOW_BANDS,
@@ -541,6 +570,16 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             polygon is that class's negative) or ``"mapped"`` (only pixels inside some
             OSM land-use / natural / leisure area count, as positives or negatives).
         osm_landuse_max_pos_weight: Cap of the per-class batch ``pos_weight``.
+        envctx: Climate-context supervision (changes training; default False; see the
+            module docstring and :mod:`~olmoearth_pretrain.train.lean.envctx`). Needs
+            the model built with ``envctx_head_dim = envctx.head_dim(koppen)`` and the
+            loader's main source with the ``envctx`` row layer (and ``koppen`` with
+            the Koppen term; the recipes' ``FR_ENVCTX`` sets all); one view only.
+        envctx_weight: Weight of the smooth-L1 term on the 48 z-scored values (the
+            plan's 0.1).
+        envctx_koppen_weight: Weight of the Koppen-Geiger cross-entropy (0: no Koppen
+            term, and the head outputs the vector only).
+        envctx_beta: The smooth-L1 transition (in standard deviations).
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -594,6 +633,10 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     osm_landuse_classes: list[str] | None = None
     osm_landuse_neg: str = "all"
     osm_landuse_max_pos_weight: float = DEFAULT_MAX_POS_WEIGHT
+    envctx: bool = False
+    envctx_weight: float = 0.1
+    envctx_koppen_weight: float = 0.0
+    envctx_beta: float = ENVCTX_DEFAULT_BETA
 
     def build(
         self,
@@ -682,6 +725,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         osm_landuse_classes: list[str] | None = None,
         osm_landuse_neg: str = "all",
         osm_landuse_max_pos_weight: float = DEFAULT_MAX_POS_WEIGHT,
+        envctx: bool = False,
+        envctx_weight: float = 0.1,
+        envctx_koppen_weight: float = 0.0,
+        envctx_beta: float = ENVCTX_DEFAULT_BETA,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -816,6 +863,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             osm_landuse_max_pos_weight,
             unsupported={"num_views=2": num_views != 1},
         )
+        self._init_envctx(
+            envctx,
+            envctx_weight,
+            envctx_koppen_weight,
+            envctx_beta,
+            unsupported={"num_views=2": num_views != 1},
+        )
         if glue_rewrites:
             self._enable_glue_rewrites()
         self.compile_glue = compile_glue
@@ -941,6 +995,56 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         logger.info(
             f"OSM land-use term: weight {weight}, classes {list(landuse.classes)}, "
             f"negatives {neg}, pos_weight <= {max_pos_weight}"
+        )
+
+    def _init_envctx(
+        self,
+        on: bool,
+        weight: float,
+        koppen_weight: float,
+        beta: float,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the climate-context settings and the model's head."""
+        self.envctx = bool(on)
+        self.envctx_weight = float(weight)
+        self.envctx_koppen_weight = float(koppen_weight)
+        self.envctx_beta = float(beta)
+        # The term's output after the forward (consumed by the step; see _step).
+        self._envctx_out: tuple[Tensor, Tensor | None, dict[str, Tensor]] | None = None
+        if not on:
+            return
+        if weight <= 0 or koppen_weight < 0 or beta <= 0:
+            raise ValueError(
+                f"envctx_weight and envctx_beta must be > 0 and envctx_koppen_weight "
+                f">= 0, got {weight}, {beta} and {koppen_weight}"
+            )
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(f"the climate-context term does not support {name}")
+        head = getattr(self.model, "envctx_head", None)
+        if head is None:
+            raise ValueError(
+                "envctx needs the model built with envctx_head_dim (recipes: FR_ENVCTX "
+                "sets it)"
+            )
+        want = head_dim(koppen_weight > 0)
+        linears = [m for m in head.modules() if isinstance(m, nn.Linear)]
+        if not linears or linears[-1].out_features != want:
+            raise ValueError(
+                f"the climate-context head must output {want} values (the vector"
+                + (" and the Koppen logits)" if koppen_weight > 0 else ")")
+            )
+        if getattr(self.model.encoder, "attention_pooler", None) is None:
+            raise ValueError(
+                "the climate-context head reads the AttentionPooler's tokens"
+            )
+        # _forward_and_losses returns the location tokens even without a
+        # distillation head.
+        self._wants_location_tokens = True
+        logger.info(
+            f"climate-context term: weight {weight}, Koppen weight {koppen_weight}, "
+            f"smooth-L1 beta {beta}"
         )
 
     def _init_self_target(
@@ -1257,6 +1361,31 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 logger.info(
                     f"OSM land-use term: no labels (all rows invalid) for {unlabeled}"
                 )
+        if self.envctx:
+            layers = [ENVCTX, KOPPEN] if self.envctx_koppen_weight > 0 else [ENVCTX]
+            for name in layers:
+                if name not in source.row_dirs:
+                    raise ValueError(
+                        f"envctx needs the loader's main source with the {name!r} row "
+                        "layer (CompactSourceConfig.row_layers; recipes: FR_ENVCTX "
+                        "sets it)"
+                    )
+            for src in loader.sources():
+                if ENVCTX in src.row_meta:
+                    check_features(src.row_meta[ENVCTX])
+                if KOPPEN in src.row_meta and self.envctx_koppen_weight > 0:
+                    check_koppen(src.row_meta[KOPPEN])
+            for name in layers:
+                unlabeled = sorted(
+                    str(b)
+                    for b in loader.buckets
+                    if name not in loader.source_of(b).row_dirs
+                )
+                if unlabeled:
+                    logger.info(
+                        f"climate-context term: no {name} targets (all rows invalid) "
+                        f"for {unlabeled}"
+                    )
         self._loader = loader
 
     def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
@@ -1846,7 +1975,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         try:
             with attention:
                 if self.num_views == 1:
-                    if pheno_targets is None and landuse_targets is None:
+                    if (
+                        pheno_targets is None
+                        and landuse_targets is None
+                        and not self.envctx
+                    ):
                         loss, latent, decoded, _, extra_metrics = self.model_forward(
                             sample,
                             bucket.patch_size,
@@ -1858,7 +1991,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                     else:
                         loss, latent, decoded, extra_metrics, pheno, landuse = (
                             self._pheno_forward(
-                                sample, state, pheno_targets, landuse_targets
+                                sample,
+                                state,
+                                pheno_targets,
+                                landuse_targets,
+                                **({"envctx_inputs": inputs} if self.envctx else {}),
                             )
                         )
                     if state.self_target:
@@ -1897,6 +2034,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             landuse_term, landuse_metrics = landuse
             loss = loss + self.osm_landuse_weight * landuse_term
             metrics.update(landuse_metrics)
+        envctx_out, self._envctx_out = self._envctx_out, None
+        if envctx_out is not None:
+            # Logged unweighted (with the R^2 and the Koppen accuracy).
+            envctx_term, koppen_term, envctx_metrics = envctx_out
+            loss = loss + self.envctx_weight * envctx_term
+            if koppen_term is not None:
+                loss = loss + self.envctx_koppen_weight * koppen_term
+            metrics.update(envctx_metrics)
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -1972,6 +2117,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         state: _BucketState,
         targets: tuple[Tensor, Tensor] | None,
         landuse_targets: tuple[Tensor, Tensor] | None = None,
+        envctx_inputs: dict[str, Tensor] | None = None,
     ) -> tuple[
         Tensor,
         TokensAndMasks,
@@ -1985,7 +2131,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics, and
         the unweighted phenology term with its metrics (:meth:`_pheno_term`; None
         without ``targets``) and the unweighted OSM land-use term with its metrics
-        (:meth:`_landuse_term`; None without ``landuse_targets``).
+        (:meth:`_landuse_term`; None without ``landuse_targets``). With
+        ``envctx_inputs`` (the step's static inputs) the climate-context terms go to
+        ``self._envctx_out`` (:meth:`_envctx_term`), which the step consumes.
         """
         bucket = state.bucket
         loss, latent, decoded, _, extra_metrics, location_tokens = (
@@ -2007,6 +2155,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             bucket.query_patch_size,
         )
         assert location_tokens is not None
+        if envctx_inputs is not None:
+            self._envctx_out = self._envctx_term(location_tokens[0], envctx_inputs)
         return (
             loss,
             latent,
@@ -2077,6 +2227,38 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             metrics["osmlu/valid_rows"] = (weight > 0).any(1).float().mean()
             metrics["osmlu/valid_frac"] = weight.mean()
         return term, metrics
+
+    def _envctx_term(
+        self, tokens: Tensor, inputs: dict[str, Tensor]
+    ) -> tuple[Tensor, Tensor | None, dict[str, Tensor]]:
+        """The climate-context terms (unweighted) and metrics from the location tokens.
+
+        Args:
+            tokens: ``[B, N, pooler_dim]`` location tokens; the head reads their mean.
+            inputs: The step's static inputs (``row/envctx``, ``row_valid/envctx`` and,
+                with the Koppen term, ``row/koppen``, ``row_valid/koppen``).
+        """
+        head = self.model.envctx_head
+        assert head is not None
+        device_type = torch.device(self.device).type
+        # The head runs under the model's autocast (as the other heads), the losses in
+        # fp32 (as the v1.3 losses).
+        with torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
+            out = head(pool_tokens(tokens))
+        koppen = self.envctx_koppen_weight > 0
+        with torch.autocast(device_type, enabled=False):
+            return envctx_losses(
+                out.float(),
+                inputs[f"row/{ENVCTX}"],
+                inputs[f"row_valid/{ENVCTX}"],
+                inputs[f"row/{KOPPEN}"] if koppen else None,
+                inputs[f"row_valid/{KOPPEN}"] if koppen else None,
+                self.envctx_beta,
+            )
 
     def _pheno_term(
         self, tokens: Tensor, targets: Tensor, valid: Tensor
