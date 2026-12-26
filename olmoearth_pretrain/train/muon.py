@@ -140,6 +140,48 @@ def batched_newton_schulz(
     return x
 
 
+def _muon_bucket_update(
+    params: list[Tensor],
+    grads: list[Tensor],
+    bufs: list[Tensor],
+    tall: tuple[bool, ...],
+    keep: Tensor | None,
+    lr: Tensor,
+    momentum: float,
+    nesterov: bool,
+    coefficients: tuple[float, float, float],
+    steps: int,
+    eps: float,
+    weight_decay: float,
+    ratio: float,
+) -> None:
+    """One same-shape bucket of :meth:`MuonAdamW._muon_group_step`'s batched update.
+
+    The same operations in the same order (momentum lerp, Nesterov, batched
+    Newton-Schulz, decoupled decay, update), written so that ``torch.compile`` can fuse
+    the stacking, the elementwise steps and the copies back (``muon_compiled``); ``lr``
+    is a 0-dim device tensor, so a new LR needs no recompile.
+    """
+    grad = torch.stack([g.mT if t else g for g, t in zip(grads, tall)])
+    buf = torch.stack([b.mT if t else b for b, t in zip(bufs, tall)])
+    if keep is not None:
+        grad = torch.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
+        buf = buf.lerp(grad, keep * (1.0 - momentum))
+        wd_factor = 1.0 - lr * weight_decay * keep
+    else:
+        buf = buf.lerp(grad, 1.0 - momentum)
+        wd_factor = 1.0 - lr * weight_decay
+    for dst, b, t in zip(bufs, buf.unbind(0), tall):
+        dst.copy_(b.mT if t else b)
+    update = grad.lerp(buf, momentum) if nesterov else buf
+    ortho = batched_newton_schulz(update, coefficients, steps, eps)
+    if keep is not None:
+        ortho = ortho * keep
+    step = -lr * ratio
+    for p, o, t in zip(params, ortho.unbind(0), tall):
+        p.copy_(p * wd_factor + (o.mT if t else o) * step)
+
+
 class MuonAdamW(torch.optim.AdamW):
     """AdamW whose groups marked ``use_muon`` are stepped with Muon instead.
 
@@ -165,6 +207,9 @@ class MuonAdamW(torch.optim.AdamW):
         muon_adjust_lr_fn: ``"match_rms_adamw"`` (Moonlight) or ``"original"`` (Keller
             Jordan); see the module docstring.
         muon_batched: Orthogonalize same-shape matrices together.
+        muon_compiled: With ``muon_batched``, run each same-shape bucket's update as
+            one ``torch.compile``'d function (:func:`_muon_bucket_update`: the same
+            math up to float rounding, fewer kernels; the LR is a device scalar).
 
     A group marked ``student=True`` is an AdamW group like the others, except that
     :attr:`student_only` steps it alone.
@@ -197,6 +242,7 @@ class MuonAdamW(torch.optim.AdamW):
         ),
         muon_adjust_lr_fn: str | None = "match_rms_adamw",
         muon_batched: bool = True,
+        muon_compiled: bool = False,
     ) -> None:
         """Build the optimizer; see the class docstring."""
         if muon_adjust_lr_fn is not None and muon_adjust_lr_fn not in (
@@ -219,6 +265,10 @@ class MuonAdamW(torch.optim.AdamW):
             "adjust_lr_fn": muon_adjust_lr_fn,
             "batched": muon_batched,
         }
+        self.muon_compiled = muon_compiled
+        self._compiled_update: Any = None
+        # muon_compiled: one 0-dim device LR per Muon group (filled each step).
+        self._lr_device: dict[int, Tensor] = {}
         super().__init__(
             params,
             lr=lr,
@@ -383,6 +433,36 @@ class MuonAdamW(torch.optim.AdamW):
         momentum = group["momentum"]
         decay = lr * group["weight_decay"]
         keep = None if found_inf is None else 1.0 - found_inf.float()
+        if self.muon_compiled and group["batched"]:
+            if self._compiled_update is None:
+                self._compiled_update = torch.compile(
+                    _muon_bucket_update, dynamic=False, fullgraph=True
+                )
+            lr_device = self._lr_device.get(id(group))
+            if lr_device is None or lr_device.device != params[0].device:
+                lr_device = torch.zeros(
+                    (), dtype=torch.float32, device=params[0].device
+                )
+                self._lr_device[id(group)] = lr_device
+            # A fill kernel with the value as its argument: no host-to-device copy.
+            lr_device.fill_(lr)
+            for key, idx in buckets.items():
+                self._compiled_update(
+                    [params[i] for i in idx],
+                    [grads[i] for i in idx],
+                    [bufs[i] for i in idx],
+                    tuple(params[i].shape[0] > params[i].shape[1] for i in idx),
+                    keep,
+                    lr_device,
+                    momentum,
+                    group["nesterov"],
+                    tuple(group["ns_coefficients"]),
+                    group["ns_steps"],
+                    group["ns_eps"],
+                    group["weight_decay"],
+                    key[2],
+                )
+            return
         momentum_weight: float | Tensor
         wd_factor: float | Tensor
         if keep is None:
@@ -450,6 +530,10 @@ class MuonAdamWConfig(AdamWConfig):
 
     muon_batched: bool = True
     """Orthogonalize same-shape matrices with batched matmuls."""
+
+    muon_compiled: bool = False
+    """With ``muon_batched``: each same-shape bucket's update as one compiled function
+    (same math up to float rounding, fewer kernels)."""
 
     muon_params: list[str] | None = None
     """FQN patterns (fnmatch) of the Muon parameters; only 2-D ones are taken. None: the

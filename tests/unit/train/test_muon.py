@@ -460,3 +460,47 @@ def test_recipe_switches(
     assert ema is not None and ema.half_life_s == 600.0
     monkeypatch.setenv("FR_OPTIM", "adamw")
     assert rc.optim_config(copy.deepcopy(adamw)) == adamw
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_compiled_bucket_update_matches_batched(skip: bool) -> None:
+    """muon_compiled: the compiled per-bucket update follows the eager batched one.
+
+    Momenta agree to float rounding and the bf16 Newton-Schulz updates to bf16 rounding,
+    with a new LR every step (a device scalar: no recompile); a found_inf step leaves
+    the compiled optimizer's weights and momenta bitwise unchanged.
+    """
+    torch._dynamo.reset()
+    mats = _matrices()
+    twins = [nn.Parameter(p.detach().clone()) for p in mats]
+    start = [p.detach().clone() for p in mats]
+    kwargs = {"muon_lr": 0.02, "muon_weight_decay": 0.1}
+    eager = MuonAdamW([{"params": mats, "use_muon": True}], **kwargs)
+    compiled = MuonAdamW(
+        [{"params": twins, "use_muon": True}], muon_compiled=True, **kwargs
+    )
+    before_skip: list[torch.Tensor] = []
+    for step in range(3):
+        _set_grads(mats, step)
+        _set_grads(twins, step)
+        found_inf = torch.tensor(1.0 if (skip and step == 2) else 0.0)
+        if skip and step == 2:
+            before_skip = [q.detach().clone() for q in twins] + [
+                compiled.state[q]["momentum_buffer"].clone() for q in twins
+            ]
+        for optim in (eager, compiled):
+            optim.found_inf = found_inf
+            for group in optim.param_groups:
+                group["lr"] = 0.02 * (1.0 - 0.1 * step)
+            optim.step()
+    for p, q, s in zip(mats, twins, start):
+        m_eager = eager.state[p]["momentum_buffer"]
+        m_comp = compiled.state[q]["momentum_buffer"]
+        assert torch.allclose(m_eager, m_comp, rtol=1e-5, atol=1e-6)
+        delta, ref_delta = q - s, p - s
+        assert (delta - ref_delta).norm() <= 3e-2 * ref_delta.norm()
+    if skip:
+        after = [q.detach() for q in twins] + [
+            compiled.state[q]["momentum_buffer"] for q in twins
+        ]
+        assert all(torch.equal(a, b) for a, b in zip(after, before_skip))

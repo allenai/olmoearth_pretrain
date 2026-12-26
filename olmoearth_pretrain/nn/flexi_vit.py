@@ -2043,8 +2043,14 @@ class AttentionPooler(nn.Module):
         """The ``[read -> self-attend]`` layers of :meth:`forward`.
 
         One method, so a compiled caller can run it as one opaque call (the lean train
-        module's ``compile_glue``: the blocks keep their own compiled code).
+        module's ``compile_glue``: the blocks keep their own compiled code). With
+        ``residual_dtype`` set (opt-in), the location queries' residual stream runs in
+        that dtype inside the layers.
         """
+        in_dtype = location_queries.dtype
+        residual_dtype = getattr(self, "residual_dtype", None)
+        if residual_dtype is not None:
+            location_queries = location_queries.to(residual_dtype)
         for i, read_blk in enumerate(self.read_blocks):
             kv = (
                 shared_kv
@@ -2063,6 +2069,8 @@ class AttentionPooler(nn.Module):
                 x=location_queries,
                 rope_positions=location_query_positions,
             )
+        if residual_dtype is not None:
+            location_queries = location_queries.to(in_dtype)
         return location_queries
 
     @staticmethod
@@ -2969,8 +2977,13 @@ class Encoder(FlexiVitBase):
 
         One method, so a compiled caller can run it as one opaque call (the lean train
         module's ``compile_glue``: the blocks keep their own compiled code). Returns the
-        tokens, the exited tokens and the last block's index.
+        tokens, the exited tokens and the last block's index. With ``residual_dtype``
+        set (opt-in), the residual stream runs in that dtype inside the stack.
         """
+        in_dtype = tokens.dtype
+        residual_dtype = getattr(self, "residual_dtype", None)
+        if residual_dtype is not None:
+            tokens = tokens.to(residual_dtype)
         i_blk = -1
         for i_blk, blk in enumerate(self.blocks):
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
@@ -2998,6 +3011,8 @@ class Encoder(FlexiVitBase):
                 rope_positions=positions,
                 **block_kwargs,
             )
+        if residual_dtype is not None:
+            tokens = tokens.to(in_dtype)
         return tokens, exited_tokens, i_blk
 
     def apply_attn(
@@ -3784,8 +3799,14 @@ class Predictor(PredictorBase):
         """The decoder blocks of :meth:`apply_attn`.
 
         One method, so a compiled caller can run it as one opaque call (the lean train
-        module's ``compile_glue``: the blocks keep their own compiled code).
+        module's ``compile_glue``: the blocks keep their own compiled code). With
+        ``residual_dtype`` set (opt-in), the residual stream runs in that dtype inside
+        the stack.
         """
+        in_dtype = tokens_to_decode.dtype
+        residual_dtype = getattr(self, "residual_dtype", None)
+        if residual_dtype is not None:
+            tokens_to_decode = tokens_to_decode.to(residual_dtype)
         for blk in self.blocks:
             # note that we are not taking the inverse of the mask, since split_x_y gives us
             # true values for values we want to take part in attention
@@ -3800,6 +3821,8 @@ class Predictor(PredictorBase):
                 rope_positions=positions_to_decode,
                 rope_positions_y=context_positions,
             )
+        if residual_dtype is not None:
+            tokens_to_decode = tokens_to_decode.to(in_dtype)
         return tokens_to_decode
 
     def apply_attn(

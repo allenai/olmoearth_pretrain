@@ -825,8 +825,15 @@ def optim_config(base, optimizer: str = "adamw"):
     if optimizer != "muon":
         raise ValueError(f"unknown optimizer {optimizer!r} (adamw or muon)")
     muon_lr = os.environ.get("FR_MUON_LR")
+    extra: dict[str, Any] = {}
+    if env_bool("FR_MUON_COMPILED"):
+        # Throughput option: compiled per-bucket Muon update (research/throughput_v2.md).
+        extra["muon_compiled"] = True
     return MuonAdamWConfig.from_adamw(
-        base, muon_lr=float(muon_lr) if muon_lr else None, student_lr_mult=mult
+        base,
+        muon_lr=float(muon_lr) if muon_lr else None,
+        student_lr_mult=mult,
+        **extra,
     )
 
 

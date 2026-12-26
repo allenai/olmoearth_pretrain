@@ -559,6 +559,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             with fused epilogues, benchmarked against cuBLAS, plus coordinate-descent
             tuning; ``"cdt"``: coordinate-descent tuning of the fused kernels only).
             Longer cold compile (cached in the Inductor cache).
+        residual_bf16: Changes the numerics (default off): the residual stream of the
+            encoder's, the pooler's and the decoder's block stacks runs in bf16 (cast at
+            each stack's entry, back to the input dtype at its exit) instead of fp32,
+            so the residual adds, the LayerNorm inputs and their gradients move half
+            the bytes. The matmuls are bf16 either way (autocast).
         s2_only_prob: S2-only encoder dropout (changes training; default 0, off): the
             probability, per sample with Sentinel-2 data, that the online encoder sees
             only its Sentinel-2 tokens. Sentinel-2 then takes an encode role, and its
@@ -708,6 +713,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     compile_glue: bool = False
     fa3_attention: bool = False
     block_compile_mode: str | None = None
+    residual_bf16: bool = False
     s2_only_prob: float = 0.0
     time_block: int = 0
     target_s1_multilook: int = 1
@@ -819,6 +825,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         compile_glue: bool = False,
         fa3_attention: bool = False,
         block_compile_mode: str | None = None,
+        residual_bf16: bool = False,
         s2_only_prob: float = 0.0,
         time_block: int = 0,
         target_s1_multilook: int = 1,
@@ -898,6 +905,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.block_compile_mode = block_compile_mode
         if block_compile_mode is not None:
             self._recompile_blocks(block_compile_mode)
+        self.residual_bf16 = residual_bf16
+        if residual_bf16:
+            self._enable_residual_bf16()
         self.graph_owned_grads = graph_owned_grads
         self.async_input_copy = async_input_copy and self.cuda_graphs
         self._copy_stream: Any = None
@@ -1573,6 +1583,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if count == 0:
             raise ValueError("fa3_attention: the model has no attention modules")
         logger.info(f"fa3_attention: FlashAttention-3 in {count} attention modules")
+
+    def _enable_residual_bf16(self) -> None:
+        """bf16 residual streams in every block stack (see the config)."""
+        stacks = [
+            m
+            for m in self.model.modules()
+            if callable(getattr(m, "_apply_blocks", None))
+            or callable(getattr(m, "_apply_layers", None))
+        ]
+        if not stacks:
+            raise ValueError("residual_bf16: the model has no block stacks")
+        for module in stacks:
+            module.residual_dtype = torch.bfloat16
+        logger.info(f"residual_bf16: {len(stacks)} block stacks")
 
     def _recompile_blocks(self, mode: str) -> None:
         """Re-apply every transformer block's compile with ``mode``'s Inductor options."""
