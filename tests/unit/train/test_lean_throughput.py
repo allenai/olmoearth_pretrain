@@ -80,12 +80,7 @@ def _records_with(env: dict[str, str], cases: list[str]) -> dict:
         del CONFIGS[name]
 
 
-def test_fast_resize_steps_match_c0() -> None:
-    """C0's real steps (metrics, every gradient) with fast_resize: float rounding."""
-    _skip_without_data()
-    cases = [MAIN, MID, WIDE]
-    base = config_records("C0", cases=cases)
-    fast = _records_with({"FR_LEAN_FAST_RESIZE": "1"}, cases)
+def _assert_records_close(base: dict, fast: dict, cases: list[str]) -> None:
     for case in cases:
         b, f = base[case], fast[case]
         assert list(b["metrics"]) == list(f["metrics"])
@@ -97,6 +92,18 @@ def test_fast_resize_steps_match_c0() -> None:
         for name, grad in b["grads"].items():
             diff = (f["grads"][name] - grad).norm()
             assert diff <= 1e-3 * grad.norm() + 1e-9, f"{case} {name}"
+
+
+@pytest.mark.parametrize(
+    "env", [{"FR_LEAN_FAST_RESIZE": "1"}, {"FR_LEAN_FUSED_QKV": "1"}], ids=str
+)
+def test_exact_options_steps_match_c0(env: dict[str, str]) -> None:
+    """C0's real steps (metrics, every gradient) with an exact option: float rounding."""
+    _skip_without_data()
+    cases = [MAIN, MID, WIDE]
+    _assert_records_close(
+        config_records("C0", cases=cases), _records_with(env, cases), cases
+    )
 
 
 def test_residual_bf16_needs_bf16_autocast() -> None:

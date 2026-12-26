@@ -294,6 +294,38 @@ class Attention(nn.Module):
     padded varlen segments (:func:`fa3_attention`). Same math up to float rounding; no
     dropout."""
 
+    fused_qkv: bool = False
+    """Opt-in (set on the instance): one GEMM for q, k, v (self-attention) or k, v
+    (cross-attention) with the concatenated weights (:meth:`_fused_qkv`); the same
+    parameters and state dict, the same math up to float rounding."""
+
+    def _fused_qkv(
+        self, x: torch.Tensor, y: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """q, k, v from concatenated projections (``fused_qkv``)."""
+
+        def cat_bias(*linears: nn.Linear) -> torch.Tensor | None:
+            if any(lin.bias is None for lin in linears):
+                return None
+            return torch.cat([lin.bias for lin in linears])  # type: ignore[misc]
+
+        width = self.q.out_features
+        if y is None:
+            assert not self.cross_attn
+            qkv = F.linear(
+                x,
+                torch.cat([self.q.weight, self.k.weight, self.v.weight]),
+                cat_bias(self.q, self.k, self.v),
+            )
+            q, k, v = qkv.split(width, dim=-1)
+            return q, k, v
+        assert self.cross_attn
+        kv = F.linear(
+            y, torch.cat([self.k.weight, self.v.weight]), cat_bias(self.k, self.v)
+        )
+        k, v = kv.split(width, dim=-1)
+        return self.q(x), k, v
+
     def __init__(
         self,
         dim: int,
@@ -550,16 +582,19 @@ class Attention(nn.Module):
         """
         original_shape = x.shape
 
-        q = self.q(x)
-
-        if y is None:
-            assert not self.cross_attn
-            k = self.k(x)
-            v = self.v(x)
+        if self.fused_qkv:
+            q, k, v = self._fused_qkv(x, y)
         else:
-            assert self.cross_attn
-            k = self.k(y)
-            v = self.v(y)
+            q = self.q(x)
+
+            if y is None:
+                assert not self.cross_attn
+                k = self.k(x)
+                v = self.v(x)
+            else:
+                assert self.cross_attn
+                k = self.k(y)
+                v = self.v(y)
         if not self.use_flash_attn:
             q = rearrange(q, "b n (h d) -> b h n d", h=self.num_heads)
             k = rearrange(k, "b n (h d) -> b h n d", h=self.num_heads)

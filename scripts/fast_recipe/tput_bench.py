@@ -24,6 +24,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -58,7 +59,7 @@ def kernel_family(name: str) -> str:
         return "triton:gelu"
     if "layer_norm" in n:
         return "triton:layernorm"
-    if "softmax" in n or "logsumexp" in n or "exp" in n:
+    if "softmax" in n or "logsumexp" in n or re.search(r"_exp(_|$)", n):
         return "triton:softmax/exp"
     if "bernoulli" in n or "rand" in n:
         return "triton:rand"
@@ -208,6 +209,11 @@ def main() -> None:
     results["warmup_s_per_bucket"] = {
         str(s.bucket): s.warmup_s for s in module._states.values()
     }
+    try:
+        # Where the warm-up (compile) time went: Dynamo, AOT, Inductor phases.
+        results["compile_times"] = torch._dynamo.utils.compile_times(repr="csv")
+    except Exception as exc:  # pragma: no cover - internal API
+        results["compile_times"] = repr(exc)
     save()
 
     def load_inputs(i: int) -> Any:

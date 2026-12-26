@@ -243,6 +243,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -559,6 +560,18 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             with fused epilogues, benchmarked against cuBLAS, plus coordinate-descent
             tuning; ``"cdt"``: coordinate-descent tuning of the fused kernels only).
             Longer cold compile (cached in the Inductor cache).
+        compile_pooler: Speed-up, same math up to float rounding (default off): the
+            AttentionPooler's read and self-attention blocks get the per-block compile
+            the encoder's and decoder's blocks have (``apply_compile`` never reached
+            them, so they ran eagerly: ~25% of a per-pixel-query step), and with
+            ``compile_glue`` the supervision heads' direct-resolution path is traced
+            into the compiled glue instead of running eagerly (it is static per bucket
+            there, so the recompile its ``torch.compiler.disable`` avoids does not
+            arise).
+        fused_qkv: Speed-up, same math up to float rounding (default off): every
+            attention module computes q, k, v (self-attention) or k, v
+            (cross-attention) with one GEMM on its concatenated weights (the same
+            parameters and state dict).
         fast_resize: Speed-up, same math up to float rounding (default off): the patch
             embeddings' whole-image resize to the base patch size (bicubic, antialias)
             runs as two fused tap sums with torch's own weights
@@ -719,6 +732,8 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     compile_glue: bool = False
     fa3_attention: bool = False
     block_compile_mode: str | None = None
+    compile_pooler: bool = False
+    fused_qkv: bool = False
     fast_resize: bool = False
     residual_bf16: bool = False
     s2_only_prob: float = 0.0
@@ -832,6 +847,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         compile_glue: bool = False,
         fa3_attention: bool = False,
         block_compile_mode: str | None = None,
+        compile_pooler: bool = False,
+        fused_qkv: bool = False,
         fast_resize: bool = False,
         residual_bf16: bool = False,
         s2_only_prob: float = 0.0,
@@ -910,9 +927,15 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.fa3_attention = fa3_attention
         if fa3_attention:
             self._enable_fa3_attention()
+        self.compile_pooler = compile_pooler
+        if compile_pooler:
+            self._enable_compile_pooler(compile_glue)
         self.block_compile_mode = block_compile_mode
         if block_compile_mode is not None:
             self._recompile_blocks(block_compile_mode)
+        self.fused_qkv = fused_qkv
+        if fused_qkv:
+            self._enable_fused_qkv()
         self.fast_resize = fast_resize
         if fast_resize:
             self._enable_fast_resize()
@@ -1594,6 +1617,56 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if count == 0:
             raise ValueError("fa3_attention: the model has no attention modules")
         logger.info(f"fa3_attention: FlashAttention-3 in {count} attention modules")
+
+    def _enable_compile_pooler(self, compile_glue: bool) -> None:
+        """Compile the pooler's blocks (and trace the direct heads); see the config."""
+        from olmoearth_pretrain.nn.flexi_vit import AttentionPooler
+        from olmoearth_pretrain.nn.supervision_head import SupervisionHead
+
+        if self.device.type != "cuda":
+            # As compile_model: the per-block compile is CUDA-only.
+            logger.info("compile_pooler: not on CUDA, nothing compiled")
+            return
+        blocks = [
+            blk
+            for m in self.model.modules()
+            if isinstance(m, AttentionPooler)
+            for blk in [*m.read_blocks, *m.self_attn_blocks]
+        ]
+        if not blocks:
+            raise ValueError("compile_pooler: the model has no AttentionPooler blocks")
+        for blk in blocks:
+            if blk._compiled_call_impl is None:
+                blk.apply_compile()
+        head = self.model.supervision_head
+        traced = False
+        if (
+            compile_glue
+            and isinstance(head, SupervisionHead)
+            and head.direct_resolution
+        ):
+            inner = getattr(SupervisionHead._forward_direct, "__wrapped__", None)
+            if inner is None:
+                raise ValueError(
+                    "compile_pooler: SupervisionHead._forward_direct moved"
+                )
+            head._forward_direct = types.MethodType(inner, head)  # type: ignore[method-assign]
+            traced = True
+        logger.info(
+            f"compile_pooler: {len(blocks)} pooler blocks compiled; direct supervision "
+            f"heads {'traced into the glue' if traced else 'unchanged'}"
+        )
+
+    def _enable_fused_qkv(self) -> None:
+        """One q/k/v GEMM in every attention module (see the config)."""
+        from olmoearth_pretrain.nn import attention
+
+        mods = [m for m in self.model.modules() if isinstance(m, attention.Attention)]
+        if not mods:
+            raise ValueError("fused_qkv: the model has no attention modules")
+        for module in mods:
+            module.fused_qkv = True
+        logger.info(f"fused_qkv: {len(mods)} attention modules")
 
     def _enable_fast_resize(self) -> None:
         """The patch embeddings' resize as separable tap sums (see the config)."""
