@@ -205,6 +205,24 @@ sum(eucrop/px_<...>)``, or the steps flagged ``eucrop/labelled``. The head is
 training-only. With the option off the step is exactly the
 one before it existed.
 
+Opt-in legend-driven label heads (``label_heads``, default None: off; recipes:
+``FR_LABELHEADS``; :mod:`~olmoearth_pretrain.train.lean.labelhead`, "A1-lite" of
+``research/v2_levers.md``): one generic categorical head per named side layer
+(``lcside``, ``tropics``, ...), configured from the layer's ``meta.json`` legend. The
+rows of the loader's sources that carry the layer (the main / wide set's
+``side_layers``, an extra-rows set's ``<set>_<layer>``) give each location cell's share
+of each class of every scored channel (255 = ignore); the model's zero-initialized
+``label_heads[<layer>]`` maps each location token to the concatenated channel logits;
+each channel's class-balanced soft-target cross-entropy, weighted ``weight x
+channel weight``, is added to the v1.3 losses. Rows of sources without the layer are
+invalid for that head: zero term, zero head gradient. Static shapes, no host sync, no
+random draw. The terms are logged unweighted as ``<layer>/loss_<channel>`` (class
+weighted), with ``<layer>/acc_<channel>``, ``<layer>/valid_rows``, ``<layer>/valid_frac``
+(the share of pixels with a class in some scored channel) and, for windows of steps,
+``<layer>/labelled``, ``<layer>/nll_<channel>``, ``<layer>/hit_<channel>`` and
+``<layer>/px_<channel>`` (as eucrop's). The heads are training-only. With the option off
+the step is exactly the one before it existed.
+
 Opt-in supervision targets treated as missing near eval windows (``sup_mask_near_eval``,
 default None; recipes: ``FR_SUP_MASK_NEAR_EVAL``; :mod:`~olmoearth_pretrain.train.lean.eval_mask`,
 "WCm" of ``research/v2_levers/tropics/report.md``): every loader source carries the
@@ -287,6 +305,7 @@ from olmoearth_pretrain.train.lean.gpu_batch import (
     build_layouts,
     normalization_bounds,
 )
+from olmoearth_pretrain.train.lean.labelhead import LabelHead, LabelTargets
 from olmoearth_pretrain.train.lean.osm_landuse import (
     DEFAULT_MAX_POS_WEIGHT,
     OSM_LANDUSE,
@@ -621,6 +640,14 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             ["africa_crop_mask", "ethiopia_crops"], "scope": "head"}}``). Needs every
             loader source with the ``eval_dist_km`` row layer (the recipes'
             ``FR_SUP_MASK_NEAR_EVAL`` sets both); one view only.
+        label_heads: Legend-driven label heads (changes training; default None: off;
+            see the module docstring and :mod:`~olmoearth_pretrain.train.lean.labelhead`):
+            one ``labelhead.head_config`` dict per side layer (``layer``, ``weight``,
+            ``class_balance``, ``class_balance_cap``, ``stats`` and the scored
+            ``channels``, each ``name``, ``channel``, ``classes``, ``weight``). Needs
+            the model built with ``label_heads[<layer>]`` of the scored classes' width
+            and a loader source with each side layer of that legend (the recipes'
+            ``FR_LABELHEADS`` sets all three); one view only.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -676,6 +703,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     eucrop_class_balance: float = DEFAULT_CLASS_BALANCE
     eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP
     sup_mask_near_eval: dict[str, dict[str, Any]] | None = None
+    label_heads: list[dict[str, Any]] | None = None
 
     def build(
         self,
@@ -784,6 +812,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         eucrop_class_balance: float = DEFAULT_CLASS_BALANCE,
         eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP,
         sup_mask_near_eval: dict[str, dict[str, Any]] | None = None,
+        label_heads: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -919,6 +948,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._init_sup_mask(
             sup_mask_near_eval, unsupported={"num_views=2": num_views != 1}
         )
+        self._init_label_heads(label_heads, unsupported={"num_views=2": num_views != 1})
         if glue_rewrites:
             self._enable_glue_rewrites()
         self.compile_glue = compile_glue
@@ -959,6 +989,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Static per bucket, as the glue; it draws nothing.
             self._eucrop_targets = torch.compile(  # type: ignore[method-assign]
                 self._eucrop_targets, dynamic=False
+            )
+        if self.label_heads and (compile_glue or compile_static_forward):
+            # Static per bucket and layer, as the glue; it draws nothing.
+            self._labelhead_targets = torch.compile(  # type: ignore[method-assign]
+                self._labelhead_targets, dynamic=False
             )
         # The enabled location-token heads, in the order their terms join the loss.
         self.aux_terms: list[AuxTerm] = self._build_aux_terms()
@@ -1037,7 +1072,32 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                     add_to_loss=self._add_eucrop_term,
                 )
             )
+        terms += [self._labelhead_aux_term(head.layer) for head in self.label_heads]
         return terms
+
+    def _labelhead_aux_term(self, layer: str) -> AuxTerm:
+        """The registry entry of one label head (after the named heads)."""
+
+        def targets(
+            inputs: dict[str, Tensor], raw: dict[str, Tensor], bucket: LeanBucket
+        ) -> Tensor:
+            return self._labelhead_targets(
+                layer,
+                inputs[f"side/{layer}"],
+                inputs["col0"],
+                inputs[f"side_valid/{layer}"],
+                bucket.pixels,
+                bucket.query_patch_size,
+            )
+
+        def term(
+            tokens: Tensor, shares: Tensor, inputs: dict[str, Tensor]
+        ) -> tuple[Tensor, dict[str, Tensor]]:
+            return self._labelhead_term(layer, tokens, shares)
+
+        return AuxTerm(
+            layer, targets=targets, term=term, add_to_loss=self._add_labelhead_term
+        )
 
     def _add_pheno_term(
         self, loss: Tensor, out: tuple[Tensor, dict[str, Tensor]]
@@ -1074,6 +1134,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             + self.eucrop_coarse_weight * coarse_term
         )
         return loss, metrics
+
+    def _add_labelhead_term(
+        self, loss: Tensor, out: tuple[Tensor, dict[str, Tensor]]
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        # The term is already weighted (head x channel weights); logged unweighted.
+        term, metrics = out
+        return loss + term, metrics
 
     def _init_pheno(
         self,
@@ -1291,6 +1358,68 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 )
         self.sup_mask_near_eval = check_spec(spec, list(head.modality_configs))
         logger.info(f"near-eval supervision mask: {self.sup_mask_near_eval}")
+
+    def _init_label_heads(
+        self,
+        configs: list[dict[str, Any]] | None,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the label-head settings; build each layer's target computer."""
+        self.label_heads: list[LabelHead] = []
+        self._label_specs: dict[str, LabelHead] = {}
+        self._label_targets: dict[str, LabelTargets] = {}
+        self._label_class_w: dict[str, list[Tensor]] = {}
+        if not configs:
+            return
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(f"the label heads do not support {name}")
+        modules = getattr(self.model, "label_heads", None)
+        if modules is None:
+            raise ValueError(
+                "label_heads needs the model built with label_heads (recipes: "
+                "FR_LABELHEADS sets both)"
+            )
+        if getattr(self.model.encoder, "attention_pooler", None) is None:
+            raise ValueError("the label heads read the AttentionPooler's tokens")
+        for config in configs:
+            head = LabelHead.from_config(config)
+            if head.layer in self._label_targets:
+                raise ValueError(f"label_heads: layer {head.layer!r} twice")
+            if head.layer not in modules:
+                raise ValueError(
+                    f"label head {head.layer!r}: the model has no such head (it has "
+                    f"{list(modules)})"
+                )
+            linears = [
+                m for m in modules[head.layer].modules() if isinstance(m, nn.Linear)
+            ]
+            if not linears or linears[-1].out_features != head.dim:
+                raise ValueError(
+                    f"label head {head.layer!r} must output {head.dim} values (the "
+                    f"classes of {[c.name for c in head.channels]})"
+                )
+            weights = head.class_weights()
+            self.label_heads.append(head)
+            self._label_specs[head.layer] = head
+            self._label_targets[head.layer] = LabelTargets(head).to(self.device)
+            self._label_class_w[head.layer] = [
+                torch.tensor(w, dtype=torch.float32, device=self.device)
+                for w in weights
+            ]
+            logger.info(
+                f"label head {head.layer!r}: weight {head.weight}, channels "
+                + ", ".join(
+                    f"{c.name} ({len(c.classes)} classes, x{c.weight}, class weights "
+                    f"{w.min():.2f}..{w.max():.2f})"
+                    for c, w in zip(head.channels, weights)
+                )
+                + f", class balance {head.class_balance} (cap "
+                f"{head.class_balance_cap}) from {head.stats}"
+            )
+        # _forward_and_losses returns the location tokens even without a
+        # distillation head.
+        self._wants_location_tokens = True
 
     def _enable_compile_glue(self) -> None:
         """``compile_glue``: opaque block stacks and eager draws, then compile the rest."""
@@ -1555,6 +1684,28 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 check_legend(src.side_meta[EUCROP])
             logger.info(
                 "EuroCrops term: labels in "
+                f"{[src.compact_dir for src in labelled]}; every other source's rows "
+                "are invalid"
+            )
+        for head in self.label_heads:
+            labelled = [src for src in loader.sources() if head.layer in src.side_dirs]
+            if not labelled:
+                raise ValueError(
+                    f"label head {head.layer!r} needs a loader source with the "
+                    f"{head.layer!r} side layer (CompactSourceConfig.side_layers; "
+                    "recipes: FR_LABELHEADS dir= / dirwide=, or an FR_LEAN_EXTRA_ROWS "
+                    f"set with <set>_{head.layer})"
+                )
+            dtype, shape = loader.side_layers[head.layer]
+            if dtype != "uint8" or max(c.channel for c in head.channels) >= shape[-1]:
+                raise ValueError(
+                    f"label head {head.layer!r}: the side layer is {dtype} with "
+                    f"{shape[-1]} channels"
+                )
+            for src in labelled:
+                head.check_legend(src.side_meta[head.layer], src.side_dirs[head.layer])
+            logger.info(
+                f"label head {head.layer!r}: labels in "
                 f"{[src.compact_dir for src in labelled]}; every other source's rows "
                 "are invalid"
             )
@@ -2415,6 +2566,81 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 "eucrop/px_coarse": coarse_px,
             }
         return fine_term, coarse_term, metrics
+
+    def _labelhead_targets(
+        self,
+        layer: str,
+        side: Tensor,
+        col0: Tensor,
+        row_valid: Tensor,
+        pixels: int,
+        query_patch_size: int,
+    ) -> Tensor:
+        """A label head's per-cell class shares and labelled share (no grad).
+
+        From the batch's side-layer rows and their validity, on the bucket's
+        location-query grid. See
+        :class:`~olmoearth_pretrain.train.lean.labelhead.LabelTargets`.
+        """
+        with torch.no_grad():
+            return self._label_targets[layer](
+                side, col0, row_valid, pixels, query_patch_size
+            )
+
+    def _labelhead_term(
+        self, layer: str, tokens: Tensor, targets: Tensor
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """A label head's weighted CE sum over its channels, and its metrics.
+
+        Args:
+            layer: The head's side layer.
+            tokens: ``[B, N, pooler_dim]`` location tokens (row-major cells).
+            targets: ``[B, N, dim + 1]`` per-cell class shares, then labelled share.
+        """
+        if tokens.shape[:2] != targets.shape[:2]:
+            raise ValueError(
+                f"{tokens.shape[1]} location tokens for {targets.shape[1]} "
+                f"{layer} target cells"
+            )
+        assert self.model.label_heads is not None
+        head = self.model.label_heads[layer]
+        spec = self._label_specs[layer]
+        device_type = torch.device(self.device).type
+        # The head runs under the model's autocast (as the other heads), the loss in
+        # fp32 (as the v1.3 losses).
+        with torch.autocast(
+            device_type,
+            dtype=self.autocast_precision,
+            enabled=self.autocast_precision is not None,
+        ):
+            logits = head(tokens)
+        with torch.autocast(device_type, enabled=False):
+            labelled = targets[..., -1]  # [B, N]
+            logits_c = spec.split(logits.float())
+            shares_c = spec.split(targets[..., :-1])
+            term = tokens.new_zeros((), dtype=torch.float32)
+            losses, accs, sums = {}, {}, {}
+            total_px = tokens.new_zeros((), dtype=torch.float32)
+            for c, lg, sh, w in zip(
+                spec.channels, logits_c, shares_c, self._label_class_w[layer]
+            ):
+                loss, _, acc, nll, hit, px = eucrop_ce_sums(lg, sh, w)
+                term = term + (spec.weight * c.weight) * loss
+                losses[c.name], accs[c.name] = loss.detach(), acc
+                sums[c.name] = (nll.detach(), hit, px)
+                total_px = total_px + px
+            metrics = {f"{layer}/loss_{n}": v for n, v in losses.items()}
+            metrics.update({f"{layer}/acc_{n}": v for n, v in accs.items()})
+            metrics[f"{layer}/valid_rows"] = (labelled > 0).any(1).float().mean()
+            metrics[f"{layer}/valid_frac"] = labelled.mean()
+            # Sums for aggregating over steps (code review B5): steps without labels
+            # log 0 losses and accuracies above; over a window, sum(nll_*) / sum(px_*)
+            # and sum(hit_*) / sum(px_*) are the labelled pixels' loss and accuracy.
+            metrics[f"{layer}/labelled"] = (total_px > 0).float()
+            for kind, k in (("nll", 0), ("hit", 1), ("px", 2)):
+                for n, v in sums.items():
+                    metrics[f"{layer}/{kind}_{n}"] = v[k]
+        return term, metrics
 
     def _pheno_term(
         self, tokens: Tensor, targets: Tensor, valid: Tensor

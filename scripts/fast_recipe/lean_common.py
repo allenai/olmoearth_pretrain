@@ -221,8 +221,8 @@ bucket reads a set of the same crop width probability ``f`` of reading its rows 
 it instead (same bucket and CUDA graph, so no extra warm-up or capture). A bare name
 uses :data:`EXTRA_ROW_SETS` (``eucrop``: ``datasets/fr_ec32`` + ``datasets/fr_ec64``,
 the EuroCrops rows of ``build_eucrop.py``). Steps log ``lean/extra_rows``. Extra-rows
-sets carry only the ``eucrop`` side layer: no OSM land-use side layer or
-climate-context row layer, so their rows are invalid for those terms.
+sets carry only the ``eucrop`` side layer and label-head layers (below): no OSM land-use
+side layer or climate-context row layer, so their rows are invalid for those terms.
 
 EuroCrops crop-type supervision (default off; ``LeanLatentMIMTrainModuleConfig.eucrop*``,
 :mod:`olmoearth_pretrain.train.lean.eucrop`, ``research/big_levers.md`` lever #1):
@@ -239,6 +239,25 @@ carry no labels). Steps log ``eucrop/loss_fine``, ``eucrop/loss_coarse`` (unweig
 the term weights), ``eucrop/loss_fine_unweighted``, ``eucrop/acc_fine``,
 ``eucrop/acc_coarse``, ``eucrop/valid_rows`` and ``eucrop/valid_frac``. Without
 extra-rows sets (or ``FR_EUCROP_DIR``) the run is refused.
+
+Legend-driven label heads (default off; ``LeanLatentMIMTrainModuleConfig.label_heads``,
+:mod:`olmoearth_pretrain.train.lean.labelhead`, "A1-lite" of ``research/v2_levers.md``):
+``FR_LABELHEADS="<layer>[:w=<w>][:hidden=<h>][:cb=<p>][:cbcap=<c>][:dir=<main side
+dir>][:dirwide=<wide side dir>][:stats=<npz>][:chw=<ch>=<x>[+<ch>=<x>...]][,...]"`` gives
+the model one zero-initialized head per named side layer (``recipe_common.
+apply_model_options``) and adds each scored channel's class-balanced soft-target
+cross-entropy against the location cells' class shares, weighted ``w`` (default 0.1)
+x the channel's weight (``chw``; default the legend's ``weight``, else 1; 0 leaves the
+channel out). The layer is read with the main set from ``dir=``, with the wide set from
+``dirwide=`` (default none: their rows carry no labels), and with every
+``FR_LEAN_EXTRA_ROWS`` set ``<set>`` that has ``<set>_<layer>/meta.json``; a set without
+it has invalid rows for that head. With ``FR_LABELHEADS`` on, ``FR_EUCROP`` also reads
+``<set>_eucrop`` only for the extra-rows sets that have it (so EuroCrops and other
+labelled sets can mix). ``cb`` (class-balance power, default 0: off) uses ``stats=``
+(default ``<first side dir>/stats/<layer>_px.npz``), capped at ``cbcap`` (10). Steps log
+``<layer>/loss_<channel>``, ``<layer>/acc_<channel>``, ``<layer>/valid_rows`` and
+``<layer>/valid_frac`` (plus the window sums ``<layer>/labelled``, ``nll_*``,
+``hit_*``, ``px_*``). Without any side directory of a layer the run is refused.
 
 Supervision targets treated as missing near eval windows (default off;
 ``LeanLatentMIMTrainModuleConfig.sup_mask_near_eval``,
@@ -270,7 +289,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import recipe_common as rc  # noqa: E402
-from recipe_common import v13  # noqa: E402
+from recipe_common import (  # noqa: E402
+    EXTRA_ROW_SETS,  # noqa: F401  (re-exported: FR_LEAN_EXTRA_ROWS names)
+    extra_rows_spec,
+    v13,
+)
 
 from olmoearth_pretrain.data.lean_loader import (  # noqa: E402
     CompactSourceConfig,
@@ -313,15 +336,6 @@ DEFAULT_RAM_ROWS = 200_000
 COMPACT_DIR_WIDE = os.environ.get(
     "FR_LEAN_COMPACT_DIR_WIDE", "/weka/dfive-default/josiah/fast_recipe/datasets/fr_c64"
 )
-
-
-# FR_LEAN_EXTRA_ROWS names: the sets of a bare name (first: 32 px, then 64 px).
-EXTRA_ROW_SETS = {
-    "eucrop": (
-        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec32",
-        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec64",
-    ),
-}
 
 
 # FR_OSM_LANDUSE_W's default: the v1.3 binary supervision heads' weight (the OSM raster
@@ -453,40 +467,51 @@ def eucrop_side_layers(compact_dir: str, env: str | None) -> dict[str, str] | No
     return {EUCROP: side_dir}
 
 
+def labelhead_side_layers(role: str) -> dict[str, str]:
+    """The label-head layers of the main or wide set (``role``): ``dir=`` / ``dirwide=``."""
+    out = {}
+    for opt in rc.labelhead_options():
+        side_dir = opt.main_dir if role == "main" else opt.wide_dir
+        if side_dir:
+            out[opt.layer] = side_dir
+    return out
+
+
 def side_layers(
-    compact_dir: str, osm_env: str, eucrop_env: str | None
+    compact_dir: str, osm_env: str, eucrop_env: str | None, role: str = "main"
 ) -> dict[str, str] | None:
-    """The set's side layers (OSM land use, EuroCrops), None without any."""
+    """The set's side layers (OSM land use, EuroCrops, label heads), None without any.
+
+    ``role``: ``"main"`` or ``"wide"``, the set's label-head directories.
+    """
     layers = {
         **(osm_landuse_side_layers(compact_dir, osm_env) or {}),
         **(eucrop_side_layers(compact_dir, eucrop_env) or {}),
+        **labelhead_side_layers(role),
     }
     return layers or None
 
 
-def extra_rows_spec() -> list[tuple[str, list[str], float]]:
-    """``FR_LEAN_EXTRA_ROWS``: ``[(name, [dir, ...], share)]`` (unset: empty)."""
-    raw = os.environ.get("FR_LEAN_EXTRA_ROWS", "").strip()
-    out = []
-    for item in filter(None, (x.strip() for x in raw.split(","))):
-        head, sep, share = item.rpartition(":")
-        if not sep:
-            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: no ':<share>'")
-        name, eq, dirs = head.partition("=")
-        name = name.strip()
-        if eq:
-            paths = [d.strip() for d in dirs.split("+") if d.strip()]
-        elif name in EXTRA_ROW_SETS:
-            paths = list(EXTRA_ROW_SETS[name])
-        else:
-            raise ValueError(
-                f"FR_LEAN_EXTRA_ROWS: {name!r} has no directories and is not one of "
-                f"{sorted(EXTRA_ROW_SETS)}"
-            )
-        if not name or not paths or len(paths) > 2:
-            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: one or two dirs")
-        out.append((name, paths, float(share)))
-    return out
+def extra_row_side_layers(compact_dir: str) -> dict[str, str] | None:
+    """An extra-rows set's side layers (EuroCrops, label heads), None without any.
+
+    Without ``FR_LABELHEADS``: ``<set>_eucrop`` with ``FR_EUCROP`` (as before the label
+    heads). With it: each label-head layer, and with ``FR_EUCROP`` the ``eucrop`` layer,
+    where ``<set>_<layer>`` exists (a set lacking one has invalid rows for that head).
+    """
+    options = rc.labelhead_options()
+    if not options:
+        return eucrop_side_layers(compact_dir, None)
+    layers = {}
+    for layer in [EUCROP] if rc.eucrop_on() else []:
+        side_dir = rc.labelhead_extra_dir(compact_dir, layer)
+        if side_dir is not None:
+            layers[layer] = side_dir
+    for opt in options:
+        side_dir = rc.labelhead_extra_dir(compact_dir, opt.layer)
+        if side_dir is not None:
+            layers[opt.layer] = side_dir
+    return layers or None
 
 
 def build_extra_row_sources(
@@ -505,7 +530,7 @@ def build_extra_row_sources(
                 training_modalities=common.training_modalities,
                 **ram_load_settings(),
                 **local_cache_settings(),
-                side_layers=eucrop_side_layers(path, None),
+                side_layers=extra_row_side_layers(path),
                 row_layers=eval_dist_row_layers(path),
             )
             shares[key] = share
@@ -547,7 +572,10 @@ def build_extra_sources(
             **ram_load_settings(),
             **local_cache_settings(),
             side_layers=side_layers(
-                COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE", "FR_EUCROP_DIR_WIDE"
+                COMPACT_DIR_WIDE,
+                "FR_OSM_LANDUSE_DIR_WIDE",
+                "FR_EUCROP_DIR_WIDE",
+                role="wide",
             ),
             row_layers=row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
         )
@@ -751,6 +779,7 @@ def build_train_module_config(
         **envctx_settings(),
         **eucrop_settings(),
         sup_mask_near_eval=sup_mask_spec(),
+        label_heads=rc.labelhead_configs() or None,
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -813,7 +842,10 @@ def eucrop_settings() -> dict[str, Any]:
     if on and stats is None:
         spec = extra_rows_spec()
         if spec:
-            first = os.path.normpath(spec[0][1][0]) + "_eucrop"
+            # The first extra-rows set with the layer (FR_LABELHEADS mixes sets that
+            # lack it), else the first set.
+            firsts = [os.path.normpath(paths[0]) + "_eucrop" for _, paths, _ in spec]
+            first = next((d for d in firsts if os.path.isdir(d)), firsts[0])
             stats = os.path.join(first, "stats", "eucrop_px.npz")
     cap = os.environ.get("FR_EUCROP_CB_CAP", "").strip()
     return dict(

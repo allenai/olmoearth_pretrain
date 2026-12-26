@@ -112,6 +112,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         landuse_head: nn.Module | None = None,
         envctx_head: nn.Module | None = None,
         eucrop_head: nn.Module | None = None,
+        label_heads: nn.ModuleDict | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -155,6 +156,11 @@ class LatentMIM(nn.Module, DistributedMixins):
                 EuroCrops fine + coarse crop-type logits (the lean train module's
                 ``eucrop``; built like :func:`build_landuse_head`). Training-only;
                 ``forward`` does not run it.
+            label_heads: Optional zero-initialized heads, one per named side layer, that
+                map the location tokens to per-cell class logits (the lean train
+                module's legend-driven label heads, ``FR_LABELHEADS``; built like
+                :func:`build_landuse_head`). Training-only; ``forward`` does not run
+                them.
         """
         super().__init__()
         self.encoder = encoder
@@ -172,6 +178,9 @@ class LatentMIM(nn.Module, DistributedMixins):
         # After the climate-context head (None registers nothing): without it, the
         # module tree and parameter order are those before the option existed.
         self.eucrop_head = eucrop_head
+        # After the crop-type head (None registers nothing): without them, the module
+        # tree and parameter order are those before the option existed.
+        self.label_heads = label_heads
         if location_core_dims is not None and location_core_dims <= 0:
             raise ValueError(
                 f"location_core_dims must be positive, got {location_core_dims}"
@@ -415,6 +424,9 @@ class LatentMIM(nn.Module, DistributedMixins):
             fully_shard(self.envctx_head, **fsdp_config)
         if self.eucrop_head is not None:
             fully_shard(self.eucrop_head, **fsdp_config)
+        if self.label_heads is not None:
+            for head in self.label_heads.values():
+                fully_shard(head, **fsdp_config)
         # TODO: More finegrained wrapping of the encoder transformer layers next time
         fully_shard(self, **fsdp_config)
         register_fsdp_forward_method(self.target_encoder, "forward")
@@ -575,6 +587,11 @@ class LatentMIMConfig(Config):
     eucrop_head_dim: int | None = None
     # Its hidden width (0: a linear head).
     eucrop_head_hidden: int = 0
+    # Zero-initialized heads on the location tokens, one per named side layer, for
+    # per-cell class logits (``LatentMIM.label_heads``; the lean module's legend-driven
+    # label heads, FR_LABELHEADS): ``{layer: {"dim": output width, "hidden": hidden
+    # width (0: a linear head)}}``. None: no heads.
+    label_heads: dict[str, dict[str, int]] | None = None
     # Nested dropout of the decoder's location tokens (training only; no parameters):
     # per sample, with probability location_core_dropout, the decoder sees only the
     # first location_core_dims dims (the rest multiplied by 0). The supervision heads,
@@ -680,6 +697,23 @@ class LatentMIMConfig(Config):
                 "eucrop_head_dim: the crop-type head reads the location tokens, so it "
                 "requires the encoder AttentionPooler"
             )
+        if self.label_heads:
+            if not encoder_uses_location_tokens:
+                raise ValueError(
+                    "label_heads: the label heads read the location tokens, so they "
+                    "require the encoder AttentionPooler"
+                )
+            for name, spec in self.label_heads.items():
+                if (
+                    not name.isidentifier()
+                    or set(spec) - {"dim", "hidden"}
+                    or int(spec.get("dim", 0)) < 1
+                    or int(spec.get("hidden", 0)) < 0
+                ):
+                    raise ValueError(
+                        f"label_heads[{name!r}]: an identifier with "
+                        f'{{"dim": >= 1, "hidden": >= 0}}, got {spec}'
+                    )
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
             if (
@@ -762,6 +796,19 @@ class LatentMIMConfig(Config):
                 self.eucrop_head_hidden,
                 self.eucrop_head_dim,
             )
+        label_heads = None
+        if self.label_heads:
+            assert self.encoder_config.attention_pooler_config is not None
+            label_heads = nn.ModuleDict(
+                {
+                    name: build_landuse_head(
+                        self.encoder_config.attention_pooler_config.pooler_dim,
+                        int(spec.get("hidden", 0)),
+                        int(spec["dim"]),
+                    )
+                    for name, spec in self.label_heads.items()
+                }
+            )
         model = LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -780,6 +827,7 @@ class LatentMIMConfig(Config):
             landuse_head=landuse_head,
             envctx_head=envctx_head,
             eucrop_head=eucrop_head,
+            label_heads=label_heads,
         )
         if self.patch_whiten_stats is not None:
             from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings

@@ -50,7 +50,9 @@ the rest of ``FR_PHENO_*``), ``FR_OSM_LANDUSE=1`` (+ ``FR_OSM_LANDUSE_CLASSES``,
 ``FR_OSM_LANDUSE_HIDDEN``; the head for the lean path's OSM land-use term,
 ``lean_common`` reads the rest of ``FR_OSM_LANDUSE_*``), ``FR_ENVCTX=1`` (+
 ``FR_ENVCTX_KOPPEN_W``, ``FR_ENVCTX_HIDDEN``; the head for the lean path's
-climate-context term, ``lean_common`` reads the rest of ``FR_ENVCTX_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
+climate-context term, ``lean_common`` reads the rest of ``FR_ENVCTX_*``),
+``FR_LABELHEADS=<layer>[:<key>=<value>...][,...]`` (the legend-driven label heads of
+the lean path, :func:`labelhead_configs`), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
 ``FR_LOCATION_CORE_DROPOUT`` / ``FR_DISTILL_TEACHER_DIMS`` (a protected location-token
 core, :func:`apply_location_core`; ``lean_v13_small_p768core.py`` sets them in its
 builder).
@@ -58,10 +60,12 @@ QK-norm, the activation, the content queries and the student's input width chang
 model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
+import json
 import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -113,6 +117,14 @@ PATCH_WHITEN_STATS_NODROP = f"{COMPACT_C32}/stats/patch_whiten_nodrop.npz"
 # Per-feature statistics of the phenology targets on the lean training data
 # (FR_PHENO_TARGET; built by pheno_stats.py).
 PHENO_STATS = f"{COMPACT_C32}/stats/pheno_stats.npz"
+
+# FR_LEAN_EXTRA_ROWS names: the sets of a bare name (first: 32 px, then 64 px).
+EXTRA_ROW_SETS = {
+    "eucrop": (
+        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec32",
+        "/weka/dfive-default/josiah/fast_recipe/datasets/fr_ec64",
+    ),
+}
 
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
@@ -240,6 +252,12 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     (``LatentMIMConfig.eucrop_head_dim`` = fine + coarse classes,
     ``olmoearth_pretrain.train.lean.eucrop.head_dim``; ``FR_EUCROP_HIDDEN``, default 0,
     a linear head; built from a forked RNG). Training only, as the land-use head.
+    ``FR_LABELHEADS`` (:func:`labelhead_configs`): the model gets one zero-initialized
+    head on the location tokens per named side layer (``LatentMIMConfig.label_heads``:
+    the scored channels' classes from the layer's ``meta.json`` legend; the entry's
+    ``hidden=``, default 0, a linear head; built from a forked RNG). Training only, as
+    the land-use head: final evals rebuild the model without them (FR_LABELHEADS unset)
+    and load the checkpoint.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -313,6 +331,12 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         hidden = os.environ.get("FR_EUCROP_HIDDEN", "").strip()
         if hidden:
             config.eucrop_head_hidden = int(hidden)
+    options = labelhead_options()
+    if options:
+        from olmoearth_pretrain.train.lean.labelhead import LabelHead, head_dims
+
+        heads = [LabelHead.from_config(c) for c in labelhead_configs(options)]
+        config.label_heads = head_dims(heads, {o.layer: o.hidden for o in options})
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -521,6 +545,88 @@ def osm_landuse_on() -> bool:
 def eucrop_on() -> bool:
     """``FR_EUCROP``: the lean path's EuroCrops crop-type term (unset/0: off)."""
     return _env_on("FR_EUCROP")
+
+
+def extra_rows_spec() -> list[tuple[str, list[str], float]]:
+    """``FR_LEAN_EXTRA_ROWS``: ``[(name, [dir, ...], share)]`` (unset: empty)."""
+    raw = os.environ.get("FR_LEAN_EXTRA_ROWS", "").strip()
+    out = []
+    for item in filter(None, (x.strip() for x in raw.split(","))):
+        head, sep, share = item.rpartition(":")
+        if not sep:
+            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: no ':<share>'")
+        name, eq, dirs = head.partition("=")
+        name = name.strip()
+        if eq:
+            paths = [d.strip() for d in dirs.split("+") if d.strip()]
+        elif name in EXTRA_ROW_SETS:
+            paths = list(EXTRA_ROW_SETS[name])
+        else:
+            raise ValueError(
+                f"FR_LEAN_EXTRA_ROWS: {name!r} has no directories and is not one of "
+                f"{sorted(EXTRA_ROW_SETS)}"
+            )
+        if not name or not paths or len(paths) > 2:
+            raise ValueError(f"FR_LEAN_EXTRA_ROWS item {item!r}: one or two dirs")
+        out.append((name, paths, float(share)))
+    return out
+
+
+def labelhead_options() -> list[Any]:
+    """``FR_LABELHEADS`` entries (``labelhead.HeadOptions``; unset/off: empty)."""
+    raw = os.environ.get("FR_LABELHEADS", "")
+    if env_is_off(raw):
+        return []
+    from olmoearth_pretrain.train.lean.labelhead import parse_spec
+
+    return parse_spec(raw)
+
+
+def labelhead_extra_dir(compact_dir: str, layer: str) -> str | None:
+    """An extra-rows set's side directory of a label-head layer, if built.
+
+    ``<compact_dir>_<layer>`` when it has a ``meta.json``, else None (the set's rows
+    are invalid for that head).
+    """
+    side_dir = os.path.normpath(compact_dir) + f"_{layer}"
+    return side_dir if os.path.exists(os.path.join(side_dir, "meta.json")) else None
+
+
+def labelhead_side_dirs(options: Any) -> list[str]:
+    """Every side directory of a label-head layer: main, wide, then extra-rows sets'."""
+    dirs = [d for d in (options.main_dir, options.wide_dir) if d]
+    for _, paths, _ in extra_rows_spec():
+        for path in paths:
+            side_dir = labelhead_extra_dir(path, options.layer)
+            if side_dir is not None:
+                dirs.append(side_dir)
+    return dirs
+
+
+def labelhead_configs(options: list[Any] | None = None) -> list[dict[str, Any]]:
+    """The train module's ``label_heads`` from ``FR_LABELHEADS`` (empty: off).
+
+    Each layer's legend comes from its first side directory (:func:`labelhead_side_dirs`;
+    the train module checks every other against it); the class counts for class balance
+    from ``stats=``, default ``<that directory>/stats/<layer>_px.npz``.
+    """
+    from olmoearth_pretrain.train.lean.labelhead import head_config
+
+    out = []
+    for opt in labelhead_options() if options is None else options:
+        dirs = labelhead_side_dirs(opt)
+        if not dirs:
+            raise ValueError(
+                f"FR_LABELHEADS {opt.layer!r}: no side layer (give dir= / dirwide=, "
+                f"or an FR_LEAN_EXTRA_ROWS set <set> with <set>_{opt.layer}/meta.json)"
+            )
+        with open(os.path.join(dirs[0], "meta.json")) as f:
+            meta = json.load(f)
+        stats = opt.stats
+        if stats is None and opt.class_balance > 0:
+            stats = os.path.join(dirs[0], "stats", f"{opt.layer}_px.npz")
+        out.append(head_config(opt, meta, stats))
+    return out
 
 
 def osm_landuse_classes() -> list[str]:
