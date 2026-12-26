@@ -84,9 +84,7 @@ import numpy as np
 FORMAT_VERSION = 1
 LAYER = "envctx"
 KOPPEN = "koppen"
-WINDOWS_ROOT = (
-    "/weka/dfive-default/helios/dataset_creation/osm_sampling/windows/res_10"
-)
+WINDOWS_ROOT = "/weka/dfive-default/helios/dataset_creation/osm_sampling/windows/res_10"
 ERA5_LAYER = "era5_365dhistory"
 ERA5_VARS = (
     "d2m",
@@ -107,7 +105,20 @@ ERA5_VARS = (
 ERA5_DIR = "_".join(ERA5_VARS)
 NUM_DAYS = 720
 V = {name: i for i, name in enumerate(ERA5_VARS)}
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 KELVIN = 273.15
 # A month's albedo counts toward albedo_max_month only with this much sunlight.
 ALBEDO_MIN_SSRD_MJ = 2.0
@@ -118,15 +129,24 @@ FILL_VALUE = -9999.0
 MAX_MISSING_FRAC = 0.5
 # (name, unit / definition); the 12-month blocks are appended below.
 SCALARS: list[tuple[str, str]] = [
-    ("t2m_mean", "degC: mean of the 12 calendar-month means of daily-mean 2 m temperature"),
+    (
+        "t2m_mean",
+        "degC: mean of the 12 calendar-month means of daily-mean 2 m temperature",
+    ),
     ("t2m_range", "K: warmest minus coldest calendar-month mean t2m"),
-    ("t2m_daily_sd", "K: s.d. of daily t2m about its calendar-month mean (weather variability)"),
+    (
+        "t2m_daily_sd",
+        "K: s.d. of daily t2m about its calendar-month mean (weather variability)",
+    ),
     ("frost_day_frac", "share of days with daily-mean t2m < 0 degC"),
     ("gdd5", "1000 degC day / yr: growing degree days of daily-mean t2m above 5 degC"),
     ("d2m_mean", "degC: mean 2 m dewpoint"),
     ("dewpoint_depression", "K: mean of t2m - d2m (air dryness)"),
     ("tp_annual_log", "log1p(mm / yr): precipitation"),
-    ("tp_seasonality_cv", "s.d. / mean of the 12 calendar-month mean precipitation rates"),
+    (
+        "tp_seasonality_cv",
+        "s.d. / mean of the 12 calendar-month mean precipitation rates",
+    ),
     ("wet_day_frac", "share of days with precipitation >= 1 mm"),
     ("pev_annual_log", "log1p(mm / yr) of max(-pev, 0): potential evaporation"),
     ("e_annual_log", "log1p(mm / yr) of max(-e, 0): actual evaporation"),
@@ -150,13 +170,23 @@ SCALARS: list[tuple[str, str]] = [
 FEATURES: list[tuple[str, str]] = [
     *SCALARS,
     *((f"t2m_{m}", f"degC: calendar-month mean t2m, {m}") for m in MONTHS),
-    *((f"tp_{m}", f"log1p(mm / day): calendar-month mean precipitation, {m}") for m in MONTHS),
+    *(
+        (f"tp_{m}", f"log1p(mm / day): calendar-month mean precipitation, {m}")
+        for m in MONTHS
+    ),
 ]
 FEATURE_NAMES = [n for n, _ in FEATURES]
 D = len(FEATURES)
 # Window status codes of the cache.
 OK, NO_LAYER, NO_DATA, BAD_SHAPE, BAD_TIMESTAMP, READ_ERROR = range(6)
-STATUS_NAMES = ["ok", "no_era5_layer", "no_data", "bad_shape", "bad_timestamp", "read_error"]
+STATUS_NAMES = [
+    "ok",
+    "no_era5_layer",
+    "no_data",
+    "bad_shape",
+    "bad_timestamp",
+    "read_error",
+]
 KOPPEN_CLASSES = (
     "Af", "Am", "Aw", "BWh", "BWk", "BSh", "BSk", "Csa", "Csb", "Csc", "Cwa", "Cwb",
     "Cwc", "Cfa", "Cfb", "Cfc", "Dsa", "Dsb", "Dsc", "Dsd", "Dwa", "Dwb", "Dwc", "Dwd",
@@ -257,7 +287,9 @@ def months_of(first_day: np.ndarray, num_days: int = NUM_DAYS) -> np.ndarray:
 
 def era5_dir(epsg: int, col: int, row: int, root: str) -> str:
     """The ``era5_365dhistory`` band directory of a window."""
-    return os.path.join(root, f"EPSG:{epsg}_10_{col}_{row}", "layers", ERA5_LAYER, ERA5_DIR)
+    return os.path.join(
+        root, f"EPSG:{epsg}_10_{col}_{row}", "layers", ERA5_LAYER, ERA5_DIR
+    )
 
 
 def read_window(args: tuple[int, int, int, str]) -> tuple[int, np.ndarray | None, int]:
@@ -398,7 +430,9 @@ def row_centres(
     si = np.load(os.path.join(set_dir, "index", "source_index.npy")).astype(np.int64)
     hw = np.load(os.path.join(set_dir, "index", "crop_hw.npy")).astype(np.int64)
     if len(si) != int(meta["num_rows"]):
-        raise ValueError(f"{set_dir}: {len(si)} index rows, meta says {meta['num_rows']}")
+        raise ValueError(
+            f"{set_dir}: {len(si)} index rows, meta says {meta['num_rows']}"
+        )
     epsg = grid["epsg"][si].astype(np.int64)
     sub = grid["sub"][si].astype(np.int64)
     x0 = grid["col"][si].astype(np.int64) * 256 + (sub % 2) * 128 + hw[:, 1]
@@ -408,11 +442,15 @@ def row_centres(
     for e in np.unique(epsg):
         m = epsg == e
         tr = Transformer.from_crs(f"EPSG:{e}", "EPSG:4326", always_xy=True)
-        lon[m], lat[m] = tr.transform((x0[m] + crop / 2) * 10.0, -(y0[m] + crop / 2) * 10.0)
+        lon[m], lat[m] = tr.transform(
+            (x0[m] + crop / 2) * 10.0, -(y0[m] + crop / 2) * 10.0
+        )
     stored = np.load(os.path.join(set_dir, "index", "latlon.npy")).astype(np.float64)
     off = np.hypot(stored[:, 0] - lat, (stored[:, 1] - lon) * np.cos(np.radians(lat)))
     if float(off.max()) > 0.025:
-        raise ValueError(f"{set_dir}: a window centre is {off.max():.4f} deg from its latlon")
+        raise ValueError(
+            f"{set_dir}: a window centre is {off.max():.4f} deg from its latlon"
+        )
     return si, lon, lat, crop
 
 
@@ -437,7 +475,9 @@ def koppen_at(path: str, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
 def git_commit() -> str:
     """The builder's repo commit, read from ``.git`` (or 'unknown')."""
     try:
-        git = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".git")
+        git = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", ".git"
+        )
         with open(os.path.join(git, "HEAD")) as f:
             head = f.read().strip()
         if not head.startswith("ref: "):
@@ -460,7 +500,9 @@ def normalization(
     table: dict[str, np.ndarray], sample_window: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Per-feature mean and s.d. over the H5 samples whose window is valid."""
-    weight = np.bincount(sample_window, minlength=len(table["status"])).astype(np.float64)
+    weight = np.bincount(sample_window, minlength=len(table["status"])).astype(
+        np.float64
+    )
     ok = table["status"] == OK
     w = weight * ok
     f = np.where(ok[:, None], table["feats"].astype(np.float64), 0.0)
@@ -471,9 +513,14 @@ def normalization(
 
 
 def main() -> None:
+    """Read the windows (or the cache), then write each set's row layers."""
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--set", action="append", required=True, help="name=<parent dir>:<out dir>")
-    p.add_argument("--grid", required=True, help="research/eurolu_data/h5_sample_grid.npz")
+    p.add_argument(
+        "--set", action="append", required=True, help="name=<parent dir>:<out dir>"
+    )
+    p.add_argument(
+        "--grid", required=True, help="research/eurolu_data/h5_sample_grid.npz"
+    )
     p.add_argument("--windows-root", default=WINDOWS_ROOT)
     p.add_argument("--window-cache", required=True, help="per-window table (.npz)")
     p.add_argument("--koppen", default=None, help="Koppen-Geiger GeoTIFF (EPSG:4326)")
@@ -481,7 +528,9 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=12)
     p.add_argument("--chunk", type=int, default=256)
     p.add_argument("--check-timestamps", type=int, default=300)
-    p.add_argument("--limit-windows", type=int, default=0, help="testing: first k windows")
+    p.add_argument(
+        "--limit-windows", type=int, default=0, help="testing: first k windows"
+    )
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     t0 = time.time()
@@ -500,8 +549,13 @@ def main() -> None:
 
     if os.path.exists(a.window_cache):
         cache = dict(np.load(a.window_cache))
-        if not np.array_equal(cache["keys"], keys) or list(cache["feature_names"]) != FEATURE_NAMES:
-            raise SystemExit(f"{a.window_cache} was built for other windows or features")
+        if (
+            not np.array_equal(cache["keys"], keys)
+            or list(cache["feature_names"]) != FEATURE_NAMES
+        ):
+            raise SystemExit(
+                f"{a.window_cache} was built for other windows or features"
+            )
         table = {k: cache[k] for k in ("status", "first", "filled", "feats", "monthly")}
         cache_info = json.loads(str(cache["info"]))
         print(f"window table from {a.window_cache}", flush=True)

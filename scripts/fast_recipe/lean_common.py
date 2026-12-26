@@ -195,6 +195,23 @@ only pixels inside some OSM land-use / natural / leisure area count). The step l
 ``osmlu/loss`` (unweighted), ``osmlu/loss_<class>``, ``osmlu/pos_frac_<class>``,
 ``osmlu/skill``, ``osmlu/valid_rows`` and ``osmlu/valid_frac``.
 
+Climate-context supervision (default off; ``LeanLatentMIMTrainModuleConfig.envctx*``,
+:mod:`olmoearth_pretrain.train.lean.envctx`, lever #6 of ``research/big_levers.md``):
+``FR_ENVCTX=1`` reads the ``envctx`` row layer (and ``koppen``) with the sets
+(``CompactSourceConfig.row_layers``; ``build_envctx.py``: each row's window's 48-value
+z-scored ERA5-Land climate vector and Koppen-Geiger class; rows without ERA5-Land data
+invalid), gives the model a zero-initialized window-level head on the mean of the
+location tokens (``recipe_common.apply_model_options``; ``FR_ENVCTX_HIDDEN``, default 0
+= linear) and adds its smooth-L1 on the vector and the Koppen cross-entropy.
+``FR_ENVCTX_DIR`` (the main set's directory, default ``<main set>_envctx``, e.g.
+``datasets/fr_c32_envctx``), ``FR_ENVCTX_DIR_WIDE`` (the 64 px set's, default ``<wide
+set>_envctx``; ``none``: the wide buckets' steps carry no targets), ``FR_ENVCTX_W``
+(weight of the smooth-L1 term, 0.1), ``FR_ENVCTX_KOPPEN_W`` (weight of the Koppen term;
+default 0.02 if the main directory has ``koppen.npy``, else 0; 0: no Koppen term),
+``FR_ENVCTX_BETA`` (smooth-L1 transition, 1.0). The step logs ``envctx/loss``
+(unweighted), ``envctx/r2``, ``envctx/r2_<group>``, ``envctx/valid_frac`` and with the
+Koppen term ``envctx/koppen_loss``, ``envctx/koppen_acc``, ``envctx/koppen_valid_frac``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -228,6 +245,7 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     WIDE_SOURCE,
     LeanBucket,
 )
+from olmoearth_pretrain.train.lean.envctx import ENVCTX, KOPPEN  # noqa: E402
 from olmoearth_pretrain.train.lean.osm_landuse import OSM_LANDUSE  # noqa: E402
 from olmoearth_pretrain.train.loss import LossConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
@@ -316,6 +334,28 @@ def osm_landuse_side_layers(compact_dir: str, env: str) -> dict[str, str] | None
     return {OSM_LANDUSE: side_dir or os.path.normpath(compact_dir) + "_osmlu"}
 
 
+def envctx_row_layers(compact_dir: str, env: str) -> dict[str, str] | None:
+    """The climate-context row layers of a set with ``FR_ENVCTX`` on, else None.
+
+    ``{"envctx": <dir>}``, plus ``"koppen"`` when the Koppen term is on
+    (``recipe_common.envctx_koppen_weight``) and the directory has ``koppen.npy`` (a
+    set without it gets invalid Koppen rows). ``env`` (``FR_ENVCTX_DIR`` /
+    ``FR_ENVCTX_DIR_WIDE``) names the directory; unset: ``<compact_dir>_envctx``;
+    ``none``: no row layer for this set.
+    """
+    if not rc.envctx_on():
+        return None
+    row_dir = rc.envctx_dir(compact_dir, env)
+    if row_dir is None:
+        return None
+    layers = {ENVCTX: row_dir}
+    if rc.envctx_koppen_weight() > 0 and (
+        env == "FR_ENVCTX_DIR" or os.path.exists(os.path.join(row_dir, "koppen.npy"))
+    ):
+        layers[KOPPEN] = row_dir
+    return layers
+
+
 def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
     """The compact crop set, first FR_LEAN_RAM_ROWS rows in RAM (0: pread all rows)."""
     ram_rows = int(os.environ.get("FR_LEAN_RAM_ROWS", DEFAULT_RAM_ROWS))
@@ -327,6 +367,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         **ram_load_settings(),
         **local_cache_settings(),
         side_layers=osm_landuse_side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR"),
+        row_layers=envctx_row_layers(COMPACT_DIR, "FR_ENVCTX_DIR"),
     )
 
 
@@ -352,6 +393,7 @@ def build_extra_sources(
             side_layers=osm_landuse_side_layers(
                 COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE"
             ),
+            row_layers=envctx_row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
         )
     }
 
@@ -518,6 +560,7 @@ def build_train_module_config(
         **self_target_settings(),
         **pheno_settings(),
         **osm_landuse_settings(),
+        **envctx_settings(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)
@@ -573,6 +616,19 @@ def osm_landuse_settings() -> dict[str, Any]:
         osm_landuse_weight=float(weight) if weight else OSM_LANDUSE_WEIGHT,
         osm_landuse_classes=rc.osm_landuse_classes() if on else None,
         osm_landuse_neg=os.environ.get("FR_OSM_LANDUSE_NEG", "").strip() or "all",
+    )
+
+
+def envctx_settings() -> dict[str, Any]:
+    """The train module's climate-context fields from ``FR_ENVCTX*``."""
+    on = rc.envctx_on()
+    weight = os.environ.get("FR_ENVCTX_W", "").strip()
+    beta = os.environ.get("FR_ENVCTX_BETA", "").strip()
+    return dict(
+        envctx=on,
+        envctx_weight=float(weight) if weight else 0.1,
+        envctx_koppen_weight=rc.envctx_koppen_weight() if on else 0.0,
+        envctx_beta=float(beta) if beta else 1.0,
     )
 
 

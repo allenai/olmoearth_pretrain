@@ -46,7 +46,9 @@ Opt-in model options (all off by default; :func:`apply_model_options`, applied b
 ``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
 the rest of ``FR_PHENO_*``), ``FR_OSM_LANDUSE=1`` (+ ``FR_OSM_LANDUSE_CLASSES``,
 ``FR_OSM_LANDUSE_HIDDEN``; the head for the lean path's OSM land-use term,
-``lean_common`` reads the rest of ``FR_OSM_LANDUSE_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
+``lean_common`` reads the rest of ``FR_OSM_LANDUSE_*``), ``FR_ENVCTX=1`` (+
+``FR_ENVCTX_KOPPEN_W``, ``FR_ENVCTX_HIDDEN``; the head for the lean path's
+climate-context term, ``lean_common`` reads the rest of ``FR_ENVCTX_*``), ``FR_STUDENT_INPUT_DIMS`` / ``FR_LOCATION_CORE_DIMS`` /
 ``FR_LOCATION_CORE_DROPOUT`` / ``FR_DISTILL_TEACHER_DIMS`` (a protected location-token
 core, :func:`apply_location_core`; ``lean_v13_small_p768core.py`` sets them in its
 builder).
@@ -190,6 +192,11 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     ``FR_OSM_LANDUSE_HIDDEN``, default 0, a linear head; built from a forked RNG).
     Training only, as the phenology head: final evals rebuild the model without it and
     load the checkpoint.
+    ``FR_ENVCTX=1`` (:func:`envctx_on`): the model gets the zero-initialized window-level
+    head on the mean of the location tokens that the lean path's climate-context term
+    trains (``LatentMIMConfig.envctx_head_dim`` = the 48 values, plus 30 Koppen logits
+    when :func:`envctx_koppen_weight` > 0; ``FR_ENVCTX_HIDDEN``, default 0, a linear
+    head; built from a forked RNG). Training only, as the land-use head.
     """
     encoder, decoder = config.encoder_config, config.decoder_config
     if _env_on("FR_QK_NORM"):
@@ -248,6 +255,13 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         hidden = os.environ.get("FR_OSM_LANDUSE_HIDDEN", "").strip()
         if hidden:
             config.landuse_head_hidden = int(hidden)
+    if envctx_on():
+        from olmoearth_pretrain.train.lean.envctx import head_dim
+
+        config.envctx_head_dim = head_dim(envctx_koppen_weight() > 0)
+        hidden = os.environ.get("FR_ENVCTX_HIDDEN", "").strip()
+        if hidden:
+            config.envctx_head_hidden = int(hidden)
     if _env_on("FR_POOLER_CONTENT_Q"):
         pooler = encoder.attention_pooler_config
         if pooler is None:
@@ -453,6 +467,47 @@ def osm_landuse_classes() -> list[str]:
     raw = os.environ.get("FR_OSM_LANDUSE_CLASSES", "").strip()
     names = [c.strip() for c in raw.split(",") if c.strip()] if raw else None
     return list(parse_classes(names))
+
+
+def envctx_on() -> bool:
+    """``FR_ENVCTX``: the lean path's climate-context term (unset/0: off)."""
+    return _env_on("FR_ENVCTX")
+
+
+# FR_ENVCTX_KOPPEN_W's default when the main set's envctx directory has the Koppen layer.
+ENVCTX_KOPPEN_WEIGHT = 0.02
+
+
+def envctx_dir(compact_dir: str, env: str) -> str | None:
+    """A set's climate-context row-layer directory (``FR_ENVCTX_DIR`` / ``_DIR_WIDE``).
+
+    ``env`` unset: ``<compact_dir>_envctx``; ``none``: no row layer for this set.
+    """
+    value = os.environ.get(env, "").strip()
+    if value.lower() == "none":
+        return None
+    return value or os.path.normpath(compact_dir) + "_envctx"
+
+
+def envctx_koppen_weight() -> float:
+    """``FR_ENVCTX_KOPPEN_W``: the Koppen-Geiger term's weight (0: no Koppen term).
+
+    Unset: :data:`ENVCTX_KOPPEN_WEIGHT` if the main set's envctx directory
+    (``FR_ENVCTX_DIR``, default ``<FR_LEAN_COMPACT_DIR or fr_c32>_envctx``) has
+    ``koppen.npy``, else 0.
+    """
+    raw = os.environ.get("FR_ENVCTX_KOPPEN_W", "").strip()
+    if raw:
+        weight = float(raw)
+        if weight < 0:
+            raise ValueError(f"FR_ENVCTX_KOPPEN_W must be >= 0, got {weight}")
+        return weight
+    main = envctx_dir(
+        os.environ.get("FR_LEAN_COMPACT_DIR", COMPACT_C32), "FR_ENVCTX_DIR"
+    )
+    if main is not None and os.path.exists(os.path.join(main, "koppen.npy")):
+        return ENVCTX_KOPPEN_WEIGHT
+    return 0.0
 
 
 def _model_set_overrides() -> list[tuple[str, object]]:

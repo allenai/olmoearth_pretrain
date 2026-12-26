@@ -45,6 +45,15 @@ RAM load, local copy or ``pread``) at the batch's crop rows, and ships in
 directory's ``valid.npy``) for training-only targets. Without side layers the loader is
 exactly the one before the option existed.
 
+Opt-in row layers (``CompactSourceConfig.row_layers``, default none): one small value
+vector per row (e.g. the climate-context targets of
+``scripts/fast_recipe/build_envctx.py``), ``(rows, D)`` in a side directory, held in RAM
+for the source's rows and gathered by row index into ``LeanRawBatch.row`` (``[B, D]``),
+with each row's validity (``LeanRawBatch.row_valid``: ``<name>_valid.npy`` if the
+directory has one, else its ``valid.npy``). A bucket whose source lacks a layer gets
+zeros and invalid rows. Without row layers the loader is exactly the one before the
+option existed.
+
 Gradient accumulation (``grad_accum_steps = k``, default 1): ``global_batch_size`` stays
 the samples per optimizer step; a step's batch holds ``k`` microbatches of one bucket,
 ``k`` times the bucket's microbatch rows (its batch size under ``global_batch_size /
@@ -976,6 +985,11 @@ class CompactSourceConfig(Config):
             row-aligned with the set), ``valid.npy`` (``(num_rows,)`` bool) and a
             ``meta.json`` whose ``parent_build_id``, ``num_rows`` and ``crop_px`` must
             be the set's (see the module docstring). None (default): none.
+        row_layers: Row layers to read with the set, by name: ``{name: dir}``, ``dir``
+            holding ``<name>.npy`` (``(num_rows, D)``, row-aligned with the set; held
+            in RAM for the rows in use), ``<name>_valid.npy`` or ``valid.npy``
+            (``(num_rows,)`` bool) and a ``meta.json`` checked as a side layer's. None
+            (default): none.
     """
 
     compact_dir: str
@@ -991,6 +1005,7 @@ class CompactSourceConfig(Config):
     local_cache_chunk_mib: float = 16.0
     local_cache_reserve_gib: float | None = None
     side_layers: dict[str, str] | None = None
+    row_layers: dict[str, str] | None = None
 
     def build(self) -> CompactSource:
         """Open the set."""
@@ -1008,6 +1023,7 @@ class CompactSourceConfig(Config):
             local_cache_chunk_mib=self.local_cache_chunk_mib,
             local_cache_reserve_gib=self.local_cache_reserve_gib,
             side_layers=self.side_layers,
+            row_layers=self.row_layers,
         )
 
 
@@ -1039,6 +1055,7 @@ class CompactSource:
         local_cache_chunk_mib: float = 16.0,
         local_cache_reserve_gib: float | None = None,
         side_layers: dict[str, str] | None = None,
+        row_layers: dict[str, str] | None = None,
     ) -> None:
         """Open the set's metadata (rows are chosen and read in :meth:`prepare`)."""
         self.compact_dir = str(compact_dir)
@@ -1103,6 +1120,27 @@ class CompactSource:
             self._layout[name] = (offset, shape, dtype)
         # Per prepared row, each side layer's validity (set by prepare).
         self.side_valid: dict[str, np.ndarray] = {}
+        # Row layers (by name: their directory and meta.json): a vector per row.
+        self.row_dirs: dict[str, str] = dict(row_layers or {})
+        self.row_meta: dict[str, dict[str, Any]] = {}
+        self._row_layout: dict[str, tuple[int, tuple[int, ...], np.dtype]] = {}
+        for name, row_dir in self.row_dirs.items():
+            if name in self.side_dirs:
+                raise ValueError(f"row layer {name!r} has a side layer's name")
+            self.row_meta[name] = self._check_side_layer(name, row_dir)
+            path = os.path.join(row_dir, f"{name}.npy")
+            layout = _npy_layout(path)
+            shape, dtype = layout[1], layout[2]
+            if len(shape) != 2 or shape[0] != self.num_rows:
+                raise ValueError(
+                    f"{path}: row layer shape {shape}, expected ({self.num_rows}, D)"
+                )
+            if dtype.name not in _TORCH_DTYPES or dtype.name == "uint16":
+                raise ValueError(f"{path}: unsupported row layer dtype {dtype}")
+            self._row_layout[name] = layout
+        # Per prepared row, each row layer's values and validity (set by prepare).
+        self.row_values: dict[str, np.ndarray] = {}
+        self.row_valid: dict[str, np.ndarray] = {}
         self.sample_indices: np.ndarray | None = None
         self._fds: dict[str, int] = {}
         self._fd_lock = threading.Lock()
@@ -1146,6 +1184,17 @@ class CompactSource:
         """Stored dtype of a side layer."""
         return self._layout[name][2].name
 
+    def row_spec(self, name: str) -> tuple[str, int]:
+        """Stored dtype and width ``D`` of a row layer."""
+        _, shape, dtype = self._row_layout[name]
+        return dtype.name, int(shape[1])
+
+    def row_valid_path(self, name: str) -> str:
+        """A row layer's validity file: ``<name>_valid.npy`` if present, else ``valid.npy``."""
+        row_dir = self.row_dirs[name]
+        own = os.path.join(row_dir, f"{name}_valid.npy")
+        return own if os.path.exists(own) else os.path.join(row_dir, "valid.npy")
+
     def row_shape(self, name: str) -> tuple[int, int, int, int]:
         """Stored ``(crop_px, crop_px, T_stored, C)`` of a modality."""
         shape = self._layout[name][1]
@@ -1181,6 +1230,15 @@ class CompactSource:
                     sorted(
                         (name, meta.get("build_id"))
                         for name, meta in self.side_meta.items()
+                    )
+                ).encode()
+            )
+        if self.row_dirs:
+            h.update(
+                str(
+                    sorted(
+                        ("row", name, meta.get("build_id"))
+                        for name, meta in self.row_meta.items()
                     )
                 ).encode()
             )
@@ -1264,6 +1322,20 @@ class CompactSource:
             logger.info(
                 f"CompactSource: side layer {name!r} from {side_dir}: "
                 f"{int(self.side_valid[name].sum())} of {len(rows)} rows valid"
+            )
+        for name, row_dir in self.row_dirs.items():
+            values = _read_npy_prefix(os.path.join(row_dir, f"{name}.npy"), num_rows)
+            row_valid = _read_npy_prefix(self.row_valid_path(name), num_rows)
+            if row_valid.shape != (num_rows,) or row_valid.dtype != bool:
+                raise ValueError(
+                    f"{self.row_valid_path(name)}: {row_valid.dtype} {row_valid.shape}, "
+                    f"expected bool ({num_rows},) rows"
+                )
+            self.row_values[name] = np.ascontiguousarray(values[rows])
+            self.row_valid[name] = row_valid[rows]
+            logger.info(
+                f"CompactSource: row layer {name!r} {self.row_spec(name)} from "
+                f"{row_dir}: {int(self.row_valid[name].sum())} of {len(rows)} rows valid"
             )
         logger.info(
             f"CompactSource: {len(rows)} of {num_rows} rows ({self.num_rows} in the set); "
@@ -1556,6 +1628,11 @@ class LeanRawBatch:
     # ``[B]`` row validity (False there).
     side: dict[str, torch.Tensor] = field(default_factory=dict)
     side_valid: dict[str, torch.Tensor] = field(default_factory=dict)
+    # With row layers (else empty): per layer the ``[B, D]`` values of the step's rows
+    # (zeros for a bucket whose source lacks the layer) and their ``[B]`` validity
+    # (False there).
+    row: dict[str, torch.Tensor] = field(default_factory=dict)
+    row_valid: dict[str, torch.Tensor] = field(default_factory=dict)
 
     @property
     def batch_size(self) -> int:
@@ -1593,6 +1670,9 @@ class LeanRawBatch:
         for name, tensor in self.side.items():
             out[f"side/{name}"] = tensor
             out[f"side_valid/{name}"] = self.side_valid[name]
+        for name, tensor in self.row.items():
+            out[f"row/{name}"] = tensor
+            out[f"row_valid/{name}"] = self.row_valid[name]
         return out
 
 
@@ -1659,6 +1739,11 @@ class LeanDataLoader(DataLoaderBase):
     (:attr:`side_layers`), read at the crop's rows like a map, with its rows' validity.
     A bucket whose source lacks a layer gets zeros and invalid rows for it (e.g. no
     labels for the 64 px steps), so every bucket has the same inputs.
+
+    Row layers (:class:`CompactSourceConfig` ``row_layers``; default none): every batch
+    carries each layer any source has (:attr:`row_layers`), the step's rows' vectors and
+    validity, gathered from the source's RAM copy; zeros and invalid rows for a bucket
+    whose source lacks the layer.
     """
 
     def __init__(
@@ -1726,6 +1811,16 @@ class LeanDataLoader(DataLoaderBase):
                     raise ValueError(
                         f"side layer {name!r} is {spec} in {src.compact_dir}, "
                         f"{self.side_layers[name]} in another source"
+                    )
+        # Row layers of any source: name -> (stored dtype, width), the same everywhere.
+        self.row_layers: dict[str, tuple[str, int]] = {}
+        for src in [source, *self.extra_sources.values()]:
+            for name in src.row_dirs:
+                row_spec = src.row_spec(name)
+                if self.row_layers.setdefault(name, row_spec) != row_spec:
+                    raise ValueError(
+                        f"row layer {name!r} is {row_spec} in {src.compact_dir}, "
+                        f"{self.row_layers[name]} in another source"
                     )
         self.buckets = list(buckets)
         for bucket in self.buckets:
@@ -2242,6 +2337,25 @@ class LeanDataLoader(DataLoaderBase):
             for name in self.side_layers
         }
 
+    def _row_values(
+        self, bucket: LeanBucket, rows: np.ndarray
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """``[B, D]`` values and ``[B]`` validity of the step's rows per row layer.
+
+        Zeros and False for the layers the bucket's source lacks.
+        """
+        src = self.source_of(bucket)
+        values: dict[str, np.ndarray] = {}
+        valid: dict[str, np.ndarray] = {}
+        for name, (dtype, width) in self.row_layers.items():
+            if name in src.row_values:
+                values[name] = src.row_values[name][rows]
+                valid[name] = src.row_valid[name][rows]
+            else:
+                values[name] = np.zeros((len(rows), width), dtype=dtype)
+                valid[name] = np.zeros(len(rows), dtype=bool)
+        return values, valid
+
     def _to_batch(
         self,
         bucket_index: int,
@@ -2252,6 +2366,8 @@ class LeanDataLoader(DataLoaderBase):
         num_microbatches: int = 1,
         side: dict[str, torch.Tensor] | None = None,
         side_valid: dict[str, np.ndarray] | None = None,
+        row: dict[str, np.ndarray] | None = None,
+        row_valid: dict[str, np.ndarray] | None = None,
     ) -> LeanBatch:
         pin = torch.cuda.is_available()
 
@@ -2282,6 +2398,15 @@ class LeanDataLoader(DataLoaderBase):
             data.side = side
             data.side_valid = {
                 name: pinned(valid, torch.bool) for name, valid in side_valid.items()
+            }
+        if row:
+            assert row_valid is not None
+            data.row = {
+                name: pinned(values, _TORCH_DTYPES[values.dtype.name])
+                for name, values in row.items()
+            }
+            data.row_valid = {
+                name: pinned(valid, torch.bool) for name, valid in row_valid.items()
             }
         return LeanBatch(bucket.patch_size, data, bucket.query_patch_size)
 
@@ -2331,6 +2456,7 @@ class LeanDataLoader(DataLoaderBase):
                 )
 
         list(self._executor().map(fill, range(b)))
+        row, row_valid = self._row_values(bucket, rows) if self.row_layers else ({}, {})
         batch = self._to_batch(
             bucket_index,
             raw,
@@ -2340,6 +2466,8 @@ class LeanDataLoader(DataLoaderBase):
             self.grad_accum_steps,
             side=side,
             side_valid=self._side_valid(bucket, rows) if side else None,
+            row=row,
+            row_valid=row_valid,
         )
         if self.row_sampler is not None and bucket.source is None:
             batch.data.crop_frac, batch.data.crop_rows = self.row_sampler.batch_stats(
@@ -2406,6 +2534,14 @@ class LeanDataLoader(DataLoaderBase):
                 arr.reshape(-1)[...] = np.resize(values, arr.size)
             else:
                 arr[...] = values
+        row: dict[str, np.ndarray] = {}
+        for name, (dtype, width) in self.row_layers.items():
+            # Random values, every row valid (drawn after everything above, so the
+            # other values are those without row layers).
+            if np.dtype(dtype).kind == "f":
+                row[name] = rng.normal(0, 1, size=(b, width)).astype(dtype)
+            else:
+                row[name] = rng.integers(0, 32, size=(b, width)).astype(dtype)
         return self._to_batch(
             bucket_index,
             raw,
@@ -2413,6 +2549,8 @@ class LeanDataLoader(DataLoaderBase):
             np.zeros(b, dtype=np.int64),
             side=side,
             side_valid={name: np.ones(b, dtype=bool) for name in side},
+            row=row,
+            row_valid={name: np.ones(b, dtype=bool) for name in row},
         )
 
 
