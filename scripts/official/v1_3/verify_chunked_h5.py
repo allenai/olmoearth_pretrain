@@ -118,12 +118,18 @@ def check_layout(h5py_dir: Path, args: argparse.Namespace) -> int:
 def check_reads(h5py_dir: Path, args: argparse.Namespace) -> int:
     """read_crop_only against the full read; returns the number of mismatches."""
     work = tempfile.mkdtemp(prefix="verify_chunked_h5_")
+    # Both readers read the build itself, not a node-local cache: the cache is keyed
+    # by file name only, so it can hold another build's sample_*.h5 files. The full
+    # read is set explicitly because the v1.3 recipe now reads crops by default.
     common = [
         f"--dataset.h5py_dir={h5py_dir}",
         f"--data_loader.work_dir={work}",
         "--data_loader.num_workers=0",
+        "--dataset.cache_dir=null",
     ]
-    full_config, loader_config = build_configs(common)
+    full_config, loader_config = build_configs(
+        common + ["--dataset.read_crop_only=false"]
+    )
     crop_config, _ = build_configs(common + ["--dataset.read_crop_only=true"])
     # A set smaller than one global batch has no full batch, so the loader would draw
     # no crop arguments; use one batch of the whole set instead.

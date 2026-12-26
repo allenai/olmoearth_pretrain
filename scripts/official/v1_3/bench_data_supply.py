@@ -249,7 +249,11 @@ def check(args: argparse.Namespace) -> None:
         "--data_loader.num_workers=0",
     ]
     arms = {
-        "full_orig": ["--dataset.cache_dir=" + str(root / "orig")],
+        # The full read is set explicitly: the v1.3 recipe reads crops by default.
+        "full_orig": [
+            "--dataset.cache_dir=" + str(root / "orig"),
+            "--dataset.read_crop_only=false",
+        ],
         "crop_orig": [
             "--dataset.cache_dir=" + str(root / "orig"),
             "--dataset.read_crop_only=true",
