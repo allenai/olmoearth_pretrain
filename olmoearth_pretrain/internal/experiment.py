@@ -11,7 +11,7 @@ from beaker import Beaker
 from beaker.types import BeakerWorkload
 from gantry.api import Recipe as GantryRecipe
 from olmo_core.config import StrEnum
-from olmo_core.distributed.utils import get_local_rank
+from olmo_core.distributed.utils import get_local_rank, get_rank
 from olmo_core.launch.beaker import BeakerLaunchConfig
 from olmo_core.train import (
     TrainerConfig,
@@ -326,6 +326,23 @@ def _drop_async_checkpoint_duration_metric() -> None:
     Trainer.record_metric = record_metric  # type: ignore[method-assign]
 
 
+def seed_rank_rngs(init_seed: int, dp_process_group: Any = None) -> None:
+    """Give every data-parallel rank but rank 0 its own RNG streams.
+
+    Every rank seeds its RNGs with ``init_seed`` so that the model and train module
+    start identical. With shared_batch_shapes, every rank's random ops then have the
+    same shapes, so that shared seed would make every rank draw the same numbers for
+    the rest of training: the same band dropout, drop path and pixel-target offsets
+    for its i-th sample, and the same seeds for its dataloader workers. A global batch
+    would then repeat each of these patterns once per rank. Call this once everything
+    is built, before training. Rank 0 keeps the stream it had; on resume olmo-core
+    restores each rank's own saved RNG states.
+    """
+    dp_rank = get_rank(dp_process_group)
+    if dp_rank > 0:
+        seed_all(int(np.random.SeedSequence([init_seed, dp_rank]).generate_state(1)[0]))
+
+
 def train(config: OlmoEarthExperimentConfig) -> None:
     """Train an experiment."""
     _drop_async_checkpoint_duration_metric()
@@ -350,6 +367,7 @@ def train(config: OlmoEarthExperimentConfig) -> None:
     config_dict = config.as_config_dict()
     cast(WandBCallback, trainer.callbacks["wandb"]).config = config_dict
     cast(ConfigSaverCallback, trainer.callbacks["config_saver"]).config = config_dict
+    seed_rank_rngs(config.init_seed, train_module.dp_process_group)
     trainer.fit()
 
 
