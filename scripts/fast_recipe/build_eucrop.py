@@ -237,19 +237,12 @@ def footprints(
 
 
 def france_mask(lon: np.ndarray, lat: np.ndarray, km: float) -> np.ndarray:
-    """Centre within ``km`` of France (Natural Earth 10m FRA, overseas incl.)."""
-    import geopandas as gpd
-    import shapely
+    """Centre within ``km`` (ground distance) of France (Natural Earth 10m FRA).
 
-    ne = gpd.read_file(NATURAL_EARTH)[["ADM0_A3", "geometry"]]
-    fra = ne[ne.ADM0_A3 == "FRA"].to_crs("EPSG:8857").geometry.union_all()
-    buffered = (
-        gpd.GeoSeries([fra.buffer(km * 1000)], crs="EPSG:8857")
-        .to_crs("EPSG:4326")
-        .iloc[0]
-    )
-    shapely.prepare(buffered)
-    return shapely.contains_xy(buffered, lon, lat)
+    Overseas departments included; ``build_osm_landuse.france_mask`` (each part buffered
+    in its own azimuthal-equidistant projection, not EPSG:8857).
+    """
+    return build_masks_module().france_mask(lon, lat, NATURAL_EARTH, km)
 
 
 def countries(lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
@@ -347,7 +340,13 @@ def label_years(
 
 def glance_near(fp: dict[str, np.ndarray], epsg: np.ndarray, x0: np.ndarray,
                 y0: np.ndarray, size: int, km: float) -> np.ndarray:  # fmt: skip
-    """Footprint within ``km`` of a GLANCE window (window edge to footprint edge)."""
+    """Footprint within ``km`` of a GLANCE window (window edge to footprint edge).
+
+    Both are squares in the footprint's UTM zone (the GLANCE window a
+    ``2 * GLANCE_HALF_M`` one around its centre): the distance is box to box, ``hypot``
+    of the per-axis gaps (0 where they overlap). Before, the window was a disc of
+    radius ``GLANCE_HALF_M``, up to ~66 m short on the diagonals.
+    """
     from pyproj import Transformer
     from scipy.spatial import cKDTree
 
@@ -373,9 +372,10 @@ def glance_near(fp: dict[str, np.ndarray], epsg: np.ndarray, x0: np.ndarray,
         gx, gy = transformers[e].transform(g[hits, 0], g[hits, 1])
         ex0, ex1 = x0[i] * 10.0, (x0[i] + size) * 10.0
         ny1, ny0 = -y0[i] * 10.0, -(y0[i] + size) * 10.0
-        dx = np.maximum(np.maximum(ex0 - gx, gx - ex1), 0.0)
-        dy = np.maximum(np.maximum(ny0 - gy, gy - ny1), 0.0)
-        d = np.hypot(dx, dy) - GLANCE_HALF_M
+        h = GLANCE_HALF_M
+        dx = np.maximum(np.maximum(ex0 - (gx + h), (gx - h) - ex1), 0.0)
+        dy = np.maximum(np.maximum(ny0 - (gy + h), (gy - h) - ny1), 0.0)
+        d = np.hypot(dx, dy)
         out[i] = bool((d < km * 1000).any())
     return out
 
@@ -939,7 +939,8 @@ def step_layers(args: argparse.Namespace) -> None:
             "masks": {
                 "rules": [
                     "sample centre within 10 km of Natural Earth 10m admin-0 FRA "
-                    "(overseas departments included; buffer in EPSG:8857)",
+                    "(overseas departments included; buffer in local azimuthal-"
+                    "equidistant projections)",
                     "sample footprint (128 px) overlaps a PASTIS S2 tile footprint "
                     "(T30UXV, T31TFJ, T31TFM, T32ULU; full 109.8 km tiles)",
                     "sample footprint within 2 km of a GLANCE eval window (window "

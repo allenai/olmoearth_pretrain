@@ -246,18 +246,48 @@ def row_windows(set_dir: str, grid: dict[str, np.ndarray]) -> dict[str, np.ndarr
     )
 
 
-def france_mask(lon: np.ndarray, lat: np.ndarray, shp: str) -> np.ndarray:
-    """Window centre within FRANCE_BUFFER_KM of France (Natural Earth, overseas incl.)."""
-    import geopandas as gpd
+def buffer_ground_km(geom: Any, km: float) -> Any:
+    """A lon/lat (EPSG:4326) geometry grown by ``km`` of ground distance.
+
+    Each polygon part is buffered in its own azimuthal-equidistant projection centred
+    on it (distances from the centre are true, and within ~0.2% across metropolitan
+    France), then the parts are unioned back in EPSG:4326. An equal-area projection
+    (EPSG:8857, used before) stretches distance by its local scale: ~1.07-1.12 along
+    the parallels at 47-51 N, so a "10 km" buffer reached only ~9 km east-west.
+    """
     import shapely
+    from pyproj import CRS, Transformer
+    from shapely.ops import transform
+
+    parts = list(getattr(geom, "geoms", [geom]))
+    grown = []
+    for part in parts:
+        c = part.centroid
+        aeqd = CRS.from_proj4(
+            f"+proj=aeqd +lat_0={c.y} +lon_0={c.x} +datum=WGS84 +units=m +no_defs"
+        )
+        fwd = Transformer.from_crs("EPSG:4326", aeqd, always_xy=True).transform
+        back = Transformer.from_crs(aeqd, "EPSG:4326", always_xy=True).transform
+        grown.append(transform(back, transform(fwd, part).buffer(km * 1000.0)))
+    return shapely.union_all(grown)
+
+
+def france_buffer(shp: str, km: float) -> Any:
+    """France (Natural Earth ADM0_A3 FRA, overseas departments incl.) grown by ``km``."""
+    import geopandas as gpd
 
     ne = gpd.read_file(shp)[["ADM0_A3", "geometry"]]
-    fra = ne[ne.ADM0_A3 == "FRA"].to_crs("EPSG:8857").geometry.union_all()
-    buffered = (
-        gpd.GeoSeries([fra.buffer(FRANCE_BUFFER_KM * 1000)], crs="EPSG:8857")
-        .to_crs("EPSG:4326")
-        .iloc[0]
-    )
+    fra = ne[ne.ADM0_A3 == "FRA"].to_crs("EPSG:4326").geometry.union_all()
+    return buffer_ground_km(fra, km)
+
+
+def france_mask(
+    lon: np.ndarray, lat: np.ndarray, shp: str, km: float = FRANCE_BUFFER_KM
+) -> np.ndarray:
+    """Window centre within ``km`` (ground distance) of France (:func:`france_buffer`)."""
+    import shapely
+
+    buffered = france_buffer(shp, km)
     shapely.prepare(buffered)
     return shapely.contains_xy(buffered, lon, lat)
 

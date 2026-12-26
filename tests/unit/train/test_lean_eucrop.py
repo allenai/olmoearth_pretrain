@@ -315,6 +315,68 @@ def test_france_pastis_and_glance_masks() -> None:
         assert builder.glance_near(fp, es, xs, ys, 128, 2.0).tolist() == [True, False]
 
 
+def test_glance_distance_is_box_to_box(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A footprint diagonal to a GLANCE window, 1.97 km corner to corner, is near.
+
+    (Code review B6.) The disc approximation (window centre minus 160 m) measured
+    2.03 km there; a footprint 2.05 km straight east stays out, one at 1.95 km is in.
+    """
+    from pyproj import Transformer
+
+    epsg = 32632
+    t = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
+    gx, gy = 400_000.0, 5_400_000.0
+    g_lon, g_lat = t.transform(gx, gy)
+    windows = tmp_path / "eval_windows.json"
+    windows.write_text(json.dumps({"glance": [[g_lon, g_lat]]}))
+    monkeypatch.setattr(builder, "EVAL_WINDOWS", str(windows))
+    half, size = builder.GLANCE_HALF_M, 128
+    gap = 1393.0  # per axis: hypot = 1.970 km
+    cases = [
+        # (west edge, north edge) of the footprint in metres, expected.
+        (gx + half + gap, gy - half - gap, True),  # diagonal, 1.97 km
+        (gx + half + 2050.0, gy + 600.0, False),  # straight east, 2.05 km
+        (gx + half + 1950.0, gy + 600.0, True),  # straight east, 1.95 km
+    ]
+    x0 = np.array([int(c[0] // 10) for c in cases])
+    y0 = np.array([int(-c[1] // 10) for c in cases])
+    es = np.full(len(cases), epsg)
+    fp = builder.footprints(es, x0, y0, size)
+    got = builder.glance_near(fp, es, x0, y0, size, 2.0)
+    assert got.tolist() == [c[2] for c in cases]
+
+
+def test_france_buffer_is_ground_distance() -> None:
+    """The buffer reaches its km east-west at 49 N (code review B7).
+
+    In EPSG:8857 (equal area) a 10 km buffer reached ~9 km along the parallels.
+    """
+    import shapely
+    from pyproj import Geod
+
+    masks = builder.build_masks_module()
+    geod = Geod(ellps="WGS84")
+    square = shapely.box(7.0, 48.9, 7.1, 49.1)
+    grown = masks.buffer_ground_km(square, 10.0)
+    for km, inside in [(9.8, True), (10.2, False)]:
+        for azimuth, (lon0, lat0) in [(90, (7.1, 49.0)), (0, (7.05, 49.1))]:
+            lon, lat, _ = geod.fwd(lon0, lat0, azimuth, km * 1000)
+            assert shapely.contains_xy(grown, lon, lat) == inside, (km, azimuth)
+    import geopandas as gpd
+
+    old = (
+        gpd.GeoSeries([square], crs="EPSG:4326")
+        .to_crs("EPSG:8857")
+        .buffer(10_000)
+        .to_crs("EPSG:4326")
+        .iloc[0]
+    )
+    lon, lat, _ = geod.fwd(7.1, 49.0, 90, 9_500)
+    assert not shapely.contains_xy(old, lon, lat)  # the bug: 9.5 km east was out
+
+
 # ------------------------------------------------------------------ the loader
 
 
