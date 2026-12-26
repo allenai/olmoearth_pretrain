@@ -352,16 +352,13 @@ class LabelHead:
             )
             for c in config["channels"]
         )
+        cap = config.get("class_balance_cap", DEFAULT_CLASS_BALANCE_CAP)
         head = cls(
             layer=layer,
             weight=float(config.get("weight", DEFAULT_WEIGHT)),
             channels=channels,
             class_balance=float(config.get("class_balance", 0.0)),
-            class_balance_cap=(
-                None
-                if config.get("class_balance_cap", DEFAULT_CLASS_BALANCE_CAP) is None
-                else float(config.get("class_balance_cap", DEFAULT_CLASS_BALANCE_CAP))
-            ),
+            class_balance_cap=None if cap is None else float(cap),
             stats=config.get("stats"),
         )
         if head.weight <= 0 or any(c.weight <= 0 for c in channels):
