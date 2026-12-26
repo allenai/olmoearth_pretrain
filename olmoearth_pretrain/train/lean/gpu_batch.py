@@ -907,35 +907,30 @@ class GpuBatchAssembler(torch.nn.Module):
         pixels = grid * patch_size
         data, valid = self.assemble(raw, col0, slots, valid_mt, present, pixels)
         timesteps = timestamps.shape[1]
-        kinds: dict[str, Tensor] = {}
-        if return_kinds:
-            masked = [
-                self.token_masks(valid, grid, timesteps, all_sensors, return_kinds=True)
-                for _ in range(num_views)
-            ]
-            views = [view[0] for view in masked]
-            kinds = {
-                name: torch.cat([view[1][name] for view in masked])
-                for name in masked[0][1]
-            }
+        # Every view's masks (and kinds), then their concatenation along the batch. One
+        # view without kinds keeps its masks as they are; with kinds (one view too) the
+        # masks and kinds are concatenated, as before the paths were merged (the same
+        # compiled assembly).
+        masked = [
+            self.token_masks(valid, grid, timesteps, all_sensors, return_kinds=True)
+            if return_kinds
+            else (self.token_masks(valid, grid, timesteps, all_sensors), {})
+            for _ in range(num_views)
+        ]
+        views = [view for view, _ in masked]
+        kinds = {
+            name: torch.cat([view_kinds[name] for _, view_kinds in masked])
+            for name in masked[0][1]
+        }
+        if num_views == 1 and not return_kinds:
+            token_masks = views[0]
+        else:
             token_masks = {
                 name: torch.cat([view[name] for view in views]) for name in views[0]
             }
-            if num_views > 1:
-                data = {name: torch.cat([x] * num_views) for name, x in data.items()}
-                timestamps = torch.cat([timestamps] * num_views)
-        elif num_views > 1:
-            views = [
-                self.token_masks(valid, grid, timesteps, all_sensors)
-                for _ in range(num_views)
-            ]
-            token_masks = {
-                name: torch.cat([view[name] for view in views]) for name in views[0]
-            }
+        if num_views > 1:
             data = {name: torch.cat([x] * num_views) for name, x in data.items()}
             timestamps = torch.cat([timestamps] * num_views)
-        else:
-            token_masks = self.token_masks(valid, grid, timesteps, all_sensors)
         fields: dict[str, Tensor] = {"timestamps": timestamps}
         for m in self.layouts:
             token = token_masks[m.name]
