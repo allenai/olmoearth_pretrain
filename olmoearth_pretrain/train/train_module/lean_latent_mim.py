@@ -179,7 +179,9 @@ term is logged unweighted as ``osmlu/loss``, with ``osmlu/loss_<class>``,
 (``1 - loss / the batch prior's loss``, summed over classes), ``osmlu/valid_rows`` (the
 share of rows with any weight) and ``osmlu/valid_frac`` (the mean cell weight). A
 bucket whose source has no side layer gets all-invalid rows (zero term, zero head
-gradient). The head is training-only (final evals rebuild the model without it and load
+gradient; ``osmlu/skill`` logs 1 there, so average ``osmlu/labelled``-flagged steps,
+or ``1 - sum(osmlu/skill_num) / sum(osmlu/skill_den)`` over a window: the sums weigh
+each step by its cell weight). The head is training-only (final evals rebuild the model without it and load
 the checkpoint). With the option off the step is exactly the one before it existed.
 
 Opt-in climate-context supervision (``envctx``, default off; recipes: ``FR_ENVCTX``;
@@ -195,7 +197,10 @@ losses. Static shapes, no host sync, no random draw. The terms are logged unweig
 as ``envctx/loss`` and ``envctx/koppen_loss``, with ``envctx/r2`` (``1 - SSE / SST`` of
 the valid rows about their batch mean), ``envctx/r2_<group>``, ``envctx/valid_frac``,
 ``envctx/koppen_acc`` and ``envctx/koppen_valid_frac``. A bucket whose source has no
-row layer gets all-invalid rows (zero terms, zero head gradient). The head is
+row layer gets all-invalid rows (zero terms, zero head gradient; the R^2 and accuracy
+log 0 there: over a window use ``1 - sum(envctx/sse) / sum(envctx/sst)`` and
+``sum(envctx/koppen_correct) / sum(envctx/koppen_count)``, or the steps flagged
+``envctx/labelled``). The head is
 training-only (final evals rebuild the model without it and load the checkpoint). With
 the option off the step is exactly the one before it existed.
 
@@ -213,7 +218,10 @@ v1.3 losses; the terms are logged unweighted as ``eucrop/loss_fine`` /
 ``eucrop/loss_coarse`` (class-weighted), with ``eucrop/loss_fine_unweighted``,
 ``eucrop/acc_fine`` / ``eucrop/acc_coarse`` (labelled pixels whose class is their cell's
 argmax), ``eucrop/valid_rows`` and ``eucrop/valid_frac`` (the share of pixels with a
-fine class). The head is training-only. With the option off the step is exactly the
+fine class). Steps without labels log 0 losses and accuracies: over a window use
+``sum(eucrop/nll_<fine|coarse>) / sum(eucrop/px_<...>)`` and ``sum(eucrop/hit_<...>) /
+sum(eucrop/px_<...>)``, or the steps flagged ``eucrop/labelled``. The head is
+training-only. With the option off the step is exactly the
 one before it existed.
 """
 
@@ -260,7 +268,7 @@ from olmoearth_pretrain.train.lean.eucrop import (
     EUCROP,
     EuCropTargets,
     check_legend,
-    eucrop_ce,
+    eucrop_ce_sums,
     load_class_weights,
     split_logits,
 )
@@ -387,6 +395,25 @@ def same_sample_pairs(rows: int, per_sample: int, device: torch.device) -> Tenso
     sample = torch.arange(rows, device=device) // per_sample
     same = sample[:, None] == sample[None, :]
     return same & ~torch.eye(rows, dtype=torch.bool, device=device)
+
+
+# Code review B5: each head's labelled-step flag and the sums of its ratio metrics,
+# logged after the head's other metrics (a window of steps aggregates them as ratios of
+# sums; see the module docstring).
+HEAD_SUM_METRICS: dict[str, tuple[str, ...]] = {
+    "osmlu": ("osmlu/labelled", "osmlu/skill_num", "osmlu/skill_den"),
+    "envctx": ("envctx/labelled", "envctx/sse", "envctx/sst"),
+    "envctx_koppen": ("envctx/koppen_correct", "envctx/koppen_count"),
+    "eucrop": (
+        "eucrop/labelled",
+        "eucrop/nll_fine",
+        "eucrop/nll_coarse",
+        "eucrop/hit_fine",
+        "eucrop/hit_coarse",
+        "eucrop/px_fine",
+        "eucrop/px_coarse",
+    ),
+}
 
 
 @dataclass
@@ -2389,6 +2416,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Rows with any weight; the mean cell weight.
             metrics["osmlu/valid_rows"] = (weight > 0).any(1).float().mean()
             metrics["osmlu/valid_frac"] = weight.mean()
+            # Sums for aggregating over steps (code review B5): a step without
+            # labels logs skill 1 above; 1 - sum(skill_num) / sum(skill_den) over a
+            # window weighs each step by its cell weight (0 without labels).
+            mass = weight.sum()
+            metrics["osmlu/labelled"] = (mass > 0).float()
+            metrics["osmlu/skill_num"] = per_class.sum() * mass
+            metrics["osmlu/skill_den"] = prior.sum() * mass
         return term, metrics
 
     def _envctx_term(
@@ -2469,11 +2503,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             logits = head(tokens)
         with torch.autocast(device_type, enabled=False):
             fine_logits, coarse_logits = split_logits(logits.float())
-            fine_term, fine_plain, fine_acc = eucrop_ce(
-                fine_logits, fine, self._eucrop_fine_w
+            fine_term, fine_plain, fine_acc, fine_nll, fine_hit, fine_px = (
+                eucrop_ce_sums(fine_logits, fine, self._eucrop_fine_w)
             )
-            coarse_term, _, coarse_acc = eucrop_ce(
-                coarse_logits, coarse, self._eucrop_coarse_w
+            coarse_term, _, coarse_acc, coarse_nll, coarse_hit, coarse_px = (
+                eucrop_ce_sums(coarse_logits, coarse, self._eucrop_coarse_w)
             )
             labelled = fine.sum(-1)  # [B, N]
             metrics = {
@@ -2487,6 +2521,17 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 .float()
                 .mean(),
                 "eucrop/valid_frac": labelled.mean(),
+                # Sums for aggregating over steps (code review B5): steps without
+                # labels log 0 losses and accuracies above; over a window,
+                # sum(nll_*) / sum(px_*) and sum(hit_*) / sum(px_*) are the
+                # labelled pixels' loss and accuracy.
+                "eucrop/labelled": ((fine_px + coarse_px) > 0).float(),
+                "eucrop/nll_fine": fine_nll.detach(),
+                "eucrop/nll_coarse": coarse_nll.detach(),
+                "eucrop/hit_fine": fine_hit,
+                "eucrop/hit_coarse": coarse_hit,
+                "eucrop/px_fine": fine_px,
+                "eucrop/px_coarse": coarse_px,
             }
         return fine_term, coarse_term, metrics
 

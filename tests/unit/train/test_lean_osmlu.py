@@ -37,6 +37,7 @@ from olmoearth_pretrain.train.lean.osm_landuse import (
     landuse_bce,
     parse_classes,
 )
+from olmoearth_pretrain.train.train_module.lean_latent_mim import HEAD_SUM_METRICS
 from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixture)
     MODALITIES,
     compact_dir,
@@ -559,12 +560,21 @@ def lean_module(
     return module, next(iter(loader))
 
 
+# Metrics added after the goldens (code review B5: logging only), left out of digests.
+NOT_IN_GOLDEN = frozenset(n for names in HEAD_SUM_METRICS.values() for n in names)
+
+
 def step_digest(module: Any, batch: Any) -> str:
-    """Digest of a step's metric names, values and named gradients."""
+    """Digest of a step's metric names, values and named gradients.
+
+    The metrics added after the goldens (:data:`NOT_IN_GOLDEN`) are left out.
+    """
     values, grads = step(module, batch)
     h = hashlib.sha256()
-    h.update(json.dumps(module._states[0].metric_names).encode())
-    h.update(values.numpy().tobytes())
+    names = module._states[0].metric_names
+    keep = [i for i, n in enumerate(names) if n not in NOT_IN_GOLDEN]
+    h.update(json.dumps([names[i] for i in keep]).encode())
+    h.update(values[keep].numpy().tobytes())
     names = {id(p): n for n, p in module.model.named_parameters()}
     for p, g in zip(module._grad_params, grads):
         h.update(names[id(p)].encode())
@@ -710,6 +720,7 @@ def test_zero_init_head_keeps_the_step_but_the_term(
         "osmlu/skill",
         "osmlu/valid_rows",
         "osmlu/valid_frac",
+        *HEAD_SUM_METRICS["osmlu"],
     ]
     assert [n for n in names_o if n not in lu_names] == names_p
     values = dict(zip(names_o, out_o))

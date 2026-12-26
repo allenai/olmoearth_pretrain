@@ -144,14 +144,40 @@ def masked_smooth_l1(
     return (per_row * w).sum() / w.sum().clamp(min=1.0)
 
 
-def masked_r2(pred: Tensor, target: Tensor, valid: Tensor) -> Tensor:
-    """``1 - SSE / SST`` over the valid rows, SST about their batch mean (0 if none)."""
+def masked_sse_sst(
+    pred: Tensor, target: Tensor, valid: Tensor
+) -> tuple[Tensor, Tensor]:
+    """``SSE`` and ``SST`` over the valid rows, SST about their batch mean (0, 0 if none).
+
+    Sums, so a window of steps aggregates as ``1 - sum(SSE) / sum(SST)`` (steps without
+    a valid row add nothing).
+    """
     w = valid.to(pred.dtype)[:, None]
     n = w.sum().clamp(min=1.0)
     mean = (target * w).sum(0, keepdim=True) / n
     sse = (((pred - target) ** 2) * w).sum()
     sst = (((target - mean) ** 2) * w).sum()
+    return sse, sst
+
+
+def masked_r2(pred: Tensor, target: Tensor, valid: Tensor) -> Tensor:
+    """``1 - SSE / SST`` over the valid rows, SST about their batch mean (0 if none)."""
+    sse, sst = masked_sse_sst(pred, target, valid)
     return torch.where(sst > 0, 1.0 - sse / sst.clamp(min=1e-12), torch.zeros_like(sst))
+
+
+def koppen_ce_sums(
+    logits: Tensor, cls: Tensor, valid: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """:func:`koppen_ce`, plus its correct and labelled row counts (sums over steps)."""
+    cls = cls.long()
+    ok = valid & (cls >= 1) & (cls <= NUM_KOPPEN)
+    target = (cls - 1).clamp(0, NUM_KOPPEN - 1)
+    ce = F.cross_entropy(logits, target, reduction="none")
+    w = ok.to(ce.dtype)
+    n = w.sum().clamp(min=1.0)
+    correct = ((logits.argmax(-1) == target).to(ce.dtype) * w).sum()
+    return (ce * w).sum() / n, correct / n, correct, w.sum()
 
 
 def koppen_ce(logits: Tensor, cls: Tensor, valid: Tensor) -> tuple[Tensor, Tensor]:
@@ -162,14 +188,8 @@ def koppen_ce(logits: Tensor, cls: Tensor, valid: Tensor) -> tuple[Tensor, Tenso
         cls: ``[B]`` class (1..30; anything else is ignored).
         valid: ``[B]`` bool row validity.
     """
-    cls = cls.long()
-    ok = valid & (cls >= 1) & (cls <= NUM_KOPPEN)
-    target = (cls - 1).clamp(0, NUM_KOPPEN - 1)
-    ce = F.cross_entropy(logits, target, reduction="none")
-    w = ok.to(ce.dtype)
-    n = w.sum().clamp(min=1.0)
-    acc = ((logits.argmax(-1) == target).to(ce.dtype) * w).sum() / n
-    return (ce * w).sum() / n, acc
+    loss, acc, _, _ = koppen_ce_sums(logits, cls, valid)
+    return loss, acc
 
 
 def envctx_losses(
@@ -195,20 +215,25 @@ def envctx_losses(
     term = masked_smooth_l1(pred, target, valid, beta)
     detached = pred.detach()
     metrics: dict[str, Tensor] = {"envctx/loss": term.detach()}
-    metrics["envctx/r2"] = masked_r2(detached, target, valid)
+    sse, sst = masked_sse_sst(detached, target, valid)
+    metrics["envctx/r2"] = torch.where(
+        sst > 0, 1.0 - sse / sst.clamp(min=1e-12), torch.zeros_like(sst)
+    )
     for group, (start, end) in ENVCTX_GROUPS.items():
         metrics[f"envctx/r2_{group}"] = masked_r2(
             detached[:, start:end], target[:, start:end], valid
         )
     metrics["envctx/valid_frac"] = valid.float().mean()
     koppen_term = None
+    koppen_sums: tuple[Tensor, Tensor] | None = None
     if koppen is not None:
         assert koppen_valid is not None
-        koppen_term, acc = koppen_ce(
+        koppen_term, acc, correct, count = koppen_ce_sums(
             out[:, ENVCTX_DIM : ENVCTX_DIM + NUM_KOPPEN],
             koppen.reshape(-1),
             koppen_valid,
         )
+        koppen_sums = (correct, count)
         metrics["envctx/koppen_loss"] = koppen_term.detach()
         metrics["envctx/koppen_acc"] = acc
         metrics["envctx/koppen_valid_frac"] = (
@@ -220,6 +245,14 @@ def envctx_losses(
             .float()
             .mean()
         )
+    # Sums for aggregating over steps (code review B5): steps without a valid row log
+    # r2 = 0 and koppen_acc = 0 above, which bias averages of those; 1 - sum(sse) /
+    # sum(sst) and sum(koppen_correct) / sum(koppen_count) over a window do not.
+    metrics["envctx/labelled"] = valid.any().float()
+    metrics["envctx/sse"] = sse
+    metrics["envctx/sst"] = sst
+    if koppen_sums is not None:
+        metrics["envctx/koppen_correct"], metrics["envctx/koppen_count"] = koppen_sums
     return term, koppen_term, metrics
 
 

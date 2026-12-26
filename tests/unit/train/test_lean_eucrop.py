@@ -39,6 +39,7 @@ from olmoearth_pretrain.train.lean.eucrop import (
     head_dim,
     load_class_weights,
 )
+from olmoearth_pretrain.train.train_module.lean_latent_mim import HEAD_SUM_METRICS
 from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixture)
     MODALITIES,
     compact_dir,
@@ -735,6 +736,7 @@ def test_zero_init_head_keeps_the_step_but_the_term(
         "eucrop/acc_coarse",
         "eucrop/valid_rows",
         "eucrop/valid_frac",
+        *HEAD_SUM_METRICS["eucrop"],
     ]
     assert [n for n in names_o if n not in ec_names] == names_p
     values = dict(zip(names_o, out_o))

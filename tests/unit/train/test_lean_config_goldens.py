@@ -104,7 +104,24 @@ MODULE = "lean_v13_small"
 BATCH = 16
 
 # Metric names added after the goldens (logging only), left out of the digests.
-ADDED_METRICS: tuple[str, ...] = ()
+ADDED_METRICS: tuple[str, ...] = (
+    # Code review B5: labelled-step flags and the sums of the heads' ratio metrics.
+    "osmlu/labelled",
+    "osmlu/skill_num",
+    "osmlu/skill_den",
+    "envctx/labelled",
+    "envctx/sse",
+    "envctx/sst",
+    "envctx/koppen_correct",
+    "envctx/koppen_count",
+    "eucrop/labelled",
+    "eucrop/nll_fine",
+    "eucrop/nll_coarse",
+    "eucrop/hit_fine",
+    "eucrop/hit_coarse",
+    "eucrop/px_fine",
+    "eucrop/px_coarse",
+)
 
 # Digests from the code before the cleanup (josiah/fast-recipe at 3bf12be30), default
 # intra-op threads of the hammond CPU node: CPU reductions split by the thread count, so

@@ -136,6 +136,27 @@ class EuCropTargets(nn.Module):
         )
 
 
+def eucrop_ce_sums(
+    logits: Tensor, shares: Tensor, class_weight: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """:func:`eucrop_ce`, plus its sums: the class-weighted NLL, the hits, the labels.
+
+    Returns the loss, the unweighted loss, the accuracy, ``sum(shares * w * -log_softmax)``,
+    ``hit`` (the labelled pixels' share whose class is their cell's argmax) and
+    ``sum(shares)`` (the labelled pixel shares): over a window of steps the loss and
+    accuracy are ratios of these sums (a step without labels adds nothing).
+    """
+    logp = torch.log_softmax(logits, dim=-1)
+    labelled = shares.sum()
+    denom = labelled.clamp(min=1e-6)
+    nll = -(shares * logp)
+    weighted = (nll * class_weight).sum()
+    loss = weighted / denom
+    unweighted = nll.sum() / denom
+    hit = shares.gather(-1, logits.argmax(-1, keepdim=True)).sum()
+    return loss, unweighted, hit / denom, weighted, hit, labelled
+
+
 def eucrop_ce(
     logits: Tensor, shares: Tensor, class_weight: Tensor
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -152,13 +173,8 @@ def eucrop_ce(
         the same without ``w``, and the labelled pixels' share whose class is their
         cell's argmax.
     """
-    logp = torch.log_softmax(logits, dim=-1)
-    denom = shares.sum().clamp(min=1e-6)
-    nll = -(shares * logp)
-    loss = (nll * class_weight).sum() / denom
-    unweighted = nll.sum() / denom
-    hit = shares.gather(-1, logits.argmax(-1, keepdim=True)).sum()
-    return loss, unweighted, hit / denom
+    loss, unweighted, acc, _, _, _ = eucrop_ce_sums(logits, shares, class_weight)
+    return loss, unweighted, acc
 
 
 def head_dim() -> int:

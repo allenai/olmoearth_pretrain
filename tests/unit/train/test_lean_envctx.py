@@ -47,6 +47,7 @@ from olmoearth_pretrain.train.lean.envctx import (
     masked_smooth_l1,
     pool_tokens,
 )
+from olmoearth_pretrain.train.train_module.lean_latent_mim import HEAD_SUM_METRICS
 from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixture)
     MODALITIES,
     compact_dir,
@@ -103,6 +104,10 @@ ENVCTX_METRICS = [
     "envctx/valid_frac",
 ]
 KOPPEN_METRICS = ["envctx/koppen_loss", "envctx/koppen_acc", "envctx/koppen_valid_frac"]
+# The labelled flag and ratio sums (code review B5), after the metrics above.
+ENVCTX_SUMS = list(HEAD_SUM_METRICS["envctx"])
+KOPPEN_SUMS = list(HEAD_SUM_METRICS["envctx_koppen"])
+NOT_IN_GOLDEN = frozenset(n for names in HEAD_SUM_METRICS.values() for n in names)
 
 
 # ------------------------------------------------------------------ fixtures
@@ -463,7 +468,7 @@ def test_losses_match_the_reference_and_mask() -> None:
     torch.testing.assert_close(metrics["envctx/koppen_acc"], acc)
     torch.testing.assert_close(metrics["envctx/koppen_valid_frac"], ok.float().mean())
     torch.testing.assert_close(metrics["envctx/valid_frac"], valid.float().mean())
-    assert list(metrics) == ENVCTX_METRICS + KOPPEN_METRICS
+    assert list(metrics) == ENVCTX_METRICS + KOPPEN_METRICS + ENVCTX_SUMS + KOPPEN_SUMS
     # Values in invalid rows do not matter.
     t2 = target.clone()
     t2[~valid] = 100
@@ -484,7 +489,7 @@ def test_losses_match_the_reference_and_mask() -> None:
     term1, kterm1, metrics1 = envctx_losses(t.clone(), target, valid)
     assert float(term1) == 0 and kterm1 is None
     torch.testing.assert_close(metrics1["envctx/r2"], torch.tensor(1.0))
-    assert list(metrics1) == ENVCTX_METRICS
+    assert list(metrics1) == ENVCTX_METRICS + ENVCTX_SUMS
 
 
 def test_loss_helpers() -> None:
@@ -588,11 +593,16 @@ def lean_module(
 
 
 def step_digest(module: Any, batch: Any) -> str:
-    """Digest of a step's metric names, values and named gradients."""
+    """Digest of a step's metric names, values and named gradients.
+
+    The metrics added after the goldens (:data:`NOT_IN_GOLDEN`) are left out.
+    """
     values, grads = step(module, batch)
     h = hashlib.sha256()
-    h.update(json.dumps(module._states[0].metric_names).encode())
-    h.update(values.numpy().tobytes())
+    names = module._states[0].metric_names
+    keep = [i for i, n in enumerate(names) if n not in NOT_IN_GOLDEN]
+    h.update(json.dumps([names[i] for i in keep]).encode())
+    h.update(values[keep].numpy().tobytes())
     names = {id(p): n for n, p in module.model.named_parameters()}
     for p, g in zip(module._grad_params, grads):
         h.update(names[id(p)].encode())
@@ -744,7 +754,9 @@ def test_zero_init_head_keeps_the_step_but_the_term(
     out_o = on.run_lean_step(batch)
     names_p, names_o = plain._states[0].metric_names, on._states[0].metric_names
     env_names = [n for n in names_o if n.startswith("envctx/")]
-    assert env_names == ENVCTX_METRICS + (KOPPEN_METRICS if koppen else [])
+    assert env_names == ENVCTX_METRICS + (KOPPEN_METRICS if koppen else []) + (
+        ENVCTX_SUMS + (KOPPEN_SUMS if koppen else [])
+    )
     assert [n for n in names_o if n not in env_names] == names_p
     values = dict(zip(names_o, out_o))
     for i, name in enumerate(names_p):
