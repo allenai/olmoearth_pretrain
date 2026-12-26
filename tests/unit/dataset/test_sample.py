@@ -298,7 +298,7 @@ def test_get_max_t_within_token_budget_with_tokenization_config() -> None:
 
     # Default: 3 band sets -> tokens_per_timestep = 4*4*3 = 48
     max_t_default = _get_max_t_within_token_budget(
-        sample, h_w_p=4, max_tokens_per_instance=100
+        sample.as_dict().keys(), sample.time, h_w_p=4, max_tokens_per_instance=100
     )
     assert max_t_default == 2
 
@@ -312,6 +312,10 @@ def test_get_max_t_within_token_budget_with_tokenization_config() -> None:
         }
     )
     max_t_config = _get_max_t_within_token_budget(
-        sample, h_w_p=4, max_tokens_per_instance=100, tokenization_config=config
+        sample.as_dict().keys(),
+        sample.time,
+        h_w_p=4,
+        max_tokens_per_instance=100,
+        tokenization_config=config,
     )
     assert max_t_config == 6
