@@ -48,7 +48,7 @@ torch.compile (whole-forward compile is opt-in), and the decorrelated shape samp
 timesteps drawn independently of the grid, biased toward the full year, a token floor,
 uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
 budget. Each training H5 file is copied to the node's local disk on first read
-(``H5_CACHE_DIR``).
+(``H5_CACHE_DIR``), and only each sample's crop is read from it (``read_crop_only``).
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -397,9 +397,14 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
 
 
 def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
-    """v1.2 dataset, with each H5 file cached on the node's local disk (H5_CACHE_DIR)."""
+    """v1.2 dataset, cached on the node's local disk, reading only each sample's crop."""
     config = _v1_2_build_dataset_config(common)
     config.cache_dir = H5_CACHE_DIR
+    # Speed only: the same samples as reading whole arrays, but only each sample's crop
+    # window is read and decompressed. ~23% more loader throughput on single-chunk H5
+    # files, ~2x on 16x16-chunked ones (olmoearth_pretrain/dataset/rechunk_h5.py). It
+    # falls back to the full read with CutMix or without a token budget.
+    config.read_crop_only = True
     return config
 
 
