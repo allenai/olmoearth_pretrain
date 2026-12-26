@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 r"""Per-row distance from each row's 128 px sample to every eval's windows (model-free, CPU).
 
-Two steps, both writing new directories next to the sets (never inside them):
+Three steps; ``distances`` and ``mask-side`` write new directories next to the sets
+(never inside them):
+
+``windows``: the eval-windows file ``distances`` reads: ``--base`` (an existing one) plus
+the windows of ``--add`` evals from ``--geometry`` (``research/eucrop_audit/v2b/
+eval_geometry_v2b.json``: per window ``name``, ``split``, ``crs``, lon/lat ``ring``), their
+pixel bounds recovered from the ring in the window's CRS, each checked against the eval
+dataset's own ``metadata.json`` (every window, all splits; label and point lon/lat from
+it). ``datasets/eval_windows_v2.json`` = the v1 file + ``canada_crops_fine``.
 
 ``distances``: for every row of a compact crop set (``fr_c32``, ``fr_c64``, ``fr_c32x2``,
 ``fr_ec32``, ``fr_ec64``), the ground distance (km) from the row's 128 px H5 sample
@@ -38,10 +46,13 @@ Geometry. Row ``r`` is H5 sample ``s = index/source_index[r]`` of its parent's s
 
 Pixels are 10 m of the zone, pixel row = -northing / 10 (rslearn's convention, also the
 eval windows'). Eval windows come from ``--eval-windows``
-(``research/big_levers_data/label_maps/data/eval_windows.json``: every window of each
-year-aligned eval dataset, all splits, as ``[lon, lat, time, label, split, crs, bounds]``
-with pixel bounds at 10 m; the Descals, Africa crop mask and Ethiopia sets were checked
-equal, window for window, to their catalog and other year-aligned variants).
+(default ``datasets/eval_windows_v2.json``: ``research/big_levers_data/label_maps/data/
+eval_windows.json``, every window of each year-aligned eval dataset, all splits, as
+``[lon, lat, time, label, split, crs, bounds]`` with pixel bounds at 10 m, plus Canada
+fine from ``windows``; the Descals, Africa crop mask and Ethiopia sets were checked
+equal, window for window, to their catalog and other year-aligned variants). m-eurosat
+has no geolocation (its windows sit on 3 placeholder points), so it has no column;
+``--meta-note m-eurosat="no geolocation"`` records that in ``meta.json``.
 
 Distance. Candidate windows per row come from a k-d tree of window centres on the unit
 sphere: a window can be the nearest box only if its centre lies within ``d1 + H`` of the
@@ -72,7 +83,10 @@ import numpy as np
 FAST = "/weka/dfive-default/josiah/fast_recipe"
 GRID = f"{FAST}/research/eurolu_data/h5_sample_grid.npz"
 EUCROP_CANDIDATES = f"{FAST}/datasets/eucrop_work/candidates.npz"
-EVAL_WINDOWS = f"{FAST}/research/big_levers_data/label_maps/data/eval_windows.json"
+EVAL_WINDOWS_V1 = f"{FAST}/research/big_levers_data/label_maps/data/eval_windows.json"
+EVAL_WINDOWS = f"{FAST}/datasets/eval_windows_v2.json"
+EVAL_GEOMETRY_V2B = f"{FAST}/research/eucrop_audit/v2b/eval_geometry_v2b.json"
+EVAL_ROOT = "/weka/dfive-default/olmoearth/eval_datasets"
 SOURCE_OSM = "osm_sampling_h5_20261219"
 SOURCE_EUCROP = "eurocrops_sampling"
 LAYER = "eval_dist_km"
@@ -452,6 +466,7 @@ def step_distances(args: argparse.Namespace) -> None:
                 "per_eval": per_eval,
             },
             "valid_rule": "every row (its footprint is known)",
+            **parse_notes(args.meta_note),
             "build": {
                 "argv": sys.argv,
                 "git_commit": git_commit(args.git_commit),
@@ -461,6 +476,105 @@ def step_distances(args: argparse.Namespace) -> None:
         }
         save_json(os.path.join(out, "meta.json"), meta)
         print(f"{name}: wrote {out} in {time.monotonic() - start:.0f}s", flush=True)
+
+
+def parse_notes(items: list[str] | None) -> dict[str, str]:
+    """``--meta-note KEY=VALUE`` items as a dict."""
+    out = {}
+    for item in items or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise ValueError(f"--meta-note {item!r}: expected KEY=VALUE")
+        out[key.strip()] = value.strip()
+    return out
+
+
+# --------------------------------------------------------------------------- windows
+
+
+def ring_bounds(crs: str, ring: list[list[float]]) -> list[int]:
+    """Pixel bounds ``[x0, y0, x1, y1]`` (10 m, row = -northing / 10) of a lon/lat ring."""
+    from pyproj import Transformer
+
+    tr = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    east, north = tr.transform([p[0] for p in ring], [p[1] for p in ring])
+    xs = np.asarray(east) / PIXEL_M
+    ys = -np.asarray(north) / PIXEL_M
+    out = [xs.min(), ys.min(), xs.max(), ys.max()]
+    rounded = [int(round(v)) for v in out]
+    if max(abs(a - b) for a, b in zip(out, rounded)) > 0.01:
+        raise ValueError(f"ring of {crs} is not on the 10 m pixel grid: {out}")
+    return rounded
+
+
+def dataset_windows(root: str) -> dict[str, dict[str, Any]]:
+    """``{window name: metadata.json}`` of every window of an rslearn eval dataset."""
+    import glob
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = sorted(glob.glob(os.path.join(root, "windows", "*", "*")))
+
+    def read(path: str) -> tuple[str, dict[str, Any]]:
+        with open(os.path.join(path, "metadata.json")) as f:
+            return os.path.basename(path), json.load(f)
+
+    with ThreadPoolExecutor(64) as pool:
+        pairs = list(pool.map(read, paths))
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError(f"{root}: window names repeat across groups")
+    return out
+
+
+def step_windows(args: argparse.Namespace) -> None:
+    """Write ``--out``: ``--base`` plus the ``--add`` evals' windows from ``--geometry``."""
+    with open(args.base) as f:
+        out = json.load(f)
+    with open(args.geometry) as f:
+        geometry = json.load(f)
+    for name in args.add:
+        if name in out:
+            raise ValueError(f"{name} is already in {args.base}")
+        key = f"{name}_year_aligned" if f"{name}_year_aligned" in geometry else name
+        recs = geometry[key]
+        meta = dataset_windows(os.path.join(args.eval_root, key))
+        if {r["name"] for r in recs} != set(meta) or len(recs) != len(meta):
+            raise ValueError(
+                f"{key}: the geometry file and the dataset differ in windows"
+            )
+        rows = []
+        for r in recs:
+            m = meta[r["name"]]
+            bounds = ring_bounds(r["crs"], r["ring"])
+            proj = m["projection"]
+            if (
+                bounds != list(m["bounds"])
+                or r["crs"] != proj["crs"]
+                or (proj["x_resolution"], proj["y_resolution"]) != (PIXEL_M, -PIXEL_M)
+            ):
+                raise ValueError(f"{key}/{r['name']}: {bounds} vs {m['bounds']}")
+            opts = m.get("options") or {}
+            split = opts.get("eval_split", opts.get("split"))
+            if split != r["split"]:
+                raise ValueError(f"{key}/{r['name']}: split {r['split']} vs {split}")
+            rows.append(
+                [
+                    opts.get("lon", r["lon"]),
+                    opts.get("lat", r["lat"]),
+                    m["time_range"][0][:10],
+                    opts.get("label"),
+                    split,
+                    r["crs"],
+                    bounds,
+                ]
+            )
+        out[name] = rows
+        print(f"{name}: {len(rows)} windows from {key}", flush=True)
+    if os.path.exists(args.out):
+        raise FileExistsError(f"{args.out} exists")
+    with open(args.out, "w") as f:
+        json.dump(out, f)
+    print(f"wrote {args.out}: {', '.join(f'{k} {len(v)}' for k, v in out.items())}")
 
 
 # --------------------------------------------------------------------------- mask-side
@@ -582,7 +696,19 @@ def main() -> None:
     p.add_argument("--eval-windows", default=EVAL_WINDOWS)
     p.add_argument("--evals", nargs="*", help="columns (default: every eval)")
     p.add_argument("--exact-km", type=float, default=EXACT_KM)
+    p.add_argument(
+        "--meta-note",
+        action="append",
+        help="KEY=VALUE for meta.json (e.g. m-eurosat=...)",
+    )
     p.set_defaults(func=step_distances)
+    w = sub.add_parser("windows", help="eval-windows file with evals added")
+    w.add_argument("--base", default=EVAL_WINDOWS_V1)
+    w.add_argument("--geometry", default=EVAL_GEOMETRY_V2B)
+    w.add_argument("--add", nargs="+", default=["canada_crops_fine"])
+    w.add_argument("--eval-root", default=EVAL_ROOT)
+    w.add_argument("--out", default=EVAL_WINDOWS)
+    w.set_defaults(func=step_windows)
     m = sub.add_parser("mask-side", help="side-layer copy invalid near eval windows")
     m.add_argument("--side", required=True, help="side layer directory")
     m.add_argument("--dist", required=True, help="the parent set's distances dir")

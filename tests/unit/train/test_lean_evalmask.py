@@ -369,6 +369,82 @@ def test_nearest_box_matches_polygon_distances(tmp_path: Path) -> None:
     assert stats["rows_exact"] >= int(exact.sum())
 
 
+def test_windows_step_adds_checked_windows(tmp_path: Path) -> None:
+    """Bounds recovered from the rings and checked against each window's metadata."""
+    from pyproj import Transformer
+
+    crs = "EPSG:32617"
+    to_ll = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    root = tmp_path / "evals" / "toy_year_aligned"
+    geometry: list[dict[str, Any]] = []
+    for i, (group, split) in enumerate([("train", "train"), ("test", "val")]):
+        x0, y0 = 60000 + 40 * i, -470000 - 50 * i
+        bounds = [x0, y0, x0 + 32, y0 + 32]
+        lon, lat = to_ll.transform(
+            [x0 * 10.0, (x0 + 32) * 10.0, (x0 + 32) * 10.0, x0 * 10.0],
+            [-y0 * 10.0, -y0 * 10.0, -(y0 + 32) * 10.0, -(y0 + 32) * 10.0],
+        )
+        name = f"sample_{i}"
+        geometry.append(
+            dict(name=name, split=split, crs=crs, ring=[list(p) for p in zip(lon, lat)],
+                 lon=float(np.mean(lon)), lat=float(np.mean(lat)))
+        )  # fmt: skip
+        w = root / "windows" / group / name
+        w.mkdir(parents=True)
+        meta = {
+            "projection": {"crs": crs, "x_resolution": 10, "y_resolution": -10},
+            "bounds": bounds,
+            "time_range": ["2022-01-01T00:00:00+00:00", "2023-01-01T00:00:00+00:00"],
+            "options": {
+                "lon": -79.5,
+                "lat": 42.9,
+                "label": "Corn",
+                "eval_split": split,
+            },
+        }
+        (w / "metadata.json").write_text(json.dumps(meta))
+    base = tmp_path / "base.json"
+    base.write_text(
+        json.dumps({"other": [[0, 0, "2020-01-01", "x", "val", crs, [0, 0, 32, 32]]]})
+    )
+    geo = tmp_path / "geo.json"
+    geo.write_text(json.dumps({"toy_year_aligned": geometry, "toy": geometry}))
+    args = argparse.Namespace(
+        base=str(base), geometry=str(geo), add=["toy"], eval_root=str(tmp_path / "evals"),
+        out=str(tmp_path / "v2.json"),
+    )  # fmt: skip
+    builder.step_windows(args)
+    out = json.loads((tmp_path / "v2.json").read_text())
+    assert out["other"] == json.loads(base.read_text())["other"]
+    assert out["toy"] == [
+        [
+            -79.5,
+            42.9,
+            "2022-01-01",
+            "Corn",
+            "train",
+            crs,
+            [60000, -470000, 60032, -469968],
+        ],
+        [
+            -79.5,
+            42.9,
+            "2022-01-01",
+            "Corn",
+            "val",
+            crs,
+            [60040, -470050, 60072, -470018],
+        ],
+    ]
+    with pytest.raises(FileExistsError):
+        builder.step_windows(args)
+    geometry[1]["split"] = "test"
+    geo.write_text(json.dumps({"toy_year_aligned": geometry}))
+    args.out = str(tmp_path / "v2b.json")
+    with pytest.raises(ValueError, match="split"):
+        builder.step_windows(args)
+
+
 def write_side_dir(root: Path, rows: int, parent: str, seed: int = 0) -> Path:
     """A minimal OSM land-use side layer (files, valid, stats, meta)."""
     rng = np.random.default_rng(seed)
@@ -645,7 +721,33 @@ def test_recipe_reads_the_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # ------------------------------------------------------------------ the built layers
 
-SETS = ["fr_c32", "fr_c64", "fr_c32x2", "fr_ec32", "fr_ec64"]
+SETS = ["fr_c32", "fr_c64", "fr_c32x2", "fr_ec32", "fr_ec64", "fr_ec32b", "fr_ec64b"]
+EVALS_V2 = [
+    "africa_crop_mask",
+    "canada_crops_coarse",
+    "canada_crops_fine",
+    "descals",
+    "ethiopia_crops",
+    "glance",
+    "lcmap_lu",
+    "pastis",
+    "us_trees",
+]
+
+
+def test_real_eval_windows_v2() -> None:
+    """The v1 windows unchanged, plus every Canada fine window (all splits)."""
+    v1_path = Path(builder.EVAL_WINDOWS_V1)
+    v2_path = Path(builder.EVAL_WINDOWS)
+    if not (v1_path.exists() and v2_path.exists()):
+        pytest.skip("eval windows files not on Weka")
+    v1 = json.loads(v1_path.read_text())
+    v2 = json.loads(v2_path.read_text())
+    assert sorted(v2) == sorted([*v1, "canada_crops_fine"])
+    assert all(v2[k] == v1[k] for k in v1)
+    fine = v2["canada_crops_fine"]
+    assert len(fine) == 14566
+    assert {r[4] for r in fine} == {"train", "val", "test"}
 
 
 @pytest.mark.parametrize("name", SETS)
@@ -659,7 +761,8 @@ def test_real_eval_distance_layers(name: str) -> None:
     assert meta["parent_build_id"] == parent["build_id"]
     assert meta["num_rows"] == parent["num_rows"]
     assert meta["crop_px"] == parent["crop_px"]
-    assert {"africa_crop_mask", "descals", "ethiopia_crops"} <= set(meta["columns"])
+    assert meta["columns"] == EVALS_V2
+    assert meta["m-eurosat"] == "no geolocation"
     dist = np.load(root / f"{EVAL_DIST}.npy", mmap_mode="r")
     assert dist.shape == (parent["num_rows"], len(meta["columns"]))
     assert dist.dtype == np.float32
