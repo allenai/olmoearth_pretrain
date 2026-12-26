@@ -1,17 +1,21 @@
 """Unit tests for the flexi_vit module."""
 
 import logging
+from collections.abc import Callable
 
 import pytest
 import torch
 from einops import repeat
 
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec
+from olmoearth_pretrain.data.constants import BASE_GSD, Modality, ModalitySpec
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.encodings import (
     get_1d_sincos_pos_encoding,
+    get_2d_sincos_pos_encoding_with_resolution,
     timestamps_to_days,
 )
 from olmoearth_pretrain.nn.flexi_vit import (
+    AttentionPoolerConfig,
     CompositeEncodings,
     Encoder,
     EncoderConfig,
@@ -318,6 +322,95 @@ class TestCompositeEncodings:
         actual_time = result[0, 0, 0, :, 0, n : 2 * n]
         assert torch.allclose(actual_time, expected_time, atol=1e-5)
 
+    def test_encodings_match_slice_assignment(self) -> None:
+        """Encodings equal the earlier slice-assignment build; gradients match to float rounding."""
+        embedding_size = 18
+        ce = CompositeEncodings(
+            embedding_size=embedding_size,
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            random_channel_embeddings=True,
+        )
+        n = ce.embedding_dim_per_embedding_type
+        B, H, W, T, C, D = 2, 3, 4, 5, 3, embedding_size
+        patch_size, input_res = 4, 10
+        tokens = torch.randn(B, H, W, T, C, D, requires_grad=True)
+        timestamps = torch.zeros(B, T, 3, dtype=torch.long)
+        timestamps[:, :, 1] = torch.arange(T) % 12
+        upstream = torch.randn(B, H, W, T, C, D)
+        channel = ce.per_modality_channel_embeddings["sentinel2_l2a"]
+
+        result = ce._apply_encodings_per_modality(
+            "sentinel2_l2a", tokens, timestamps, patch_size, input_res
+        )
+        tokens_grad, channel_grad = torch.autograd.grad(
+            (result * upstream).sum(), [tokens, channel]
+        )
+
+        expected_embed = torch.zeros(B, H, W, T, C, D)
+        expected_embed[..., :n] += channel
+        expected_embed[..., n : 2 * n] += get_1d_sincos_pos_encoding(
+            torch.arange(T), n
+        )[:, None, :]
+        expected_embed[..., 2 * n : 3 * n] += ce.month_embed(timestamps[:, :, 1])[
+            :, None, None, :, None, :
+        ]
+        spatial = get_2d_sincos_pos_encoding_with_resolution(
+            grid_size=(H, W),
+            res=torch.ones(B) * ce.calculate_gsd_ratio(input_res, patch_size),
+            encoding_dim=n,
+            device=tokens.device,
+        )
+        expected_embed[..., 3 * n : 4 * n] += spatial.view(B, H, W, 1, 1, n)
+        expected = tokens + expected_embed
+        expected_tokens_grad, expected_channel_grad = torch.autograd.grad(
+            (expected * upstream).sum(), [tokens, channel]
+        )
+
+        assert torch.equal(result, expected)
+        assert torch.equal(tokens_grad, expected_tokens_grad)
+        torch.testing.assert_close(
+            channel_grad, expected_channel_grad, rtol=1e-5, atol=1e-6
+        )
+
+    def test_encodings_stay_fp32_with_bf16_parameters(self) -> None:
+        """bf16 tokens and parameters (FSDP param_dtype) still give fp32 tokens."""
+        embedding_size = 16
+        ce = CompositeEncodings(
+            embedding_size=embedding_size,
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            random_channel_embeddings=True,
+        ).to(torch.bfloat16)
+        n = ce.embedding_dim_per_embedding_type
+        B, H, W, T, C, D = 2, 3, 4, 5, 3, embedding_size
+        tokens = torch.randn(B, H, W, T, C, D, dtype=torch.bfloat16)
+        timestamps = torch.zeros(B, T, 3, dtype=torch.long)
+        timestamps[:, :, 1] = torch.arange(T) % 12
+
+        result = ce._apply_encodings_per_modality(
+            "sentinel2_l2a", tokens, timestamps, patch_size=4, input_res=10
+        )
+
+        # The earlier build: every encoding summed into an fp32 zeros buffer.
+        expected_embed = torch.zeros(B, H, W, T, C, D)
+        expected_embed[..., :n] += ce.per_modality_channel_embeddings["sentinel2_l2a"]
+        expected_embed[..., n : 2 * n] += get_1d_sincos_pos_encoding(
+            torch.arange(T), n
+        )[:, None, :]
+        expected_embed[..., 2 * n : 3 * n] += ce.month_embed(timestamps[:, :, 1])[
+            :, None, None, :, None, :
+        ]
+        spatial = get_2d_sincos_pos_encoding_with_resolution(
+            grid_size=(H, W),
+            res=torch.ones(B) * ce.calculate_gsd_ratio(10, 4),
+            encoding_dim=n,
+            device=tokens.device,
+        )
+        expected_embed[..., 3 * n : 4 * n] += spatial.view(B, H, W, 1, 1, n)
+        expected = tokens + expected_embed
+
+        assert result.dtype == torch.float32
+        torch.testing.assert_close(result, expected, rtol=1e-6, atol=1e-6)
+
 
 # TODO: Add tests for when the inputs are completely masked or different dims or something
 class TestFlexiVitBase:
@@ -463,6 +556,22 @@ class TestFlexiVitBase:
             )
 
 
+def _assert_grads_match_except(
+    stock_grads: dict[str, torch.Tensor | None],
+    grads: dict[str, torch.Tensor | None],
+    skipped: set[str],
+) -> None:
+    """Skipped parameters get no gradient instead of a zero one; the rest are equal."""
+    for name, stock_grad in stock_grads.items():
+        if name in skipped:
+            assert stock_grad is not None and stock_grad.count_nonzero() == 0
+            assert grads[name] is None
+        elif stock_grad is None:
+            assert grads[name] is None
+        else:
+            assert torch.equal(grads[name], stock_grad), name
+
+
 class TestEncoder:
     """Unit tests for the Encoder class."""
 
@@ -592,6 +701,59 @@ class TestEncoder:
         assert torch.equal(out, expected_out)
         assert torch.equal(full_mask, expected_mask)
 
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_add_removed_tokens_matches_boolean_index_reference(
+        self, seed: int
+    ) -> None:
+        """The select+pad implementation is exactly the old boolean-index one.
+
+        Checks outputs, masks and input gradients on random masks, including
+        padded positions holding nonzero values (as they do after the
+        transformer blocks run on a padded batch).
+        """
+
+        def reference(
+            x: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out = torch.zeros(x.shape[0], indices.shape[1], x.shape[2], dtype=x.dtype)
+            full_mask = torch.cat(
+                (
+                    mask,
+                    torch.zeros(
+                        (x.shape[0], indices.shape[1] - x.shape[1]),
+                        dtype=mask.dtype,
+                    ),
+                ),
+                dim=-1,
+            )
+            out[full_mask] = x[mask]
+            out = out.scatter(1, indices[:, :, None].expand_as(out), out)
+            full_mask = full_mask.scatter(1, indices.expand_as(full_mask), full_mask)
+            return out, full_mask
+
+        generator = torch.Generator().manual_seed(seed)
+        batch, num_tokens, dim = 4, 37, 8
+        keep = torch.rand(batch, num_tokens, generator=generator) < 0.4
+        keep[:, 0] = True  # at least one kept token per row
+        tokens = torch.randn(batch, num_tokens, dim, generator=generator)
+        compact, indices, new_mask, _, _ = Encoder.remove_masked_tokens(tokens, keep)
+        # Padded slots carry garbage after attention/MLP blocks.
+        garbage = torch.randn(compact.shape, generator=generator)
+        compact = torch.where(new_mask.unsqueeze(-1), compact, garbage)
+
+        x_new = compact.clone().requires_grad_(True)
+        x_ref = compact.clone().requires_grad_(True)
+        out_new, mask_new = Encoder.add_removed_tokens(x_new, indices, new_mask)
+        out_ref, mask_ref = reference(x_ref, indices, new_mask)
+        assert torch.equal(out_new, out_ref)
+        assert torch.equal(mask_new, mask_ref)
+
+        upstream = torch.randn(out_ref.shape, generator=generator)
+        (out_new * upstream).sum().backward()
+        (out_ref * upstream).sum().backward()
+        assert x_new.grad is not None and x_ref.grad is not None
+        assert torch.equal(x_new.grad, x_ref.grad)
+
     def test_encoder_config(self, supported_modalities: list[ModalitySpec]) -> None:
         """Tests we can build with default args."""
         supported_modality_names = [m.name for m in supported_modalities]
@@ -708,6 +870,77 @@ class TestEncoder:
             )
         assert config.position_encoding == "rope"
         assert config.spatial_pos_encoding is None
+
+    @pytest.mark.parametrize("position_encoding", ["rope", "rope_3d_mixed"])
+    def test_only_decode_modalities_are_not_embedded(
+        self, position_encoding: str
+    ) -> None:
+        """Skipping a decode-only modality leaves outputs and other gradients unchanged.
+
+        Its patch embedding and channel embedding get no gradient instead of a zero one.
+        """
+        torch.manual_seed(0)
+        encoder = Encoder(
+            embedding_size=16,
+            max_patch_size=8,
+            min_patch_size=1,
+            num_heads=2,
+            mlp_ratio=4.0,
+            depth=2,
+            drop_path=0.0,
+            supported_modalities=[Modality.SENTINEL2_L2A, Modality.WORLDCOVER],
+            max_sequence_length=12,
+            random_channel_embeddings=True,
+            position_encoding=position_encoding,
+            attention_pooler_config=AttentionPoolerConfig(pooler_dim=8, pooler_depth=1),
+        ).train()
+        B, H, W, T, p = 2, 8, 8, 2, 4
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        token_mask = torch.where(
+            torch.rand(B, H // p, W // p, T, num_band_sets) < 0.5,
+            MaskValue.ONLINE_ENCODER.value,
+            MaskValue.DECODER.value,
+        )
+        token_mask[:, 0, 0, 0, 0] = MaskValue.ONLINE_ENCODER.value
+        sample = MaskedOlmoEarthSample(
+            sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
+            sentinel2_l2a_mask=token_mask.repeat_interleave(p, 1).repeat_interleave(
+                p, 2
+            ),
+            worldcover=torch.randn(B, H, W, 1, 1),
+            worldcover_mask=torch.full((B, H, W, 1, 1), MaskValue.DECODER.value),
+            timestamps=torch.tensor([[15, 3, 2021], [15, 7, 2021]]).repeat(B, 1, 1),
+        )
+
+        def run(
+            only_decode_modalities: list[str],
+        ) -> tuple[dict, dict[str, torch.Tensor | None]]:
+            encoder.zero_grad(set_to_none=True)
+            output = encoder(
+                sample, patch_size=p, only_decode_modalities=only_decode_modalities
+            )
+            tokens = output["tokens_and_masks"]
+            loss = output["location_tokens"].square().sum()
+            loss = loss + tokens.sentinel2_l2a.square().sum()
+            loss = loss + tokens.worldcover.square().sum()
+            loss.backward()
+            grads = {n: q.grad for n, q in encoder.named_parameters()}
+            return output, grads
+
+        stock_output, stock_grads = run([])
+        output, grads = run(["worldcover"])
+
+        assert torch.equal(output["location_tokens"], stock_output["location_tokens"])
+        for name, value in stock_output["tokens_and_masks"].as_dict().items():
+            assert torch.equal(output["tokens_and_masks"].as_dict()[name], value)
+        skipped = {
+            n
+            for n in stock_grads
+            if n.startswith("patch_embeddings.per_modality_embeddings.worldcover.")
+            or n == "composite_encodings.per_modality_channel_embeddings.worldcover"
+        }
+        assert len(skipped) == 3
+        _assert_grads_match_except(stock_grads, grads, skipped)
 
 
 class TestPredictor:
@@ -1030,6 +1263,65 @@ class TestPredictor:
             ).unsqueeze(-1),
         )
 
+    def test_forward_output_matches_per_band_set_norm_and_projection(
+        self, supported_modalities: list[ModalitySpec]
+    ) -> None:
+        """Norm + projection on the combined sequence equals applying them per band set."""
+        torch.manual_seed(0)
+        predictor = Predictor(
+            supported_modalities=supported_modalities,
+            encoder_embedding_size=8,
+            decoder_embedding_size=16,
+            depth=1,
+            num_heads=2,
+            max_sequence_length=12,
+            output_embedding_size=6,
+        ).eval()
+        B, H, W, T = 2, 2, 3, 3
+        num_band_sets = predictor.tokenization_config.get_num_bandsets("sentinel2_l2a")
+        mask_values = torch.tensor(
+            [
+                MaskValue.ONLINE_ENCODER.value,
+                MaskValue.TARGET_ENCODER_ONLY.value,
+                MaskValue.DECODER.value,
+                MaskValue.MISSING.value,
+            ]
+        )
+        s2_mask = mask_values[torch.randint(4, (B, H, W, T, num_band_sets))]
+        s2_mask[:, 0, 0, 0, 0] = MaskValue.ONLINE_ENCODER.value
+        s2_mask[:, 0, 0, 0, 1] = MaskValue.DECODER.value
+        x = TokensAndMasks(
+            sentinel2_l2a=torch.randn(B, H, W, T, num_band_sets, 8),
+            sentinel2_l2a_mask=s2_mask.float(),
+            latlon=torch.randn(B, 1, 8),
+            latlon_mask=torch.full((B, 1), float(MaskValue.DECODER.value)),
+        )
+        timestamps = torch.tensor([[15, 0, 2020], [15, 1, 2020], [15, 2, 2020]])
+        timestamps = timestamps.expand(B, -1, -1)
+
+        norm_inputs = []
+        predictor.norm.register_forward_hook(
+            lambda module, args, output: norm_inputs.append(args[0])
+        )
+        output = predictor(x, timestamps, patch_size=1, input_res=10)
+
+        (combined,) = norm_inputs
+        _, _, layout = predictor.split_tokens_masks_and_dims(x.as_dict())
+        per_modality = layout.split(combined)
+        assert per_modality.keys() == {"sentinel2_l2a", "latlon"}
+        for modality, tokens in per_modality.items():
+            expected = torch.stack(
+                [
+                    predictor.to_output_embed(predictor.norm(tokens[..., i, :]))
+                    for i in range(tokens.shape[-2])
+                ],
+                dim=-2,
+            )
+            torch.testing.assert_close(getattr(output, modality), expected)
+            assert torch.equal(
+                getattr(output, f"{modality}_mask"), getattr(x, f"{modality}_mask")
+            )
+
     def test_predictor_config(self, supported_modalities: list[ModalitySpec]) -> None:
         """Tests we can build with default args."""
         supported_modality_names = [m.name for m in supported_modalities]
@@ -1073,6 +1365,90 @@ class TestPredictor:
         attn = predictor.blocks[0].attn
         assert attn.position_encoding == "rope_mixed"
         assert attn.rope_mixed_freqs.shape == (2, 2, 4)
+
+    def test_location_tokens_skip_input_projection(self) -> None:
+        """With location tokens the decoded tokens match the stock input projection.
+
+        The stock forward ran ``input_norm`` and ``encoder_to_decoder_embed`` on every
+        patch token; with location tokens those modules now get no gradient instead
+        of a zero one.
+        """
+        torch.manual_seed(0)
+        predictor = Predictor(
+            supported_modalities=[Modality.SENTINEL2_L2A],
+            encoder_embedding_size=16,
+            decoder_embedding_size=8,
+            depth=2,
+            mlp_ratio=4.0,
+            num_heads=2,
+            max_sequence_length=12,
+            drop_path=0.0,
+            output_embedding_size=16,
+            position_encoding="rope",
+            use_attention_pooler=True,
+            pooler_dim=8,
+        ).train()
+        B, h, w, T, patch_size = 2, 2, 2, 2, 4
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        mask = torch.where(
+            torch.rand(B, h, w, T, num_band_sets) < 0.5,
+            MaskValue.ONLINE_ENCODER.value,
+            MaskValue.DECODER.value,
+        )
+        mask[:, 0, 0, 0, 0] = MaskValue.DECODER.value
+        x = TokensAndMasks(
+            sentinel2_l2a=torch.randn(B, h, w, T, num_band_sets, 16),
+            sentinel2_l2a_mask=mask,
+        )
+        timestamps = torch.tensor([[15, 3, 2021], [15, 7, 2021]]).repeat(B, 1, 1)
+        location_tokens = torch.randn(B, h, w, 8, requires_grad=True)
+        location_query_positions = torch.rand(B, h * w, 2)
+        decode = mask == MaskValue.DECODER.value
+
+        def stock_forward() -> torch.Tensor:
+            embedded = x.as_dict()
+            embedded["sentinel2_l2a"] = predictor.encoder_to_decoder_embed(
+                predictor.input_norm(x.sentinel2_l2a)
+            )
+            embedded.update(predictor.add_masks(embedded))
+            return predictor.apply_attn(
+                embedded,
+                timestamps,
+                patch_size,
+                BASE_GSD,
+                location_tokens=location_tokens,
+                location_query_positions=location_query_positions,
+            )["sentinel2_l2a"]
+
+        def forward() -> torch.Tensor:
+            return predictor(
+                x,
+                timestamps,
+                patch_size,
+                location_tokens=location_tokens,
+                location_query_positions=location_query_positions,
+            ).sentinel2_l2a
+
+        def run(fn: Callable[[], torch.Tensor]) -> tuple[torch.Tensor, dict]:
+            predictor.zero_grad(set_to_none=True)
+            location_tokens.grad = None
+            decoded = fn()[decode]
+            decoded.square().sum().backward()
+            grads = {n: q.grad for n, q in predictor.named_parameters()}
+            grads["location_tokens"] = location_tokens.grad
+            return decoded, grads
+
+        stock_decoded, stock_grads = run(stock_forward)
+        decoded, grads = run(forward)
+
+        assert torch.equal(decoded, stock_decoded)
+        skipped = {
+            n
+            for n in stock_grads
+            if n.startswith(("input_norm.", "encoder_to_decoder_embed."))
+        }
+        assert len(skipped) == 4
+        _assert_grads_match_except(stock_grads, grads, skipped)
 
 
 class TestTokensAndMasks:
@@ -1420,3 +1796,29 @@ class TestBandDropout:
         )
         encoder.enable_band_dropout()
         assert encoder.patch_embeddings.band_dropout_rate == 0.5
+
+    @pytest.mark.skipif(
+        not torch.backends.mps.is_available(), reason="needs an Apple-silicon GPU"
+    )
+    def test_random_band_dropout_runs_on_mps(self) -> None:
+        """The random rate is drawn without float64, which MPS does not support."""
+        device = torch.device("mps")
+        embed = MultiModalPatchEmbeddings(
+            supported_modality_names=["sentinel2_l2a"],
+            max_patch_size=8,
+            embedding_size=16,
+            band_dropout_rate=0.5,
+            random_band_dropout=True,
+        ).to(device)
+        embed.train()
+        B, H, W, T = 2, 8, 8, 2
+        num_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
+        sample = MaskedOlmoEarthSample(
+            sentinel2_l2a=torch.randn(B, H, W, T, Modality.SENTINEL2_L2A.num_bands),
+            sentinel2_l2a_mask=torch.full(
+                (B, H, W, T, num_band_sets), MaskValue.ONLINE_ENCODER.value
+            ),
+            timestamps=torch.zeros(B, T, 3, dtype=torch.long),
+        ).to_device(device)
+        output = embed(sample, patch_size=4)
+        assert output["sentinel2_l2a"].shape == (B, 2, 2, T, num_band_sets, 16)
