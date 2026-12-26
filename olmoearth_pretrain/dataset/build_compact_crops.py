@@ -25,6 +25,12 @@ Opt-in (default off; without them the build is the one before they existed):
   ``raw_side/NAME.npy`` ``(rows, crop, crop, 1, 1)`` with ``raw_side/NAME_present.npy``
   (in both sets). It is not a modality: loaders do not read it; side-layer builders
   derive training-only labels from it.
+* A plan file with ``source_dirs`` (H5 sample directories) and ``source_set`` (per row,
+  an index into ``source_dirs``) reads each row from its own source (e.g. several H5
+  pools of 128 px samples, ``scripts/fast_recipe/build_tropics.py``); ``source_index``
+  is then the sample index within that source. ``--source`` must be one of the
+  ``source_dirs``; ``meta.json`` lists them (``sources``) and the set's ``plan.npz``
+  keeps ``source_set``.
 """
 
 from __future__ import annotations
@@ -92,7 +98,7 @@ SOURCE_DTYPES = {
 # Narrower stored dtypes. Each value is checked to convert back exactly (rows that do
 # not are marked invalid), except float16, whose rounding error is recorded instead.
 # Source dtypes of the H5 datasets --raw-side may store (others: float32).
-RAW_SIDE_DTYPES = {"eurocrops": "uint16"}
+RAW_SIDE_DTYPES = {"eurocrops": "uint16", "open_set": "uint16"}
 DEFAULT_STORAGE_DTYPES = {
     Modality.SENTINEL1.name: "float16",
     Modality.SRTM.name: "int16",
@@ -304,6 +310,8 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
     layouts: list[_ModalityLayout] = _JOB["layouts"]
     source_index: np.ndarray = _JOB["source_index"]
     crop_hw: np.ndarray = _JOB["crop_hw"]
+    sources: list[str] | None = _JOB.get("sources")
+    source_set: np.ndarray | None = _JOB.get("source_set")
     raw_side: dict[str, np.dtype] = _JOB.get("raw_side") or {}
     num = stop - start
     bufs = {
@@ -330,8 +338,11 @@ def _build_chunk(bounds: tuple[int, int]) -> dict[str, Any]:
         src = int(source_index[row])
         index["source_index"][k] = src
         index["crop_hw"][k] = crop_hw[row]
+        source_dir = (
+            _JOB["source"] if sources is None else sources[int(source_set[row])]
+        )
         path = os.path.join(
-            _JOB["source"], ConvertToH5py.sample_file_pattern.format(index=src)
+            source_dir, ConvertToH5py.sample_file_pattern.format(index=src)
         )
         error = None
         for attempt in range(3):
@@ -503,11 +514,25 @@ def plan_from_file(
             or (rel.max() > args.crop_px - args.sub_crop_px)
         ):
             raise ValueError(f"{args.plan_file}: a sub window is outside its window")
+    multi = {}
+    if "source_dirs" in saved:
+        dirs = [str(d) for d in saved["source_dirs"]]
+        source_set = saved["source_set"].astype(np.int64)
+        if (
+            source_set.shape != (n,)
+            or source_set.min() < 0
+            or source_set.max() >= len(dirs)
+        ):
+            raise ValueError(f"{args.plan_file}: bad source_set")
+        if os.path.abspath(args.source) not in [os.path.abspath(d) for d in dirs]:
+            raise ValueError(f"--source is not one of {args.plan_file}'s source_dirs")
+        multi = dict(source_dirs=np.array(dirs), source_set=source_set)
     for out, hw, px in [(args.out, crop_hw, args.crop_px)] + (
         [(args.sub_out, sub_hw, args.sub_crop_px)] if args.sub_out else []
     ):
         path = os.path.join(out, PLAN_FNAME)
         content = dict(
+            **multi,
             plan_file=os.path.abspath(args.plan_file),
             crop_px=px,
             num_source=int(saved.get("num_source", -1)),
@@ -522,6 +547,10 @@ def plan_from_file(
                     np.array_equal(old["source_index"], source_index)
                     and np.array_equal(old["crop_hw"], hw)
                     and int(old["crop_px"]) == px
+                    and (
+                        not multi
+                        or np.array_equal(old["source_set"], multi["source_set"])
+                    )
                 ):
                     raise ValueError(f"{path} was made with another plan")
         else:
@@ -585,8 +614,13 @@ def build(args: argparse.Namespace) -> None:
         for name in (args.raw_side or [])
     }
     sub_hw = None
+    sources = source_set = None
     if args.plan_file:
         source_index, crop_hw, sub_hw = plan_from_file(args)
+        with np.load(os.path.join(args.out, PLAN_FNAME)) as saved:
+            if "source_dirs" in saved:
+                sources = [str(d) for d in saved["source_dirs"]]
+                source_set = saved["source_set"].astype(np.int64)
     else:
         source_index, crop_hw = plan(args)
     num_rows = len(source_index)
@@ -605,6 +639,9 @@ def build(args: argparse.Namespace) -> None:
     )
     if raw_side:
         job["raw_side"] = raw_side
+    if sources is not None:
+        job["sources"] = sources
+        job["source_set"] = source_set
     if args.sub_out:
         job["sub"] = dict(
             out_dir=args.sub_out, crop_px=args.sub_crop_px, crop_hw=sub_hw
@@ -796,6 +833,12 @@ def finalize(
     }
     if args.plan_file:
         meta["plan_file"] = os.path.abspath(args.plan_file)
+        with np.load(os.path.join(out, PLAN_FNAME)) as saved:
+            if "source_dirs" in saved:
+                meta["sources"] = [str(d) for d in saved["source_dirs"]]
+                meta["rows_per_source"] = np.bincount(
+                    saved["source_set"], minlength=len(saved["source_dirs"])
+                ).tolist()
     if sub_of is not None:
         meta["sub_of"] = os.path.abspath(sub_of)
     if raw_names:

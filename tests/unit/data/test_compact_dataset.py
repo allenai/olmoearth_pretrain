@@ -1,6 +1,7 @@
 """Unit tests for the compact crop set: build_compact_crops and CompactCropDataset."""
 
 import functools
+import json
 import os
 import pickle
 from pathlib import Path
@@ -469,6 +470,85 @@ def test_plan_file_sub_out_and_raw_side(
                str(tmp_path / "y"), "--sub-crop-px", str(sub))  # fmt: skip
     with pytest.raises(ValueError, match="needs --plan-file"):
         _build(src, tmp_path / "z", "--sub-out", str(tmp_path / "w"))
+
+
+def test_plan_file_multi_source(h5_dir: Path, tmp_path: Path) -> None:
+    """A plan with source_dirs / source_set reads each row from its own H5 source.
+
+    Two sources (copies of the samples, the second with an ``open_set`` raster and its
+    Sentinel-2 values shifted) mixed row by row: every valid row's arrays are its
+    source's crop at the planned window, the raw side is present only on the second
+    source's rows (uint16), and meta.json / plan.npz record the sources.
+    """
+    import shutil
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    shutil.copytree(h5_dir, a)
+    shutil.copytree(h5_dir, b)
+    raster = {}
+    for i in range(len(SAMPLES)):
+        path = b / ConvertToH5py.sample_file_pattern.format(index=i)
+        with h5py.File(path, "a") as f:
+            values = (
+                np.arange(TILE_PX * TILE_PX, dtype=np.uint16).reshape(TILE_PX, TILE_PX)
+                + 7 * i
+            )
+            raster[i] = values
+            f.create_dataset("open_set", data=values[:, :, None, None])
+            if S2 in f:
+                data = f[S2][()]
+                del f[S2]
+                f.create_dataset(S2, data=data + 1, **hdf5plugin.Zstd())
+    rng = np.random.default_rng(5)
+    n = 2 * len(SAMPLES)
+    source_set = np.repeat([0, 1], len(SAMPLES))[rng.permutation(n)]
+    source_index = np.concatenate([rng.permutation(len(SAMPLES))] * 2)
+    crop_hw = rng.integers(0, TILE_PX - CROP_PX + 1, size=(n, 2))
+    plan_path = tmp_path / "plan.npz"
+    np.savez(
+        plan_path,
+        source_dirs=np.array([str(a), str(b)]),
+        source_set=source_set,
+        source_index=source_index,
+        crop_hw=crop_hw,
+        crop_px=CROP_PX,
+    )
+    out = tmp_path / "multi"
+    _build(a, out, "--plan-file", str(plan_path), "--raw-side", "open_set")
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["sources"] == [str(a), str(b)]
+    assert meta["rows_per_source"] == np.bincount(source_set, minlength=2).tolist()
+    assert np.array_equal(
+        np.load(out / build_compact_crops.PLAN_FNAME)["source_set"], source_set
+    )
+    s2 = np.load(out / modality_fname(S2))
+    raw = np.load(out / "raw_side" / "open_set.npy")
+    present = np.load(out / "raw_side" / "open_set_present.npy")
+    valid = np.load(out / INDEX_DIRNAME / "valid.npy")
+    assert raw.dtype == np.uint16
+    assert not valid.all() and valid.any()  # SAMPLES holds deliberately bad samples
+    assert np.array_equal(present[valid], source_set[valid] == 1)
+    filled = np.load(out / INDEX_DIRNAME / "filled.npy")
+    for r in np.flatnonzero(valid):
+        h, w = crop_hw[r]
+        src = [a, b][source_set[r]]
+        path = src / ConvertToH5py.sample_file_pattern.format(index=source_index[r])
+        with h5py.File(path, "r") as f:
+            if S2 not in f:
+                continue
+            want = f[S2][h : h + CROP_PX, w : w + CROP_PX]
+        slots = np.flatnonzero(filled[r, 0])
+        assert np.array_equal(s2[r][:, :, slots], want[:, :, : len(slots)]), r
+        if source_set[r] == 1:
+            assert np.array_equal(
+                raw[r, :, :, 0, 0],
+                raster[source_index[r]][h : h + CROP_PX, w : w + CROP_PX],
+            )
+    bad = tmp_path / "bad.npz"
+    np.savez(bad, source_dirs=np.array([str(b)]), source_set=np.zeros(n, int),
+             source_index=source_index, crop_hw=crop_hw)  # fmt: skip
+    with pytest.raises(ValueError, match="source_dirs"):
+        _build(a, tmp_path / "x", "--plan-file", str(bad))
 
 
 def test_build_records_invalid_rows_and_prepare_filters(compact_default: Path) -> None:
