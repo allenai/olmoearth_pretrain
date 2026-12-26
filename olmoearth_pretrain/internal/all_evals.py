@@ -1425,7 +1425,11 @@ EVAL_TASKS.update(
 #   _student64    the first 64 dims of the student.
 # probe_lr is only the starting point: every task is LR-swept
 # (full_eval_sweep.py --lr_only --select_best_val). 1e-4 suits the 768-d output and
-# 1e-3 the student (see LFMC below).
+# 1e-3 the student (see LFMC below). Burn risk is scored by the PR-AUC (area under
+# the precision-recall curve) of the burned class, as the weather references are.
+# Its probe starts from 0.03, the LR Joseph Redmon's fix found on the sibling
+# canada_wildfire_sat_eval_split task.
+# main's burnrisk_8d_nbac task (S2, class-1 F1) is disabled as failing.
 _S2 = [Modality.SENTINEL2_L2A.name]
 _S1_S2 = [Modality.SENTINEL1.name, Modality.SENTINEL2_L2A.name]
 
@@ -1469,13 +1473,26 @@ for _suffix, _inputs in (("", _S2), ("_s1_s2", _S1_S2)):
             f"dfmc1000h_grav{_suffix}": _weather_baseline(
                 "dfmc1000h_grav", _inputs, primary_metric=EvalMetric.R2
             ),
+            # Canada burn risk over the next 8 days, burned vs not per 100 m cell.
+            f"burnrisk_8d_nbac_v2{_suffix}": _weather_baseline(
+                "burnrisk_8d_nbac_v2",
+                _inputs,
+                probe_batch_size=16,
+                num_workers=4,
+                patch_size=5,
+                probe_lr=0.03,
+                use_dice_loss=True,
+                primary_metric=EvalMetric.PRAUC,
+                primary_metric_class=1,
+            ),
         }
     )
 
 
 def _student(task: DownstreamTaskConfig, dim: int | None) -> DownstreamTaskConfig:
     """Read the student location tokens (128-d, or their first ``dim`` dims)."""
-    probe_lr = task.probe_lr if task.primary_metric == EvalMetric.MIOU else 1e-3
+    # Burn risk keeps its segmentation probe's LR; the others start at 1e-3.
+    probe_lr = task.probe_lr if task.dataset.startswith("burnrisk") else 1e-3
     return replace(
         task,
         eval_on_student_location_tokens=True,

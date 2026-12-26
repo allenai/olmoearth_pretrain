@@ -1,0 +1,61 @@
+# Eval-only model.yaml for olmoearth_pretrain registry ingestion; only the `data`
+# block is read. Burn risk (Canada NBAC): 100 m burned / not-burned map over the
+# 8 days after the imagery, from up to 8 mosaics of 8 days. The same 2,500 windows,
+# labels and splits as the `burnrisk_8d_nbac` registry entry (the source windows
+# tagged `oep_eval`, groups train / val / test_hard), in its own copy: main's copy
+# holds no Sentinel-1 and no 448-day ERA5 layer. Sentinel-1 ascending is an
+# optional input, so the S2 and the S1 + S2 tasks read the same windows. Unlike
+# that entry's model.yaml, no train-time augmentation (flips, time dropping): the
+# probe's train embeddings come from the same inputs as val/test.
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: /weka/dfive-default/rslearn-eai/datasets/wildfire/canada_nbac
+    inputs:
+      sentinel2_l2a:
+        data_type: "raster"
+        layers: ["sentinel2"]
+        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        dtype: FLOAT32
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+      sentinel1:
+        data_type: "raster"
+        layers: ["sentinel1_ascending"]
+        bands: ["vv", "vh"]
+        dtype: FLOAT32
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+        required: false
+      label:
+        data_type: "raster"
+        layers: ["label_100m"]
+        bands: ["label_100m"]
+        dtype: INT32
+        is_target: true
+    task:
+      class_path: rslearn.train.tasks.multi_task.MultiTask
+      init_args:
+        tasks:
+          segmentation:
+            class_path: rslearn.train.tasks.segmentation.SegmentationTask
+            init_args:
+              num_classes: 2
+              enable_miou_metric: true
+              enable_f1_metric: true
+              report_metric_per_class: true
+        input_mapping:
+          segmentation:
+            label: targets
+    batch_size: 16
+    num_workers: 16
+    default_config:
+      crop_size: 50
+      transforms:
+        - class_path: rslearn.train.transforms.adaptive_pooling.AdaptivePooling
+          init_args:
+            target_size: [5, 5]
+            pooling: max
+            selectors: ["target/segmentation/classes", "target/segmentation/valid"]

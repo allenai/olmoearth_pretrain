@@ -487,6 +487,134 @@
       "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/burnrisk_8d_nbac",
       "window_size": 50
     },
+    "burnrisk_8d_nbac_v2": {
+      "classes": [
+        "0",
+        "1"
+      ],
+      "config_json_sha256": "e091772bb523cf5951264f395dae619769a32f6e6f8faa55c0503a4485d19162",
+      "embedding_products": {},
+      "end_time": null,
+      "imputes": [],
+      "is_multilabel": false,
+      "modalities": [
+        "sentinel1",
+        "sentinel2_l2a"
+      ],
+      "name": "burnrisk_8d_nbac_v2",
+      "norm_stats": {
+        "sentinel1": {
+          "vh": {
+            "max": 8.76242733001709,
+            "mean": -16.98672330042744,
+            "min": -100.00000762939453,
+            "std": 8.45406220677433
+          },
+          "vv": {
+            "max": 11.625249862670898,
+            "mean": -10.94108168006119,
+            "min": -100.00000762939453,
+            "std": 8.85326056736667
+          }
+        },
+        "sentinel2_l2a": {
+          "B01": {
+            "max": 23855.0,
+            "mean": 2826.8651135105806,
+            "min": 0.0,
+            "std": 3476.5846619535296
+          },
+          "B02": {
+            "max": 20768.0,
+            "mean": 2773.7541199674442,
+            "min": 0.0,
+            "std": 3381.881770047816
+          },
+          "B03": {
+            "max": 17952.0,
+            "mean": 2800.9851427021163,
+            "min": 0.0,
+            "std": 3222.2541603262734
+          },
+          "B04": {
+            "max": 17424.0,
+            "mean": 2755.8757115572434,
+            "min": 0.0,
+            "std": 3204.4829015106716
+          },
+          "B05": {
+            "max": 17022.0,
+            "mean": 3062.889847531199,
+            "min": 0.0,
+            "std": 3171.5983862646285
+          },
+          "B06": {
+            "max": 16831.0,
+            "mean": 3409.7224696147587,
+            "min": 0.0,
+            "std": 2877.4055591887923
+          },
+          "B07": {
+            "max": 16651.0,
+            "mean": 3462.0036077590885,
+            "min": 0.0,
+            "std": 2741.2397817581054
+          },
+          "B08": {
+            "max": 16592.0,
+            "mean": 3581.795345523603,
+            "min": 0.0,
+            "std": 2796.8090745040518
+          },
+          "B09": {
+            "max": 18412.0,
+            "mean": 4167.292241291373,
+            "min": 0.0,
+            "std": 3609.77735052669
+          },
+          "B11": {
+            "max": 15427.0,
+            "mean": 1884.7688638090071,
+            "min": 0.0,
+            "std": 1511.4164933679883
+          },
+          "B12": {
+            "max": 15257.0,
+            "mean": 1466.2401335322843,
+            "min": 0.0,
+            "std": 1338.739288748309
+          },
+          "B8A": {
+            "max": 16381.0,
+            "mean": 3501.0347272381987,
+            "min": 0.0,
+            "std": 2614.23068495784
+          }
+        }
+      },
+      "num_classes": 2,
+      "num_timesteps": 8,
+      "packaged_config": "burnrisk_8d_nbac_v2",
+      "source_path": "/weka/dfive-default/rslearn-eai/datasets/wildfire/canada_nbac",
+      "split_stats": {
+        "test": {
+          "count": 1000
+        },
+        "train": {
+          "count": 1000
+        },
+        "val": {
+          "count": 500
+        }
+      },
+      "split_tag_key": "eval_split",
+      "start_time": null,
+      "task_type": "segmentation",
+      "timeseries": true,
+      "use_pretrain_norm": true,
+      "weka_path": "/weka/dfive-default/olmoearth/eval_datasets/burnrisk_8d_nbac_v2",
+      "window_size": 50
+    },
     "canada_crops_coarse": {
       "classes": [
         "0",
