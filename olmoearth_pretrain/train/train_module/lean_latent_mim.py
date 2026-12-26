@@ -245,7 +245,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 import torch.nn.functional as F
@@ -403,6 +403,17 @@ def same_sample_pairs(rows: int, per_sample: int, device: torch.device) -> Tenso
     sample = torch.arange(rows, device=device) // per_sample
     same = sample[:, None] == sample[None, :]
     return same & ~torch.eye(rows, dtype=torch.bool, device=device)
+
+
+_Fields = TypeVar("_Fields")
+
+
+def _with_fields(batch: _Fields, **updates: Any) -> _Fields:
+    """A NamedTuple (a sample) with some fields replaced.
+
+    Not ``_replace``: torch.compile (Dynamo) cannot trace ``NamedTuple._replace``.
+    """
+    return type(batch)(**{**batch._asdict(), **updates})  # type: ignore[attr-defined]
 
 
 # Code review B5: each head's labelled-step flag and the sums of its ratio metrics,
@@ -1344,6 +1355,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.sup_mask_near_eval: dict[str, dict[str, Any]] = {}
         # Per masked modality: its evals' columns of the row layer (attach_lean_loader).
         self._sup_mask_columns: dict[str, Tensor] = {}
+        # The modalities of scope head (masked in the heads' targets) and, for scope
+        # all, each one's static ``present`` column and name (attach_lean_loader).
+        self._sup_mask_head: list[str] = []
+        self._sup_mask_drop: list[tuple[int, str]] = []
         # The step's head-scope rows to mask, per modality (see _supervision_targets).
         self._sup_near: dict[str, Tensor] | None = None
         if not spec:
@@ -1736,6 +1751,16 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                     f"near-eval mask scope 'all' needs a single-timestep modality; "
                     f"{name!r} is not one of {assembler.static}"
                 )
+        self._sup_mask_head = [
+            name
+            for name, entry in self.sup_mask_near_eval.items()
+            if entry["scope"] == "head"
+        ]
+        self._sup_mask_drop = [
+            (assembler.static.index(name), name)
+            for name, entry in self.sup_mask_near_eval.items()
+            if entry["scope"] == "all"
+        ]
         self._sup_mask_columns = {
             name: torch.tensor(cols, dtype=torch.long, device=self.device)
             for name, cols in columns.items()
@@ -1978,8 +2003,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         lo, hi = self._s1_db_bounds
         with torch.autocast(self.device.type, enabled=False):
             s1 = multilook_db(s1, self.target_s1_multilook, lo, hi)
-        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
-        return type(target)(**{**target._asdict(), SENTINEL1: s1})
+        return _with_fields(target, **{SENTINEL1: s1})
 
     def _restrict_decode_targets(
         self,
@@ -2019,9 +2043,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 .reshape(b, h * patch_size, w * patch_size, t, nb)
             )
             dropped[name] = drop.sum() / decode.sum().clamp(min=1)
-        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
-        batch = type(batch)(**{**batch._asdict(), **updates})
-        return batch, {"lean/cloudy_targets": dropped}
+        return _with_fields(batch, **updates), {"lean/cloudy_targets": dropped}
 
     def _target_pixel_flags(
         self,
@@ -2184,11 +2206,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._active_bounds = state.bounds
         self._token_kinds = kinds
         if near is not None:
-            self._sup_near = {
-                name: rows
-                for name, rows in near.items()
-                if self.sup_mask_near_eval[name]["scope"] == "head"
-            }
+            self._sup_near = {name: near[name] for name in self._sup_mask_head}
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
             if self.sdpa_backends is not None and self.device.type == "cuda"
@@ -2281,20 +2299,16 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         }
 
     def _present_without_near(self, present: Tensor, near: dict[str, Tensor]) -> Tensor:
-        """``present`` with the scope-``all`` modalities off in their near rows."""
-        assert self._assembler is not None
-        static = self._assembler.static
-        drop = [
-            (static.index(name), rows)
-            for name, rows in near.items()
-            if self.sup_mask_near_eval[name]["scope"] == "all"
-        ]
-        if not drop:
+        """``present`` with the scope-``all`` modalities off in their near rows.
+
+        A copy: ``present`` is the step's static input.
+        """
+        if not self._sup_mask_drop:
             return present
-        keep = torch.ones_like(present)
-        for column, rows in drop:
-            keep[:, column] = ~rows
-        return present & keep
+        present = present.clone()
+        for column, name in self._sup_mask_drop:
+            present[:, column] &= ~near[name]
+        return present
 
     def _supervision_targets(
         self, batch: MaskedOlmoEarthSample
@@ -2308,8 +2322,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             for name, rows in near.items()
             if getattr(batch, name, None) is not None
         }
-        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
-        return type(batch)(**{**batch._asdict(), **updates})
+        return _with_fields(batch, **updates)
 
     def _pheno_targets(
         self,

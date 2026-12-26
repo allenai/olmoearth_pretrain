@@ -425,23 +425,31 @@ def envctx_row_layers(compact_dir: str, env: str) -> dict[str, str] | None:
     return layers
 
 
+def sup_mask_on() -> bool:
+    """Whether ``FR_SUP_MASK_NEAR_EVAL`` is on (set and not an off value)."""
+    return not rc.env_is_off(os.environ.get("FR_SUP_MASK_NEAR_EVAL", ""))
+
+
 def sup_mask_spec() -> dict[str, dict[str, Any]] | None:
-    """``FR_SUP_MASK_NEAR_EVAL`` (with ``FR_SUP_MASK_NEAR_EVAL_SCOPE``), None if unset."""
-    raw = os.environ.get("FR_SUP_MASK_NEAR_EVAL", "").strip()
-    if rc.env_is_off(raw):
+    """``FR_SUP_MASK_NEAR_EVAL`` (with ``FR_SUP_MASK_NEAR_EVAL_SCOPE``), None if off."""
+    if not sup_mask_on():
         return None
+    raw = os.environ["FR_SUP_MASK_NEAR_EVAL"]
     scope = os.environ.get("FR_SUP_MASK_NEAR_EVAL_SCOPE", "").strip() or "head"
-    return parse_spec(raw, scope) or None
+    spec = parse_spec(raw, scope)
+    if not spec:
+        raise ValueError(f"FR_SUP_MASK_NEAR_EVAL={raw!r}: no <modality>:<km> entry")
+    return spec
 
 
 def eval_dist_row_layers(compact_dir: str) -> dict[str, str] | None:
     """``{"eval_dist_km": <compact_dir>_evaldist}`` with ``FR_SUP_MASK_NEAR_EVAL``, else None."""
-    if sup_mask_spec() is None:
+    if not sup_mask_on():
         return None
     return {EVAL_DIST: os.path.normpath(compact_dir) + "_evaldist"}
 
 
-def row_layers(compact_dir: str, envctx_env: str) -> dict[str, str] | None:
+def set_row_layers(compact_dir: str, envctx_env: str) -> dict[str, str] | None:
     """The set's row layers (climate context, eval distances), None without any."""
     layers = {
         **(envctx_row_layers(compact_dir, envctx_env) or {}),
@@ -548,7 +556,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         **ram_load_settings(),
         **local_cache_settings(),
         side_layers=side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR", "FR_EUCROP_DIR"),
-        row_layers=row_layers(COMPACT_DIR, "FR_ENVCTX_DIR"),
+        row_layers=set_row_layers(COMPACT_DIR, "FR_ENVCTX_DIR"),
     )
 
 
@@ -577,7 +585,7 @@ def build_extra_sources(
                 "FR_EUCROP_DIR_WIDE",
                 role="wide",
             ),
-            row_layers=row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
+            row_layers=set_row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
         )
     }
 

@@ -45,10 +45,10 @@ def parse_spec(text: str, scope: str = "head") -> dict[str, dict[str, Any]]:
 
     E.g. ``worldcereal:5`` (the evals default to :data:`DEFAULT_EVALS`) or
     ``worldcereal:5@africa_crop_mask+ethiopia_crops,cdl:2@lcmap_lu``. ``scope`` (one of
-    :data:`SCOPES`) applies to every entry. An empty text gives an empty dict.
+    :data:`SCOPES`) applies to every entry. An empty text gives an empty dict. The
+    entries are normalized and checked by :func:`check_spec` (the modalities against
+    the supervision heads' at the train module).
     """
-    if scope not in SCOPES:
-        raise ValueError(f"scope must be one of {SCOPES}, got {scope!r}")
     out: dict[str, dict[str, Any]] = {}
     for item in filter(None, (x.strip() for x in text.split(","))):
         head, _, evals = item.partition("@")
@@ -56,27 +56,31 @@ def parse_spec(text: str, scope: str = "head") -> dict[str, dict[str, Any]]:
         name = name.strip()
         if not sep or not name:
             raise ValueError(f"near-eval mask item {item!r}: expected <modality>:<km>")
-        names = [e.strip() for e in evals.split("+") if e.strip()] if evals else []
         if name in out:
             raise ValueError(f"near-eval mask: {name!r} twice")
         out[name] = {
-            "km": float(km),
-            "evals": names or list(DEFAULT_EVALS),
+            "km": km,
+            "evals": [e.strip() for e in evals.split("+") if e.strip()],
             "scope": scope,
         }
-    return out
+    return check_spec(out)
 
 
 def check_spec(
-    spec: Mapping[str, Mapping[str, Any]], supervised: Sequence[str]
+    spec: Mapping[str, Mapping[str, Any]], supervised: Sequence[str] | None = None
 ) -> dict[str, dict[str, Any]]:
-    """The spec, normalized and checked against the supervision heads' modalities."""
+    """The spec, normalized and checked (one rule for the env and the config paths).
+
+    Each entry: ``km`` (> 0, as a float), ``evals`` (default :data:`DEFAULT_EVALS`) and
+    ``scope`` (one of :data:`SCOPES`, default ``head``); with ``supervised``, every
+    modality must be one of the supervision heads' modalities.
+    """
     out: dict[str, dict[str, Any]] = {}
     for name, entry in spec.items():
         unknown = set(entry) - {"km", "evals", "scope"}
         if unknown:
             raise ValueError(f"near-eval mask for {name!r}: unknown keys {unknown}")
-        if name not in supervised:
+        if supervised is not None and name not in supervised:
             raise ValueError(
                 f"near-eval mask for {name!r}: not a supervision head modality "
                 f"({sorted(supervised)})"
