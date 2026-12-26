@@ -450,6 +450,14 @@ def _round_up(n: int, multiple: int, cap: int) -> int:
     return min(cap, -(-n // multiple) * multiple) if n > 0 else 0
 
 
+def _most_hidden_timesteps(t: int, encode_ratio: float) -> int:
+    """Most timesteps a time-masked band set decodes: ``n_t - ceil(n_t * r)``, ``n_t <= t``.
+
+    Over ``2 <= n_t <= t`` present timesteps (time masking needs two); 0 for ``t < 2``.
+    """
+    return max((nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1)), default=0)
+
+
 def _most_decoded(
     encode_added: list[int], decode_total: list[int], encode_ratio: float
 ) -> int:
@@ -536,6 +544,11 @@ def token_bounds(
     """
     cells = bucket.grid * bucket.grid
     t = bucket.timesteps
+    # A time-masked band set (two or more timesteps) encodes at most ``visible_t`` and
+    # decodes at most ``hidden_t`` timesteps' tokens.
+    time_masked = t >= 2
+    visible_t = math.ceil(t * encode_ratio)
+    hidden_t = _most_hidden_timesteps(t, encode_ratio)
 
     def unit_tokens(unit: EncodableUnit) -> int:
         return cells * (t if unit.multitemporal else 1)
@@ -546,13 +559,9 @@ def token_bounds(
         n = unit_tokens(unit)
         enc = max(_f32_floor(n, encode_ratio), 1)
         dec = _f32_floor(n, decode_ratio) if n != 1 else 0
-        if unit.multitemporal and t >= 2:
-            enc = max(enc, cells * math.ceil(t * encode_ratio))
-            dec = max(
-                dec,
-                cells
-                * max(nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1)),
-            )
+        if unit.multitemporal and time_masked:
+            enc = max(enc, cells * visible_t)
+            dec = max(dec, cells * hidden_t)
         enc_u.append(enc)
         dec_u.append(dec)
     k = len(encodable)
@@ -565,18 +574,14 @@ def token_bounds(
         # A decode band set with a single valid token encodes it (masking quirk).
         encoder += max_decode_roles
     decoder = sum(sorted(dec_u, reverse=True)[:max_decode_roles])
-    if bucket.all_sensors and t >= 2:
+    full_sensor = bucket.all_sensors and time_masked
+    if full_sensor:
         # Every band set encodes (a multitemporal one at the encoded timesteps, a
         # single-timestep one random-filled: its enc_u either way), and every
         # multitemporal one decodes at the other timesteps.
         encoder = max(encoder, sum(enc_u))
         decoder = max(
-            decoder,
-            sum(
-                cells * max(nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1))
-                for unit in encodable
-                if unit.multitemporal
-            ),
+            decoder, sum(cells * hidden_t for unit in encodable if unit.multitemporal)
         )
 
     if decode_unused > 0:
@@ -598,11 +603,7 @@ def token_bounds(
             rand_hidden = n - _f32_floor(n, encode_ratio) if n != 1 else 0
             enc_add = added(rand_hidden, temporal)
             dec_all = rand_dec + added(n - rand_dec if n != 1 else 0, cross)
-            if unit.multitemporal and t >= 2:
-                hidden_t = max(
-                    nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1)
-                )
-                visible_t = math.ceil(t * encode_ratio)
+            if unit.multitemporal and time_masked:
                 enc_add = max(enc_add, added(cells * hidden_t, temporal))
                 dec_all = max(
                     dec_all, cells * hidden_t + added(cells * visible_t, cross)
@@ -610,16 +611,13 @@ def token_bounds(
             enc_added.append(enc_add)
             dec_total.append(dec_all)
         decoder = _most_decoded(enc_added, dec_total, encode_ratio)
-        if bucket.all_sensors and t >= 2:
+        if full_sensor:
             # Full-sensor samples: every multitemporal band set decodes its hidden
             # timesteps; a single-timestep one is random-filled in the encode role.
             decoder = max(
                 decoder,
                 sum(
-                    cells
-                    * max(nt - math.ceil(nt * encode_ratio) for nt in range(2, t + 1))
-                    if unit.multitemporal
-                    else e
+                    cells * hidden_t if unit.multitemporal else e
                     for unit, e in zip(encodable, enc_added)
                 ),
             )
