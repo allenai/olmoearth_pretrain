@@ -646,12 +646,19 @@ class GpuBatchAssembler(torch.nn.Module):
         decoded, and the encoder input is unchanged; the decoder predicts more targets
         from the same encoder pass. Full-sensor samples (``all_sensors``) leave no
         valid multitemporal token unused, so they gain nothing; the encoder subset
-        dropout's dropped encoder tokens stay TARGET_ENCODER_ONLY.
+        dropout's dropped encoder tokens stay TARGET_ENCODER_ONLY. With the encoder
+        subset dropout, a band set it hides from the encoder (an encode-role band set
+        of a dropped modality: no encoder token) is no encoded sensor: it is not
+        eligible for ``"temporal"`` (so that kind stays same-sensor interpolation),
+        and with ``"both"`` its added tokens (its hidden timesteps) are cross-sensor
+        targets, kind :data:`KIND_CROSS`; ``"cross"`` takes the decode-role band sets
+        only, as without the dropout (the bounds cover no more).
         :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds` with the same
         ``decode_unused`` bounds the masks. ``return_kinds=True`` also returns, per
         encodable modality, the kind of each token in the masks' shape (uint8:
         :data:`KIND_TEMPORAL` / :data:`KIND_CROSS` for the added DECODER tokens of an
-        encode-role / decode-role band set, :data:`KIND_ORIG` otherwise).
+        encode-role band set the encoder sees / of any other band set,
+        :data:`KIND_ORIG` otherwise).
 
         With ``map_decode_frac = g < 1``, each decode-only modality decodes
         ``ceil(g * n)`` of a sample's ``n`` valid tokens, drawn uniformly, instead of
@@ -728,6 +735,8 @@ class GpuBatchAssembler(torch.nn.Module):
 
         # Band-set roles.
         unit_keys = draw_unit
+        # [B, U] the band sets the encoder subset dropout hides from the encoder.
+        hidden_units: Tensor | None = None
         if draw_subset is not None:
             unit_kept = self._unit_kept
             # [B] encoder-subset samples: drawn, with data in a kept band set.
@@ -740,6 +749,7 @@ class GpuBatchAssembler(torch.nn.Module):
             unit_keys = torch.where(
                 subset[:, None] & unit_kept, draw_unit - 1.0, draw_unit
             )
+            hidden_units = subset[:, None] & ~unit_kept
         unit_rank = self._ranks(torch.where(unit_present, unit_keys, 2.0))
         n_present = unit_present.sum(-1)
         num_encode_units = torch.ceil(n_present.double() * self.encode_ratio).long()
@@ -795,10 +805,15 @@ class GpuBatchAssembler(torch.nn.Module):
         )
         value = torch.where(time_mode[..., None], time_value, random_value)
         added: Tensor | None = None
+        # The encode-role band sets the encoder sees (the subset dropout hides the
+        # others' tokens): the decode-unused kinds follow these roles.
+        seen_encode = (
+            encode_role if hidden_units is None else encode_role & ~hidden_units
+        )
         if unused_on:
             # Decode unused tokens: the eligible band sets' valid target-only tokens.
             if self.decode_unused_kind == "temporal":
-                eligible = encode_role
+                eligible = seen_encode
             elif self.decode_unused_kind == "cross":
                 eligible = decode_role
             else:
@@ -811,9 +826,9 @@ class GpuBatchAssembler(torch.nn.Module):
                 add_rank = self._ranks(torch.where(unused, draw_unused, 2.0))
                 added = unused & (add_rank < n_add[..., None])
             value = torch.where(added, DEC, value)
-        if draw_subset is not None:
+        if hidden_units is not None:
             # The other modalities' encoder tokens: seen by the target encoder only.
-            dropped = (subset[:, None] & ~unit_kept)[..., None] & (value == ENC)
+            dropped = hidden_units[..., None] & (value == ENC)
             value = torch.where(dropped, TGT, value)
         value = torch.where(token_valid, value, MIS).to(torch.uint8)
 
@@ -860,7 +875,7 @@ class GpuBatchAssembler(torch.nn.Module):
         else:
             kinds = torch.where(
                 added,
-                torch.where(encode_role[..., None], KIND_TEMPORAL, KIND_CROSS),
+                torch.where(seen_encode[..., None], KIND_TEMPORAL, KIND_CROSS),
                 KIND_ORIG,
             ).to(torch.uint8)
         return masks, per_modality(kinds)

@@ -311,9 +311,12 @@ def check_added(
     set with a DECODER token of its own has the decode role (an encode-role one never
     decodes, but in full-sensor samples, which leave nothing unused), one without has
     the encode role (or is a decode-role band set with a single, encoded token, which
-    leaves nothing unused either). ``counts``: also each band set's number of added
-    tokens, ``floor(f * n)`` of its ``n`` eligible ones (not with the encoder subset
-    dropout, whose dropped encoder tokens are target-only but not eligible).
+    leaves nothing unused either). A present band set with neither (the encoder
+    subset dropout hid it: an encode-role band set without encoder tokens) is no
+    encoded sensor: no temporal kind, and with ``both`` its added tokens are cross.
+    ``counts``: also each band set's number of added tokens, ``floor(f * n)`` of its
+    ``n`` eligible ones (not with the encoder subset dropout, whose dropped encoder
+    tokens are target-only but not eligible).
     """
     totals = {"temporal": 0, "cross": 0}
     for name in MT:
@@ -325,10 +328,13 @@ def check_added(
         assert torch.equal(k != KIND_ORIG, changed), name
         flat_b, flat_k = b.flatten(1), k.flatten(1)
         decode_role = (flat_b == DEC).any(1)
+        hidden = (flat_b != MIS).any(1) & ~(flat_b == ENC).any(1) & ~decode_role
         n_temporal = (flat_k == KIND_TEMPORAL).sum(1)
         n_cross = (flat_k == KIND_CROSS).sum(1)
-        assert not n_temporal[decode_role].any(), name
-        assert not n_cross[~decode_role].any(), name
+        assert not n_temporal[decode_role | hidden].any(), name
+        assert not n_cross[~decode_role & ~hidden].any(), name
+        if kind != "both":
+            assert not changed.flatten(1)[hidden].any(), name
         if kind == "temporal":
             assert not n_cross.any()
         if kind == "cross":
@@ -516,6 +522,48 @@ def test_time_mode_decodes_hidden_months_and_visible_months(kind: str) -> None:
             assert (on[name][b, ..., 0] == want.to(torch.uint8)).all(), (b, name)
             want_kind = torch.where(visible & cross, KIND_CROSS, KIND_ORIG)
             assert (kinds[name][b, ..., 0] == want_kind.to(torch.uint8)).all()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_encoder_subset_dropout_keeps_temporal_same_sensor(kind: str) -> None:
+    """S2-only dropout + decode-unused: temporal tokens only in band sets with ENC.
+
+    Every sample is an S2-only one (full data, time mode). The band set the dropout
+    hides from the encoder (the other encode-role one) adds nothing with ``temporal``
+    or ``cross``; with ``both`` it adds its hidden months, as cross-sensor targets. The
+    other band sets are as without the dropout.
+    """
+    grid, t, batch = 2, 6, 64
+    common: dict[str, Any] = dict(
+        full=True, random_ratio=0.0, decode_unused=1.0, decode_unused_kind=kind
+    )
+    _, base, on, kinds = on_and_base(grid, t, 5, batch, s2_only=1.0, **common)
+    check_added(base, on, kinds, kind, 1.0, counts=False)
+    for b in range(batch):
+        encoded = [n for n in MT if (on[n][b] == ENC).any()]
+        assert encoded == [S2], b
+        hidden = [
+            n for n in MT if n != S2 and not (base[n][b] == DEC).any()
+        ]  # the dropped encode-role band set
+        assert len(hidden) == 1, b
+        for name in MT:
+            temporal = kinds[name][b] == KIND_TEMPORAL
+            assert not temporal.any() or name in encoded, (b, name)
+        h = hidden[0]
+        visible = base[S2][b, 0, 0, :, 0] == ENC
+        added = kinds[h][b, 0, 0, :, 0] != KIND_ORIG
+        if kind == "both":
+            # Its hidden months, labelled cross; its visible months stay target-only.
+            assert torch.equal(added, ~visible), b
+            assert (
+                kinds[h][b][added.expand_as(kinds[h][b][..., 0])] == KIND_CROSS
+            ).all()
+            assert (on[h][b, 0, 0, visible, 0] == TGT).all()
+        else:
+            assert not added.any(), b
+        if kind != "cross":
+            s2_added = kinds[S2][b, 0, 0, :, 0]
+            assert torch.equal(s2_added == KIND_TEMPORAL, ~visible), b
 
 
 def test_random_fill_decodes_every_unused_token() -> None:
