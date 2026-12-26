@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
-from einops import rearrange, reduce, repeat
+from einops import rearrange, repeat
 from torch import Tensor, nn
 from torch.distributed.fsdp import fully_shard
 
@@ -23,6 +23,7 @@ from olmoearth_pretrain.datatypes import (
     MaskedOlmoEarthSample,
     MaskValue,
     TokensAndMasks,
+    _modalities,
 )
 from olmoearth_pretrain.nn.attention import Block
 from olmoearth_pretrain.nn.encodings import (
@@ -161,6 +162,17 @@ def validate_position_encoding(
         )
 
 
+def _mean_over_middle_dims(x: Tensor) -> Tensor:
+    """``[B, ..., D] -> [B, D]``: the mean over every dim between the first and last.
+
+    A tensor method, not ``einops.reduce``: a compiled graph calling ``einops.reduce``
+    skips the AOTAutograd cache (``rearrange`` and ``repeat`` are allowed).
+    """
+    dims = tuple(range(1, x.ndim - 1))
+    # x.mean(dim=()) would reduce every dim.
+    return x.mean(dim=dims) if dims else x
+
+
 class ProjectAndAggregate(nn.Module):
     """Module that applies a linear projection to tokens and masks."""
 
@@ -212,7 +224,7 @@ class ProjectAndAggregate(nn.Module):
                 x, PoolingType.MEAN, spatial_pooling=False
             )
         elif isinstance(x, torch.Tensor):
-            pooled_for_contrastive = reduce(x, "b ... d -> b  d", "mean")
+            pooled_for_contrastive = _mean_over_middle_dims(x)
         else:
             raise ValueError(f"Invalid input type: {type(x)}")
         return self.projection(pooled_for_contrastive)
@@ -238,7 +250,7 @@ class ProjectAndAggregate(nn.Module):
             )
         elif isinstance(x, torch.Tensor):
             x_projected = self.projection(x)
-            projected_pooled = reduce(x_projected, "b ... d -> b  d", "mean")
+            projected_pooled = _mean_over_middle_dims(x_projected)
         else:
             raise ValueError(f"Invalid input type: {type(x)}")
         return projected_pooled
@@ -423,7 +435,6 @@ class MultiModalPatchEmbeddings(nn.Module):
         only_decode: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Apply embedding to a modality."""
-        logger.debug(f"applying embedding to modality:{modality}")
         masked_modality_name = input_data.get_masked_modality_name(modality)
         modality_mask = getattr(input_data, masked_modality_name)
         modality_data = getattr(input_data, modality)
@@ -549,7 +560,7 @@ class MultiModalPatchEmbeddings(nn.Module):
         """
         output_dict = {}
         modalities_to_process = get_modalities_to_process(
-            input_data.modalities, self.supported_modality_names
+            _modalities(input_data), self.supported_modality_names
         )
         for modality in modalities_to_process:
             modality_tokens, modality_masks = self.apply_embedding_to_modality(
@@ -892,13 +903,9 @@ class CompositeEncodings(nn.Module):
         Returns:
             Tensor with encodings applied based on modality type
         """
-        logger.debug(
-            f"use_modality_encodings: {use_modality_encodings}, use_temporal_encodings: {use_temporal_encodings}"
-        )
         # TODO: Improve this implementation it is quite bad
 
         modality = Modality.get(modality_name)
-        logger.debug(f"Applying encodings to modality {modality}")
         if not use_modality_encodings and use_temporal_encodings:
             b, h, w, t, _ = modality_tokens.shape
             ein_string, ein_dict = (
@@ -2269,8 +2276,8 @@ class Encoder(FlexiVitBase):
 
     @staticmethod
     def remove_masked_tokens(
-        x: Tensor, mask: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        x: Tensor, mask: Tensor, max_length: int | None = None
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | int]:
         """Remove masked tokens from the tokens and masks.
 
         Implementation from https://stackoverflow.com/a/68621610/2332296
@@ -2282,6 +2289,8 @@ class Encoder(FlexiVitBase):
         Args:
             x: Tokens to remove masked tokens from
             mask: Mask to remove masked tokens from
+            max_length: The most tokens any instance keeps, if known; None reads it
+                from ``mask``
 
         Returns:
             tokens: [B, T, D]
@@ -2301,7 +2310,8 @@ class Encoder(FlexiVitBase):
 
         # cut off to the length of the longest sequence
         seq_lengths = sorted_mask.sum(-1)
-        max_length = seq_lengths.max()
+        if max_length is None:
+            max_length = seq_lengths.max()
         x = x[:, :max_length]
         # New mask chopped to the longest sequence
         updated_mask = sorted_mask[:, :max_length]
@@ -2462,6 +2472,7 @@ class Encoder(FlexiVitBase):
         tokens: Tensor,
         mask: Tensor,
         fast_pass: bool,
+        max_length: int | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Remove masked tokens from the tokens and masks."""
         if fast_pass and not self.use_flash_attn:
@@ -2474,7 +2485,7 @@ class Encoder(FlexiVitBase):
         else:
             bool_mask = mask == MaskValue.ONLINE_ENCODER.value
             tokens, indices, new_mask, seq_lengths, max_seqlen = (
-                self.remove_masked_tokens(tokens, bool_mask)
+                self.remove_masked_tokens(tokens, bool_mask, max_length)
             )
         return tokens, indices, new_mask, seq_lengths, max_seqlen, bool_mask
 
@@ -2501,6 +2512,7 @@ class Encoder(FlexiVitBase):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
@@ -2508,6 +2520,7 @@ class Encoder(FlexiVitBase):
         (see :meth:`AttentionPooler.forward`); it requires an AttentionPooler. ``searchlight`` runs the
         attention under a sliding neighborhood (``nn/searchlight.py``).
         ``only_decode_modalities`` keep their (zero) tokens and get zero positions.
+        ``max_length``: see :meth:`forward`.
         """
         if location_query_patch_size is not None and self.attention_pooler is None:
             raise ValueError(
@@ -2597,18 +2610,20 @@ class Encoder(FlexiVitBase):
             )
 
         tokens, indices, new_mask, seq_lengths, max_seqlen, bool_mask = (
-            self._maybe_remove_masked_tokens(tokens, mask, fast_pass)
+            self._maybe_remove_masked_tokens(tokens, mask, fast_pass, max_length)
         )
         if positions is not None and bool_mask is not None:
-            positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+            positions, _, _, _, _ = self.remove_masked_tokens(
+                positions, bool_mask, max_length
+            )
 
         if exit_ids_seq is not None:
             exit_ids_seq, _, _, _, _ = self.remove_masked_tokens(
-                exit_ids_seq, bool_mask
+                exit_ids_seq, bool_mask, max_length
             )
             # still linear projections
             exited_tokens, _, _, _, _ = self.remove_masked_tokens(
-                exited_tokens, bool_mask
+                exited_tokens, bool_mask, max_length
             )
 
         # Pack x tokens
@@ -2730,6 +2745,7 @@ class Encoder(FlexiVitBase):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -2751,6 +2767,8 @@ class Encoder(FlexiVitBase):
                 token, as the masking strategy's ``only_decode_modalities`` guarantees.
                 Their tokens are removed before the first block, so they are not
                 embedded: zero tokens and positions stand in for them.
+            max_length: The most ``MaskValue.ONLINE_ENCODER`` tokens in a sample of
+                ``x``, if known on the CPU; None reads it from the masks.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -2778,6 +2796,7 @@ class Encoder(FlexiVitBase):
                     location_query_patch_size=location_query_patch_size,
                     searchlight=searchlight,
                     only_decode_modalities=only_decode_modalities,
+                    max_length=max_length,
                 )
             )
         else:
@@ -3000,7 +3019,12 @@ class PredictorBase(FlexiVitBase):
 
     # TODO: GIVE more explicit function names
     @staticmethod
-    def split_x_y(tokens: Tensor, mask: Tensor) -> tuple[Tensor, ...]:
+    def split_x_y(
+        tokens: Tensor,
+        mask: Tensor,
+        max_length_of_decoded_tokens: int | None = None,
+        max_length_of_unmasked_tokens: int | None = None,
+    ) -> tuple[Tensor, ...]:
         """Splits tokens into three groups based on mask values.
 
         This function:
@@ -3013,6 +3037,9 @@ class PredictorBase(FlexiVitBase):
         Args:
             tokens: Tokens to split of shape [B, T, D].
             mask: Mask of shape [B, T].
+            max_length_of_decoded_tokens: The most DECODER tokens in an instance, if
+                known; None reads it from ``mask``.
+            max_length_of_unmasked_tokens: The same for ONLINE_ENCODER tokens.
 
         Returns:
             tokens_to_decode: Tokens to be decoded of shape [B, X_len, D].
@@ -3041,9 +3068,11 @@ class PredictorBase(FlexiVitBase):
         binarized_online_encoder_mask = sorted_mask == MaskValue.ONLINE_ENCODER.value
 
         seqlens_unmasked_tokens = binarized_online_encoder_mask.sum(dim=-1)
-        max_length_of_unmasked_tokens = seqlens_unmasked_tokens.max()
+        if max_length_of_unmasked_tokens is None:
+            max_length_of_unmasked_tokens = seqlens_unmasked_tokens.max()
         seqlens_tokens_to_decode = binarized_decoder_mask.sum(dim=-1)
-        max_length_of_decoded_tokens = seqlens_tokens_to_decode.max()
+        if max_length_of_decoded_tokens is None:
+            max_length_of_decoded_tokens = seqlens_tokens_to_decode.max()
 
         # the y mask is going to be used to determine which of the y values take. True values
         # take part in the attention (we don't take the inverse here, unlike in the decoder)
@@ -3136,6 +3165,8 @@ class Predictor(PredictorBase):
         location_tokens: Tensor | None = None,
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        max_length_of_decoded_tokens: int | None = None,
+        max_length_of_unmasked_tokens: int | None = None,
     ) -> dict[str, Tensor]:
         """Apply attention to the tokens."""
         tokens_only_dict, original_masks_dict, layout = (
@@ -3166,7 +3197,12 @@ class Predictor(PredictorBase):
             seqlens_unmasked_tokens,
             max_length_of_tokens_to_decode,
             max_length_of_unmasked_tokens,
-        ) = self.split_x_y(all_tokens, mask)
+        ) = self.split_x_y(
+            all_tokens,
+            mask,
+            max_length_of_decoded_tokens,
+            max_length_of_unmasked_tokens,
+        )
         if positions is not None:
             positions_to_decode, unmasked_positions = self.split_x_y_positions(
                 positions,
@@ -3296,6 +3332,8 @@ class Predictor(PredictorBase):
         location_tokens: Tensor | None = None,
         location_query_positions: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        max_length_of_decoded_tokens: int | None = None,
+        max_length_of_unmasked_tokens: int | None = None,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -3313,13 +3351,17 @@ class Predictor(PredictorBase):
             query_pixel_shift: Optional ``[B, h_p, w_p, 2]`` per-cell query shift in
                 patch units (pixel-resolution targets; see
                 ``olmoearth_pretrain.nn.pixel_targets``).
+            max_length_of_decoded_tokens: The most ``MaskValue.DECODER`` tokens in a
+                sample of ``x``, if known on the CPU; None reads it from the masks.
+            max_length_of_unmasked_tokens: The same for ``MaskValue.ONLINE_ENCODER``
+                tokens.
 
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
         """
         decoder_emedded_dict = x.as_dict()
         # Apply Input Norms and encoder to decoder embeds to each modality
-        available_modalities = x.modalities
+        available_modalities = _modalities(x)
         modalities_to_process = get_modalities_to_process(
             available_modalities, self.supported_modality_names
         )
@@ -3351,6 +3393,8 @@ class Predictor(PredictorBase):
             location_tokens=location_tokens,
             location_query_positions=location_query_positions,
             query_pixel_shift=query_pixel_shift,
+            max_length_of_decoded_tokens=max_length_of_decoded_tokens,
+            max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
         )
         # TODO: Factor this out into a more readable function
         output_dict = {}

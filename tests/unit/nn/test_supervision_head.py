@@ -525,6 +525,24 @@ class TestClassCodes:
         )
         assert loss_no_tolerance.item() > 1.0
 
+    def test_tolerance_traces_as_one_graph(self) -> None:
+        """The tolerance adds no branch on the data (a host sync, a graph break)."""
+        class_values = normalize_class_codes(Modality.WORLDCOVER, self.WORLDCOVER_CODES)
+        target = _dataset_normalize(Modality.WORLDCOVER, [0, 10, 20]).reshape(
+            1, -1, 1, 1, 1
+        )
+        pred = torch.randn(1, 3, 1, 1, len(class_values))
+        torch._dynamo.reset()
+        compiled = torch.compile(_classification_loss, fullgraph=True, backend="eager")
+        loss = compiled(
+            pred,
+            target,
+            _build_valid_mask(target),
+            torch.tensor(class_values),
+            class_match_tolerance=0.01,
+        )
+        assert torch.isfinite(loss)
+
     def test_tolerance_all_nodata_gives_zero_loss(self) -> None:
         """A WorldCover target that is all nodata gives a zero, finite loss."""
         class_values = normalize_class_codes(Modality.WORLDCOVER, self.WORLDCOVER_CODES)
