@@ -230,6 +230,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -745,6 +746,28 @@ class _BucketState:
     capture_s: float = 0.0
 
 
+@dataclass
+class AuxTerm:
+    """One training-only head on the location tokens and its loss term (a registry entry).
+
+    The step calls ``targets(inputs, raw, bucket)`` before the forward (no gradient;
+    None: the term reads the step's inputs itself), ``term(tokens, targets, inputs)``
+    after it on the AttentionPooler's location tokens (the unweighted term(s) and
+    metrics), and ``add_to_loss(loss, out)`` to add the weighted term(s) to the v1.3
+    losses (returns the new loss and the metrics to log). The step runs the targets and
+    the loss additions in registry order, the terms in ``term_rank`` order (then
+    registry order): the order their gradients accumulate in the backward.
+    """
+
+    name: str
+    term: Callable[[Tensor, Any, dict[str, Tensor]], Any]
+    add_to_loss: Callable[[Tensor, Any], tuple[Tensor, dict[str, Tensor]]]
+    targets: (
+        Callable[[dict[str, Tensor], dict[str, Tensor], LeanBucket], Any] | None
+    ) = None
+    term_rank: int = 1
+
+
 class LeanLatentMIMTrainModule(LatentMIMTrainModule):
     """LatentMIM training with static bucket shapes, GPU batch assembly and CUDA graphs."""
 
@@ -999,8 +1022,120 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._eucrop_targets = torch.compile(  # type: ignore[method-assign]
                 self._eucrop_targets, dynamic=False
             )
+        # The enabled location-token heads, in the order their terms join the loss.
+        self.aux_terms: list[AuxTerm] = self._build_aux_terms()
 
     # ------------------------------------------------------------------ setup
+
+    def _build_aux_terms(self) -> list[AuxTerm]:
+        """The registry of the enabled aux heads (phenology, land use, climate, crops).
+
+        A new head adds its config fields, an ``_init_*`` check, its target and term
+        methods and an entry here; the step loops over the entries (see
+        :class:`AuxTerm`). The climate term runs first after the forward (the gradient
+        order of the code before the registry).
+        """
+        terms: list[AuxTerm] = []
+        if self.pheno_target:
+            terms.append(
+                AuxTerm(
+                    "pheno",
+                    targets=lambda inputs, raw, bucket: self._pheno_targets(
+                        raw,
+                        inputs["col0"],
+                        inputs["timeline_valid"],
+                        inputs["timeline_month"],
+                        bucket.pixels,
+                        bucket.query_patch_size,
+                    ),
+                    term=lambda tokens, targets, inputs: self._pheno_term(
+                        tokens, *targets
+                    ),
+                    add_to_loss=self._add_pheno_term,
+                )
+            )
+        if self.osm_landuse:
+            terms.append(
+                AuxTerm(
+                    "osmlu",
+                    targets=lambda inputs, raw, bucket: self._landuse_targets(
+                        inputs[f"side/{OSM_LANDUSE}"],
+                        inputs["col0"],
+                        inputs[f"side_valid/{OSM_LANDUSE}"],
+                        bucket.pixels,
+                        bucket.query_patch_size,
+                    ),
+                    term=lambda tokens, targets, inputs: self._landuse_term(
+                        tokens, *targets
+                    ),
+                    add_to_loss=self._add_landuse_term,
+                )
+            )
+        if self.envctx:
+            terms.append(
+                AuxTerm(
+                    "envctx",
+                    term=lambda tokens, targets, inputs: self._envctx_term(
+                        tokens, inputs
+                    ),
+                    add_to_loss=self._add_envctx_term,
+                    term_rank=0,
+                )
+            )
+        if self.eucrop:
+            terms.append(
+                AuxTerm(
+                    "eucrop",
+                    targets=lambda inputs, raw, bucket: self._eucrop_targets(
+                        inputs[f"side/{EUCROP}"],
+                        inputs["col0"],
+                        inputs[f"side_valid/{EUCROP}"],
+                        bucket.pixels,
+                        bucket.query_patch_size,
+                    ),
+                    term=lambda tokens, targets, inputs: self._eucrop_term(
+                        tokens, *targets
+                    ),
+                    add_to_loss=self._add_eucrop_term,
+                )
+            )
+        return terms
+
+    def _add_pheno_term(
+        self, loss: Tensor, out: tuple[Tensor, dict[str, Tensor]]
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        # Logged unweighted (with its per-group losses and valid share).
+        term, metrics = out
+        return loss + self.pheno_weight * term, metrics
+
+    def _add_landuse_term(
+        self, loss: Tensor, out: tuple[Tensor, dict[str, Tensor]]
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        # Logged unweighted (with its per-class losses and positive shares).
+        term, metrics = out
+        return loss + self.osm_landuse_weight * term, metrics
+
+    def _add_envctx_term(
+        self, loss: Tensor, out: tuple[Tensor, Tensor | None, dict[str, Tensor]]
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        # Logged unweighted (with the R^2 and the Koppen accuracy).
+        term, koppen_term, metrics = out
+        loss = loss + self.envctx_weight * term
+        if koppen_term is not None:
+            loss = loss + self.envctx_koppen_weight * koppen_term
+        return loss, metrics
+
+    def _add_eucrop_term(
+        self, loss: Tensor, out: tuple[Tensor, Tensor, dict[str, Tensor]]
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        # Logged unweighted (class-weighted CE, with accuracies and valid shares).
+        fine_term, coarse_term, metrics = out
+        loss = (
+            loss
+            + self.eucrop_weight * fine_term
+            + self.eucrop_coarse_weight * coarse_term
+        )
+        return loss, metrics
 
     def _init_pheno(
         self,
@@ -1103,8 +1238,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.envctx_weight = float(weight)
         self.envctx_koppen_weight = float(koppen_weight)
         self.envctx_beta = float(beta)
-        # The term's output after the forward (consumed by the step; see _step).
-        self._envctx_out: tuple[Tensor, Tensor | None, dict[str, Tensor]] | None = None
         if not on:
             return
         if weight <= 0 or koppen_weight < 0 or beta <= 0:
@@ -2107,34 +2240,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         s2_only = (
             self._encoder_s2_only_fraction(sample) if self.s2_only_prob > 0 else None
         )
-        pheno_targets: tuple[Tensor, Tensor] | None = None
-        if self.pheno_target:
-            pheno_targets = self._pheno_targets(
-                raw,
-                inputs["col0"],
-                inputs["timeline_valid"],
-                inputs["timeline_month"],
-                bucket.pixels,
-                bucket.query_patch_size,
-            )
-        landuse_targets: tuple[Tensor, Tensor] | None = None
-        if self.osm_landuse:
-            landuse_targets = self._landuse_targets(
-                inputs[f"side/{OSM_LANDUSE}"],
-                inputs["col0"],
-                inputs[f"side_valid/{OSM_LANDUSE}"],
-                bucket.pixels,
-                bucket.query_patch_size,
-            )
-        eucrop_targets: tuple[Tensor, Tensor] | None = None
-        if self.eucrop:
-            eucrop_targets = self._eucrop_targets(
-                inputs[f"side/{EUCROP}"],
-                inputs["col0"],
-                inputs[f"side_valid/{EUCROP}"],
-                bucket.pixels,
-                bucket.query_patch_size,
-            )
+        # The aux heads' targets (no gradient), before the forward.
+        aux_targets = [
+            None if aux.targets is None else aux.targets(inputs, raw, bucket)
+            for aux in self.aux_terms
+        ]
         self._active_bounds = state.bounds
         self._token_kinds = kinds
         attention = (
@@ -2144,18 +2254,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         )
         contrast: tuple[Tensor, Tensor] | None = None
         self_term: Tensor | None = None
-        pheno: tuple[Tensor, dict[str, Tensor]] | None = None
-        landuse: tuple[Tensor, dict[str, Tensor]] | None = None
-        eucrop: tuple[Tensor, Tensor, dict[str, Tensor]] | None = None
+        aux_out: list[Any] = []
         try:
             with attention:
                 if self.num_views == 1:
-                    if (
-                        pheno_targets is None
-                        and landuse_targets is None
-                        and eucrop_targets is None
-                        and not self.envctx
-                    ):
+                    if not self.aux_terms:
                         loss, latent, decoded, _, extra_metrics = self.model_forward(
                             sample,
                             bucket.patch_size,
@@ -2165,13 +2268,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                             max_length_of_decoded_tokens=state.bounds.decoder,
                         )
                     else:
-                        loss, latent, decoded, extra_metrics, pheno, landuse, eucrop = (
-                            self._pheno_forward(
-                                sample, state, pheno_targets, landuse_targets,
-                                eucrop_targets,
-                                **({"envctx_inputs": inputs} if self.envctx else {}),
-                            )
-                        )  # fmt: skip
+                        loss, latent, decoded, extra_metrics, aux_out = (
+                            self._aux_forward(sample, state, aux_targets, inputs)
+                        )
                     if state.self_target:
                         self_term = self._self_target_term(
                             sample, decoded, state.bounds, bucket.patch_size
@@ -2198,33 +2297,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             # Logged unweighted.
             loss = loss + self.self_target_weight * self_term
             metrics["self_target/loss"] = self_term.detach()
-        if pheno is not None:
-            # Logged unweighted (with its per-group losses and valid share).
-            pheno_term, pheno_metrics = pheno
-            loss = loss + self.pheno_weight * pheno_term
-            metrics.update(pheno_metrics)
-        if landuse is not None:
-            # Logged unweighted (with its per-class losses and positive shares).
-            landuse_term, landuse_metrics = landuse
-            loss = loss + self.osm_landuse_weight * landuse_term
-            metrics.update(landuse_metrics)
-        envctx_out, self._envctx_out = self._envctx_out, None
-        if envctx_out is not None:
-            # Logged unweighted (with the R^2 and the Koppen accuracy).
-            envctx_term, koppen_term, envctx_metrics = envctx_out
-            loss = loss + self.envctx_weight * envctx_term
-            if koppen_term is not None:
-                loss = loss + self.envctx_koppen_weight * koppen_term
-            metrics.update(envctx_metrics)
-        if eucrop is not None:
-            # Logged unweighted (class-weighted CE, with accuracies and valid shares).
-            fine_term, coarse_term, eucrop_metrics = eucrop
-            loss = (
-                loss
-                + self.eucrop_weight * fine_term
-                + self.eucrop_coarse_weight * coarse_term
-            )
-            metrics.update(eucrop_metrics)
+        for aux, out in zip(self.aux_terms, aux_out):
+            # Each head's weighted term(s) join the loss; logged unweighted.
+            loss, aux_metrics = aux.add_to_loss(loss, out)
+            metrics.update(aux_metrics)
         for key, value in (extra_metrics or {}).items():
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
@@ -2294,33 +2370,20 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 query_patch_size,
             )
 
-    def _pheno_forward(
+    def _aux_forward(
         self,
         sample: MaskedOlmoEarthSample,
         state: _BucketState,
-        targets: tuple[Tensor, Tensor] | None,
-        landuse_targets: tuple[Tensor, Tensor] | None = None,
-        eucrop_targets: tuple[Tensor, Tensor] | None = None,
-        envctx_inputs: dict[str, Tensor] | None = None,
+        targets: list[Any],
+        inputs: dict[str, Tensor],
     ) -> tuple[
-        Tensor,
-        TokensAndMasks,
-        TokensAndMasks,
-        dict[str, Any] | None,
-        tuple[Tensor, dict[str, Tensor]] | None,
-        tuple[Tensor, dict[str, Tensor]] | None,
-        tuple[Tensor, Tensor, dict[str, Tensor]] | None,
+        Tensor, TokensAndMasks, TokensAndMasks, dict[str, Any] | None, list[Any]
     ]:
-        """:meth:`model_forward` (the same calls), plus the location-token head terms.
+        """:meth:`model_forward` (the same calls), plus the aux heads' terms.
 
-        Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics, and
-        the unweighted phenology term with its metrics (:meth:`_pheno_term`; None
-        without ``targets``), the unweighted OSM land-use term with its metrics
-        (:meth:`_landuse_term`; None without ``landuse_targets``) and the unweighted
-        EuroCrops fine and coarse terms with their metrics (:meth:`_eucrop_term`; None
-        without ``eucrop_targets``). With ``envctx_inputs`` (the step's static inputs)
-        the climate-context terms go to ``self._envctx_out`` (:meth:`_envctx_term`),
-        which the step consumes.
+        Returns the v1.3 loss, the encoder and decoder outputs, the extra metrics and,
+        per :attr:`aux_terms` entry (in its order), its term output on the location
+        tokens (from its ``targets`` entry); the terms run in ``term_rank`` order.
         """
         bucket = state.bucket
         loss, latent, decoded, _, extra_metrics, location_tokens = (
@@ -2342,21 +2405,14 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             bucket.query_patch_size,
         )
         assert location_tokens is not None
-        if envctx_inputs is not None:
-            self._envctx_out = self._envctx_term(location_tokens[0], envctx_inputs)
-        return (
-            loss,
-            latent,
-            decoded,
-            extra_metrics,
-            None if targets is None else self._pheno_term(location_tokens[0], *targets),
-            None
-            if landuse_targets is None
-            else self._landuse_term(location_tokens[0], *landuse_targets),
-            None
-            if eucrop_targets is None
-            else self._eucrop_term(location_tokens[0], *eucrop_targets),
+        tokens = location_tokens[0]
+        outs: list[Any] = [None] * len(self.aux_terms)
+        order = sorted(
+            range(len(self.aux_terms)), key=lambda k: self.aux_terms[k].term_rank
         )
+        for k in order:
+            outs[k] = self.aux_terms[k].term(tokens, targets[k], inputs)
+        return loss, latent, decoded, extra_metrics, outs
 
     def _landuse_targets(
         self,

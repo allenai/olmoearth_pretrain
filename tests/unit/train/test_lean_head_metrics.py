@@ -39,6 +39,7 @@ from tests.unit.train.test_lean_heads_combined import (
     recipe_model,
 )
 from tests.unit.train.test_lean_osmlu import side_dir  # noqa: F401  (fixture)
+from tests.unit.train.test_lean_pheno import EXACT as EXACT_FLAGS
 from tests.unit.train.test_lean_speedups import (
     highest_precision,  # noqa: F401  (fixture)
 )
@@ -173,3 +174,42 @@ def test_heads_log_labelled_flags_and_sums(
             for name in ADDED["eucrop"]:
                 assert v[name] == 0.0, name
             assert v["eucrop/acc_fine"] == 0.0
+
+
+def test_aux_term_registry(
+    combo_env: pytest.MonkeyPatch,  # noqa: F811
+    compact_dir: Path,  # noqa: F811
+    side_dir: Path,  # noqa: F811
+    row_dir: Path,  # noqa: F811
+    ec_dirs: tuple[Path, Path],  # noqa: F811
+) -> None:
+    """One registry entry per enabled head, in loss order; the climate term runs first.
+
+    (Code review S1.) The step loops over ``aux_terms``: with every head on, the
+    metrics come in registry order, and the term calls in ``term_rank`` order.
+    """
+    ec, ec_side = ec_dirs
+    dirs = (compact_dir, side_dir, row_dir, ec, ec_side)
+    module = combo_module(dirs, recipe_model(), **ALL_FLAGS)
+    assert [a.name for a in module.aux_terms] == ["pheno", "osmlu", "envctx", "eucrop"]
+    assert [a.term_rank for a in module.aux_terms] == [1, 1, 0, 1]
+    assert [a.targets is None for a in module.aux_terms] == [False, False, True, False]
+    calls: list[str] = []
+    for aux in module.aux_terms:
+        term = aux.term
+
+        def traced(*args: Any, _term: Any = term, _name: str = aux.name) -> Any:
+            calls.append(_name)
+            return _term(*args)
+
+        aux.term = traced
+    values, _ = named_step(module, first_batch(module._loader, False))
+    assert calls == ["envctx", "pheno", "osmlu", "eucrop"]
+    prefixes = [
+        n.split("/")[0]
+        for n in values
+        if n.split("/")[0] in ADDED or n.startswith("pheno/")
+    ]
+    assert list(dict.fromkeys(prefixes)) == ["pheno", "osmlu", "envctx", "eucrop"]
+    plain = combo_module(dirs, recipe_model(), **EXACT_FLAGS)
+    assert plain.aux_terms == []

@@ -648,7 +648,7 @@ def test_default_off_builds_nothing(compact_dir: Path, row_dir: Path) -> None:  
     module, batch = lean_module(
         compact_dir, row_dir, LeanBucket(2, 3, 5, 1), tiny_model(False)
     )
-    assert not module.envctx and module._envctx_out is None
+    assert not module.envctx and not module.aux_terms
     assert not any(n.startswith("envctx") for n in module._states[0].metric_names)
     assert f"row/{ENVCTX}" in batch.data.tensors()
 
