@@ -844,8 +844,6 @@ def step_layers(args: argparse.Namespace) -> None:
         layer.flush()
         del layer
         row_ok = np.load(os.path.join(set_dir, "index", "valid.npy"))
-        valid = row_ok & raw_present & ((row_fine > 0) | (row_coarse > 0))
-        np.save(os.path.join(side_dir, "valid.npy"), valid)
         # Window geometry: the stored crop inside the H5 sample (crop_hw is relative
         # to the 128 px sample).
         s = si.astype(np.int64)
@@ -856,13 +854,18 @@ def step_layers(args: argparse.Namespace) -> None:
         dist = eval_distances(fp["lat"], fp["lon"])
         masks = build_masks_module()
         win_pastis, _ = masks.pastis_mask(fp)
-        win_france = france_mask(fp["lon"], fp["lat"], FRANCE_BUFFER_KM)
         win_glance = glance_near(fp, epsg, wx0, wy0, crop, GLANCE_KM)
-        if win_pastis.any() or win_france.any() or win_glance.any():
+        if win_pastis.any() or win_glance.any():
+            # A window lies inside its sample's footprint, which passed both.
             raise ValueError(
-                f"{name}: windows inside a mask (PASTIS {win_pastis.sum()}, France "
-                f"{win_france.sum()}, GLANCE {win_glance.sum()})"
+                f"{name}: windows inside a mask (PASTIS {win_pastis.sum()}, GLANCE "
+                f"{win_glance.sum()})"
             )
+        # The France rule was applied to the sample centre; a window centre can sit up
+        # to ~0.45 km closer: such rows keep their imagery but carry no label.
+        win_france = france_mask(fp["lon"], fp["lat"], FRANCE_BUFFER_KM)
+        valid = row_ok & raw_present & ((row_fine > 0) | (row_coarse > 0)) & ~win_france
+        np.save(os.path.join(side_dir, "valid.npy"), valid)
         np.savez(
             os.path.join(side_dir, "eval_distance_km.npz"),
             **dist,
@@ -949,7 +952,7 @@ def step_layers(args: argparse.Namespace) -> None:
                 "pass1": p1_summary,
                 "select": select_summary,
                 "rows_checked_after_build": {
-                    "window_within_10km_france": int(win_france.sum()),
+                    "window_within_10km_france_label_invalid": int(win_france.sum()),
                     "window_overlaps_pastis": int(win_pastis.sum()),
                     "window_within_2km_glance": int(win_glance.sum()),
                 },

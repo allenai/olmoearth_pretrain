@@ -974,8 +974,8 @@ SETS = [("fr_ec32", 32), ("fr_ec64", 64)]
 def test_real_sets(name: str, crop: int) -> None:
     """The built sets load as extra sources next to fr_c32 / fr_c64.
 
-    Their side layers match their rows; no window is in France, on PASTIS or near
-    GLANCE.
+    Their side layers match their rows; no window is on PASTIS or near GLANCE, and no
+    labelled window is within 10 km of France.
     """
     set_dir = DATASETS / name
     side = DATASETS / f"{name}_eucrop"
@@ -1003,8 +1003,9 @@ def test_real_sets(name: str, crop: int) -> None:
     present = {m["name"]: m["rows_present"] for m in set_meta["modalities"]}
     assert present["cdl"] == 0
     d = np.load(side / "eval_distance_km.npz")
-    assert not d["in_france_10km"].any() and not d["in_pastis"].any()
-    assert not d["near_glance_2km"].any()
+    assert not d["in_pastis"].any() and not d["near_glance_2km"].any()
+    valid = np.load(side / "valid.npy")
+    assert not (valid & d["in_france_10km"]).any()  # no label within 10 km
     raw = np.load(set_dir / "raw_side" / "eurocrops.npy", mmap_mode="r")
     layer = np.load(side / f"{EUCROP}.npy", mmap_mode="r")
     rows = np.random.default_rng(0).choice(len(layer), size=64, replace=False)
