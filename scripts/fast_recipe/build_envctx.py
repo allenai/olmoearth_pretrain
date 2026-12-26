@@ -53,8 +53,8 @@ clipped to +-5.
 Koppen-Geiger: Beck et al. (2023), 1991-2020, 1 km (``koppen_geiger_0p00833333.tif``;
 CC BY 4.0; figshare 10.6084/m9.figshare.21789074.v2), nearest pixel.
 
-Usage (the repo venv has numpy, pyproj and rasterio; nothing from the repo is
-imported)::
+Usage (the repo venv has numpy, pyproj and rasterio; only the sibling
+``build_common.py`` is imported from the repo, not the package)::
 
     build_envctx.py --set fr_c32=<parent dir>:<out dir> [--set ...] \
         --grid h5_sample_grid.npz --koppen koppen_geiger_0p00833333.tif \
@@ -84,6 +84,10 @@ from multiprocessing import get_context
 from typing import Any
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_common import box_lonlat, git_commit, grid_sample_xy  # noqa: E402
 
 FORMAT_VERSION = 1
 LAYER = "envctx"
@@ -427,8 +431,6 @@ def row_centres(
     set_dir: str, grid: dict[str, np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Per row: H5 sample index, window-centre lon and lat; and the crop size."""
-    from pyproj import Transformer
-
     meta = json.load(open(os.path.join(set_dir, "meta.json")))
     crop = int(meta["crop_px"])
     si = np.load(os.path.join(set_dir, "index", "source_index.npy")).astype(np.int64)
@@ -437,18 +439,12 @@ def row_centres(
         raise ValueError(
             f"{set_dir}: {len(si)} index rows, meta says {meta['num_rows']}"
         )
-    epsg = grid["epsg"][si].astype(np.int64)
-    sub = grid["sub"][si].astype(np.int64)
-    x0 = grid["col"][si].astype(np.int64) * 256 + (sub % 2) * 128 + hw[:, 1]
-    y0 = grid["row"][si].astype(np.int64) * 256 + (sub // 2) * 128 + hw[:, 0]
-    lon = np.zeros(len(si))
-    lat = np.zeros(len(si))
-    for e in np.unique(epsg):
-        m = epsg == e
-        tr = Transformer.from_crs(f"EPSG:{e}", "EPSG:4326", always_xy=True)
-        lon[m], lat[m] = tr.transform(
-            (x0[m] + crop / 2) * 10.0, -(y0[m] + crop / 2) * 10.0
-        )
+    # The crop window inside its H5 sample (build_common's subtile rule + crop offset).
+    epsg, x0, y0 = grid_sample_xy(grid, si)
+    x0 = x0 + hw[:, 1]
+    y0 = y0 + hw[:, 0]
+    centre = box_lonlat(epsg, x0, y0, x0 + crop, y0 + crop, corners=False)
+    lon, lat = centre["lon"], centre["lat"]
     stored = np.load(os.path.join(set_dir, "index", "latlon.npy")).astype(np.float64)
     off = np.hypot(stored[:, 0] - lat, (stored[:, 1] - lon) * np.cos(np.radians(lat)))
     if float(off.max()) > 0.025:
@@ -474,30 +470,6 @@ def koppen_at(path: str, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
     out[inside] = band[row[inside], col[inside]]
     out[out > len(KOPPEN_CLASSES)] = 0
     return out
-
-
-def git_commit() -> str:
-    """The builder's repo commit, read from ``.git`` (or 'unknown')."""
-    try:
-        git = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "..", "..", ".git"
-        )
-        with open(os.path.join(git, "HEAD")) as f:
-            head = f.read().strip()
-        if not head.startswith("ref: "):
-            return head
-        ref = head[5:]
-        path = os.path.join(git, ref)
-        if os.path.exists(path):
-            with open(path) as f:
-                return f.read().strip()
-        with open(os.path.join(git, "packed-refs")) as f:
-            for line in f:
-                if line.strip().endswith(" " + ref):
-                    return line.split()[0]
-    except OSError:
-        pass
-    return "unknown"
 
 
 def normalization(

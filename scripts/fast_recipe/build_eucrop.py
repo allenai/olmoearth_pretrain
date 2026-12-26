@@ -36,9 +36,11 @@ Steps (each writes into ``--work`` and refuses to redo a finished step):
 4. ``layers``: per built set, the side directory (never inside the set): ``eucrop.npy``
    ``(N, crop, crop, 1, 3)`` uint8 (channel 0 fine class, 1 coarse group, 2 edge = 255:
    class IDs give no parcel edges; 255 = ignore), ``valid.npy``, ``stats/eucrop_px.npz``
-   (class pixel counts for class balancing), ``eval_distance_km.npz`` (per row, the
-   window centre's distance to every eval's windows, the France / PASTIS / GLANCE
-   flags) and ``meta.json`` (``parent_build_id``, legend, every mask rule and count,
+   (class pixel counts for class balancing), ``eval_distance_km.npz`` (legacy: per
+   row, the window centre's great-circle distance to every eval's window centres, and
+   the France / PASTIS / GLANCE flags; for eval-distance thresholds use the
+   ``eval_dist_km`` row layer of ``build_eval_distance.py``, box to box and geodesic)
+   and ``meta.json`` (``parent_build_id``, legend, every mask rule and count,
    per-country and per-class counts).
 
 The French RPG of the rslearn tile store (``tiles/eurocrops/2018/``) is refused by
@@ -75,6 +77,19 @@ from typing import Any
 
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_common import (  # noqa: E402
+    SAMPLE_PX,
+    TILE_PX,
+    box_lonlat,
+    git_commit,
+    km_of_chord,
+    save_json,
+    subtile_xy,
+    unit_xyz,
+)
+
 SOURCE = (
     "/weka/dfive-default/helios/dataset/eurocrops_sampling/"
     "h5py_data_w_missing_timesteps_zstd_3_128_x_4/"
@@ -89,8 +104,6 @@ NATURAL_EARTH = f"{FAST}/research/eurolu_data/naturalearth/ne_10m_admin_0_countr
 EVAL_WINDOWS = f"{FAST}/research/big_levers_data/label_maps/data/eval_windows.json"
 FORMAT_VERSION = 1
 LAYER = "eucrop"
-TILE_PX = 256  # rslearn grid tile (10 m pixels)
-SAMPLE_PX = 128  # H5 subtile
 FRANCE_BUFFER_KM = 10.0
 GLANCE_KM = 2.0
 GLANCE_HALF_M = 160.0  # GLANCE eval windows are 32 px (320 m) squares
@@ -161,19 +174,6 @@ def build_masks_module() -> Any:
     return build_osm_landuse
 
 
-def git_commit() -> str:
-    """The repo commit (or 'unknown')."""
-    return build_masks_module().git_commit()
-
-
-def save_json(path: str, obj: Any) -> None:
-    """Write ``obj`` as JSON (atomically)."""
-    tmp = path + f".tmp{os.getpid()}"
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=1)
-    os.replace(tmp, path)
-
-
 # --------------------------------------------------------------------------- geometry
 
 
@@ -218,22 +218,7 @@ def footprints(
     epsg: np.ndarray, x0: np.ndarray, y0: np.ndarray, size: int
 ) -> dict[str, np.ndarray]:
     """Centre and corner lon/lat of ``size`` px squares at top-left pixel (x0, y0)."""
-    from pyproj import Transformer
-
-    n = len(epsg)
-    lon = np.zeros(n)
-    lat = np.zeros(n)
-    corners_lon = np.zeros((n, 4))
-    corners_lat = np.zeros((n, 4))
-    for e in np.unique(epsg):
-        m = epsg == e
-        tr = Transformer.from_crs(f"EPSG:{e}", "EPSG:4326", always_xy=True)
-        lo, la = tr.transform((x0[m] + size / 2) * 10.0, -(y0[m] + size / 2) * 10.0)
-        lon[m], lat[m] = lo, la
-        for k, (dx, dy) in enumerate(((0, 0), (size, 0), (0, size), (size, size))):
-            lo, la = tr.transform((x0[m] + dx) * 10.0, -(y0[m] + dy) * 10.0)
-            corners_lon[m, k], corners_lat[m, k] = lo, la
-    return dict(lon=lon, lat=lat, corners_lon=corners_lon, corners_lat=corners_lat)
+    return box_lonlat(epsg, x0, y0, x0 + size, y0 + size)
 
 
 def france_mask(lon: np.ndarray, lat: np.ndarray, km: float) -> np.ndarray:
@@ -353,12 +338,12 @@ def glance_near(fp: dict[str, np.ndarray], epsg: np.ndarray, x0: np.ndarray,
     with open(EVAL_WINDOWS) as f:
         glance = json.load(f)["glance"]
     g = np.array([[r[0], r[1]] for r in glance if r[0] is not None], float)
-    xyz = _xyz(g[:, 1], g[:, 0])
+    xyz = unit_xyz(g[:, 1], g[:, 0])
     tree = cKDTree(xyz)
     half_diag_km = size * 10 * math.sqrt(2) / 2 / 1000
     reach = km + half_diag_km + GLANCE_HALF_M / 1000 * math.sqrt(2)
     chord = 2 * math.sin(reach / 6371.0 / 2)
-    cand = tree.query_ball_point(_xyz(fp["lat"], fp["lon"]), r=chord)
+    cand = tree.query_ball_point(unit_xyz(fp["lat"], fp["lon"]), r=chord)
     out = np.zeros(len(epsg), dtype=bool)
     transformers: dict[int, Any] = {}
     for i, hits in enumerate(cand):
@@ -380,25 +365,25 @@ def glance_near(fp: dict[str, np.ndarray], epsg: np.ndarray, x0: np.ndarray,
     return out
 
 
-def _xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    la, lo = np.radians(np.asarray(lat, float)), np.radians(np.asarray(lon, float))
-    return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
-
-
 def eval_distances(lat: np.ndarray, lon: np.ndarray) -> dict[str, np.ndarray]:
-    """Great-circle km from each point to the nearest window of every eval with coords."""
+    """Great-circle km from each point to the nearest window of every eval with coords.
+
+    Legacy (``eval_distance_km.npz``): centre to centre on a sphere of R = 6371.0. The
+    ``eval_dist_km`` row layer of ``build_eval_distance.py`` (box to box, geodesic, from
+    the 128 px sample footprint) supersedes it: threshold that one.
+    """
     from scipy.spatial import cKDTree
 
     with open(EVAL_WINDOWS) as f:
         evals = json.load(f)
-    pts = _xyz(lat, lon)
+    pts = unit_xyz(lat, lon)
     out = {}
     for name, rows in evals.items():
         ll = np.array([[r[1], r[0]] for r in rows if r[0] is not None], float)
         if not len(ll):
             continue
-        d, _ = cKDTree(_xyz(ll[:, 0], ll[:, 1])).query(pts, k=1)
-        out[name] = (2 * 6371.0 * np.arcsin(np.clip(d / 2, 0, 1))).astype(np.float32)
+        d, _ = cKDTree(unit_xyz(ll[:, 0], ll[:, 1])).query(pts, k=1)
+        out[name] = km_of_chord(d, earth_km=6371.0).astype(np.float32)
     return out
 
 
@@ -424,8 +409,7 @@ def step_candidates(args: argparse.Namespace) -> None:
     tile = np.arange(n) // 4
     sub = np.arange(n) % 4
     epsg = grid["epsg"][tile]
-    x0 = grid["col"][tile] * TILE_PX + (sub % 2) * SAMPLE_PX
-    y0 = grid["row"][tile] * TILE_PX + (sub // 2) * SAMPLE_PX
+    x0, y0 = subtile_xy(grid["col"][tile], grid["row"][tile], sub)
     fp = footprints(epsg, x0, y0, SAMPLE_PX)
     print(f"geometry {time.time() - started:.0f}s", flush=True)
     in_france = france_mask(fp["lon"], fp["lat"], FRANCE_BUFFER_KM)
@@ -984,6 +968,11 @@ def step_layers(args: argparse.Namespace) -> None:
                 "eval_distance_km_min": {
                     k: float(v.min()) for k, v in dist.items() if len(v)
                 },
+                "eval_distance_km_note": (
+                    "legacy (eval_distance_km.npz): window centre to eval window "
+                    "centre, great circle, R = 6371.0; superseded by the eval_dist_km "
+                    "row layer of build_eval_distance.py (box to box, geodesic)"
+                ),
             },
             "build": {
                 "argv": sys.argv,

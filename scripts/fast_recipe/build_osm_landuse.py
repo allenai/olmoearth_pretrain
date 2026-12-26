@@ -61,8 +61,8 @@ polygons onto every row of every set whose window touches the tile; the main pro
 ORs the tiles' results.
 
 Runs outside the repo venv (needs ``osmium`` >= 4, ``shapely`` >= 2, ``rasterio``,
-``pyproj``, ``geopandas``, ``numpy``; e.g. a throwaway ``uv venv``), and imports nothing
-from the repo. Refuses an output directory that exists and is not empty, checks the
+``pyproj``, ``geopandas``, ``numpy``; e.g. a throwaway ``uv venv``), and imports only the
+sibling ``build_common.py`` from the repo (not the package). Refuses an output directory that exists and is not empty, checks the
 parent's index against its ``meta.json`` row count and records its ``build_id`` (the
 lean loader refuses a side layer whose ``parent_build_id`` differs from its set's).
 
@@ -89,6 +89,10 @@ from multiprocessing import Pool
 from typing import Any
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_common import box_lonlat, git_commit, grid_sample_xy  # noqa: E402
 
 PBF_DIR = (
     "/weka/dfive-default/helios/dataset_creation/osm_sampling/source_data/"
@@ -189,8 +193,6 @@ def tile_name(key: int) -> str:
 
 def row_windows(set_dir: str, grid: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Per row: EPSG, window top-left pixel (x0, y0), centre and corners in lon/lat."""
-    from pyproj import Transformer
-
     meta = json.load(open(os.path.join(set_dir, "meta.json")))
     crop = int(meta["crop_px"])
     si = np.load(os.path.join(set_dir, "index", "source_index.npy")).astype(np.int64)
@@ -199,23 +201,13 @@ def row_windows(set_dir: str, grid: dict[str, np.ndarray]) -> dict[str, np.ndarr
         raise ValueError(
             f"{set_dir}: {len(si)} index rows, meta says {meta['num_rows']}"
         )
-    epsg = grid["epsg"][si].astype(np.int64)
-    sub = grid["sub"][si].astype(np.int64)
-    x0 = grid["col"][si].astype(np.int64) * 256 + (sub % 2) * 128 + hw[:, 1]
-    y0 = grid["row"][si].astype(np.int64) * 256 + (sub // 2) * 128 + hw[:, 0]
-    n = len(si)
-    corners_lon = np.zeros((n, 4))
-    corners_lat = np.zeros((n, 4))
-    lon = np.zeros(n)
-    lat = np.zeros(n)
-    for e in np.unique(epsg):
-        m = epsg == e
-        tr = Transformer.from_crs(f"EPSG:{e}", "EPSG:4326", always_xy=True)
-        lo, la = tr.transform((x0[m] + crop / 2) * 10.0, -(y0[m] + crop / 2) * 10.0)
-        lon[m], lat[m] = lo, la
-        for k, (dx, dy) in enumerate(((0, 0), (crop, 0), (0, crop), (crop, crop))):
-            lo, la = tr.transform((x0[m] + dx) * 10.0, -(y0[m] + dy) * 10.0)
-            corners_lon[m, k], corners_lat[m, k] = lo, la
+    # The crop window inside its H5 sample (build_common's subtile rule + crop offset).
+    epsg, x0, y0 = grid_sample_xy(grid, si)
+    x0 = x0 + hw[:, 1]
+    y0 = y0 + hw[:, 0]
+    box = box_lonlat(epsg, x0, y0, x0 + crop, y0 + crop)
+    lon, lat = box["lon"], box["lat"]
+    corners_lon, corners_lat = box["corners_lon"], box["corners_lat"]
     # The window centre lies inside the H5 sample's 2.56 km tile (stored latlon = its
     # centre): at most ~1.8 km away.
     stored = np.load(os.path.join(set_dir, "index", "latlon.npy")).astype(np.float64)
@@ -619,30 +611,6 @@ def tile_job(args: tuple[Any, ...]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- main
-
-
-def git_commit() -> str:
-    """The builder's repo commit, read from ``.git`` (or 'unknown')."""
-    try:
-        git = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "..", "..", ".git"
-        )
-        with open(os.path.join(git, "HEAD")) as f:
-            head = f.read().strip()
-        if not head.startswith("ref: "):
-            return head
-        ref = head[5:]
-        path = os.path.join(git, ref)
-        if os.path.exists(path):
-            with open(path) as f:
-                return f.read().strip()
-        with open(os.path.join(git, "packed-refs")) as f:
-            for line in f:
-                if line.strip().endswith(" " + ref):
-                    return line.split()[0]
-    except OSError:
-        pass
-    return "unknown"
 
 
 def summarize(

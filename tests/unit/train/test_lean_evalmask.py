@@ -47,8 +47,9 @@ from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixtur
 from tests.unit.train.test_lean_osmlu import GOLDEN_STEPS, NOT_IN_GOLDEN
 from tests.unit.train.test_lean_pheno import EXACT, tiny_model
 from tests.unit.train.test_lean_pheno import lean_module as pheno_lean_module
-from tests.unit.train.test_lean_speedups import (
-    highest_precision,  # noqa: F401  (fixture)
+from tests.unit.train.test_lean_speedups import (  # noqa: F401  (fixtures)
+    digest_threads,
+    highest_precision,
     step,
 )
 
@@ -57,6 +58,7 @@ sys.path.insert(0, str(FAST_RECIPE))
 
 import build_eval_distance as builder  # noqa: E402
 import lean_bench  # noqa: E402
+import relink_masked_side_meta as relink  # noqa: E402
 
 DATASETS = Path("/weka/dfive-default/josiah/fast_recipe/datasets")
 COLUMNS = ["africa_crop_mask", "descals", "ethiopia_crops"]
@@ -354,8 +356,8 @@ def test_nearest_box_matches_polygon_distances(tmp_path: Path) -> None:
         east, north = tr.transform(lon[m], lat[m])
         x0[m] = np.floor(np.asarray(east) / 10.0).astype(np.int64)
         y0[m] = np.floor(-np.asarray(north) / 10.0).astype(np.int64)
-    clon, clat = builder.boxes_centre_lonlat(epsg, x0, y0, x0 + 128, y0 + 128)
-    fp = dict(epsg=epsg, x0=x0, y0=y0, lon=clon, lat=clat)
+    centre = builder.box_lonlat(epsg, x0, y0, x0 + 128, y0 + 128, corners=False)
+    fp = dict(epsg=epsg, x0=x0, y0=y0, lon=centre["lon"], lat=centre["lat"])
     exact_km = 8.0
     got, stats = builder.nearest_box_km(fp, win, exact_km)
     ref = brute_force_km(fp, win)
@@ -367,6 +369,52 @@ def test_nearest_box_matches_polygon_distances(tmp_path: Path) -> None:
     assert (got[~exact] <= ref[~exact] + 1e-3).all()
     assert (got[~exact] > exact_km - 1e-6).all()
     assert stats["rows_exact"] >= int(exact.sum())
+
+
+def test_nearest_box_is_exact_just_below_the_cap_at_the_equator(tmp_path: Path) -> None:
+    """Code review round 2, N1: the sphere's distances may not push a row past the cap.
+
+    At the equator a diagonal ground distance is ~0.2% shorter than the sphere's, so a
+    window corner to corner with the footprint, just inside the cap, needs the slack on
+    the exact cut-off (without it the row got the lower bound, above the cap).
+    """
+    from pyproj import Transformer
+
+    epsg, exact_km = 32631, 8.0
+    to_ll = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
+    # The footprint at the central meridian, 0.7-2 km north of the equator.
+    x0, y0 = 50_000, -200
+    lon, lat = to_ll.transform((x0 + 64) * 10.0, -(y0 + 64) * 10.0)
+    fp = dict(epsg=np.array([epsg]), x0=np.array([x0]), y0=np.array([y0]),
+              lon=np.array([lon]), lat=np.array([lat]))  # fmt: skip
+    refs = []
+    for k, gap in enumerate(range(560, 568)):  # diagonal gaps of ~7.92-8.02 km
+        # A 32 px window NE (even k) or SW (odd k, across the equator) of the footprint.
+        wx, wy = (
+            (x0 + 128 + gap, y0 - gap - 32)
+            if k % 2 == 0
+            else (x0 - gap - 32, y0 + 128 + gap)
+        )
+        path = tmp_path / f"windows{k}.json"
+        row = [
+            None,
+            None,
+            "2020-01-01",
+            "x",
+            "val",
+            f"EPSG:{epsg}",
+            [wx, wy, wx + 32, wy + 32],
+        ]
+        path.write_text(json.dumps({"ev": [row]}))
+        win = builder.load_eval_windows(str(path))["ev"]
+        got = float(builder.nearest_box_km(fp, win, exact_km)[0][0])
+        ref = float(brute_force_km(fp, win)[0])
+        refs.append(ref)
+        if ref <= exact_km:
+            assert got == pytest.approx(ref, abs=1e-3), (k, got, ref)
+        else:
+            assert exact_km < got <= ref + 1e-3, (k, got, ref)
+    assert min(refs) < exact_km - 0.05 and max(refs) > exact_km  # straddling the cap
 
 
 def test_windows_step_adds_checked_windows(tmp_path: Path) -> None:
@@ -469,13 +517,20 @@ def write_side_dir(root: Path, rows: int, parent: str, seed: int = 0) -> Path:
 
 
 def test_mask_side_copies_with_near_rows_invalid(tmp_path: Path) -> None:
-    """Valid = old valid and not near; the other files linked; counts in meta.json."""
+    """Valid = old valid and not near; the other files linked; counts in meta.json.
+
+    A row of unknown distance (the distance layer's ``valid.npy`` False) counts as near,
+    as on the train side (code review round 2, N4).
+    """
     rows = 200
     side = write_side_dir(tmp_path / "side", rows, "p1")
     dist = tmp_path / "dist"
     dist.mkdir()
-    values = np.random.default_rng(1).uniform(0, 12, (rows, 3)).astype(np.float32)
+    rng = np.random.default_rng(1)
+    values = rng.uniform(0, 12, (rows, 3)).astype(np.float32)
+    known = rng.random(rows) > 0.1
     np.save(dist / f"{EVAL_DIST}.npy", values)
+    np.save(dist / "valid.npy", known)
     (dist / "meta.json").write_text(
         json.dumps(
             {
@@ -494,7 +549,8 @@ def test_mask_side_copies_with_near_rows_invalid(tmp_path: Path) -> None:
     )  # fmt: skip
     builder.step_mask_side(args)
     old = np.load(side / "valid.npy")
-    near = values[:, 1] < 5.0
+    near = (values[:, 1] < 5.0) | ~known
+    assert (old & ~known & (values[:, 1] >= 5.0)).any()
     new = np.load(out / "valid.npy")
     assert np.array_equal(new, old & ~near)
     assert (
@@ -523,6 +579,59 @@ def test_mask_side_copies_with_near_rows_invalid(tmp_path: Path) -> None:
         builder.step_mask_side(args)
 
 
+def test_relink_masked_side_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code review round 2, N2: a rebuilt distance layer of the same values relinks.
+
+    Only after checking that the mask is the current distances' (else refused), and
+    only meta.json changes.
+    """
+    rows = 120
+    side = write_side_dir(tmp_path / "side", rows, "p1")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    values = np.random.default_rng(2).uniform(0, 12, (rows, 3)).astype(np.float32)
+    np.save(dist / f"{EVAL_DIST}.npy", values)
+    np.save(dist / "valid.npy", np.ones(rows, dtype=bool))
+    dmeta = {"build_id": "d1", "parent_build_id": "p1", "num_rows": rows,
+             "columns": COLUMNS, "exact_below_km": 25.0}  # fmt: skip
+    (dist / "meta.json").write_text(json.dumps(dmeta))
+    out = tmp_path / "side_dm"
+    builder.step_mask_side(argparse.Namespace(
+        side=str(side), dist=str(dist), evals=["descals"], km=5.0, out=str(out),
+        git_commit="abc",
+    ))  # fmt: skip
+    meta, old = relink.relinked_meta(str(out))
+    assert old is None and meta == json.loads((out / "meta.json").read_text())
+    # The distances rebuilt under a new build id, same values: relinked, arrays kept.
+    (dist / "meta.json").write_text(json.dumps({**dmeta, "build_id": "d2"}))
+    valid_before = (out / "valid.npy").read_bytes()
+    meta, old = relink.relinked_meta(str(out))
+    assert old == "d1" and meta["eval_mask"]["distances"]["build_id"] == "d2"
+    assert meta["eval_mask"]["distances"]["relinked"]["from_build_id"] == "d1"
+    saved = json.loads((out / "meta.json").read_text())
+    assert saved["eval_mask"]["distances"]["build_id"] == "d1"  # not written yet
+    del (
+        meta["eval_mask"]["distances"]["build_id"],
+        meta["eval_mask"]["distances"]["relinked"],
+    )
+    del saved["eval_mask"]["distances"]["build_id"]
+    assert meta == saved  # nothing else changes
+    monkeypatch.setattr(sys, "argv", ["relink", str(out), "--write"])
+    assert relink.main() == 0
+    saved = json.loads((out / "meta.json").read_text())
+    assert saved["eval_mask"]["distances"]["build_id"] == "d2"
+    assert relink.relinked_meta(str(out))[1] is None
+    # Distances that would mask other rows: refused.
+    moved = values.copy()
+    moved[:, 1] = np.where(values[:, 1] < 5.0, 6.0, 1.0)
+    np.save(dist / f"{EVAL_DIST}.npy", moved)
+    with pytest.raises(ValueError, match="differs from the mask"):
+        relink.relinked_meta(str(out))
+    assert (out / "valid.npy").read_bytes() == valid_before
+
+
 # ------------------------------------------------------------------ the train module
 
 
@@ -532,17 +641,18 @@ def test_off_is_the_step_before_the_option(
     dist_dir: Path,
     key: str,
     highest_precision: None,  # noqa: F811
+    digest_threads: None,  # noqa: F811
 ) -> None:
     """Off: the step is bitwise the base commit's, with the row layer loaded or not."""
     p, g, t, q, _ = key.split(",")
     bucket = LeanBucket(int(p), int(g), int(t), int(q))
     module, batch = pheno_lean_module(compact_dir, bucket, tiny_model(False), **EXACT)
     assert not module.sup_mask_near_eval and module._sup_near is None
-    assert digest(module, batch) == GOLDEN_STEPS[key]
+    without_layer = digest(module, batch)
     module, batch = lean_module(compact_dir, dist_dir, bucket)
     assert f"row/{EVAL_DIST}" in batch.data.tensors()
     assert not any(n.startswith("sup_mask") for n in module._states[0].metric_names)
-    assert digest(module, batch) == GOLDEN_STEPS[key]
+    assert digest(module, batch) == without_layer == GOLDEN_STEPS[key]
 
 
 @pytest.mark.parametrize(

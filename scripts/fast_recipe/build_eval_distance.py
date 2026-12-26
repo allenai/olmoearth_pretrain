@@ -24,8 +24,10 @@ loader reads (``CompactSourceConfig.row_layers``)::
                             per-column counts within 1 / 2 / 5 / 10 / 25 km, argv, commit
 
 Distances up to ``--exact-km`` (default 25) are exact; beyond, each value is a lower bound
-that is itself above ``--exact-km`` (the centre distance minus both half-diagonals), so any
-threshold up to ``--exact-km`` reads the file exactly.
+that is itself above ``--exact-km`` (the centre distance, shrunk by the sphere-vs-ellipsoid
+slack, minus both half-diagonals), so any threshold up to ``--exact-km`` reads the file
+exactly. (Layers built before this slack, through 2026-12-26, overstate by up to ~0.07 km
+in a ~0.15 km shell just under ``--exact-km``: read them only up to ~24.8 km.)
 
 ``mask-side``: a copy of a side layer (e.g. ``fr_c32_osmlu``) whose ``valid.npy`` is False
 for every row within ``--km`` of the named evals' windows (``--evals``, from a
@@ -58,7 +60,8 @@ Distance. Candidate windows per row come from a k-d tree of window centres on th
 sphere: a window can be the nearest box only if its centre lies within ``d1 + H`` of the
 row's footprint centre (``d1`` the nearest centre distance, ``H`` the two half-diagonals),
 since the nearest box is at most ``d1`` away and a box at least its centre distance minus
-``H``. For each candidate the eval window's corners are projected into the row's UTM zone
+``H`` (both with ``SLACK_FRAC`` / ``SLACK_KM`` for the sphere's distances against the
+ground's). For each candidate the eval window's corners are projected into the row's UTM zone
 (their bounding box there: a slight over-estimate of a window from another zone, so the
 distance errs short), the closest points of the two axis-aligned boxes are found, and the
 distance between them is the WGS84 geodesic (pyproj ``Geod``) between their lon/lat.
@@ -72,13 +75,26 @@ import json
 import math
 import os
 import shutil
-import subprocess  # nosec B404 (git rev-parse only)
 import sys
 import time
 import uuid
 from typing import Any
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from build_common import (  # noqa: E402
+    PIXEL_M,
+    SAMPLE_PX,
+    box_lonlat,
+    chord_of_km,
+    git_commit,
+    grid_sample_xy,
+    km_of_chord,
+    save_json,
+    unit_xyz,
+)
 
 FAST = "/weka/dfive-default/josiah/fast_recipe"
 GRID = f"{FAST}/research/eurolu_data/h5_sample_grid.npz"
@@ -91,35 +107,17 @@ SOURCE_OSM = "osm_sampling_h5_20261219"
 SOURCE_EUCROP = "eurocrops_sampling"
 LAYER = "eval_dist_km"
 FORMAT_VERSION = 1
-SAMPLE_PX = 128  # H5 sample (subtile) side
-TILE_PX = 256  # rslearn grid tile side
-PIXEL_M = 10.0
 EXACT_KM = 25.0
-EARTH_KM = 6371.0088
-# Slack on the candidate radius for projection scale (UTM grid vs ground, < 0.2% in a
-# zone) and the sphere-vs-ellipsoid centre distances.
+# Slack on the candidate radius, the exact cut-off and the lower bound beyond it, for
+# projection scale (UTM grid vs ground, < 0.2% in a zone) and the sphere-vs-ellipsoid
+# centre distances (the geodesic up to ~0.56% shorter than the sphere's, N-S at the
+# equator).
 SLACK_FRAC = 0.01
 SLACK_KM = 0.05
 SUMMARY_KM = (1.0, 2.0, 5.0, 10.0, 25.0)
 
 
 # --------------------------------------------------------------------------- geometry
-
-
-def unit_xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """Points on the unit sphere."""
-    la, lo = np.radians(np.asarray(lat, float)), np.radians(np.asarray(lon, float))
-    return np.c_[np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)]
-
-
-def chord_of_km(km: np.ndarray | float) -> np.ndarray | float:
-    """Unit-sphere chord length of a great-circle distance in km."""
-    return 2.0 * np.sin(np.minimum(np.asarray(km, float) / EARTH_KM, math.pi) / 2.0)
-
-
-def km_of_chord(chord: np.ndarray) -> np.ndarray:
-    """Great-circle km of a unit-sphere chord length."""
-    return 2.0 * EARTH_KM * np.arcsin(np.clip(np.asarray(chord, float) / 2.0, 0.0, 1.0))
 
 
 def epsg_code(crs: str | int) -> int:
@@ -130,40 +128,6 @@ def epsg_code(crs: str | int) -> int:
     if not text.startswith("EPSG:"):
         raise ValueError(f"unsupported CRS {crs!r}")
     return int(text.split(":", 1)[1])
-
-
-def boxes_centre_lonlat(
-    epsg: np.ndarray, x0: np.ndarray, y0: np.ndarray, x1: np.ndarray, y1: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Lon/lat of the centres of pixel boxes ``[x0, x1] x [y0, y1]`` in their zones."""
-    from pyproj import Transformer
-
-    lon = np.zeros(len(epsg))
-    lat = np.zeros(len(epsg))
-    for e in np.unique(epsg):
-        m = epsg == e
-        tr = Transformer.from_crs(f"EPSG:{int(e)}", "EPSG:4326", always_xy=True)
-        lon[m], lat[m] = tr.transform(
-            (x0[m] + x1[m]) / 2.0 * PIXEL_M, -(y0[m] + y1[m]) / 2.0 * PIXEL_M
-        )
-    return lon, lat
-
-
-def boxes_corners_lonlat(
-    epsg: np.ndarray, x0: np.ndarray, y0: np.ndarray, x1: np.ndarray, y1: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """``[n, 4]`` lon/lat of the corners of pixel boxes in their zones."""
-    from pyproj import Transformer
-
-    n = len(epsg)
-    lon = np.zeros((n, 4))
-    lat = np.zeros((n, 4))
-    for e in np.unique(epsg):
-        m = epsg == e
-        tr = Transformer.from_crs(f"EPSG:{int(e)}", "EPSG:4326", always_xy=True)
-        for k, (xs, ys) in enumerate(((x0, y0), (x1, y0), (x0, y1), (x1, y1))):
-            lon[m, k], lat[m, k] = tr.transform(xs[m] * PIXEL_M, -ys[m] * PIXEL_M)
-    return lon, lat
 
 
 def box_gap_points(
@@ -231,18 +195,13 @@ def load_eval_windows(path: str) -> dict[str, dict[str, np.ndarray]]:
     for name, rows in raw.items():
         epsg = np.array([epsg_code(r[5]) for r in rows], np.int64)
         b = np.array([r[6] for r in rows], np.float64)  # x0, y0, x1, y1 (pixels)
-        lon, lat = boxes_centre_lonlat(epsg, b[:, 0], b[:, 1], b[:, 2], b[:, 3])
-        clon, clat = boxes_corners_lonlat(epsg, b[:, 0], b[:, 1], b[:, 2], b[:, 3])
         half_diag_km = (
             np.hypot(b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]) * PIXEL_M / 2.0 / 1000.0
         )
         out[name] = dict(
             epsg=epsg,
             bounds=b,
-            lon=lon,
-            lat=lat,
-            corners_lon=clon,
-            corners_lat=clat,
+            **box_lonlat(epsg, b[:, 0], b[:, 1], b[:, 2], b[:, 3]),
             half_diag_km=half_diag_km,
             split=np.array([str(r[4]) for r in rows]),
         )
@@ -272,10 +231,7 @@ def sample_footprints(
         g = np.load(grid_path)
         if len(g["epsg"]) != num_source:
             raise ValueError(f"{grid_path}: {len(g['epsg'])} samples, not {num_source}")
-        epsg = g["epsg"][si].astype(np.int64)
-        sub = g["sub"][si].astype(np.int64)
-        x0 = g["col"][si].astype(np.int64) * TILE_PX + (sub % 2) * SAMPLE_PX
-        y0 = g["row"][si].astype(np.int64) * TILE_PX + (sub // 2) * SAMPLE_PX
+        epsg, x0, y0 = grid_sample_xy(g, si)
         geometry = os.path.abspath(grid_path)
     elif SOURCE_EUCROP in source:
         c = np.load(candidates_path)
@@ -289,9 +245,14 @@ def sample_footprints(
         geometry = os.path.abspath(candidates_path)
     else:
         raise ValueError(f"{parent}: no sample geometry for source {source}")
-    lon, lat = boxes_centre_lonlat(epsg, x0, y0, x0 + SAMPLE_PX, y0 + SAMPLE_PX)
-    # The stored latlon is the sample's 256 px grid tile centre (osm_sampling) or the
-    # sample's own (EuroCrops): within ~0.9 km of the footprint centre either way.
+    centre = box_lonlat(epsg, x0, y0, x0 + SAMPLE_PX, y0 + SAMPLE_PX, corners=False)
+    lon, lat = centre["lon"], centre["lat"]
+    # The stored latlon is the sample's 256 px grid tile centre for both sources (the
+    # EuroCrops subtiles share it: build_eucrop.step_candidates checks that), so every
+    # footprint centre is ~0.905 km from it. This catches wrong tile or crop arithmetic,
+    # not a swapped sub%2 / sub//2 convention (also 0.905 km away): that convention was
+    # validated against the stored OSM building band (section 2.5 of
+    # research/eurolu_feasibility.md, fast-recipe folder).
     stored = np.load(os.path.join(parent, "index", "latlon.npy")).astype(np.float64)
     off_km = (
         np.hypot(stored[:, 0] - lat, (stored[:, 1] - lon) * np.cos(np.radians(lat)))
@@ -328,8 +289,11 @@ def nearest_box_km(
     tree = cKDTree(unit_xyz(win["lat"], win["lon"]))
     pts = unit_xyz(fp["lat"], fp["lon"])
     d1 = km_of_chord(tree.query(pts, k=1)[0])
-    out = np.maximum(d1 - reach_extra, 0.0)  # lower bound everywhere
-    close = np.flatnonzero(d1 <= exact_km + reach_extra)
+    # d1 is a spherical distance: the ground (geodesic) one can be up to ~0.6% shorter
+    # (N-S near the equator), so both the lower bound and the exact cut-off carry the
+    # slack; every row below exact_km is then computed exactly.
+    out = np.maximum((d1 - SLACK_KM) / (1 + SLACK_FRAC) - reach_extra, 0.0)
+    close = np.flatnonzero(d1 <= (exact_km + reach_extra) * (1 + SLACK_FRAC) + SLACK_KM)
     stats: dict[str, Any] = {"rows_exact": len(close), "pairs": 0}
     if not len(close):
         return out.astype(np.float32), stats
@@ -352,29 +316,6 @@ def nearest_box_km(
     if not np.isfinite(out).all():
         raise RuntimeError("a row near an eval got no candidate window")
     return out.astype(np.float32), stats
-
-
-def git_commit(override: str | None = None) -> str:
-    """``override``, else the repo commit this script runs from (``unknown`` outside one)."""
-    if override:
-        return override
-    try:
-        return subprocess.run(  # nosec B603 B607
-            ["git", "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
-
-
-def save_json(path: str, obj: Any) -> None:
-    """Write JSON (indented)."""
-    with open(path, "w") as f:
-        json.dump(obj, f, indent=1)
-        f.write("\n")
 
 
 def new_out_dir(path: str) -> None:
@@ -451,7 +392,8 @@ def step_distances(args: argparse.Namespace) -> None:
                 "WGS84 geodesic between the closest points of the row's 128 px H5 "
                 "sample footprint (its UTM zone, 10 m pixels) and the eval window's "
                 "bounding box in that zone; exact up to exact_below_km, beyond a lower "
-                "bound above it (centre distance minus both half-diagonals)"
+                "bound above it (spherical centre distance shrunk by the slack "
+                f"(d - {SLACK_KM}) / (1 + {SLACK_FRAC}), minus both half-diagonals)"
             ),
             "footprint": {
                 "source": str(fp["source"]),
@@ -591,19 +533,27 @@ def link_or_copy(src: str, dst: str) -> str:
 
 
 def near_rows(dist_dir: str, evals: list[str], km: float) -> tuple[np.ndarray, dict]:
-    """Rows within ``km`` of any of ``evals``' windows, from a ``distances`` directory."""
+    """Rows within ``km`` of any of ``evals``' windows, from a ``distances`` directory.
+
+    The train side's rule (:mod:`olmoearth_pretrain.train.lean.eval_mask`, imported
+    here so the two cannot drift): the evals' columns within the layer's exact range,
+    and a row whose distance is unknown (``valid.npy`` False) counts as near.
+    """
+    import torch
+
+    from olmoearth_pretrain.train.lean.eval_mask import near_eval_rows, resolve_columns
+
     with open(os.path.join(dist_dir, "meta.json")) as f:
         meta = json.load(f)
-    missing = sorted(set(evals) - set(meta["columns"]))
-    if missing:
-        raise ValueError(f"{dist_dir} has no column for {missing}")
-    if km > float(meta["exact_below_km"]):
-        raise ValueError(
-            f"{km} km is beyond the exact range of {dist_dir} ({meta['exact_below_km']})"
-        )
-    dist = np.load(os.path.join(dist_dir, f"{LAYER}.npy"), mmap_mode="r")
-    cols = [meta["columns"].index(e) for e in evals]
-    return (np.asarray(dist[:, cols]) < km).any(axis=1), meta
+    (cols,) = resolve_columns({LAYER: {"evals": evals, "km": km}}, [meta]).values()
+    dist = np.load(os.path.join(dist_dir, f"{LAYER}.npy"))
+    valid = np.load(os.path.join(dist_dir, "valid.npy"))
+    if valid.shape != (dist.shape[0],) or valid.dtype != bool:
+        raise ValueError(f"{dist_dir}/valid.npy: {valid.dtype} {valid.shape}")
+    near = near_eval_rows(
+        torch.from_numpy(dist), torch.from_numpy(valid), torch.tensor(cols), km
+    )
+    return near.numpy(), meta
 
 
 def step_mask_side(args: argparse.Namespace) -> None:
