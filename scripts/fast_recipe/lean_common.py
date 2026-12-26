@@ -240,6 +240,19 @@ the term weights), ``eucrop/loss_fine_unweighted``, ``eucrop/acc_fine``,
 ``eucrop/acc_coarse``, ``eucrop/valid_rows`` and ``eucrop/valid_frac``. Without
 extra-rows sets (or ``FR_EUCROP_DIR``) the run is refused.
 
+Supervision targets treated as missing near eval windows (default off;
+``LeanLatentMIMTrainModuleConfig.sup_mask_near_eval``,
+:mod:`olmoearth_pretrain.train.lean.eval_mask`, "WCm" of the tropics report):
+``FR_SUP_MASK_NEAR_EVAL="<modality>:<km>[@<eval>[+<eval>...]][,...]"`` (e.g.
+``worldcereal:5``; evals default ``africa_crop_mask+ethiopia_crops``) reads the
+``eval_dist_km`` row layer with every set (``<set>_evaldist``, from
+``build_eval_distance.py distances``: km from each row's 128 px sample footprint to the
+nearest window of each eval, all splits; the main, wide and extra-rows sets alike) and
+makes the modality's supervision target missing in the rows within ``km`` of any of the
+evals' windows. ``FR_SUP_MASK_NEAR_EVAL_SCOPE``: ``head`` (default: only the supervision
+head's target) or ``all`` (the modality is missing in those rows for the whole step, its
+decode-only map target too). The step logs ``sup_mask/<modality>_rows``.
+
 Two masked views per sample (default off; see :func:`view_settings` and
 ``research/two_view.md``): ``FR_LEAN_VIEWS`` (1 or 2), ``FR_LEAN_CONTRAST``
 (``instance`` | ``dense`` | ``none``; with 2 views the default is ``instance``, and
@@ -275,6 +288,10 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
 )
 from olmoearth_pretrain.train.lean.envctx import ENVCTX, KOPPEN  # noqa: E402
 from olmoearth_pretrain.train.lean.eucrop import EUCROP  # noqa: E402
+from olmoearth_pretrain.train.lean.eval_mask import (  # noqa: E402
+    EVAL_DIST,
+    parse_spec,
+)
 from olmoearth_pretrain.train.lean.osm_landuse import OSM_LANDUSE  # noqa: E402
 from olmoearth_pretrain.train.loss import LossConfig  # noqa: E402
 from olmoearth_pretrain.train.train_module.latent_mim import (  # noqa: E402
@@ -394,6 +411,31 @@ def envctx_row_layers(compact_dir: str, env: str) -> dict[str, str] | None:
     return layers
 
 
+def sup_mask_spec() -> dict[str, dict[str, Any]] | None:
+    """``FR_SUP_MASK_NEAR_EVAL`` (with ``FR_SUP_MASK_NEAR_EVAL_SCOPE``), None if unset."""
+    raw = os.environ.get("FR_SUP_MASK_NEAR_EVAL", "").strip()
+    if rc.env_is_off(raw):
+        return None
+    scope = os.environ.get("FR_SUP_MASK_NEAR_EVAL_SCOPE", "").strip() or "head"
+    return parse_spec(raw, scope) or None
+
+
+def eval_dist_row_layers(compact_dir: str) -> dict[str, str] | None:
+    """``{"eval_dist_km": <compact_dir>_evaldist}`` with ``FR_SUP_MASK_NEAR_EVAL``, else None."""
+    if sup_mask_spec() is None:
+        return None
+    return {EVAL_DIST: os.path.normpath(compact_dir) + "_evaldist"}
+
+
+def row_layers(compact_dir: str, envctx_env: str) -> dict[str, str] | None:
+    """The set's row layers (climate context, eval distances), None without any."""
+    layers = {
+        **(envctx_row_layers(compact_dir, envctx_env) or {}),
+        **(eval_dist_row_layers(compact_dir) or {}),
+    }
+    return layers or None
+
+
 def eucrop_side_layers(compact_dir: str, env: str | None) -> dict[str, str] | None:
     """``{"eucrop": <side dir>}`` for a set with ``FR_EUCROP`` on, else None.
 
@@ -464,6 +506,7 @@ def build_extra_row_sources(
                 **ram_load_settings(),
                 **local_cache_settings(),
                 side_layers=eucrop_side_layers(path, None),
+                row_layers=eval_dist_row_layers(path),
             )
             shares[key] = share
     return sources, shares
@@ -480,7 +523,7 @@ def build_dataset_config(common: CommonComponents) -> CompactSourceConfig:
         **ram_load_settings(),
         **local_cache_settings(),
         side_layers=side_layers(COMPACT_DIR, "FR_OSM_LANDUSE_DIR", "FR_EUCROP_DIR"),
-        row_layers=envctx_row_layers(COMPACT_DIR, "FR_ENVCTX_DIR"),
+        row_layers=row_layers(COMPACT_DIR, "FR_ENVCTX_DIR"),
     )
 
 
@@ -506,7 +549,7 @@ def build_extra_sources(
             side_layers=side_layers(
                 COMPACT_DIR_WIDE, "FR_OSM_LANDUSE_DIR_WIDE", "FR_EUCROP_DIR_WIDE"
             ),
-            row_layers=envctx_row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
+            row_layers=row_layers(COMPACT_DIR_WIDE, "FR_ENVCTX_DIR_WIDE"),
         )
     }
 
@@ -707,6 +750,7 @@ def build_train_module_config(
         **osm_landuse_settings(),
         **envctx_settings(),
         **eucrop_settings(),
+        sup_mask_near_eval=sup_mask_spec(),
     )
     config.optim_config.lr = lr
     config.optim_config = rc.optim_config(config.optim_config, optimizer)

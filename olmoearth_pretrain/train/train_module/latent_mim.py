@@ -667,6 +667,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         """
         return batch.unmask()
 
+    def _supervision_targets(
+        self, batch: MaskedOlmoEarthSample
+    ) -> MaskedOlmoEarthSample:
+        """The batch the supervision heads' losses read their targets from (the batch).
+
+        One method, so a subclass can change what only the supervision losses see.
+        """
+        return batch
+
     def _unused_token_skips(
         self, batch: MaskedOlmoEarthSample, patch_size: int
     ) -> tuple[
@@ -788,7 +797,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 ):
                     sup_loss, per_modality_losses = compute_supervision_loss(
                         supervision_preds,
-                        batch,
+                        self._supervision_targets(batch),
                         self.model.supervision_head,
                     )
                     loss = loss + sup_loss

@@ -204,6 +204,20 @@ fine class). Steps without labels log 0 losses and accuracies: over a window use
 sum(eucrop/px_<...>)``, or the steps flagged ``eucrop/labelled``. The head is
 training-only. With the option off the step is exactly the
 one before it existed.
+
+Opt-in supervision targets treated as missing near eval windows (``sup_mask_near_eval``,
+default None; recipes: ``FR_SUP_MASK_NEAR_EVAL``; :mod:`~olmoearth_pretrain.train.lean.eval_mask`,
+"WCm" of ``research/v2_levers/tropics/report.md``): every loader source carries the
+``eval_dist_km`` row layer (``scripts/fast_recipe/build_eval_distance.py``: km from each
+row's 128 px sample footprint to the nearest window of each eval, all splits), and for
+each named supervision modality the step marks the rows within its ``km`` of any of its
+evals' windows (rows of unknown distance too). Scope ``head``: the supervision heads'
+loss reads that modality's target as ``MISSING_VALUE`` in those rows (no loss, no
+``pos_weight`` count; :meth:`_supervision_targets`), everything else as before. Scope
+``all``: the modality's ``present`` flag is off in those rows before the batch is
+assembled, so its decode-only map tokens are missing too. The step logs
+``sup_mask/<modality>_rows``, the share of its rows masked. Static shapes, no host sync,
+no random draw. With the option off the step is exactly the one before it existed.
 """
 
 from __future__ import annotations
@@ -255,6 +269,13 @@ from olmoearth_pretrain.train.lean.eucrop import (
     split_logits,
 )
 from olmoearth_pretrain.train.lean.eucrop import head_dim as eucrop_head_dim
+from olmoearth_pretrain.train.lean.eval_mask import (
+    EVAL_DIST,
+    check_spec,
+    mask_rows,
+    near_eval_rows,
+    resolve_columns,
+)
 from olmoearth_pretrain.train.lean.gpu_batch import (
     CLOUD_SNOW_BANDS,
     DEC,
@@ -592,6 +613,14 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             the class-balance weights; None: every class 1.
         eucrop_class_balance: Class-balance power (``class_balance_weights``; 0: off).
         eucrop_class_balance_cap: Largest class weight (in units of the mean).
+        sup_mask_near_eval: Supervision targets treated as missing near eval windows
+            (changes training; default None: off; see the module docstring and
+            :mod:`~olmoearth_pretrain.train.lean.eval_mask`): ``{modality: {"km": km,
+            "evals": [eval, ...], "scope": "head" | "all"}}`` for supervision head
+            modalities (e.g. ``{"worldcereal": {"km": 5.0, "evals":
+            ["africa_crop_mask", "ethiopia_crops"], "scope": "head"}}``). Needs every
+            loader source with the ``eval_dist_km`` row layer (the recipes'
+            ``FR_SUP_MASK_NEAR_EVAL`` sets both); one view only.
 
     Gradient accumulation is set on the loader (``LeanDataLoaderConfig.grad_accum_steps``;
     see the module docstring); with it, ``rank_microbatch_size`` must be the loader's
@@ -646,6 +675,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     eucrop_stats: str | None = None
     eucrop_class_balance: float = DEFAULT_CLASS_BALANCE
     eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP
+    sup_mask_near_eval: dict[str, dict[str, Any]] | None = None
 
     def build(
         self,
@@ -753,6 +783,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         eucrop_stats: str | None = None,
         eucrop_class_balance: float = DEFAULT_CLASS_BALANCE,
         eucrop_class_balance_cap: float | None = DEFAULT_CLASS_BALANCE_CAP,
+        sup_mask_near_eval: dict[str, dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize; see :class:`LeanLatentMIMTrainModuleConfig`."""
@@ -884,6 +915,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             eucrop_class_balance,
             eucrop_class_balance_cap,
             unsupported={"num_views=2": num_views != 1},
+        )
+        self._init_sup_mask(
+            sup_mask_near_eval, unsupported={"num_views=2": num_views != 1}
         )
         if glue_rewrites:
             self._enable_glue_rewrites()
@@ -1234,6 +1268,30 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             f"{coarse_w.min():.2f}..{coarse_w.max():.2f}"
         )
 
+    def _init_sup_mask(
+        self,
+        spec: dict[str, dict[str, Any]] | None,
+        unsupported: dict[str, bool],
+    ) -> None:
+        """Check the near-eval supervision mask settings (columns: at attach)."""
+        self.sup_mask_near_eval: dict[str, dict[str, Any]] = {}
+        # Per masked modality: its evals' columns of the row layer (attach_lean_loader).
+        self._sup_mask_columns: dict[str, Tensor] = {}
+        # The step's head-scope rows to mask, per modality (see _supervision_targets).
+        self._sup_near: dict[str, Tensor] | None = None
+        if not spec:
+            return
+        head = self.model.supervision_head
+        if head is None:
+            raise ValueError("sup_mask_near_eval needs the model's supervision heads")
+        for name, bad in unsupported.items():
+            if bad:
+                raise ValueError(
+                    f"the near-eval supervision mask does not support {name}"
+                )
+        self.sup_mask_near_eval = check_spec(spec, list(head.modality_configs))
+        logger.info(f"near-eval supervision mask: {self.sup_mask_near_eval}")
+
     def _enable_compile_glue(self) -> None:
         """``compile_glue``: opaque block stacks and eager draws, then compile the rest."""
         opaque = 0
@@ -1500,7 +1558,41 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 f"{[src.compact_dir for src in labelled]}; every other source's rows "
                 "are invalid"
             )
+        if self.sup_mask_near_eval:
+            self._attach_sup_mask(loader, assembler)
         self._loader = loader
+
+    def _attach_sup_mask(
+        self, loader: LeanDataLoader, assembler: GpuBatchAssembler
+    ) -> None:
+        """Resolve the near-eval mask's columns; every source must carry the layer."""
+        lacking = [
+            src.compact_dir for src in loader.sources() if EVAL_DIST not in src.row_meta
+        ]
+        if lacking:
+            raise ValueError(
+                f"sup_mask_near_eval needs every loader source with the {EVAL_DIST!r} "
+                f"row layer (CompactSourceConfig.row_layers; recipes: "
+                f"FR_SUP_MASK_NEAR_EVAL sets it); missing in {lacking}"
+            )
+        columns = resolve_columns(
+            self.sup_mask_near_eval,
+            [src.row_meta[EVAL_DIST] for src in loader.sources()],
+        )
+        for name, entry in self.sup_mask_near_eval.items():
+            if entry["scope"] == "all" and name not in assembler.static:
+                raise ValueError(
+                    f"near-eval mask scope 'all' needs a single-timestep modality; "
+                    f"{name!r} is not one of {assembler.static}"
+                )
+        self._sup_mask_columns = {
+            name: torch.tensor(cols, dtype=torch.long, device=self.device)
+            for name, cols in columns.items()
+        }
+        logger.info(
+            f"near-eval supervision mask: columns {columns} of {EVAL_DIST!r} in "
+            f"{[src.compact_dir for src in loader.sources()]}"
+        )
 
     def _set_grad_accum_steps(self, loader: LeanDataLoader) -> None:
         """Take the loader's microbatches per step (fixed once a step is captured)."""
@@ -1892,6 +1984,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         bucket = state.bucket
         inputs = state.inputs
         raw = {k[4:]: v for k, v in inputs.items() if k.startswith("raw/")}
+        near = self._near_eval_rows(inputs) if self.sup_mask_near_eval else None
+        present = inputs["present"]
+        if near is not None:
+            present = self._present_without_near(present, near)
         # One view: the call (and so the compiled assembly) exactly as before views; a
         # bucket without all_sensors: as before that option.
         views: dict[str, Any] = (
@@ -1907,7 +2003,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 inputs["col0"],
                 inputs["slots"],
                 inputs["valid_mt"],
-                inputs["present"],
+                present,
                 inputs["timestamps"],
                 patch_size=bucket.patch_size,
                 grid=bucket.grid,
@@ -1920,7 +2016,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 inputs["col0"],
                 inputs["slots"],
                 inputs["valid_mt"],
-                inputs["present"],
+                present,
                 inputs["timestamps"],
                 patch_size=bucket.patch_size,
                 grid=bucket.grid,
@@ -1936,6 +2032,12 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         ]
         self._active_bounds = state.bounds
         self._token_kinds = kinds
+        if near is not None:
+            self._sup_near = {
+                name: rows
+                for name, rows in near.items()
+                if self.sup_mask_near_eval[name]["scope"] == "head"
+            }
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
             if self.sdpa_backends is not None and self.device.type == "cuda"
@@ -1967,6 +2069,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         finally:
             self._active_bounds = None
             self._token_kinds = None
+            self._sup_near = None
         metrics: dict[str, Tensor] = {f"train/{self.total_loss_name}": loss.detach()}
         if reg_term is not None:
             loss = loss + reg_term
@@ -1990,6 +2093,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 metrics[key] = value.detach()
         if s2_only is not None:
             metrics["lean/encoder_s2_only"] = s2_only
+        for name, rows in (near or {}).items():
+            metrics[f"sup_mask/{name}_rows"] = rows.float().mean()
         loss_stats, self._loss_stats = self._loss_stats, None
         for key, value in (loss_stats or {}).items():
             metrics[key] = value.detach()
@@ -2014,6 +2119,46 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             state.out = torch.zeros_like(values)
             state.metric_names = list(metrics)
         state.out.copy_(values)
+
+    def _near_eval_rows(self, inputs: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Per masked modality, the step's ``[B]`` rows near its evals' windows."""
+        dist = inputs[f"row/{EVAL_DIST}"]
+        valid = inputs[f"row_valid/{EVAL_DIST}"]
+        return {
+            name: near_eval_rows(dist, valid, self._sup_mask_columns[name], entry["km"])
+            for name, entry in self.sup_mask_near_eval.items()
+        }
+
+    def _present_without_near(self, present: Tensor, near: dict[str, Tensor]) -> Tensor:
+        """``present`` with the scope-``all`` modalities off in their near rows."""
+        assert self._assembler is not None
+        static = self._assembler.static
+        drop = [
+            (static.index(name), rows)
+            for name, rows in near.items()
+            if self.sup_mask_near_eval[name]["scope"] == "all"
+        ]
+        if not drop:
+            return present
+        keep = torch.ones_like(present)
+        for column, rows in drop:
+            keep[:, column] = ~rows
+        return present & keep
+
+    def _supervision_targets(
+        self, batch: MaskedOlmoEarthSample
+    ) -> MaskedOlmoEarthSample:
+        """The batch, with the near-eval rows' head-scope targets ``MISSING_VALUE``."""
+        near = self._sup_near
+        if not near:
+            return batch
+        updates = {
+            name: mask_rows(getattr(batch, name), rows)
+            for name, rows in near.items()
+            if getattr(batch, name, None) is not None
+        }
+        # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+        return type(batch)(**{**batch._asdict(), **updates})
 
     def _pheno_targets(
         self,
