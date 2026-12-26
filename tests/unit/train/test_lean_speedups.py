@@ -53,6 +53,21 @@ def highest_precision() -> Any:
     torch.set_float32_matmul_precision(precision)
 
 
+# Intra-op threads of the golden step digests: CPU reductions split by the thread count,
+# so the bits depend on it (not on the machine's cores). Pinned, so the goldens hold
+# under any OMP_NUM_THREADS cap (as test_lean_decunused.DIGEST_THREADS).
+DIGEST_THREADS = 4
+
+
+@pytest.fixture
+def digest_threads() -> Any:
+    """:data:`DIGEST_THREADS` intra-op threads for the test (then restored)."""
+    threads = torch.get_num_threads()
+    torch.set_num_threads(DIGEST_THREADS)
+    yield
+    torch.set_num_threads(threads)
+
+
 # ------------------------------------------------------------------ bounds
 
 

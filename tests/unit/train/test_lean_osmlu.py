@@ -47,8 +47,9 @@ from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixtur
 from tests.unit.train.test_lean_pheno import EXACT
 from tests.unit.train.test_lean_pheno import lean_module as pheno_lean_module
 from tests.unit.train.test_lean_pheno import tiny_model as pheno_tiny_model
-from tests.unit.train.test_lean_speedups import (
-    highest_precision,  # noqa: F401  (fixture)
+from tests.unit.train.test_lean_speedups import (  # noqa: F401  (fixtures)
+    digest_threads,
+    highest_precision,
     step,
 )
 from tests.unit.train.test_lean_startup import (
@@ -72,13 +73,14 @@ NATURAL_EARTH = EUROLU_DATA / "naturalearth" / "ne_10m_admin_0_countries.shp"
 # the tiny model, from the code before the option existed (commit a6846b27b, the
 # josiah/fast-recipe head this branch starts from): the plain step and the step with
 # the phenology target, per bucket (patch size, grid, timesteps, query patch size).
+# With test_lean_speedups.DIGEST_THREADS (4) intra-op threads and full fp32 matmuls.
 GOLDEN_STEPS = {
-    "2,3,5,1,plain": "23a6764d113b007f",
-    "2,3,5,1,pheno": "62a10b0ce8ee8858",
-    "1,4,3,1,plain": "9b93cb33d4dd963a",
-    "1,4,3,1,pheno": "bea7c43ad52c6c9f",
-    "4,2,6,2,plain": "6b3fe4e43fa2cc82",
-    "4,2,6,2,pheno": "93f709be4b6992d1",
+    "2,3,5,1,plain": "e39bbf17dde10952",
+    "2,3,5,1,pheno": "8a7efcbefd4516b9",
+    "1,4,3,1,plain": "05a4e1637e93f65a",
+    "1,4,3,1,pheno": "c58d18667d21f79c",
+    "4,2,6,2,plain": "db81d9133f044f69",
+    "4,2,6,2,pheno": "1fb65e7a9d5d13ee",
 }
 WIDE_CROP = 16
 WIDE_ROWS = 40
@@ -587,6 +589,7 @@ def test_off_is_the_step_before_the_option(
     compact_dir: Path,  # noqa: F811
     key: str,
     highest_precision: None,  # noqa: F811
+    digest_threads: None,  # noqa: F811
 ) -> None:
     """Off: the step (metrics, values, gradients) is bitwise the base commit's."""
     p, g, t, q, kind = key.split(",")

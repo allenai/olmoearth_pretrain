@@ -57,8 +57,9 @@ from tests.unit.train.test_lean_osmlu import wide_loader as osmlu_wide_loader
 from tests.unit.train.test_lean_pheno import EXACT
 from tests.unit.train.test_lean_pheno import lean_module as pheno_lean_module
 from tests.unit.train.test_lean_pheno import tiny_model as pheno_tiny_model
-from tests.unit.train.test_lean_speedups import (
-    highest_precision,  # noqa: F401  (fixture)
+from tests.unit.train.test_lean_speedups import (  # noqa: F401  (fixtures)
+    digest_threads,
+    highest_precision,
     step,
 )
 
@@ -74,17 +75,18 @@ DATASETS = Path("/weka/dfive-default/josiah/fast_recipe/datasets")
 # and of every batch of the osmlu side-layer loader with a 16 px wide source, from the
 # code before the option existed (commit 753656e5a, the josiah/fast-recipe head this
 # branch starts from; scratch script goldens.py of the EUCROP build): plain, with the
-# phenology target, with the OSM land-use term (heads perturbed), per bucket.
+# phenology target, with the OSM land-use term (heads perturbed), per bucket. The
+# steps with test_lean_speedups.DIGEST_THREADS (4) intra-op threads, full fp32 matmuls.
 GOLDEN_STEPS = {
-    "2,3,5,1,plain": "23a6764d113b007f",
-    "2,3,5,1,pheno": "62a10b0ce8ee8858",
-    "2,3,5,1,osmlu": "c9ce8eeca92a0b03",
-    "1,4,3,1,plain": "9b93cb33d4dd963a",
-    "1,4,3,1,pheno": "bea7c43ad52c6c9f",
-    "1,4,3,1,osmlu": "5c63c9c303af43b4",
-    "4,2,6,2,plain": "6b3fe4e43fa2cc82",
-    "4,2,6,2,pheno": "93f709be4b6992d1",
-    "4,2,6,2,osmlu": "969d621b2d1ba182",
+    "2,3,5,1,plain": "e39bbf17dde10952",
+    "2,3,5,1,pheno": "8a7efcbefd4516b9",
+    "2,3,5,1,osmlu": "cd6467e83a1bd708",
+    "1,4,3,1,plain": "05a4e1637e93f65a",
+    "1,4,3,1,pheno": "c58d18667d21f79c",
+    "1,4,3,1,osmlu": "c28c418abee64a75",
+    "4,2,6,2,plain": "db81d9133f044f69",
+    "4,2,6,2,pheno": "1fb65e7a9d5d13ee",
+    "4,2,6,2,osmlu": "1d5454d503dd1a87",
 }
 GOLDEN_WIDE_LOADER = "6fb9ec450524fc05"
 EC_ROWS = 30
@@ -700,6 +702,7 @@ def test_off_is_the_step_before_the_option(
     side_dir: Path,  # noqa: F811
     key: str,
     highest_precision: None,  # noqa: F811
+    digest_threads: None,  # noqa: F811
 ) -> None:
     """Off: the step (metrics, values, gradients) is bitwise the base commit's."""
     p, g, t, q, kind = key.split(",")

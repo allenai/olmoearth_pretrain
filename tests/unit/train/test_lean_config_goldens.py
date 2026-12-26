@@ -6,8 +6,8 @@ loader by the recipe builders themselves (``recipe_common`` / ``lean_common`` /
 ``lean_v13_small``), on the real compact sets and statistics on Weka (skipped without
 them). One step per chosen bucket (and, with extra rows, per drawn source) on the CPU:
 eager (no per-block or glue compile, no CUDA graphs: the GPU-only flags fall back to
-their CPU paths), fp32 without autocast, full fp32 matmuls, the default intra-op
-threads. The digest covers the metric names and values and every named gradient, so a
+their CPU paths), fp32 without autocast, full fp32 matmuls, :data:`DIGEST_THREADS`
+intra-op threads. The digest covers the metric names and values and every named gradient, so a
 refactor that keeps these digests keeps the configurations' training numerics.
 
 ``python -m tests.unit.train.test_lean_config_goldens [--json DIR]`` prints the digests
@@ -123,37 +123,41 @@ ADDED_METRICS: tuple[str, ...] = (
     "eucrop/px_coarse",
 )
 
-# Digests from the code before the cleanup (josiah/fast-recipe at 3bf12be30), default
-# intra-op threads of the hammond CPU node: CPU reductions split by the thread count, so
-# another machine may need its own capture (``python -m`` this file on the old commit).
+# Intra-op threads of the digests: CPU reductions split by the thread count, so the bits
+# depend on it (not on the machine's cores); pinned, so the goldens hold under any
+# OMP_NUM_THREADS cap.
+DIGEST_THREADS = 4
+
+# Digests from the code before the cleanup (josiah/fast-recipe at 3bf12be30), with
+# DIGEST_THREADS intra-op threads (``python -m`` this file on the old commit).
 GOLDEN: dict[str, str] = {
-    "C0/ps1_g4_t12_q1": "ba09addb0673c27c",
-    "C0/ps4_g16_t2_q4_f0.25@wide": "8ce3597e051f3058",
-    "C0/ps3_g8_t6_q3": "2d59c44a32a02248",
-    "C0h12/ps1_g4_t12_q1": "bee0e0d2e5f0f76e",
-    "C0h12/ps4_g16_t2_q4_f0.25@wide": "74df87af27116e60",
-    "C0h12/ps3_g8_t6_q3": "b8d0f77eb53c5f99",
-    "C0h12_heads/ps1_g4_t12_q1+main": "c8a7e5671b7539c0",
-    "C0h12_heads/ps1_g4_t12_q1+extra": "339eabf0569cc828",
-    "C0h12_heads/ps4_g16_t2_q4_f0.25@wide+main": "b43a4163e8278b68",
-    "C0h12_heads/ps4_g16_t2_q4_f0.25@wide+extra": "ce1f029a49e70203",
-    "C0_decunused/ps1_g4_t12_q1": "d3992f37638fa503",
-    "C0_decunused/ps4_g16_t2_q4_f0.25@wide": "a84282f6692ace8c",
-    "C0_decunused/ps3_g8_t6_q3": "206b6e2052713ea5",
-    "C0_all3l/ps1_g4_t12_q1": "ba09addb0673c27c",
-    "C0_all3l/ps1_g4_t12_q1_f0.6_all": "235748cf9c40a4c0",
-    "C0_all3l/ps4_g4_t12_q4_f0.6_all": "b9bb37fdaf4d8c30",
+    "C0/ps1_g4_t12_q1": "c6f9d059db29bbc4",
+    "C0/ps4_g16_t2_q4_f0.25@wide": "b2b555ed0e291bc9",
+    "C0/ps3_g8_t6_q3": "d731a4220ed5378c",
+    "C0h12/ps1_g4_t12_q1": "8de268804c7ebefd",
+    "C0h12/ps4_g16_t2_q4_f0.25@wide": "f84a58880a45e744",
+    "C0h12/ps3_g8_t6_q3": "c440f927ea10ad99",
+    "C0h12_heads/ps1_g4_t12_q1+main": "af25d4e2c5ac57f4",
+    "C0h12_heads/ps1_g4_t12_q1+extra": "75b05a809e24b341",
+    "C0h12_heads/ps4_g16_t2_q4_f0.25@wide+main": "d8882d8c5b93d35d",
+    "C0h12_heads/ps4_g16_t2_q4_f0.25@wide+extra": "4396ab835d5a429a",
+    "C0_decunused/ps1_g4_t12_q1": "3706b1a73231b934",
+    "C0_decunused/ps4_g16_t2_q4_f0.25@wide": "8289b8bfbc8dfcd3",
+    "C0_decunused/ps3_g8_t6_q3": "0e662d3d09b867c2",
+    "C0_all3l/ps1_g4_t12_q1": "c6f9d059db29bbc4",
+    "C0_all3l/ps1_g4_t12_q1_f0.6_all": "76f2a3681e2d12b5",
+    "C0_all3l/ps4_g4_t12_q4_f0.6_all": "1b6d019996ab3304",
 }
 # The same with the configurations' compiled glue (Inductor on the CPU; one case per
 # configuration, ~1-2.5 min each with a cold cache): a refactor that changes the traced
 # graphs shows here even where the eager steps agree.
 GOLDEN_COMPILED: dict[str, str] = {
-    "C0/ps1_g4_t12_q1": "4ec9d3e13227b0e0",
-    "C0h12/ps1_g4_t12_q1": "9e446119e6225cbb",
-    "C0h12_heads/ps1_g4_t12_q1+main": "48ec0da5d4bf9243",
-    "C0h12_heads/ps1_g4_t12_q1+extra": "da80f5c83b6956aa",
-    "C0_decunused/ps1_g4_t12_q1": "1e23d9c96b2ddf83",
-    "C0_all3l/ps1_g4_t12_q1_f0.6_all": "9358c2a1a0be8285",
+    "C0/ps1_g4_t12_q1": "33813b6a0cd8de5e",
+    "C0h12/ps1_g4_t12_q1": "e34267cf8772a6af",
+    "C0h12_heads/ps1_g4_t12_q1+main": "394296bfaa427ced",
+    "C0h12_heads/ps1_g4_t12_q1+extra": "d9e399ca2bfbc312",
+    "C0_decunused/ps1_g4_t12_q1": "2c34c38f9ce2548a",
+    "C0_all3l/ps1_g4_t12_q1_f0.6_all": "c455006e980c2764",
 }
 
 
@@ -302,21 +306,26 @@ def config_records(
 ) -> dict[str, dict[str, Any]]:
     """The cases of a configuration (default: all): ``{case: record}``."""
     precision = torch.get_float32_matmul_precision()
+    threads = torch.get_num_threads()
+    torch.set_num_threads(DIGEST_THREADS)
     out = {}
-    with recipe_env(CONFIGS[config]):
-        module, loader = build(config, compile_glue)
-        try:
-            # After the build: the recipe imports set "medium" (bf16 CPU GEMMs).
-            torch.set_float32_matmul_precision("highest")
-            for case in cases or CASES[config]:
-                index, step = find_step(loader, case)
-                module._state(index)
-                batch = loader._make_batch(step)
-                out[case] = step_record(module, batch, index)
-        finally:
-            torch.set_float32_matmul_precision(precision)
-            for source in loader.sources():
-                source.close()
+    try:
+        with recipe_env(CONFIGS[config]):
+            module, loader = build(config, compile_glue)
+            try:
+                # After the build: the recipe imports set "medium" (bf16 CPU GEMMs).
+                torch.set_float32_matmul_precision("highest")
+                for case in cases or CASES[config]:
+                    index, step = find_step(loader, case)
+                    module._state(index)
+                    batch = loader._make_batch(step)
+                    out[case] = step_record(module, batch, index)
+            finally:
+                torch.set_float32_matmul_precision(precision)
+                for source in loader.sources():
+                    source.close()
+    finally:
+        torch.set_num_threads(threads)
     return out
 
 
