@@ -505,12 +505,14 @@ def token_bounds(
     every valid token at ``ceil(n_t * encode_ratio)`` (encode) or the remaining (decode)
     of its ``n_t`` present timesteps; decode-only modalities decode every valid token.
 
-    An ``all_sensors`` bucket's samples can also be masked with every band set at once:
-    each multitemporal band set encodes at the ``ceil(n_t * encode_ratio)`` encoded
-    timesteps and decodes at the others, each single-timestep one is random-filled in
-    the encode role. Its bounds are the larger of those and the rules above (samples
-    with data at one timestep follow them). The per-band-set and per-modality bounds are
-    unchanged: they already allow every band set its largest share.
+    An ``all_sensors`` bucket (``t >= 2``) masks every sample with data at two or more
+    timesteps with every band set at once: each multitemporal band set encodes at the
+    ``ceil(n_t * encode_ratio)`` encoded timesteps and decodes at the others, each
+    single-timestep one is random-filled in the encode role. Only its samples with data
+    at one timestep follow the rules above, and those have at most ``grid^2`` valid
+    tokens per band set, so the rules are applied at one timestep there. Its bounds
+    (sequences, per band set and per modality) are the larger of the full-sensor ones
+    and those.
 
     With ``decode_unused = f > 0`` (:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`),
     a band set also decodes ``floor(f * n)`` of its ``n`` eligible unused tokens:
@@ -522,9 +524,9 @@ def token_bounds(
     decoded tokens. Every count is non-decreasing in ``n_t`` and ``N``, so each band
     set's largest share per role is at full data; the decoder bound is the largest sum
     over the band-set role assignments, each band set's per-modality bound its larger
-    role share. Full-sensor samples leave no valid multitemporal token unused, but
-    their single-timestep band sets (random-filled in the encode role) may decode
-    their unused ones. With ``map_decode_frac = g < 1`` each decode-only modality
+    role share (in an ``all_sensors`` bucket, at one timestep as above). Full-sensor
+    samples leave no valid multitemporal token unused, but their single-timestep band
+    sets (random-filled in the encode role) may decode their unused ones. With ``map_decode_frac = g < 1`` each decode-only modality
     decodes at most ``ceil(g * n)`` of its ``n`` tokens. With the defaults (``f = 0``,
     ``g = 1``) the bounds are exactly those without the options.
 
@@ -549,21 +551,40 @@ def token_bounds(
     time_masked = t >= 2
     visible_t = math.ceil(t * encode_ratio)
     hidden_t = _most_hidden_timesteps(t, encode_ratio)
+    # Full-sensor bucket: only samples with data at one timestep follow the regular
+    # rules (``t_regular``: the timesteps their band sets can hold data at).
+    full_sensor = bucket.all_sensors and time_masked
+    t_regular = 1 if full_sensor else t
 
-    def unit_tokens(unit: EncodableUnit) -> int:
-        return cells * (t if unit.multitemporal else 1)
+    def unit_tokens(unit: EncodableUnit, steps: int = t) -> int:
+        return cells * (steps if unit.multitemporal else 1)
 
+    # Regular rules, per band set: most encoded tokens (encode role) and decoded
+    # tokens (decode role).
     enc_u: list[int] = []
     dec_u: list[int] = []
     for unit in encodable:
-        n = unit_tokens(unit)
+        n = unit_tokens(unit, t_regular)
         enc = max(_f32_floor(n, encode_ratio), 1)
         dec = _f32_floor(n, decode_ratio) if n != 1 else 0
-        if unit.multitemporal and time_masked:
+        if unit.multitemporal and t_regular >= 2:
             enc = max(enc, cells * visible_t)
             dec = max(dec, cells * hidden_t)
         enc_u.append(enc)
         dec_u.append(dec)
+    # Full-sensor samples, per band set: a multitemporal one encodes at the visible
+    # timesteps and decodes at the others; a single-timestep one is random-filled in
+    # the encode role.
+    full_enc_u: list[int] = []
+    full_dec_u: list[int] = []
+    if full_sensor:
+        for unit in encodable:
+            n = unit_tokens(unit)
+            enc = max(_f32_floor(n, encode_ratio), 1)
+            if unit.multitemporal:
+                enc = max(enc, cells * visible_t)
+            full_enc_u.append(enc)
+            full_dec_u.append(cells * hidden_t if unit.multitemporal else 0)
     k = len(encodable)
     max_encode_roles = math.ceil(k * encode_ratio) if k else 0
     max_decode_roles = max(
@@ -574,15 +595,11 @@ def token_bounds(
         # A decode band set with a single valid token encodes it (masking quirk).
         encoder += max_decode_roles
     decoder = sum(sorted(dec_u, reverse=True)[:max_decode_roles])
-    full_sensor = bucket.all_sensors and time_masked
     if full_sensor:
-        # Every band set encodes (a multitemporal one at the encoded timesteps, a
-        # single-timestep one random-filled: its enc_u either way), and every
-        # multitemporal one decodes at the other timesteps.
-        encoder = max(encoder, sum(enc_u))
-        decoder = max(
-            decoder, sum(cells * hidden_t for unit in encodable if unit.multitemporal)
-        )
+        # Every band set encodes, every multitemporal one decodes at the other
+        # timesteps.
+        encoder = max(encoder, sum(full_enc_u))
+        decoder = max(decoder, sum(full_dec_u))
 
     if decode_unused > 0:
         if decode_unused_kind not in ("temporal", "cross", "both"):
@@ -598,12 +615,12 @@ def token_bounds(
         enc_added: list[int] = []
         dec_total: list[int] = []
         for unit in encodable:
-            n = unit_tokens(unit)
+            n = unit_tokens(unit, t_regular)
             rand_dec = _f32_floor(n, decode_ratio) if n != 1 else 0
             rand_hidden = n - _f32_floor(n, encode_ratio) if n != 1 else 0
             enc_add = added(rand_hidden, temporal)
             dec_all = rand_dec + added(n - rand_dec if n != 1 else 0, cross)
-            if unit.multitemporal and time_masked:
+            if unit.multitemporal and t_regular >= 2:
                 enc_add = max(enc_add, added(cells * hidden_t, temporal))
                 dec_all = max(
                     dec_all, cells * hidden_t + added(cells * visible_t, cross)
@@ -611,18 +628,20 @@ def token_bounds(
             enc_added.append(enc_add)
             dec_total.append(dec_all)
         decoder = _most_decoded(enc_added, dec_total, encode_ratio)
+        dec_u = [max(e, d) for e, d in zip(enc_added, dec_total)]
         if full_sensor:
             # Full-sensor samples: every multitemporal band set decodes its hidden
-            # timesteps; a single-timestep one is random-filled in the encode role.
-            decoder = max(
-                decoder,
-                sum(
-                    cells * hidden_t if unit.multitemporal else e
-                    for unit, e in zip(encodable, enc_added)
-                ),
-            )
-        dec_u = [max(e, d) for e, d in zip(enc_added, dec_total)]
+            # timesteps (nothing is left unused); a single-timestep one is
+            # random-filled in the encode role (its added tokens: enc_added).
+            full_dec_u = [
+                d if unit.multitemporal else e
+                for unit, d, e in zip(encodable, full_dec_u, enc_added)
+            ]
+            decoder = max(decoder, sum(full_dec_u))
 
+    if full_sensor:
+        enc_u = [max(a, b) for a, b in zip(enc_u, full_enc_u)]
+        dec_u = [max(a, b) for a, b in zip(dec_u, full_dec_u)]
     tokens_per_modality: dict[str, int] = {}
     decoded_per_modality: dict[str, int] = {}
     encoded_per_bandset: dict[str, int] = {}

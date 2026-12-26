@@ -300,17 +300,26 @@ def test_s2_only_dropout_skips_full_sensor_samples() -> None:
 
 
 def test_token_bounds_of_full_sensor_buckets() -> None:
-    """1.5x the encoder bound and every sensor's decoded months; same per-modality."""
-    for grid, t, std, full in [
-        (4, 12, (192, 192), (288, 384)),  # ps*_g4_t12: 3 x 16 x 6 (+ 6 maps x 16)
-        (3, 7, (72, 85), (108, 135)),  # odd t: random fill decodes 31 > 9 x 3
-        (1, 2, (2 + 1, 1 + 6), (3, 3 + 6)),  # grid 1: the single-token quirk
+    """1.5x the encoder bound and every sensor's decoded months.
+
+    Per modality: each sensor's decoded months (``grid^2 x hidden``), as the plain
+    bucket's at t = 12; at odd t the plain bucket's random fill decodes more (31 > 9 x
+    3), which only samples with data at one timestep (9 tokens) could use in a
+    full-sensor bucket.
+    """
+    for grid, t, std, full, hidden in [
+        (4, 12, (192, 192), (288, 384), 6),  # ps*_g4_t12: 3 x 16 x 6 (+ 6 maps x 16)
+        (3, 7, (72, 85), (108, 135), 3),  # odd t: random fill decodes 31 > 9 x 3
+        (1, 2, (2 + 1, 1 + 6), (3, 3 + 6), 1),  # grid 1: the single-token quirk
     ]:
         plain = bounds_of(LeanBucket(1, grid, t))
         alls = bounds_of(LeanBucket(1, grid, t, all_sensors=True))
         assert (plain.encoder, plain.decoder) == std
         assert (alls.encoder, alls.decoder) == full
-        assert alls.decoded_per_modality == plain.decoded_per_modality
+        assert alls.decoded_per_modality == {
+            **plain.decoded_per_modality,
+            **{name: grid * grid * hidden for name in MT},
+        }
         assert alls.encoded_per_bandset == plain.encoded_per_bandset
         assert alls.tokens_per_modality == plain.tokens_per_modality
 

@@ -673,6 +673,50 @@ def test_bounds_hold(grid: int, t: int, all_sensors: bool) -> None:
 @pytest.mark.parametrize(
     ("kind", "fraction", "decoder", "per_modality"),
     [
+        # Full-sensor samples decode 3 x 96 (+ 96 map tokens) and leave nothing
+        # unused; the samples with data at one month have 16 tokens per sensor.
+        ("temporal", 1.0, 384, 96),
+        ("cross", 1.0, 384, 96),
+        ("both", 1.0, 384, 96),
+        ("both", 0.5, 384, 96),
+    ],
+)
+def test_full_sensor_bounds_with_decode_unused(
+    kind: str, fraction: float, decoder: int, per_modality: int
+) -> None:
+    """all_sensors + decode_unused: the regular rules at one timestep (code review P3).
+
+    Before: the regular rules at all 12 months gave 480 / 192 (both, f = 1) against
+    an observed 384 / 96. Without decode_unused the bounds are unchanged (288 / 384 /
+    96); the bounds hold and are reached on full data.
+    """
+    bucket = LeanBucket(1, 4, 12, all_sensors=True)
+    options: dict[str, Any] = dict(decode_unused=fraction, decode_unused_kind=kind)
+    bounds = bounds_of(bucket, **options)
+    assert bounds.decoder == decoder
+    assert set(bounds.decoded_per_modality[n] for n in MT) == {per_modality}
+    off = bounds_of(bucket)
+    assert (off.encoder, off.decoder) == (288, 384)
+    assert set(off.decoded_per_modality[n] for n in MT) == {96}
+    assert bounds.encoder == off.encoder
+    assert bounds.encoded_per_bandset == off.encoded_per_bandset
+    valid = random_validity(200, 12, np.random.default_rng(3), full=True)
+    torch.manual_seed(3)
+    masks = assembler(**options).token_masks(valid, 4, 12, all_sensors=True)
+    assert check_bounds(masks, bounds)[1] == decoder
+    for seed, full in [(4, False), (5, False)]:
+        valid = random_validity(300, 12, np.random.default_rng(seed), full=full)
+        for name in MT:
+            # Some samples with data at one month only (regular rules).
+            valid[name][:100, 1:] = False
+        torch.manual_seed(seed)
+        masks = assembler(**options).token_masks(valid, 4, 12, all_sensors=True)
+        check_bounds(masks, bounds)
+
+
+@pytest.mark.parametrize(
+    ("kind", "fraction", "decoder", "per_modality"),
+    [
         # 4x4 x 12 months x 3 sensors: 96 decoded + 96 map tokens without the option.
         ("temporal", 1.0, 384, 96),
         ("temporal", 0.5, 288, 96),
