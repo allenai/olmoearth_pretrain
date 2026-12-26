@@ -215,6 +215,60 @@ def padded_varlen_attention(
     return out.view(b, nq, h, d).transpose(1, 2)
 
 
+def flat_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    dropout_p: float = 0.0,
+    fa3: bool = False,
+) -> torch.Tensor:
+    """:func:`padded_varlen_attention` on flattened ``[B * N, H, d]`` rows (CUDA).
+
+    Returns ``[B * Nq, H, d]``. Under autocast the inputs are cast to its dtype.
+    """
+    dtype = q.dtype
+    if torch.is_autocast_enabled(q.device.type):
+        dtype = torch.get_autocast_dtype(q.device.type)
+    q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+    if fa3:
+        if flash_attn_3 is None:
+            raise RuntimeError(
+                "fa3 needs the flash_attn_3 wheel (flash_attn_interface)"
+            )
+        if dropout_p != 0.0:
+            raise ValueError("fa3 attention has no dropout")
+        return flash_attn_3.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=False,
+        )
+    if flash_attn is None:
+        raise RuntimeError("flat varlen attention needs flash-attn")
+    return flash_attn.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p=dropout_p,
+        softmax_scale=softmax_scale,
+        causal=False,
+    )
+
+
 def fa3_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float
 ) -> torch.Tensor:
@@ -298,6 +352,47 @@ class Attention(nn.Module):
     """Opt-in (set on the instance): one GEMM for q, k, v (self-attention) or k, v
     (cross-attention) with the concatenated weights (:meth:`_fused_qkv`); the same
     parameters and state dict, the same math up to float rounding."""
+
+    rope_kernel: bool = False
+    """Opt-in (set on the instance): the padded varlen self-attention with 3D
+    RoPE-Mixed (the encoder's) runs :meth:`_forward_rope_kernel`: the fused Triton
+    rotation (:func:`~olmoearth_pretrain.nn.rope_kernels.rope_mixed_3d_qk`) on the
+    flattened ``[B * N, H, D]`` rows flash attention reads, instead of ``[B, H, N, D]``
+    tables, permutes and copies. Same math up to float rounding."""
+
+    def _forward_rope_kernel(
+        self,
+        x: torch.Tensor,
+        rope_positions: torch.Tensor,
+        varlen_segments: VarlenSegments,
+    ) -> torch.Tensor:
+        """:meth:`forward` for ``rope_kernel`` (self-attention, varlen segments)."""
+        from olmoearth_pretrain.nn.rope_kernels import rope_mixed_3d_qk
+
+        b, n, _ = x.shape
+        h, d = self.num_heads, self.head_dim
+        if self.fused_qkv:
+            q, k, v = self._fused_qkv(x, None)
+        else:
+            q, k, v = self.q(x), self.k(x), self.v(x)
+        m = b * n
+        q_rot, k_rot = rope_mixed_3d_qk(
+            q.reshape(m, h, d),
+            k.reshape(m, h, d),
+            rope_positions.reshape(m, 3),
+            self.rope_mixed_freqs,  # type: ignore[arg-type]
+        )
+        out = flat_varlen_attention(
+            q_rot,
+            k_rot,
+            v.reshape(m, h, d),
+            *varlen_segments,
+            softmax_scale=self.scale,
+            dropout_p=self.attn_drop.p if self.training else 0.0,
+            fa3=self.fa3,
+        )
+        x = self.proj(out.reshape(b, n, h * d))
+        return self.proj_drop(x)
 
     def _fused_qkv(
         self, x: torch.Tensor, y: torch.Tensor | None
@@ -581,6 +676,17 @@ class Attention(nn.Module):
             Output tensor of shape (B, N, C) or (B* N , C) if packed
         """
         original_shape = x.shape
+        if (
+            self.rope_kernel
+            and y is None
+            and varlen_segments is not None
+            and self.position_encoding == PositionEncoding.MIXED_3D_ROPE
+            and x.is_cuda
+            and not self.use_flash_attn
+            and isinstance(self.q_norm, nn.Identity)
+            and rope_positions is not None
+        ):
+            return self._forward_rope_kernel(x, rope_positions, varlen_segments)
 
         if self.fused_qkv:
             q, k, v = self._fused_qkv(x, y)

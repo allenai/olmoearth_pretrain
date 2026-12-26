@@ -62,7 +62,8 @@ Throughput options (default off; ``research/throughput_v2.md``): ``FR_LEAN_FA3=1
 ``FR_LEAN_FAST_RESIZE=1`` (the patch embeddings' resize as fused separable tap sums),
 ``FR_LEAN_FUSED_QKV=1`` (one q/k/v GEMM per attention), ``FR_LEAN_COMPILE_POOLER=1``
 (per-block compile of the AttentionPooler's blocks, which ran eagerly, and the direct
-supervision heads traced into the compiled glue);
+supervision heads traced into the compiled glue), ``FR_LEAN_ROPE_KERNEL=1`` (fused Triton
+3D RoPE-Mixed for the encoder's varlen self-attention);
 ``FR_BF16_RESIDUAL=1`` changes the numerics (bf16 residual streams in the block stacks).
 
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
@@ -788,6 +789,7 @@ def build_train_module_config(
         fa3_attention=_env_flag("FR_LEAN_FA3", False),
         block_compile_mode=os.environ.get("FR_BLOCK_COMPILE") or None,
         compile_pooler=_env_flag("FR_LEAN_COMPILE_POOLER", False),
+        rope_kernel=_env_flag("FR_LEAN_ROPE_KERNEL", False),
         fused_qkv=_env_flag("FR_LEAN_FUSED_QKV", False),
         fast_resize=_env_flag("FR_LEAN_FAST_RESIZE", False),
         residual_bf16=_env_flag("FR_BF16_RESIDUAL", False),
