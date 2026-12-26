@@ -600,6 +600,9 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         max_decoded: int | None = None,
         token_months: Tensor | None = None,
         stats: dict[str, Tensor] | None = None,
+        token_kinds: Tensor | None = None,
+        kind_stats: dict[str, Tensor] | None = None,
+        num_kinds: int = 3,
     ) -> Tensor:
         """Per-group losses for ``num_groups`` same-shaped modalities stacked on dim 0.
 
@@ -617,6 +620,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         ``stats``: with ``token_months``, filled with ``[num_groups]`` tensors: the
         share of the decoded negatives masked (``masked_negatives``) and of the decoded
         rows skipped (``skipped_rows``).
+
+        ``token_kinds``: ``[batch, N]`` integer kind in ``[0, num_kinds)`` of each token
+        (diagnostics only: the loss is unchanged); ``kind_stats``, a dict this then
+        fills with ``loss_sum`` and ``count``, ``[num_groups, num_kinds]``: per group
+        and kind, the sum of the (detached) per-token losses of the scored decoded
+        tokens of that kind, and their number.
         """
         batch_size, num_tokens, dim = all_preds.shape
         decoder_mask = all_masks == MaskValue.DECODER.value
@@ -751,6 +760,15 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             loss_per_sample = (loss_per_pos * effective_valid).sum(
                 dim=1
             ) / effective_count.clamp(min=1)
+            if token_kinds is not None and kind_stats is not None:
+                self._fill_kind_stats(
+                    kind_stats,
+                    loss_per_pos,
+                    effective_valid,
+                    token_kinds.gather(1, sort_indices),
+                    num_groups,
+                    num_kinds,
+                )
             return loss_per_sample.view(num_groups, -1).sum(
                 dim=1
             ) / num_contributing.float().clamp(min=1)
@@ -758,6 +776,15 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         effective_valid = valid_mask.float() * sample_contributes.unsqueeze(1).float()
         effective_count = count.float() * sample_contributes.float()
         num_contributing = sample_contributes.view(num_groups, -1).sum(dim=1)
+        if token_kinds is not None and kind_stats is not None:
+            self._fill_kind_stats(
+                kind_stats,
+                loss_per_pos,
+                effective_valid,
+                token_kinds.gather(1, sort_indices),
+                num_groups,
+                num_kinds,
+            )
 
         loss_per_sample = (loss_per_pos * effective_valid).sum(
             dim=1
@@ -765,6 +792,25 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         return loss_per_sample.view(num_groups, -1).sum(
             dim=1
         ) / num_contributing.float().clamp(min=1)
+
+    @staticmethod
+    def _fill_kind_stats(
+        kind_stats: dict[str, Tensor],
+        loss_per_pos: Tensor,
+        weight: Tensor,
+        kinds: Tensor,
+        num_groups: int,
+        num_kinds: int,
+    ) -> None:
+        """Per group and token kind: the scored tokens' loss sum and count (detached)."""
+        loss = loss_per_pos.detach() * weight
+        sums, counts = [], []
+        for k in range(num_kinds):
+            sel = (kinds == k).float()
+            sums.append((loss * sel).view(num_groups, -1).sum(dim=1))
+            counts.append((weight * sel).view(num_groups, -1).sum(dim=1))
+        kind_stats["loss_sum"] = torch.stack(sums, dim=1)
+        kind_stats["count"] = torch.stack(counts, dim=1)
 
     def compute(
         self,
@@ -789,8 +835,17 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         ``stats``: with ``same_month_threshold``, a dict this fills, per modality it
         applies to, with ``pd_same_month/masked_negatives/<modality>`` and
         ``pd_same_month/skipped_rows/<modality>`` (shares, 0-dim tensors).
+
+        ``token_kinds``: optional ``{modality: [B, h, w, T, band sets]}`` integer kind
+        in ``[0, num_kinds)`` (``num_kinds``, default 3) of each token, for diagnostics
+        (the loss is unchanged). With ``stats``, it then gets ``pd_kind_loss_sum`` and
+        ``pd_kind_count``, ``[num_kinds]``: over the modalities with kinds, the sum of
+        the scored decoded tokens' (detached) per-token losses of each kind, and their
+        number.
         """
         stats: dict[str, Tensor] | None = kwargs.get("stats")
+        token_kinds: dict[str, Tensor] | None = kwargs.get("token_kinds")
+        num_kinds = int(kwargs.get("num_kinds", 3))
         modality_preds, modality_masks = (
             predictions.flatten_tokens_and_masks_per_modality()
         )
@@ -826,9 +881,32 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             return max(b for b in bounds if b is not None)
 
         losses: list[Tensor | None] = [None] * len(modalities)
+        kind_sums: list[Tensor] = []
+        kind_counts: list[Tensor] = []
         for members in groups.values():
             same_month = self._same_month(modalities[members[0]])
-            if len(members) == 1 and max_decoded_tokens is None and not same_month:
+            group_kinds = None
+            kind_group_stats: dict[str, Tensor] | None = None
+            if token_kinds is not None and any(
+                modalities[i] in token_kinds for i in members
+            ):
+                group_kinds = torch.cat(
+                    [
+                        token_kinds[modalities[i]]
+                        .reshape(modality_masks[i].shape)
+                        .long()
+                        if modalities[i] in token_kinds
+                        else torch.zeros_like(modality_masks[i], dtype=torch.long)
+                        for i in members
+                    ]
+                )
+                kind_group_stats = {}
+            if (
+                len(members) == 1
+                and max_decoded_tokens is None
+                and not same_month
+                and group_kinds is None
+            ):
                 (i,) = members
                 losses[i] = self._compute_modality_loss_parallel(
                     modality_preds[i],
@@ -859,12 +937,24 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
                 max_decoded=group_bound(members),
                 token_months=token_months,
                 stats=group_stats,
+                token_kinds=group_kinds,
+                kind_stats=kind_group_stats,
+                num_kinds=num_kinds,
             )
             for j, i in enumerate(members):
                 losses[i] = group_losses[j]
                 if stats is not None and group_stats:
                     for name, value in group_stats.items():
                         stats[f"pd_same_month/{name}/{modalities[i]}"] = value[j]
+            if kind_group_stats and token_kinds is not None:
+                # Only the members with kinds (no index tensor: graph-capture safe).
+                for j, i in enumerate(members):
+                    if modalities[i] in token_kinds:
+                        kind_sums.append(kind_group_stats["loss_sum"][j])
+                        kind_counts.append(kind_group_stats["count"][j])
+        if stats is not None and kind_sums:
+            stats["pd_kind_loss_sum"] = torch.stack(kind_sums).sum(dim=0)
+            stats["pd_kind_count"] = torch.stack(kind_counts).sum(dim=0)
 
         total_loss = 0
         for loss, modality in zip(losses, modalities):
