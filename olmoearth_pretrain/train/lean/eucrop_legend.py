@@ -27,6 +27,21 @@ the declaration year of the sample's country / state (the builder checks it); pe
 codes (permanent grassland, vineyard, olive, orchards, nuts, berries, citrus, nursery,
 forest and energy plantations, greenhouses, kitchen gardens, hops, asparagus, rhubarb,
 artichoke, shrubs) are valid in every year.
+
+The same legend also labels USDA NASS Cropland Data Layer pixels (the H5 ``cdl`` raster
+of US samples, raw CDL codes; ``scripts/fast_recipe/build_cdl_dense.py``), so one head
+learns from both sources: :data:`CDL_FINE` / :data:`CDL_COARSE` map **crop codes only**
+(CDL codes 1-61, 66-77, 204-250 and 254) to the classes above, each code to the HCAT3
+class EuroCrops gives the same crop (e.g. sweet potatoes -> ``potatoes``, cotton ->
+``industrial_herbs``, switchgrass and sod -> ``temporary_grass``). The CDL's non-crop
+classes (grassland / pasture, forest, shrubland, developed, water, wetlands, barren:
+NLCD-derived), double crops and the generic codes (other small grains, other crops) are
+255 (:data:`CDL_IGNORED`). CDL names no sowing season except for wheat, so only winter
+wheat and rye are winter cereals and spring wheat a spring cereal; barley, durum and oats
+are spring cereals north of :data:`CDL_SPRING_NORTH_LAT` (their US acreage there is
+spring-sown) and season-unknown (coarse 255) south of it. The CDL is an annual map of
+the window's year, so every code is annual (the builder keeps only rows whose imagery
+covers the CDL year's growing season).
 """
 
 from __future__ import annotations
@@ -288,3 +303,309 @@ def side_labels(
     fine = np.where(drop, IGNORE, fine).astype(np.uint8)
     coarse = np.where(drop, IGNORE, coarse).astype(np.uint8)
     return fine, coarse
+
+
+# --------------------------------------------------------------------------- CDL
+
+# USDA NASS Cropland Data Layer codes (the 2016-2024 legend; raw codes in the H5 ``cdl``
+# raster, 0 = background / outside the US).
+CDL_NAMES: dict[int, str] = {
+    1: "corn",
+    2: "cotton",
+    3: "rice",
+    4: "sorghum",
+    5: "soybeans",
+    6: "sunflower",
+    10: "peanuts",
+    11: "tobacco",
+    12: "sweet_corn",
+    13: "pop_or_orn_corn",
+    14: "mint",
+    21: "barley",
+    22: "durum_wheat",
+    23: "spring_wheat",
+    24: "winter_wheat",
+    25: "other_small_grains",
+    26: "dbl_crop_winwht_soybeans",
+    27: "rye",
+    28: "oats",
+    29: "millet",
+    30: "speltz",
+    31: "canola",
+    32: "flaxseed",
+    33: "safflower",
+    34: "rape_seed",
+    35: "mustard",
+    36: "alfalfa",
+    37: "other_hay_non_alfalfa",
+    38: "camelina",
+    39: "buckwheat",
+    41: "sugarbeets",
+    42: "dry_beans",
+    43: "potatoes",
+    44: "other_crops",
+    45: "sugarcane",
+    46: "sweet_potatoes",
+    47: "misc_vegs_and_fruits",
+    48: "watermelons",
+    49: "onions",
+    50: "cucumbers",
+    51: "chick_peas",
+    52: "lentils",
+    53: "peas",
+    54: "tomatoes",
+    55: "caneberries",
+    56: "hops",
+    57: "herbs",
+    58: "clover_wildflowers",
+    59: "sod_grass_seed",
+    60: "switchgrass",
+    61: "fallow_idle_cropland",
+    62: "pasture_grass",
+    63: "forest",
+    64: "shrubland",
+    65: "barren",
+    66: "cherries",
+    67: "peaches",
+    68: "apples",
+    69: "grapes",
+    70: "christmas_trees",
+    71: "other_tree_crops",
+    72: "citrus",
+    74: "pecans",
+    75: "almonds",
+    76: "walnuts",
+    77: "pears",
+    81: "clouds_no_data",
+    82: "developed",
+    83: "water",
+    87: "wetlands",
+    88: "nonag_undefined",
+    92: "aquaculture",
+    111: "open_water",
+    112: "perennial_ice_snow",
+    121: "developed_open_space",
+    122: "developed_low_intensity",
+    123: "developed_med_intensity",
+    124: "developed_high_intensity",
+    131: "barren",
+    141: "deciduous_forest",
+    142: "evergreen_forest",
+    143: "mixed_forest",
+    152: "shrubland",
+    176: "grassland_pasture",
+    190: "woody_wetlands",
+    195: "herbaceous_wetlands",
+    204: "pistachios",
+    205: "triticale",
+    206: "carrots",
+    207: "asparagus",
+    208: "garlic",
+    209: "cantaloupes",
+    210: "prunes",
+    211: "olives",
+    212: "oranges",
+    213: "honeydew_melons",
+    214: "broccoli",
+    215: "avocados",
+    216: "peppers",
+    217: "pomegranates",
+    218: "nectarines",
+    219: "greens",
+    220: "plums",
+    221: "strawberries",
+    222: "squash",
+    223: "apricots",
+    224: "vetch",
+    225: "dbl_crop_winwht_corn",
+    226: "dbl_crop_oats_corn",
+    227: "lettuce",
+    228: "dbl_crop_triticale_corn",
+    229: "pumpkins",
+    230: "dbl_crop_lettuce_durum_wht",
+    231: "dbl_crop_lettuce_cantaloupe",
+    232: "dbl_crop_lettuce_cotton",
+    233: "dbl_crop_lettuce_barley",
+    234: "dbl_crop_durum_wht_sorghum",
+    235: "dbl_crop_barley_sorghum",
+    236: "dbl_crop_winwht_sorghum",
+    237: "dbl_crop_barley_corn",
+    238: "dbl_crop_winwht_cotton",
+    239: "dbl_crop_soybeans_cotton",
+    240: "dbl_crop_soybeans_oats",
+    241: "dbl_crop_corn_soybeans",
+    242: "blueberries",
+    243: "cabbage",
+    244: "cauliflower",
+    245: "celery",
+    246: "radishes",
+    247: "turnips",
+    248: "eggplants",
+    249: "gourds",
+    250: "cranberries",
+    254: "dbl_crop_barley_soybeans",
+}
+NUM_CDL_CODES = 256
+
+_CDL_VEGETABLES = [47, 48, 49, 50, 54, 206, 207, 208, 209, 213, 214, 216, 219, 222,
+                   227, 229, 243, 244, 245, 246, 247, 248, 249]  # fmt: skip
+_CDL_ORCHARD = [66, 67, 68, 77, 210, 215, 217, 218, 220, 223]
+_CDL_NUTS = [74, 75, 76, 204]
+_CDL_BERRIES = [55, 242, 250]
+_CDL_CITRUS = [72, 212]
+# CDL crop codes -> fine classes (names of FINE; order free). Each code goes to the
+# HCAT3 class of the same crop: sweet potatoes are HCAT3 ``potatoes``, cotton / mint /
+# hops / herbs / tobacco ``industrial_herbs``, sod and switchgrass ``temporary_grass``,
+# avocados and pomegranates ``orchard_fruit``; peanuts are an oilseed; "other hay" (grass
+# hay) is ``temporary_grass``; Christmas tree plantations are ``nursery``.
+CDL_FINE: list[tuple[str, list[int]]] = [
+    ("soft_wheat", [23, 24]),
+    ("durum_wheat", [22]),
+    ("barley", [21]),
+    ("rye", [27]),
+    ("oats", [28]),
+    ("triticale", [205]),
+    ("hulled_wheat", [30]),
+    ("maize", [1, 12, 13]),
+    ("sorghum_millet", [4, 29]),
+    ("rice", [3]),
+    ("pseudocereal", [39]),
+    ("rapeseed", [31, 34]),
+    ("sunflower", [6]),
+    ("soy", [5]),
+    ("flax_hemp", [32]),
+    ("other_oilseed", [10, 33, 35, 38]),
+    ("industrial_herbs", [2, 11, 14, 56, 57]),
+    ("peas", [53]),
+    ("beans", [42]),
+    ("other_pulses", [51, 52]),
+    ("potatoes", [43, 46]),
+    ("sugar_beet", [41]),
+    ("vegetables", _CDL_VEGETABLES),
+    ("strawberries", [221]),
+    ("temporary_grass", [37, 59, 60]),
+    ("legume_fodder", [36, 58, 224]),
+    ("vineyard", [69]),
+    ("olive", [211]),
+    ("citrus", _CDL_CITRUS),
+    ("orchard_fruit", _CDL_ORCHARD),
+    ("nuts", _CDL_NUTS),
+    ("berries", _CDL_BERRIES),
+    ("nursery", [70]),
+    ("fallow", [61]),
+]
+# CDL codes -> coarse groups (names of COARSE). Sugarcane and "other tree crops" have a
+# group but no fine class. Barley, durum and oats: CDL_SPRING_NORTH.
+CDL_COARSE: list[tuple[str, list[int]]] = [
+    ("winter_cereal", [24, 27]),
+    ("spring_cereal", [23, 4, 29, 39]),
+    ("maize", [1, 12, 13]),
+    (
+        "oilseed_industrial",
+        [2, 5, 6, 10, 11, 14, 31, 32, 33, 34, 35, 38, 45, 56, 57],
+    ),
+    ("pulses", [42, 51, 52, 53]),
+    ("root_vegetable", [41, 43, 46, 221, *_CDL_VEGETABLES]),
+    ("grassland_fodder", [36, 37, 58, 59, 60, 224]),
+    ("fruit_nut", [71, *_CDL_ORCHARD, *_CDL_NUTS, *_CDL_BERRIES, *_CDL_CITRUS]),
+    ("vine_olive", [69, 211]),
+    ("other_land", [3, 61, 70]),  # rice, fallow, nursery (HCAT3's groups)
+]
+# Spring cereals north of CDL_SPRING_NORTH_LAT (row centre latitude), coarse 255 south.
+CDL_SPRING_NORTH: list[int] = [21, 22, 28]  # barley, durum wheat, oats
+CDL_SPRING_NORTH_LAT = 42.0
+# Named CDL codes with no fine class: the non-crop (NLCD-derived) classes, double crops
+# and generic codes; sugarcane and other tree crops keep a coarse group.
+CDL_IGNORED: list[int] = [
+    25,  # other small grains
+    26,  # double crop winter wheat / soybeans
+    44,  # other crops
+    45,  # sugarcane (coarse oilseed_industrial)
+    62, 63, 64, 65,  # pasture/grass, forest, shrubland, barren (pre-2008 codes)
+    71,  # other tree crops (coarse fruit_nut)
+    81, 82, 83, 87, 88, 92,
+    111, 112, 121, 122, 123, 124, 131, 141, 142, 143, 152, 176, 190, 195,
+    225, 226, 228, *range(230, 242), 254,  # double crops
+]  # fmt: skip
+
+
+def _code_lut(
+    groups: Iterable[tuple[str, list[int]]], classes: tuple[str, ...]
+) -> np.ndarray:
+    """``[256]`` uint8: each CDL code's class index in ``classes`` (255: none)."""
+    lut = np.full(NUM_CDL_CODES, IGNORE, dtype=np.uint8)
+    for name, codes in groups:
+        index = classes.index(name)
+        for code in codes:
+            if code not in CDL_NAMES:
+                raise ValueError(f"{name}: {code} is not a CDL code")
+            if lut[code] != IGNORE:
+                raise ValueError(f"CDL code {code} is in two classes")
+            lut[code] = index
+    return lut
+
+
+def cdl_tables() -> dict[str, np.ndarray]:
+    """Lookup tables indexed by raw CDL code (0..255).
+
+    ``fine`` / ``coarse``: uint8 class index or 255 (``coarse`` south of
+    :data:`CDL_SPRING_NORTH_LAT`); ``coarse_north``: the coarse groups north of it
+    (barley, durum and oats spring cereals); ``crop``: bool, a code with a fine class.
+    """
+    fine = _code_lut(CDL_FINE, FINE_CLASSES)
+    coarse = _code_lut(CDL_COARSE, COARSE_CLASSES)
+    coarse_north = coarse.copy()
+    for code in CDL_SPRING_NORTH:
+        if coarse[code] != IGNORE:
+            raise ValueError(f"CDL code {code} has a coarse group in both tables")
+        coarse_north[code] = COARSE_CLASSES.index("spring_cereal")
+    return {
+        "fine": fine,
+        "coarse": coarse,
+        "coarse_north": coarse_north,
+        "crop": fine != IGNORE,
+    }
+
+
+def cdl_side_labels(
+    codes: np.ndarray, lat: float | np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(fine, coarse)`` uint8 labels of a raster of raw CDL codes (255: ignore).
+
+    ``lat``: the row's latitude (a float, or one per leading-axis row), which picks
+    the coarse table (:data:`CDL_SPRING_NORTH_LAT`).
+    """
+    t = cdl_tables()
+    ids = np.asarray(codes)
+    if ids.min(initial=0) < 0 or ids.max(initial=0) >= NUM_CDL_CODES:
+        raise ValueError(f"CDL codes must be in [0, {NUM_CDL_CODES - 1}]")
+    ids = ids.astype(np.int64)
+    north = np.asarray(lat, dtype=np.float64) >= CDL_SPRING_NORTH_LAT
+    if north.ndim:
+        north = north.reshape(north.shape + (1,) * (ids.ndim - north.ndim))
+    fine = t["fine"][ids]
+    coarse = np.where(north, t["coarse_north"][ids], t["coarse"][ids]).astype(np.uint8)
+    return fine, coarse
+
+
+def cdl_legend_records() -> list[dict[str, object]]:
+    """Per named CDL code: its name, fine / coarse class (south, north) or None.
+
+    For the side layer's ``meta.json``.
+    """
+    t = cdl_tables()
+
+    def name(table: str, code: int, classes: tuple[str, ...]) -> str | None:
+        k = int(t[table][code])
+        return None if k == IGNORE else classes[k]
+
+    return [
+        {
+            "cdl_code": code,
+            "cdl_name": cdl_name,
+            "fine": name("fine", code, FINE_CLASSES),
+            "coarse": name("coarse", code, COARSE_CLASSES),
+            "coarse_north": name("coarse_north", code, COARSE_CLASSES),
+        }
+        for code, cdl_name in sorted(CDL_NAMES.items())
+    ]
