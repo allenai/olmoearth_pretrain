@@ -104,6 +104,25 @@ only fall, so the bounds, shapes and graphs hold. The step logs
 ``lean/cloudy_targets/<modality>``, the share of the modality's decode tokens dropped.
 With ``"off"`` the step is exactly the one before.
 
+Opt-in decoding of unused tokens ("encode once, decode more"; ``decode_unused = f``,
+default 0; recipes: ``FR_LEAN_DECODE_UNUSED`` / ``FR_LEAN_DECODE_UNUSED_KIND``): a fraction
+``f`` of the valid TARGET_ENCODER_ONLY tokens of the encodable band sets (S2 / S1 /
+Landsat) also become DECODER targets of the same encoder pass: the encoded sensors at
+the hidden timesteps (``temporal``), the decoded sensor at the encoded timesteps
+(``cross``) or both (see
+:meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`). The
+decoder's cross-attention-only blocks predict each query from the encoder tokens alone,
+so this is the union of several subset passes. The bucket bounds grow by the added
+tokens (static shapes, new graphs). The cloudy-target drop applies to the added tokens
+too. The step logs ``pd_kind/loss_<kind>`` (the mean per-token patch-discrimination loss
+of the decoded S2/S1/Landsat tokens of each kind: ``orig``, the masking's own, and the
+added ``temporal`` / ``cross`` ones) and ``pd_kind/tokens_<kind>`` (their number per
+sample). Opt-in partial map decoding (``map_decode_frac = g``, default 1; recipes:
+``FR_LEAN_MAP_DECODE_FRAC``): each decode-only map decodes a random ``ceil(g * n)`` of
+its ``n`` valid tokens, a cost offset (the supervision heads read the map pixels, not
+the masks, so they are unchanged). With ``f = 0`` and ``g = 1`` the step is exactly the
+one before the options.
+
 Opt-in self-snapshot deep target (``self_target_at = f``, default None: off; recipes:
 ``FR_SELF_TARGET_AT``; :mod:`~olmoearth_pretrain.train.lean.self_target`): once the
 wall-clock training progress (:func:`~olmoearth_pretrain.train.time_budget.time_budget_progress`)
@@ -192,6 +211,8 @@ from olmoearth_pretrain.train.lean.buckets import (
 from olmoearth_pretrain.train.lean.gpu_batch import (
     CLOUD_SNOW_BANDS,
     DEC,
+    DECODE_UNUSED_KINDS,
+    KIND_NAMES,
     SENTINEL2,
     TGT,
     GpuBatchAssembler,
@@ -449,6 +470,20 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             compare each month with the pixel's other months in the bucket's window:
             deterministic, no random draw. Decode counts only fall, so the same token
             bounds, buckets and graphs.
+        decode_unused: Decode unused tokens (changes training; default 0, off; see the
+            module docstring and
+            :meth:`~olmoearth_pretrain.train.lean.gpu_batch.GpuBatchAssembler.token_masks`):
+            the fraction in ``[0, 1]`` of each encodable band set's eligible
+            TARGET_ENCODER_ONLY tokens that become DECODER (the ``floor(f * n)`` drawn on
+            the GPU after the other mask draws, eager under ``compile_glue``; all of
+            them for 1, no draw). Larger decoder bounds, so new graphs.
+        decode_unused_kind: The eligible tokens: ``"temporal"`` (encode-role band
+            sets: the encoded sensors at the hidden timesteps), ``"cross"``
+            (decode-role band sets: the decoded sensor at the encoded timesteps) or
+            ``"both"``.
+        map_decode_frac: Partial map decoding (changes training; default 1, off): each
+            decode-only modality decodes a random ``ceil(g * n)`` of a sample's ``n``
+            valid tokens (drawn after the other mask draws); smaller bounds.
         self_target_at: Self-snapshot deep target (changes training after the switch;
             default None, off; see the module docstring and
             :mod:`~olmoearth_pretrain.train.lean.self_target`): the wall-clock training
@@ -537,6 +572,9 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     time_block: int = 0
     target_s1_multilook: int = 1
     drop_cloudy_targets: str = "off"
+    decode_unused: float = 0.0
+    decode_unused_kind: str = "both"
+    map_decode_frac: float = 1.0
     self_target_at: float | None = None
     self_target_weight: float = 1.0
     self_target_depth: int | None = None
@@ -622,6 +660,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         time_block: int = 0,
         target_s1_multilook: int = 1,
         drop_cloudy_targets: str = "off",
+        decode_unused: float = 0.0,
+        decode_unused_kind: str = "both",
+        map_decode_frac: float = 1.0,
         self_target_at: float | None = None,
         self_target_weight: float = 1.0,
         self_target_depth: int | None = None,
@@ -733,6 +774,22 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 f"{drop_cloudy_targets!r}"
             )
         self.drop_cloudy_targets = drop_cloudy_targets
+        if not 0.0 <= decode_unused <= 1.0:
+            raise ValueError(f"decode_unused must be in [0, 1], got {decode_unused}")
+        if decode_unused_kind not in DECODE_UNUSED_KINDS:
+            raise ValueError(
+                f"decode_unused_kind must be one of {DECODE_UNUSED_KINDS}, got "
+                f"{decode_unused_kind!r}"
+            )
+        if not 0.0 < map_decode_frac <= 1.0:
+            raise ValueError(
+                f"map_decode_frac must be in (0, 1], got {map_decode_frac}"
+            )
+        self.decode_unused = float(decode_unused)
+        self.decode_unused_kind = decode_unused_kind
+        self.map_decode_frac = float(map_decode_frac)
+        # decode_unused: the token kinds of the step being traced/run (see loss_fn).
+        self._token_kinds: dict[str, Tensor] | None = None
         self._init_views(
             num_views,
             view_contrast,
@@ -1146,6 +1203,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             encoder_subset_prob=self.s2_only_prob,
             encoder_subset=(SENTINEL2,),
             time_block=self.time_block,
+            decode_unused=self.decode_unused,
+            decode_unused_kind=self.decode_unused_kind,
+            map_decode_frac=self.map_decode_frac,
         ).to(self.device)
         if self.compile_static_forward:
             assembler.compile(dynamic=False)
@@ -1241,6 +1301,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             decode_only,
             strategy.encode_ratio,
             strategy.decode_ratio,
+            decode_unused=self.decode_unused,
+            decode_unused_kind=self.decode_unused_kind,
+            map_decode_frac=self.map_decode_frac,
         )
 
     def pre_train(self) -> None:
@@ -1634,21 +1697,52 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         """
         bounds = self._active_bounds
         if isinstance(self.base_loss, ModalityPatchDiscriminationMaskedNegativesVec):
+            kinds = self._token_kinds
             stats: dict[str, Tensor] | None = (
-                {} if self.base_loss.same_month_threshold is not None else None
+                {}
+                if self.base_loss.same_month_threshold is not None or kinds is not None
+                else None
             )
             max_decoded = (
                 bounds.decoded_per_modality
                 if bounds is not None and self.truncate_loss_to_decoded
                 else None
             )
+            extra: dict[str, Any] = {}
+            if kinds is not None:
+                extra = {"token_kinds": kinds, "num_kinds": len(KIND_NAMES)}
             loss = self.base_loss.compute(
-                pred, targets, max_decoded_tokens=max_decoded, stats=stats
+                pred, targets, max_decoded_tokens=max_decoded, stats=stats, **extra
             )
+            if stats and kinds is not None:
+                self._kind_metrics(stats, kinds)
             if stats:
                 self._loss_stats = stats
             return loss
         return super().loss_fn(pred, targets)
+
+    def _kind_metrics(self, stats: dict[str, Tensor], kinds: dict[str, Tensor]) -> None:
+        """``decode_unused``: the loss's per-kind sums -> ``pd_kind/*`` (in place).
+
+        Per kind (the masking's own, and the enabled added kinds): the mean per-token
+        loss of the scored decoded S2/S1/Landsat tokens of that kind (0 without any)
+        and their number per sample.
+        """
+        loss_sum = stats.pop("pd_kind_loss_sum", None)
+        count = stats.pop("pd_kind_count", None)
+        if loss_sum is None or count is None:
+            return
+        rows = next(iter(kinds.values())).shape[0]
+        shown = ["orig"]
+        if self.decode_unused_kind in ("temporal", "both"):
+            shown.append("temporal")
+        if self.decode_unused_kind in ("cross", "both"):
+            shown.append("cross")
+        for k, name in enumerate(KIND_NAMES):
+            if name not in shown:
+                continue
+            stats[f"pd_kind/loss_{name}"] = loss_sum[k] / count[k].clamp(min=1)
+            stats[f"pd_kind/tokens_{name}"] = count[k] / rows
 
     def _step(self, state: _BucketState) -> None:
         """Forward + backward of one bucket batch from its static inputs (captured).
@@ -1689,17 +1783,33 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         )
         if bucket.all_sensors:
             views["all_sensors"] = True
-        sample = self._assembler(
-            raw,
-            inputs["col0"],
-            inputs["slots"],
-            inputs["valid_mt"],
-            inputs["present"],
-            inputs["timestamps"],
-            patch_size=bucket.patch_size,
-            grid=bucket.grid,
-            **views,
-        )
+        kinds: dict[str, Tensor] | None = None
+        if self.decode_unused > 0:
+            # decode_unused: the token kinds, for the per-kind loss metrics.
+            sample, kinds = self._assembler(
+                raw,
+                inputs["col0"],
+                inputs["slots"],
+                inputs["valid_mt"],
+                inputs["present"],
+                inputs["timestamps"],
+                patch_size=bucket.patch_size,
+                grid=bucket.grid,
+                return_kinds=True,
+                **views,
+            )
+        else:
+            sample = self._assembler(
+                raw,
+                inputs["col0"],
+                inputs["slots"],
+                inputs["valid_mt"],
+                inputs["present"],
+                inputs["timestamps"],
+                patch_size=bucket.patch_size,
+                grid=bucket.grid,
+                **views,
+            )
         s2_only = (
             self._encoder_s2_only_fraction(sample) if self.s2_only_prob > 0 else None
         )
@@ -1723,6 +1833,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 bucket.query_patch_size,
             )
         self._active_bounds = state.bounds
+        self._token_kinds = kinds
         attention = (
             sdpa_kernel(self.sdpa_backends, set_priority=True)
             if self.sdpa_backends is not None and self.device.type == "cuda"
@@ -1761,6 +1872,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 reg_term = self.compute_regularization(latent)
         finally:
             self._active_bounds = None
+            self._token_kinds = None
         metrics: dict[str, Tensor] = {f"train/{self.total_loss_name}": loss.detach()}
         if reg_term is not None:
             loss = loss + reg_term

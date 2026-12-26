@@ -138,6 +138,19 @@ test; ``research/innovation_round1.md`` #4) TARGET_ENCODER_ONLY: no loss, not a 
 ``FR_LEAN_DROP_CLOUDY_TARGETS=cloud`` flags cloud only. Same buckets, bounds and graphs;
 the step logs ``lean/cloudy_targets/<modality>`` (share of decode tokens dropped).
 
+Decode the unused tokens, "encode once, decode more" (default off;
+``LeanLatentMIMTrainModuleConfig.decode_unused``): ``FR_LEAN_DECODE_UNUSED=<f>`` (in
+``(0, 1]``) turns a fraction ``f`` of each S2 / S1 / Landsat band set's valid
+target-only tokens (neither encoded nor decoded) into decoder targets of the same encoder
+pass; ``FR_LEAN_DECODE_UNUSED_KIND`` picks which: ``temporal`` (the encoded sensors at
+the hidden months), ``cross`` (the decoded sensor at the visible months) or ``both``
+(default). Larger decoder bounds (new graphs; ~1.5-2.5x the decoded tokens at ``f = 1``);
+the cloudy-target drop applies to the added tokens too. The step logs
+``pd_kind/loss_<orig|temporal|cross>`` and ``pd_kind/tokens_<...>``.
+``FR_LEAN_MAP_DECODE_FRAC=<g>`` (in ``(0, 1]``, default 1) decodes a random
+``ceil(g * n)`` of each decode-only map's ``n`` tokens instead of all (a cost offset; the
+supervision heads are unchanged).
+
 Same-month false-negative masking (default off; the patch-discrimination loss's
 ``same_month_threshold``, ``research/innovation_round1.md`` #6): ``FR_PD_SAME_MONTH_FN=<c>``
 (e.g. 0.98) leaves out of each S2/S1/Landsat decode token's softmax the negatives of the
@@ -428,6 +441,31 @@ def cloudy_targets_setting() -> str:
     )
 
 
+def decode_unused_settings() -> dict[str, Any]:
+    """The train module's decode-unused and map-fraction fields from the env.
+
+    ``FR_LEAN_DECODE_UNUSED`` (unset / 0: off), ``FR_LEAN_DECODE_UNUSED_KIND`` (default
+    ``both``), ``FR_LEAN_MAP_DECODE_FRAC`` (unset / 1: off).
+    """
+    fraction = os.environ.get("FR_LEAN_DECODE_UNUSED", "").strip()
+    kind = os.environ.get("FR_LEAN_DECODE_UNUSED_KIND", "").strip() or "both"
+    map_frac = os.environ.get("FR_LEAN_MAP_DECODE_FRAC", "").strip()
+    settings = dict(
+        decode_unused=float(fraction) if fraction else 0.0,
+        decode_unused_kind=kind,
+        map_decode_frac=float(map_frac) if map_frac else 1.0,
+    )
+    if not 0.0 <= settings["decode_unused"] <= 1.0:
+        raise ValueError(f"FR_LEAN_DECODE_UNUSED must be in [0, 1], got {fraction!r}")
+    if kind not in ("temporal", "cross", "both"):
+        raise ValueError(
+            f"FR_LEAN_DECODE_UNUSED_KIND must be temporal, cross or both, got {kind!r}"
+        )
+    if not 0.0 < settings["map_decode_frac"] <= 1.0:
+        raise ValueError(f"FR_LEAN_MAP_DECODE_FRAC must be in (0, 1], got {map_frac!r}")
+    return settings
+
+
 def _env_flag(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     return default if value is None else value not in ("0", "", "false", "False")
@@ -514,6 +552,7 @@ def build_train_module_config(
         time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),
         target_s1_multilook=int(os.environ.get("FR_TARGET_S1_MULTILOOK") or 1),
         drop_cloudy_targets=cloudy_targets_setting(),
+        **decode_unused_settings(),
         **view_settings(num_views, view_contrast),
         **self_target_settings(),
         **pheno_settings(),

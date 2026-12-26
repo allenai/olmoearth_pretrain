@@ -26,6 +26,10 @@ Opt-in full-sensor encode masking, per bucket (``LeanBucket.all_sensors``, passe
 ``all_sensors=True``): every encodable band set encodes, time-masked; see
 :meth:`GpuBatchAssembler.token_masks`.
 
+Opt-in decoding of unused tokens (``decode_unused = f``, default 0) and of a fraction of
+the decode-only maps (``map_decode_frac = g``, default 1): see
+:meth:`GpuBatchAssembler.token_masks`.
+
 Side layers (the loader's ``LeanRawBatch.side``, e.g. OSM land-use bit flags) are not
 modalities: they pass through untouched. :func:`crop_columns` gives them the maps'
 column crop and :func:`pool_cells` averages per-pixel values over each location query's
@@ -37,6 +41,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal, overload
 
 import numpy as np
 import torch
@@ -53,6 +58,13 @@ DEC = MaskValue.DECODER.value
 MIS = MaskValue.MISSING.value
 # The modality the S2-only encoder dropout keeps (``encoder_subset``'s default).
 SENTINEL2 = Modality.SENTINEL2_L2A.name
+# ``decode_unused_kind``: which unused tokens may be decoded (see token_masks).
+DECODE_UNUSED_KINDS = ("temporal", "cross", "both")
+# The kinds of the DECODER tokens (``token_masks(return_kinds=True)``): the masking's own,
+# added by ``decode_unused`` from an encode-role band set (temporal), from a decode-role
+# one (cross).
+KIND_ORIG, KIND_TEMPORAL, KIND_CROSS = 0, 1, 2
+KIND_NAMES = ("orig", "temporal", "cross")
 
 # Cloud/snow flags (:meth:`GpuBatchAssembler.cloud_snow_flags`): per optical modality,
 # the stored value -> surface reflectance scale and offset, and the bands the flags read.
@@ -238,6 +250,15 @@ class GpuBatchAssembler(torch.nn.Module):
             timesteps (months) with a random phase instead of a random subset, with
             the same numbers of encoded and decoded timesteps. 0 (default): off, the
             masks and random draws exactly as without the option.
+        decode_unused: Decode unused tokens (see :meth:`token_masks`): the fraction
+            ``f`` in ``[0, 1]`` of each encodable band set's eligible unused tokens
+            that become DECODER. 0 (default): off, the masks and random draws exactly
+            as without the option.
+        decode_unused_kind: Which unused tokens are eligible: ``"temporal"``,
+            ``"cross"`` or ``"both"`` (see :meth:`token_masks`).
+        map_decode_frac: Decode only a random fraction ``g`` in ``(0, 1]`` of each
+            decode-only modality's valid tokens (see :meth:`token_masks`). 1 (default):
+            off, every valid token decoded and the random draws as without the option.
     """
 
     def __init__(
@@ -249,6 +270,9 @@ class GpuBatchAssembler(torch.nn.Module):
         encoder_subset_prob: float = 0.0,
         encoder_subset: Sequence[str] = (SENTINEL2,),
         time_block: int = 0,
+        decode_unused: float = 0.0,
+        decode_unused_kind: str = "both",
+        map_decode_frac: float = 1.0,
     ) -> None:
         """Build the assembler for these modality layouts and masking ratios."""
         super().__init__()
@@ -265,6 +289,20 @@ class GpuBatchAssembler(torch.nn.Module):
         self.time_block = int(time_block)
         if self.time_block < 0:
             raise ValueError(f"time_block must be >= 0, got {time_block}")
+        self.decode_unused = float(decode_unused)
+        if not 0.0 <= self.decode_unused <= 1.0:
+            raise ValueError(f"decode_unused must be in [0, 1], got {decode_unused}")
+        if decode_unused_kind not in DECODE_UNUSED_KINDS:
+            raise ValueError(
+                f"decode_unused_kind must be one of {DECODE_UNUSED_KINDS}, got "
+                f"{decode_unused_kind!r}"
+            )
+        self.decode_unused_kind = decode_unused_kind
+        self.map_decode_frac = float(map_decode_frac)
+        if not 0.0 < self.map_decode_frac <= 1.0:
+            raise ValueError(
+                f"map_decode_frac must be in (0, 1], got {map_decode_frac}"
+            )
         if not any(m.decode_only for m in layouts):
             # RandomTimeWithDecodeMaskingStrategy has a special case for a sample with a
             # single encodable band set and no decode-only modality in the batch; it is
@@ -450,14 +488,19 @@ class GpuBatchAssembler(torch.nn.Module):
         device: torch.device,
         encoder_subset: bool = False,
         time_block: bool = False,
+        decode_unused: bool = False,
+        map_tokens: int = 0,
     ) -> tuple[Tensor, ...]:
         """The uniform draws of :meth:`token_masks`, in its order.
 
         Per sample (random fill or not), per timestep, per band set and per token, then,
         with ``encoder_subset``, per sample (encoder subset or not), then, with
-        ``time_block``, per sample (the block phase). The optional ones are drawn last,
-        so the draws before them are the same numbers as without them. One method, so a
-        compiled caller can leave the draws to eager code.
+        ``time_block``, per sample (the block phase), then, with ``decode_unused``, per
+        band set and token (which unused tokens to decode), then, with ``map_tokens >
+        0``, per sample and decode-only token (which map tokens to decode). The
+        optional ones are drawn last, so the draws before them are the same numbers as
+        without them. One method, so a compiled caller can leave the draws to eager
+        code.
         """
         draws: tuple[Tensor, ...] = (
             torch.rand(batch, device=device),
@@ -469,6 +512,10 @@ class GpuBatchAssembler(torch.nn.Module):
             draws += (torch.rand(batch, device=device),)
         if time_block:
             draws += (torch.rand(batch, device=device),)
+        if decode_unused:
+            draws += (torch.rand(batch, num_units, num_tokens, device=device),)
+        if map_tokens > 0:
+            draws += (torch.rand(batch, map_tokens, device=device),)
         return draws
 
     @staticmethod
@@ -505,13 +552,35 @@ class GpuBatchAssembler(torch.nn.Module):
         within = (k - 1 - position + draw_time) / k  # [0, 1): by position, then draw
         return (decode_block.to(draw_time.dtype) + within) / 2
 
+    @overload
     def token_masks(
         self,
         valid: dict[str, Tensor],
         grid: int,
         timesteps: int,
         all_sensors: bool = False,
-    ) -> dict[str, Tensor]:
+        return_kinds: Literal[False] = False,
+    ) -> dict[str, Tensor]: ...
+
+    @overload
+    def token_masks(
+        self,
+        valid: dict[str, Tensor],
+        grid: int,
+        timesteps: int,
+        all_sensors: bool = False,
+        *,
+        return_kinds: Literal[True],
+    ) -> tuple[dict[str, Tensor], dict[str, Tensor]]: ...
+
+    def token_masks(
+        self,
+        valid: dict[str, Tensor],
+        grid: int,
+        timesteps: int,
+        all_sensors: bool = False,
+        return_kinds: bool = False,
+    ) -> dict[str, Tensor] | tuple[dict[str, Tensor], dict[str, Tensor]]:
         """``random_time_with_decode`` token masks ``[B, grid, grid, T_m, band sets]``.
 
         Per sample, as :class:`~olmoearth_pretrain.train.masking.RandomTimeWithDecodeMaskingStrategy`:
@@ -563,6 +632,33 @@ class GpuBatchAssembler(torch.nn.Module):
         exist to show the encoder every sensor). Same draws, in the same order;
         :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds` of an
         ``all_sensors`` bucket bounds the masks.
+
+        With ``decode_unused = f > 0`` ("encode once, decode more"), after the rules
+        above (and before the encoder subset dropout), a band set's eligible tokens are
+        its valid TARGET_ENCODER_ONLY tokens (neither encoded nor decoded), and
+        ``floor(f * n)`` of its ``n`` eligible tokens, drawn uniformly (all of them for
+        ``f = 1``, without a draw), become DECODER. Eligible, by ``decode_unused_kind``:
+        ``"temporal"``, the encode-role band sets' (in time mode: the encoded sensors
+        at the hidden timesteps, same-sensor interpolation); ``"cross"``, the
+        decode-role band sets' (in time mode: the decoded sensor at the encoded
+        timesteps, cross-sensor translation); ``"both"``, either. In random-filled band
+        sets these are the tokens the fill left unused. No encoded token is ever
+        decoded, and the encoder input is unchanged; the decoder predicts more targets
+        from the same encoder pass. Full-sensor samples (``all_sensors``) leave no
+        valid multitemporal token unused, so they gain nothing; the encoder subset
+        dropout's dropped encoder tokens stay TARGET_ENCODER_ONLY.
+        :func:`~olmoearth_pretrain.train.lean.buckets.token_bounds` with the same
+        ``decode_unused`` bounds the masks. ``return_kinds=True`` also returns, per
+        encodable modality, the kind of each token in the masks' shape (uint8:
+        :data:`KIND_TEMPORAL` / :data:`KIND_CROSS` for the added DECODER tokens of an
+        encode-role / decode-role band set, :data:`KIND_ORIG` otherwise).
+
+        With ``map_decode_frac = g < 1``, each decode-only modality decodes
+        ``ceil(g * n)`` of a sample's ``n`` valid tokens, drawn uniformly, instead of
+        all of them (the others are TARGET_ENCODER_ONLY: not encoded, not decoded).
+
+        The options' draws come after every other draw (:meth:`_draw_mask_randoms`), so
+        the masks before them are the masks without them.
         """
         enc_layouts = [m for m in self.layouts if not m.decode_only]
         units: list[tuple[ModalityLayout, int]] = [
@@ -576,6 +672,14 @@ class GpuBatchAssembler(torch.nn.Module):
         # Every random draw up front, in the order the rules below use them.
         subset_on = self.encoder_subset_prob > 0
         block_on = self.time_block > 0
+        unused_on = self.decode_unused > 0
+        unused_draw = unused_on and self.decode_unused < 1
+        map_on = self.map_decode_frac < 1
+        map_tokens = {
+            m.name: cells * valid[m.name].shape[1] * m.num_bandsets
+            for m in self.layouts
+            if m.decode_only
+        }
         draws = self._draw_mask_randoms(
             batch,
             timesteps,
@@ -584,11 +688,18 @@ class GpuBatchAssembler(torch.nn.Module):
             device,
             encoder_subset=subset_on,
             time_block=block_on,
+            decode_unused=unused_draw,
+            map_tokens=sum(map_tokens.values()) if map_on else 0,
         )
         draw_sample, draw_time, draw_unit, draw_token = draws[:4]
+        optional = list(draws[4:])
+        draw_subset = optional.pop(0) if subset_on else None
+        draw_phase = optional.pop(0) if block_on else None
+        draw_unused = optional.pop(0) if unused_draw else None
+        draw_map = optional.pop(0) if map_on else None
         time_keys = draw_time
-        if block_on:
-            time_keys = self._time_block_keys(draw_time, draws[-1], self.time_block)
+        if draw_phase is not None:
+            time_keys = self._time_block_keys(draw_time, draw_phase, self.time_block)
         # [B, U, T] token validity per timestep (single-timestep units use t = 0).
         unit_valid = torch.zeros(
             (batch, num_units, timesteps), dtype=torch.bool, device=device
@@ -617,10 +728,10 @@ class GpuBatchAssembler(torch.nn.Module):
 
         # Band-set roles.
         unit_keys = draw_unit
-        if subset_on:
+        if draw_subset is not None:
             unit_kept = self._unit_kept
             # [B] encoder-subset samples: drawn, with data in a kept band set.
-            subset = (draws[4] < self.encoder_subset_prob) & (
+            subset = (draw_subset < self.encoder_subset_prob) & (
                 unit_present & unit_kept
             ).any(-1)
             if all_sensors:
@@ -683,30 +794,76 @@ class GpuBatchAssembler(torch.nn.Module):
             .reshape(batch, num_units, timesteps * cells)
         )
         value = torch.where(time_mode[..., None], time_value, random_value)
-        if subset_on:
+        added: Tensor | None = None
+        if unused_on:
+            # Decode unused tokens: the eligible band sets' valid target-only tokens.
+            if self.decode_unused_kind == "temporal":
+                eligible = encode_role
+            elif self.decode_unused_kind == "cross":
+                eligible = decode_role
+            else:
+                eligible = unit_present
+            unused = token_valid & (value == TGT) & eligible[..., None]
+            if draw_unused is None:
+                added = unused
+            else:
+                n_add = torch.floor(unused.sum(-1).float() * self.decode_unused).long()
+                add_rank = self._ranks(torch.where(unused, draw_unused, 2.0))
+                added = unused & (add_rank < n_add[..., None])
+            value = torch.where(added, DEC, value)
+        if draw_subset is not None:
             # The other modalities' encoder tokens: seen by the target encoder only.
             dropped = (subset[:, None] & ~unit_kept)[..., None] & (value == ENC)
             value = torch.where(dropped, TGT, value)
         value = torch.where(token_valid, value, MIS).to(torch.uint8)
-        # [B, U, T, grid, grid] -> per modality [B, grid, grid, T_m, band sets].
-        value = value.view(batch, num_units, timesteps, grid, grid)
 
-        masks: dict[str, Tensor] = {}
-        u = 0
-        for m in enc_layouts:
-            t_m = timesteps if m.multitemporal else 1
-            parts = [value[:, u + k, :t_m] for k in range(m.num_bandsets)]
-            u += m.num_bandsets
-            masks[m.name] = torch.stack(parts, dim=-1).permute(0, 2, 3, 1, 4)
+        def per_modality(x: Tensor) -> dict[str, Tensor]:
+            """``[B, U, T * cells]`` -> per modality ``[B, grid, grid, T_m, band sets]``."""
+            x = x.view(batch, num_units, timesteps, grid, grid)
+            out: dict[str, Tensor] = {}
+            u = 0
+            for m in enc_layouts:
+                t_m = timesteps if m.multitemporal else 1
+                parts = [x[:, u + k, :t_m] for k in range(m.num_bandsets)]
+                u += m.num_bandsets
+                out[m.name] = torch.stack(parts, dim=-1).permute(0, 2, 3, 1, 4)
+            return out
+
+        masks = per_modality(value)
+        map_start = 0
         for m in self.layouts:
             if not m.decode_only:
                 continue
             v = valid[m.name]  # [B, T_m]
-            token = torch.where(v, DEC, MIS).to(torch.uint8)
-            masks[m.name] = token[:, None, None, :, None].expand(
-                batch, grid, grid, v.shape[1], m.num_bandsets
+            if draw_map is None:
+                token = torch.where(v, DEC, MIS).to(torch.uint8)
+                masks[m.name] = token[:, None, None, :, None].expand(
+                    batch, grid, grid, v.shape[1], m.num_bandsets
+                )
+                continue
+            # map_decode_frac: ceil(g * n) of the n valid tokens, drawn uniformly.
+            shape = (batch, grid, grid, v.shape[1], m.num_bandsets)
+            n = map_tokens[m.name]
+            map_valid = v[:, None, None, :, None].expand(shape).reshape(batch, n)
+            draw = draw_map[:, map_start : map_start + n]
+            map_start += n
+            n_keep = torch.ceil(map_valid.sum(-1).float() * self.map_decode_frac)
+            keep_rank = self._ranks(torch.where(map_valid, draw, 2.0))
+            token = torch.where(keep_rank < n_keep.long()[:, None], DEC, TGT)
+            masks[m.name] = (
+                torch.where(map_valid, token, MIS).to(torch.uint8).view(shape)
             )
-        return masks
+        if not return_kinds:
+            return masks
+        if added is None:
+            kinds = torch.zeros_like(value)
+        else:
+            kinds = torch.where(
+                added,
+                torch.where(encode_role[..., None], KIND_TEMPORAL, KIND_CROSS),
+                KIND_ORIG,
+            ).to(torch.uint8)
+        return masks, per_modality(kinds)
 
     def forward(
         self,
@@ -720,19 +877,39 @@ class GpuBatchAssembler(torch.nn.Module):
         grid: int,
         num_views: int = 1,
         all_sensors: bool = False,
-    ) -> MaskedOlmoEarthSample:
+        return_kinds: bool = False,
+    ) -> MaskedOlmoEarthSample | tuple[MaskedOlmoEarthSample, dict[str, Tensor]]:
         """Assemble and mask one batch; see :meth:`assemble` and :meth:`token_masks`.
 
         ``num_views > 1``: each sample is assembled once and masked ``num_views`` times
         independently (as the v1.2 two-view collator masks one transformed batch twice);
         the views are stacked along the batch, view-major: sample ``i`` of view ``v`` is
         row ``v * B + i`` of the ``num_views * B`` returned rows. ``all_sensors``: the
-        full-sensor encode masking (:meth:`token_masks`).
+        full-sensor encode masking (:meth:`token_masks`). ``return_kinds``: also return
+        the token kinds of the encodable modalities (:meth:`token_masks`; stacked as the
+        views).
         """
         pixels = grid * patch_size
         data, valid = self.assemble(raw, col0, slots, valid_mt, present, pixels)
         timesteps = timestamps.shape[1]
-        if num_views > 1:
+        kinds: dict[str, Tensor] = {}
+        if return_kinds:
+            masked = [
+                self.token_masks(valid, grid, timesteps, all_sensors, return_kinds=True)
+                for _ in range(num_views)
+            ]
+            views = [view[0] for view in masked]
+            kinds = {
+                name: torch.cat([view[1][name] for view in masked])
+                for name in masked[0][1]
+            }
+            token_masks = {
+                name: torch.cat([view[name] for view in views]) for name in views[0]
+            }
+            if num_views > 1:
+                data = {name: torch.cat([x] * num_views) for name, x in data.items()}
+                timestamps = torch.cat([timestamps] * num_views)
+        elif num_views > 1:
             views = [
                 self.token_masks(valid, grid, timesteps, all_sensors)
                 for _ in range(num_views)
@@ -755,7 +932,10 @@ class GpuBatchAssembler(torch.nn.Module):
             )
             fields[m.name] = data[m.name]
             fields[MaskedOlmoEarthSample.get_masked_modality_name(m.name)] = pixel_mask
-        return MaskedOlmoEarthSample(**fields)
+        sample = MaskedOlmoEarthSample(**fields)
+        if return_kinds:
+            return sample, kinds
+        return sample
 
 
 def expected_encode_count(n: int, ratio: float) -> int:
