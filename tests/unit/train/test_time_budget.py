@@ -110,3 +110,192 @@ def test_wsd_follows_the_budget_callback_clock(monkeypatch: pytest.MonkeyPatch) 
         clock["now"] = now
         callback.post_step()
         assert s.get_lr(1.0, 10, 0) == pytest.approx(expected)
+
+
+# ------------------------------------------------------------------ job start, watchdog
+
+
+def test_job_start_time_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Epoch seconds, ``container`` (PID 1's start), unset or garbage: None."""
+    import time
+
+    monkeypatch.setenv("FR_TEST_JOB_START", "1234.5")
+    assert time_budget.job_start_time("FR_TEST_JOB_START") == 1234.5
+    monkeypatch.setenv("FR_TEST_JOB_START", "soon")
+    assert time_budget.job_start_time("FR_TEST_JOB_START") is None
+    monkeypatch.delenv("FR_TEST_JOB_START")
+    assert time_budget.job_start_time("FR_TEST_JOB_START") is None
+    assert time_budget.seconds_since_job_start("FR_TEST_JOB_START") is None
+    start = time_budget.container_start_time()
+    if start is None:
+        pytest.skip("no /proc")
+    assert start is not None
+    assert time.time() - 10 * 365 * 86400 < start <= time.time()
+    monkeypatch.setenv("FR_TEST_JOB_START", "container")
+    assert time_budget.job_start_time("FR_TEST_JOB_START") == start
+    since = time_budget.seconds_since_job_start("FR_TEST_JOB_START")
+    assert since is not None and since >= 0
+
+
+class _Exit:
+    """Records the watchdog's exit codes instead of ending the process."""
+
+    def __init__(self) -> None:
+        self.codes: list[int] = []
+
+    def __call__(self, code: int) -> None:
+        self.codes.append(code)
+
+
+def _watchdog(save: Any, lock: Any = None, **kwargs: Any) -> tuple[Any, _Exit]:
+    import threading
+    import time
+
+    exit_fn = _Exit()
+    dog = time_budget.BudgetWatchdog(
+        time.time() - 1.0,
+        lock or threading.Lock(),
+        save,
+        exit_fn=exit_fn,
+        **kwargs,
+    )
+    return dog, exit_fn
+
+
+def test_watchdog_saves_between_steps_and_exits_0() -> None:
+    """Past its time with no step running: one save, then exit code 0."""
+    saved: list[int] = []
+
+    def save() -> str:
+        saved.append(1)
+        return "step7"
+
+    dog, exit_fn = _watchdog(save)
+    dog.start()
+    dog.join(5)
+    assert dog.fired and saved == [1] and exit_fn.codes == [0]
+
+
+def test_watchdog_stuck_inside_a_step_exits_without_saving() -> None:
+    """The step lock never frees: no save, WATCHDOG_EXIT_IN_STEP."""
+    import threading
+
+    lock = threading.Lock()
+    lock.acquire()
+    saved = []
+    dog, exit_fn = _watchdog(lambda: saved.append(1), lock, lock_timeout_s=0.05)
+    dog.start()
+    dog.join(5)
+    assert saved == [] and exit_fn.codes == [time_budget.WATCHDOG_EXIT_IN_STEP]
+
+
+def test_watchdog_failed_or_hung_save() -> None:
+    """A save that raises, or outlasts save_timeout_s: WATCHDOG_EXIT_SAVE."""
+    import time
+
+    def boom() -> None:
+        raise OSError("disk")
+
+    dog, exit_fn = _watchdog(boom)
+    dog.start()
+    dog.join(5)
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_SAVE]
+    dog, exit_fn = _watchdog(lambda: time.sleep(0.5), save_timeout_s=0.05)
+    dog.start()
+    dog.join(5)
+    # The timer exits first (os._exit would end the process there).
+    assert exit_fn.codes[0] == time_budget.WATCHDOG_EXIT_SAVE
+
+
+def test_watchdog_disarmed_never_fires() -> None:
+    """Disarmed before its time: the thread ends without a save or an exit."""
+    import threading
+    import time
+
+    exit_fn = _Exit()
+    saved = []
+    dog = time_budget.BudgetWatchdog(
+        time.time() + 0.2, threading.Lock(), lambda: saved.append(1), exit_fn=exit_fn
+    )
+    dog.start()
+    dog.disarm()
+    dog.join(5)
+    assert not dog.fired and saved == [] and exit_fn.codes == []
+
+
+def _callback_with_watchdog(
+    monkeypatch: pytest.MonkeyPatch, budget_s: float, grace_s: float
+) -> tuple[TimeBudgetCallback, _Exit, list[int]]:
+    """A callback whose budget ends ``budget_s`` after now, watchdog exits recorded."""
+    import time
+
+    exit_fn = _Exit()
+    monkeypatch.setattr(time_budget.os, "_exit", exit_fn)
+    monkeypatch.setenv("FR_TEST_JOB_START", str(time.time()))
+    callback = TimeBudgetCallback(
+        budget_s=budget_s,
+        reserve_s=0.0,
+        job_start_env="FR_TEST_JOB_START",
+        watchdog_grace_s=grace_s,
+        watchdog_lock_timeout_s=0.1,
+        watchdog_save_timeout_s=5.0,
+    )
+    saved: list[int] = []
+    trainer = MagicMock(global_step=3, callbacks={})
+
+    def save_checkpoint() -> str:
+        saved.append(trainer.global_step)
+        return "step3"
+
+    trainer.save_checkpoint = save_checkpoint
+    callback.trainer = trainer
+    return callback, exit_fn, saved
+
+
+def test_callback_watchdog_saves_a_hung_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop hangs between steps across the deadline: save step 3, exit 0."""
+    callback, exit_fn, saved = _callback_with_watchdog(monkeypatch, 0.05, 0.05)
+    callback.pre_train()
+    callback.pre_step({})
+    callback.post_step()  # before the deadline; then the "batch read" hangs
+    assert callback._watchdog is not None
+    callback._watchdog.join(5)
+    assert saved == [3] and exit_fn.codes == [0]
+    assert callback.trainer.hard_stop is not None
+
+
+def test_callback_watchdog_in_a_hung_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop hangs inside a step: no save, exit WATCHDOG_EXIT_IN_STEP."""
+    callback, exit_fn, saved = _callback_with_watchdog(monkeypatch, 0.05, 0.05)
+    callback.pre_train()
+    callback.pre_step({})  # ... and never reaches post_step
+    assert callback._watchdog is not None
+    callback._watchdog.join(5)
+    assert saved == [] and exit_fn.codes == [time_budget.WATCHDOG_EXIT_IN_STEP]
+
+
+def test_callback_normal_stop_disarms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline found by post_step stops the loop and disarms the watchdog."""
+    import time
+
+    callback, exit_fn, saved = _callback_with_watchdog(monkeypatch, 0.05, 0.3)
+    callback.pre_train()
+    time.sleep(0.1)
+    callback.pre_step({})
+    callback.post_step()
+    assert callback._watchdog is not None
+    assert callback.trainer.hard_stop is not None and callback._watchdog.disarmed
+    callback.post_train()
+    callback._watchdog.join(5)
+    assert not callback._watchdog.fired and saved == [] and exit_fn.codes == []
+
+
+def test_callback_without_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """watchdog_grace_s None (default): no thread; the steps take no lock."""
+    callback = TimeBudgetCallback(budget_s=100.0, reserve_s=0.0)
+    callback.trainer = MagicMock(global_step=1)
+    callback.pre_train()
+    assert callback._watchdog is None
+    callback.pre_step({})
+    callback.post_step()
+    assert not callback._step_lock.locked()

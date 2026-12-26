@@ -693,3 +693,39 @@ def test_lean_steps_with_all_options(
         assert grad_norms[0] < 1e3, grad_norms
     else:
         assert grad_norms[0] > 1e6, grad_norms
+
+
+@pytest.mark.parametrize("raw", [None, "0"])
+def test_fast_trainer_arms_the_budget_watchdog(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    """The watchdog fires 60 s after the deadline; its waits end by the budget's end.
+
+    The budget and reserve are unchanged; FR_BUDGET_WATCHDOG=0 turns it off.
+    """
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import lean_common as lc
+    import recipe_common as rc
+
+    if raw is None:
+        monkeypatch.delenv("FR_BUDGET_WATCHDOG", raising=False)
+    else:
+        monkeypatch.setenv("FR_BUDGET_WATCHDOG", raw)
+    monkeypatch.delenv("FR_BUDGET_S", raising=False)
+    config = lc.build_trainer_config(
+        lean_bench.common_components("t"), "scripts/fast_recipe/lean_v13_small.py"
+    )
+    callback = config.callbacks["time_budget"]
+    assert callback.budget_s == rc.DEFAULT_BUDGET_S == 4 * 3600 - 420
+    assert callback.reserve_s == rc.RESERVE_S == 240
+    if raw == "0":
+        assert callback.watchdog_grace_s is None
+        return
+    assert callback.watchdog_grace_s == 60.0
+    assert (
+        callback.watchdog_grace_s
+        + callback.watchdog_lock_timeout_s
+        + callback.watchdog_save_timeout_s
+        == callback.reserve_s
+    )

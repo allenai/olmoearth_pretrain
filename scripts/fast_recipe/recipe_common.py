@@ -5,7 +5,10 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
 
 * a wall-clock budget (:mod:`olmoearth_pretrain.train.time_budget`): training stops at
   ``FR_JOB_START + FR_BUDGET_S - reserve`` and the cosine LR schedule follows elapsed
-  time, so a recipe needs no step count;
+  time, so a recipe needs no step count; a watchdog thread saves and exits if the loop
+  hangs across that deadline (``FR_BUDGET_WATCHDOG=0``: off). ``FR_JOB_START`` is epoch
+  seconds (the job scripts' start), or ``container`` for the container's start (the
+  budget then also counts the container setup before the script);
 * in-loop evals off (the final checkpoint is evaluated by separate jobs);
 * no intermediate permanent checkpoints (one final save at the deadline);
 * the chunked #705 H5 set with ``read_crop_only``.
@@ -117,6 +120,13 @@ PHENO_STATS = f"{COMPACT_C32}/stats/pheno_stats.npz"
 DEFAULT_BUDGET_S = 4 * 3600 - 420
 # Kept back at the end for the final (synchronous) checkpoint save and shutdown.
 RESERVE_S = 240
+# The budget watchdog (TimeBudgetCallback.watchdog_*; FR_BUDGET_WATCHDOG=0 turns it
+# off): if the loop is still running WATCHDOG_GRACE_S after the deadline (a step or a
+# batch read hung across it), it waits up to WATCHDOG_LOCK_TIMEOUT_S for a step
+# boundary, saves the last finished step there and exits; the save may take the rest
+# of RESERVE_S, so the process ends by the budget's end (FR_JOB_START + FR_BUDGET_S).
+WATCHDOG_GRACE_S = 60.0
+WATCHDOG_LOCK_TIMEOUT_S = 30.0
 
 
 # The values of a boolean environment variable (case-insensitive, stripped). An empty
@@ -742,8 +752,14 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     trainer_config = set_final_eval_tasks(trainer_config, module_path)
     trainer_config.callbacks["downstream_evaluator"].enabled = False
     budget = float(os.environ.get("FR_BUDGET_S", DEFAULT_BUDGET_S))
+    watchdog = env_bool("FR_BUDGET_WATCHDOG", True)
     trainer_config.callbacks["time_budget"] = TimeBudgetCallback(
-        budget_s=budget, reserve_s=RESERVE_S, student_tail_s=student_tail_s()
+        budget_s=budget,
+        reserve_s=RESERVE_S,
+        student_tail_s=student_tail_s(),
+        watchdog_grace_s=WATCHDOG_GRACE_S if watchdog else None,
+        watchdog_lock_timeout_s=WATCHDOG_LOCK_TIMEOUT_S,
+        watchdog_save_timeout_s=RESERVE_S - WATCHDOG_GRACE_S - WATCHDOG_LOCK_TIMEOUT_S,
     )
     # The budget callback ends training; max_duration only has to be out of reach.
     trainer_config.max_duration = Duration.steps(100_000_000)

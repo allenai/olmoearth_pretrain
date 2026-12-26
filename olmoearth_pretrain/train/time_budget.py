@@ -19,6 +19,22 @@ before it anneals or run past the budget. Here:
   ``warmup`` steps, the initial LR until the last ``decay_fraction`` of the budget, then
   a ``1-sqrt`` or linear decay to ``alpha_f * lr`` at the deadline.
 
+**Watchdog** (opt-in, ``TimeBudgetCallback.watchdog_grace_s``): the deadline is checked
+after each step, so a step (or a batch read) that hangs across it would run the job past
+its budget. A daemon thread (:class:`BudgetWatchdog`) wakes ``watchdog_grace_s`` after
+the deadline if the training loop has not stopped by then, waits up to
+``watchdog_lock_timeout_s`` for a step boundary (the callback holds a lock from each
+step's ``pre_step`` to its ``post_step``), saves the checkpoint of the last finished step
+there (the checkpointer callback's synchronous save) and ends the process with exit code
+0, so a job script goes on to its evals. If no step boundary comes (stuck inside a step)
+it exits with :data:`WATCHDOG_EXIT_IN_STEP` without a checkpoint; a save that fails or
+takes over ``watchdog_save_timeout_s`` exits with :data:`WATCHDOG_EXIT_SAVE`. A normal
+stop (or an error) disarms it. It never acts before the deadline, so it changes no step.
+
+**Job start**: ``job_start_env`` holds epoch seconds, or ``container`` for the start of
+the container's PID 1 (:func:`container_start_time`, as ``ps -o lstart= -p 1``), so the
+budget counts the container's setup before the job script.
+
 **Student tail** (opt-in, ``TimeBudgetCallback.student_tail_s``): the last
 ``student_tail_s`` seconds before the deadline train only the detached student. The
 published progress then reaches 1 at the tail's start (the main schedule ends there),
@@ -34,10 +50,14 @@ trainer per rank), and every rank computes its own value from its own clock.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
+import sys
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -56,15 +76,52 @@ def time_budget_progress() -> float:
     return float(_STATE["progress"] or 0.0)
 
 
-def seconds_since_job_start(job_start_env: str = "FR_JOB_START") -> float | None:
-    """Seconds since the job start in ``job_start_env`` (epoch seconds); None if unset."""
-    value = os.environ.get(job_start_env)
+# The job start variable's value for the container's start (container_start_time).
+JOB_START_CONTAINER = "container"
+
+
+def container_start_time() -> float | None:
+    """Epoch seconds at which this container's PID 1 started (None if unknown).
+
+    The boot time (``/proc/stat`` ``btime``) plus PID 1's start in clock ticks after
+    boot (``/proc/1/stat`` field 22), as ``ps -o lstart= -p 1``: in a container, PID 1
+    is its first process.
+    """
+    try:
+        with open("/proc/stat") as f:
+            btime = next(
+                float(line.split()[1]) for line in f if line.startswith("btime ")
+            )
+        with open("/proc/1/stat") as f:
+            stat = f.read()
+        # Field 2 (comm) may hold spaces: the fields after it follow the last ")".
+        fields = stat[stat.rindex(")") + 2 :].split()
+        ticks = float(fields[19])  # field 22: starttime
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+
+
+def job_start_time(job_start_env: str = "FR_JOB_START") -> float | None:
+    """The job start from ``job_start_env``: epoch seconds, or ``container``; else None.
+
+    ``container``: :func:`container_start_time` (None where it is unknown).
+    """
+    value = os.environ.get(job_start_env, "").strip()
     if not value:
         return None
+    if value.lower() == JOB_START_CONTAINER:
+        return container_start_time()
     try:
-        return time.time() - float(value)
+        return float(value)
     except ValueError:
         return None
+
+
+def seconds_since_job_start(job_start_env: str = "FR_JOB_START") -> float | None:
+    """Seconds since the job start in ``job_start_env`` (:func:`job_start_time`)."""
+    start = job_start_time(job_start_env)
+    return None if start is None else time.time() - start
 
 
 def _reset_state() -> None:
@@ -167,24 +224,164 @@ class TimeBudgetWSD(Scheduler):
         return target
 
 
+# BudgetWatchdog exit codes: stuck inside a step (no checkpoint); the save failed or
+# took too long.
+WATCHDOG_EXIT_IN_STEP = 75
+WATCHDOG_EXIT_SAVE = 76
+
+
+def _flush_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        # Best effort before os._exit.
+        with contextlib.suppress(Exception):
+            stream.flush()
+
+
+class BudgetWatchdog:
+    """Ends a process whose training loop is still running at ``fire_at`` (epoch s).
+
+    A daemon thread sleeps until ``fire_at`` unless :meth:`disarm` is called first.
+    Then it waits up to ``lock_timeout_s`` for ``step_lock`` (held by the training loop
+    during each step), calls ``save`` holding it (so no step runs meanwhile), and calls
+    ``exit_fn(0)``; without the lock ``exit_fn(WATCHDOG_EXIT_IN_STEP)``. A save that
+    raises, or is still running ``save_timeout_s`` later (a hung write or GPU), ends
+    with ``exit_fn(WATCHDOG_EXIT_SAVE)``. ``exit_fn`` defaults to ``os._exit`` (the
+    training thread may be blocked, so a normal exit could wait on it forever).
+    """
+
+    def __init__(
+        self,
+        fire_at: float,
+        step_lock: threading.Lock,
+        save: Callable[[], object],
+        lock_timeout_s: float = 30.0,
+        save_timeout_s: float = 300.0,
+        exit_fn: Callable[[int], object] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        """Arm (call :meth:`start` to run the thread)."""
+        self.fire_at = fire_at
+        self.step_lock = step_lock
+        self.save = save
+        self.lock_timeout_s = lock_timeout_s
+        self.save_timeout_s = save_timeout_s
+        self.exit_fn = exit_fn if exit_fn is not None else os._exit
+        self.clock = clock
+        self._disarmed = threading.Event()
+        self.fired = False
+        self._thread = threading.Thread(
+            target=self._run, name="time-budget-watchdog", daemon=True
+        )
+
+    def start(self) -> None:
+        """Start the thread."""
+        self._thread.start()
+
+    def disarm(self) -> None:
+        """Training stopped by itself: never fire."""
+        self._disarmed.set()
+
+    @property
+    def disarmed(self) -> bool:
+        """Whether :meth:`disarm` was called."""
+        return self._disarmed.is_set()
+
+    def join(self, timeout: float | None = None) -> None:
+        """Wait for the thread (tests)."""
+        self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while not self._disarmed.is_set():
+            remaining = self.fire_at - self.clock()
+            if remaining <= 0:
+                break
+            self._disarmed.wait(min(remaining, 10.0))
+        if not self._disarmed.is_set():
+            self.fire()
+
+    def _exit(self, code: int) -> None:
+        _flush_streams()
+        self.exit_fn(code)
+
+    def fire(self) -> None:
+        """Save at the next step boundary and end the process (see the class)."""
+        self.fired = True
+        log.warning(
+            "time budget watchdog: training still running %.0f s after its deadline "
+            "(a step or batch read hung?); waiting up to %.0f s for a step boundary",
+            self.clock() - self.fire_at,
+            self.lock_timeout_s,
+        )
+        if not self.step_lock.acquire(timeout=self.lock_timeout_s):
+            if self._disarmed.is_set():
+                return
+            log.error(
+                "time budget watchdog: no step boundary within %.0f s (stuck inside a "
+                "step): exiting with code %d, no checkpoint",
+                self.lock_timeout_s,
+                WATCHDOG_EXIT_IN_STEP,
+            )
+            self._exit(WATCHDOG_EXIT_IN_STEP)
+            return
+        if self._disarmed.is_set():
+            # The loop stopped by itself meanwhile (it saves its own checkpoint).
+            self.step_lock.release()
+            return
+        timer = threading.Timer(self.save_timeout_s, self._save_timed_out)
+        timer.daemon = True
+        timer.start()
+        try:
+            path = self.save()
+        except BaseException as exc:  # noqa: BLE001 (any failure ends the process)
+            timer.cancel()
+            log.error(
+                "time budget watchdog: checkpoint save failed (%s: %s): exiting with "
+                "code %d",
+                type(exc).__name__,
+                exc,
+                WATCHDOG_EXIT_SAVE,
+            )
+            self._exit(WATCHDOG_EXIT_SAVE)
+            return
+        timer.cancel()
+        log.warning("time budget watchdog: saved %s; exiting with code 0", path)
+        self._exit(0)
+
+    def _save_timed_out(self) -> None:
+        log.error(
+            "time budget watchdog: checkpoint save still running after %.0f s: exiting "
+            "with code %d",
+            self.save_timeout_s,
+            WATCHDOG_EXIT_SAVE,
+        )
+        self._exit(WATCHDOG_EXIT_SAVE)
+
+
 @dataclass
 class TimeBudgetCallback(Callback):
     """End training at ``job_start + budget_s - reserve_s`` and publish the progress.
 
     ``student_tail_s > 0``: the last ``student_tail_s`` seconds before the deadline train
     only the student (see the module docstring); the progress reaches 1 at their start.
+    ``watchdog_grace_s`` (None: off): the watchdog fires this long after the deadline
+    if the loop is still running (see the module docstring), waiting up to
+    ``watchdog_lock_timeout_s`` for a step boundary and ``watchdog_save_timeout_s``
+    for the save.
     """
 
     budget_s: float = 4 * 3600.0
     reserve_s: float = 300.0
     job_start_env: str = "FR_JOB_START"
     student_tail_s: float = 0.0
+    watchdog_grace_s: float | None = None
+    watchdog_lock_timeout_s: float = 30.0
+    watchdog_save_timeout_s: float = 300.0
 
     def pre_train(self) -> None:
-        """Fix the deadline (and the student tail's start)."""
+        """Fix the deadline (and the student tail's start); arm the watchdog."""
         _reset_state()
-        env = os.environ.get(self.job_start_env)
-        self._job_start = float(env) if env else time.time()
+        start = job_start_time(self.job_start_env)
+        self._job_start = start if start is not None else time.time()
         self._deadline = self._job_start + self.budget_s - self.reserve_s
         # The main schedule's end: the deadline, or the start of the student tail.
         self._main_end = self._deadline - max(self.student_tail_s, 0.0)
@@ -204,9 +401,76 @@ class TimeBudgetCallback(Callback):
                 self.student_tail_s,
                 self._main_end - time.time(),
             )
+        self._step_lock = threading.Lock()
+        self._watchdog: BudgetWatchdog | None = None
+        if self.watchdog_grace_s is not None:
+            self._watchdog = BudgetWatchdog(
+                self._deadline + self.watchdog_grace_s,
+                self._step_lock,
+                self._watchdog_save,
+                lock_timeout_s=self.watchdog_lock_timeout_s,
+                save_timeout_s=self.watchdog_save_timeout_s,
+            )
+            self._watchdog.start()
+            log.info(
+                "time budget: watchdog armed for %.0f s after the deadline (%.0f s "
+                "before the budget's end)",
+                self.watchdog_grace_s,
+                self.reserve_s - self.watchdog_grace_s,
+            )
+
+    def _watchdog_save(self) -> object:
+        """The watchdog's save: stop at this step, the checkpointer's synchronous save."""
+        from olmo_core.train.callbacks import CheckpointerCallback
+
+        trainer = self.trainer
+        trainer.hard_stop = Duration.steps(trainer.global_step)
+        for callback in trainer.callbacks.values():
+            if isinstance(callback, CheckpointerCallback) and callback.enabled:
+                return callback._save_checkpoint(save_async=False)
+        return trainer.save_checkpoint()
+
+    def _disarm(self) -> None:
+        watchdog = getattr(self, "_watchdog", None)
+        if watchdog is not None:
+            watchdog.disarm()
+
+    def pre_step(self, batch: object) -> None:
+        """Hold the step lock (the watchdog saves only between steps)."""
+        del batch
+        lock = getattr(self, "_step_lock", None)
+        if lock is not None and not getattr(self, "_holding", False):
+            lock.acquire()
+            self._holding = True
+
+    def _release_step(self) -> None:
+        if getattr(self, "_holding", False):
+            self._holding = False
+            self._step_lock.release()
+
+    def post_train(self) -> None:
+        """Training ended: disarm the watchdog."""
+        self._disarm()
+        self._release_step()
+
+    def on_error(self, exc: BaseException) -> None:
+        """Training failed: disarm the watchdog."""
+        del exc
+        self._disarm()
+        self._release_step()
+
+    def close(self) -> None:
+        """Disarm the watchdog."""
+        self._disarm()
 
     def post_step(self) -> None:
         """Update the progress; stop at the deadline."""
+        try:
+            self._post_step()
+        finally:
+            self._release_step()
+
+    def _post_step(self) -> None:
         now = time.time()
         if self._t0 is None:
             self._t0 = now
@@ -236,6 +500,8 @@ class TimeBudgetCallback(Callback):
                 train_module.start_student_tail()
         if now >= self._deadline and not self._stopped:
             self._stopped = True
+            # The loop stops by itself: no watchdog.
+            self._disarm()
             step = self.trainer.global_step
             log.info(
                 "time budget: deadline reached at step %d (%.2f h after job start)",
