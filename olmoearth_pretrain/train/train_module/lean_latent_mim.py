@@ -221,6 +221,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -972,6 +973,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self._eucrop_targets = torch.compile(  # type: ignore[method-assign]
                 self._eucrop_targets, dynamic=False
             )
+        if compile_glue and os.environ.get("FR_P2_COMPILE_TERMS") == "1":
+            # P2 probe: the aux-head terms compiled too (they draw nothing).
+            for name in ("_pheno_term", "_landuse_term", "_envctx_term", "_eucrop_term"):
+                setattr(self, name, torch.compile(getattr(self, name), dynamic=False))
 
     # ------------------------------------------------------------------ setup
 

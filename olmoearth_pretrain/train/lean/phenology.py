@@ -52,6 +52,7 @@ draw.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -147,6 +148,13 @@ def calendar_bins(x: Tensor, valid: Tensor, month: Tensor) -> tuple[Tensor, Tens
         precision).
     """
     calendar = torch.arange(MONTHS, device=month.device)
+    if os.environ.get("FR_P2_FP32_BINS") == "1":
+        # P2 probe: fp32 one-hot mul-sum (exact while no month has > 2 valid slots).
+        hot = month[..., None] == calendar  # [B, T, 12]
+        xv32 = torch.where(valid[..., None], x, 0)
+        sums32 = (xv32[..., None, :] * hot[:, None, :, :, None].to(x.dtype)).sum(2)
+        count32 = (valid[..., None] & hot[:, None]).to(x.dtype).sum(2)
+        return sums32 / count32.clamp(min=1)[..., None], count32
     onehot = (month[..., None] == calendar).to(torch.float64)  # [B, T, 12]
     w = valid.to(torch.float64)
     xv = torch.where(valid[..., None], x, 0).to(torch.float64)
