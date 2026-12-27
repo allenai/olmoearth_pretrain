@@ -10,6 +10,10 @@ positions the student encoder saw (its masked positions hold no encoder tokens).
 The teacher forward costs about one unmasked forward of the teacher, so it runs on the
 first ``n`` samples of each microbatch, with ``n`` set by the same cost budget as the
 fine-patch distillation (``fine_patch_distill.num_distill_samples``).
+
+The teacher may also run at a finer patch size than the student (e.g. a ps4 teacher
+for a ps8 student): its ``r x r`` tokens per student cell are then average-pooled onto
+the student's grid (``pool_to_coarse_grid``) before the loss.
 """
 
 import torch
@@ -38,6 +42,45 @@ def first_samples(
                 updates[field] = value[:n]
     updates["timestamps"] = sample.timestamps[:n]
     return sample._replace(**updates)
+
+
+def pool_to_coarse_grid(tokens: TokensAndMasks, ratio: int) -> TokensAndMasks:
+    """Average-pool each ``ratio x ratio`` block of spatial tokens to one token.
+
+    ``tokens.<modality>`` is ``[B, H * ratio, W * ratio, T, S, D]`` (e.g. a ps4
+    teacher's grid); returns ``[B, H, W, T, S, D]`` (the ps8 student's grid). A pooled
+    token is an encoder input (``ONLINE_ENCODER``) only if all of its sub-tokens are;
+    otherwise it is ``MISSING`` and the loss skips it.
+    """
+    visible = MaskValue.ONLINE_ENCODER.value
+    fields: dict[str, Tensor] = {}
+    for name in tokens.modalities:
+        mask_name = TokensAndMasks.get_masked_modality_name(name)
+        t = getattr(tokens, name)
+        mask = getattr(tokens, mask_name)
+        if t.dim() != 6:
+            raise ValueError(f"{name}: pooling needs spatial tokens, got {t.shape}")
+        b, hr, wr, steps, sets, dim = t.shape
+        if hr % ratio or wr % ratio:
+            raise ValueError(
+                f"{name}: token grid {hr} x {wr} is not divisible by {ratio}"
+            )
+        h, w = hr // ratio, wr // ratio
+        fields[name] = t.reshape(b, h, ratio, w, ratio, steps, sets, dim).mean(
+            dim=(2, 4)
+        )
+        all_visible = (
+            (mask == visible)
+            .reshape(b, h, ratio, w, ratio, steps, sets)
+            .all(dim=4)
+            .all(dim=2)
+        )
+        fields[mask_name] = torch.where(
+            all_visible,
+            torch.full_like(all_visible, visible, dtype=mask.dtype),
+            torch.full_like(all_visible, MaskValue.MISSING.value, dtype=mask.dtype),
+        )
+    return TokensAndMasks(**fields)
 
 
 def token_feature_distill_loss(

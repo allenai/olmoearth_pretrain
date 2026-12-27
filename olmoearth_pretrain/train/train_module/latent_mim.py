@@ -33,8 +33,10 @@ from olmoearth_pretrain.train.cast_once import LinearWeightCaster
 from olmoearth_pretrain.train.chunked_forward import chunked_forward
 from olmoearth_pretrain.train.cross_scale_target import (
     aux_to_fine_grid,
-    first_samples,
     num_cross_scale_samples,
+)
+from olmoearth_pretrain.train.cross_scale_target import (
+    first_samples as cross_scale_first_samples,
 )
 from olmoearth_pretrain.train.fine_patch_distill import (
     crop_pixel_window,
@@ -49,6 +51,7 @@ from olmoearth_pretrain.train.masking import MaskingConfig
 from olmoearth_pretrain.train.subpatch_offset_loss import subpatch_offset_loss
 from olmoearth_pretrain.train.token_feature_distill import (
     first_samples,
+    pool_to_coarse_grid,
     token_feature_distill_loss,
 )
 from olmoearth_pretrain.train.train_module.train_module import (
@@ -125,6 +128,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         feature_distill_loss_weight: Weight on the token-feature distillation loss.
         feature_distill_modalities: Modalities the teacher sees and whose tokens are
             distilled (encoder inputs only).
+        feature_distill_teacher_patch_size: If set, the teacher runs at this patch
+            size instead of the batch's; the batch's patch size must be a multiple of
+            it, and the teacher's ``r x r`` tokens per student cell are average-pooled
+            onto the student's grid (``token_feature_distill.pool_to_coarse_grid``).
         max_forward_location_queries: If set, a microbatch with more location queries
             than this (samples x queries per sample) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
@@ -164,6 +171,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     feature_distill_cost_budget: float | None = None
     feature_distill_loss_weight: float = 1.0
     feature_distill_modalities: list[str] | None = None
+    feature_distill_teacher_patch_size: int | None = None
     max_forward_location_queries: int | None = None
 
     def build(
@@ -252,6 +260,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         feature_distill_cost_budget: float | None = None,
         feature_distill_loss_weight: float = 1.0,
         feature_distill_modalities: list[str] | None = None,
+        feature_distill_teacher_patch_size: int | None = None,
         max_forward_location_queries: int | None = None,
     ):
         """Initialize the training module.
@@ -307,6 +316,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             feature_distill_cost_budget: Teacher cost per microbatch (None = all).
             feature_distill_loss_weight: Weight on the token-feature distillation.
             feature_distill_modalities: Modalities the teacher sees.
+            feature_distill_teacher_patch_size: The teacher's patch size (None = the
+                microbatch's); finer teacher tokens are pooled to the student's grid.
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
         """
@@ -417,6 +428,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.feature_distill_cost_budget = feature_distill_cost_budget
         self.feature_distill_loss_weight = feature_distill_loss_weight
         self.feature_distill_modalities = feature_distill_modalities
+        if feature_distill_teacher_patch_size is not None and (
+            feature_distill_teacher_patch_size < 1
+        ):
+            raise ValueError("feature_distill_teacher_patch_size must be >= 1")
+        self.feature_distill_teacher_patch_size = feature_distill_teacher_patch_size
         if feature_distill_teacher_checkpoint is not None:
             if not feature_distill_modalities:
                 raise ValueError(
@@ -739,9 +755,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
     ) -> TokensAndMasks | None:
         """The frozen teacher's patch tokens of the first ``n`` unmasked samples.
 
-        The teacher sees only ``feature_distill_modalities``, at ``patch_size`` (the
-        student's token grid); ``n`` follows ``feature_distill_cost_budget``. None if
-        the batch has none of the modalities.
+        The teacher sees only ``feature_distill_modalities``, at
+        ``feature_distill_teacher_patch_size`` (default ``patch_size``, the student's
+        token grid); finer teacher tokens are average-pooled onto the student's grid.
+        ``n`` follows ``feature_distill_cost_budget`` (counted at the teacher's patch
+        size). None if the batch has none of the modalities.
         """
         teacher = self.feature_distill_teacher
         assert teacher is not None and self.feature_distill_modalities is not None
@@ -750,17 +768,30 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ]
         if not modalities:
             return None
+        teacher_patch_size = self.feature_distill_teacher_patch_size or patch_size
+        if patch_size % teacher_patch_size:
+            raise ValueError(
+                f"student patch size {patch_size} is not a multiple of the "
+                f"feature-distillation teacher's {teacher_patch_size}"
+            )
         n = batch.batch_size
         if self.feature_distill_cost_budget is not None:
             side = sample_side(batch, modalities)
-            tokens = teacher_tokens_per_sample(batch, modalities, side, patch_size)
+            tokens = teacher_tokens_per_sample(
+                batch, modalities, side, teacher_patch_size
+            )
             n = num_distill_samples(n, tokens, self.feature_distill_cost_budget)
         teacher_input = first_samples(batch.unmask(), modalities, n)
         with torch.no_grad():
             output_dict = teacher(
-                teacher_input, patch_size=patch_size, skip_attention_pooler=True
+                teacher_input,
+                patch_size=teacher_patch_size,
+                skip_attention_pooler=True,
             )
-        tokens_and_masks, _, _ = unpack_encoder_output(output_dict)
+            tokens_and_masks, _, _ = unpack_encoder_output(output_dict)
+            ratio = patch_size // teacher_patch_size
+            if ratio > 1:
+                tokens_and_masks = pool_to_coarse_grid(tokens_and_masks, ratio)
         return tokens_and_masks
 
     def num_forward_chunks(
@@ -895,7 +926,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 # Cross-scale: the EMA encoder at the finer patch size, on the first
                 # n samples (it has ratio^2 times the student's tokens).
                 ema_target = self.ema_target_forward(
-                    first_samples(batch, ema_plan[2]), ema_plan[0]
+                    cross_scale_first_samples(batch, ema_plan[2]), ema_plan[0]
                 )
             teacher_window_tokens = None
             if pixel_window is not None:
