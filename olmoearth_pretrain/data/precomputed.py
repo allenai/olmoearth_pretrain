@@ -118,10 +118,13 @@ class PrecomputedModality:
             raise OSError(f"{self.spec.name}: short read of row {pos}")
         return np.frombuffer(buf, dtype=store.dtype).reshape(store.row_shape)
 
-    def get(self, index: int, height: int, width: int) -> np.ndarray | None:
-        """Values [H, W, 1, C] for H5 sample index, or None if it has no labels.
+    def get_stored(self, index: int, height: int, width: int) -> np.ndarray | None:
+        """Stored values [H, W, 1, C] (store dtype) for H5 sample index, or None.
 
+        None if the sample is not in the store or has too few labelled pixels.
         height and width are the sample's grid at this modality's resolution.
+        ``decode`` turns the result (or any crop of it) into float32 values; the
+        dataset crops first, so only the crop is converted.
         """
         if self._store is None:
             self._store = self._open()
@@ -137,15 +140,36 @@ class PrecomputedModality:
                 f"{self.spec.name}: sample {index} has shape {v.shape[:2]}, expected "
                 f"{(height, width)}"
             )
-        cfg = self.config
-        valid = np.ones(v.shape[:2], dtype=bool)
-        if cfg.nodata is not None and np.isnan(cfg.nodata):
-            valid = ~np.isnan(v).any(axis=-1)
-        elif cfg.nodata is not None:
-            valid = (v != cfg.nodata).all(axis=-1)
-        if valid.mean() < cfg.min_valid_fraction or not valid.any():
+        valid = self._valid(v)
+        if valid.mean() < self.config.min_valid_fraction or not valid.any():
             return None
-        out = np.where(
-            valid[:, :, None], v.astype(np.float32) * cfg.scale, cfg.fill_value
-        )
-        return out[:, :, None, :]
+        return v[:, :, None, :]
+
+    def _valid(self, v: np.ndarray) -> np.ndarray:
+        """Labelled-pixel mask over the leading spatial axes of stored values."""
+        nodata = self.config.nodata
+        if nodata is None:
+            return np.ones(v.shape[:-1], dtype=bool)
+        if np.isnan(nodata):
+            return ~np.isnan(v).any(axis=-1)
+        return (v != nodata).all(axis=-1)
+
+    def decode(self, stored: np.ndarray) -> np.ndarray:
+        """Float32 values of stored values: scaled, unlabelled pixels = fill_value."""
+        cfg = self.config
+        out = stored.astype(np.float32)
+        if cfg.scale != 1.0:
+            out *= np.float32(cfg.scale)
+        if cfg.nodata is not None:
+            invalid = ~self._valid(stored)
+            if invalid.any():
+                out[invalid] = cfg.fill_value
+        return out
+
+    def get(self, index: int, height: int, width: int) -> np.ndarray | None:
+        """Values [H, W, 1, C] for H5 sample index, or None if it has no labels.
+
+        height and width are the sample's grid at this modality's resolution.
+        """
+        stored = self.get_stored(index, height, width)
+        return None if stored is None else self.decode(stored)
