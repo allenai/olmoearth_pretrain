@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from olmoearth_pretrain.data.constants import Modality
-from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample, _modalities
 
 
 def spatial_token_grid(
@@ -31,7 +31,7 @@ def spatial_token_grid(
     (``image_tile_size_factor != 1``) or if the spatial modalities disagree.
     """
     grid: tuple[int, int] | None = None
-    for name in sample.modalities:
+    for name in _modalities(sample):
         spec = Modality.get(name)
         if not spec.is_spatial:
             continue
@@ -65,12 +65,14 @@ def sample_pixel_offsets(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Draw one pixel per token cell, uniformly: ``[B, h_p, w_p, 2]`` int64 (row, col)."""
+    # Pass generator only when given: under torch.compile with dynamic shapes,
+    # randint(..., generator=None) fails on the symbolic size.
     return torch.randint(
         0,
         patch_size,
         (batch_size, grid[0], grid[1], 2),
         device=device,
-        generator=generator,
+        **({} if generator is None else {"generator": generator}),
     )
 
 
@@ -107,7 +109,7 @@ def gather_pixels(
     )
     batch_index = torch.arange(batch_size, device=device).view(batch_size, 1, 1)
     updates = {}
-    for name in sample.modalities:
+    for name in _modalities(sample):
         if not Modality.get(name).is_spatial:
             continue
         mask_name = sample.get_masked_modality_name(name)
@@ -115,4 +117,5 @@ def gather_pixels(
         mask = getattr(sample, mask_name)
         if mask is not None:
             updates[mask_name] = mask[batch_index, rows, cols]
-    return sample._replace(**updates)
+    # Not _replace: torch.compile (Dynamo) cannot trace NamedTuple._replace.
+    return type(sample)(**{**sample._asdict(), **updates})

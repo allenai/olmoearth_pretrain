@@ -15,7 +15,7 @@ penalised.
 """
 
 import torch
-from einops import rearrange, reduce
+from einops import rearrange
 from torch import Tensor
 
 
@@ -34,11 +34,13 @@ def subpatch_offset_loss(
     z = rearrange(
         location_tokens.float(), "b (h i w j) d -> b h i w j d", h=n_h, i=r, w=n_w, j=r
     )
-    overall_mean = reduce(z, "b h i w j d -> d", "mean")
-    offset_means = reduce(z, "b h i w j d -> i j d", "mean")  # one mean per offset
+    # Tensor methods, not einops.reduce: a graph calling einops.reduce skips the
+    # AOTAutograd cache (rearrange and repeat are allowed).
+    overall_mean = z.mean(dim=(0, 1, 2, 3, 4))  # [D]
+    offset_means = z.mean(dim=(0, 1, 3))  # [r, r, D]: one mean per offset
     # Squared distance from the overall mean (summed over features), averaged over
     # offsets and over tokens. Every offset has the same number of tokens, so the ratio
     # is the between-offset share of the variance.
-    between = reduce((offset_means - overall_mean) ** 2, "i j d -> i j", "sum").mean()
-    total = reduce((z - overall_mean) ** 2, "b h i w j d -> b h i w j", "sum").mean()
+    between = ((offset_means - overall_mean) ** 2).sum(dim=-1).mean()
+    total = ((z - overall_mean) ** 2).sum(dim=-1).mean()
     return between / total.clamp(min=torch.finfo(z.dtype).tiny)

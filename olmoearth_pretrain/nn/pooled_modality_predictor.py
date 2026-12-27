@@ -362,50 +362,6 @@ class EncodeEarlyAttnPool(Encoder):
         # stack in the modality dimension
         return torch.cat(data_list, dim=4), torch.cat(mask_list, dim=4)
 
-    @staticmethod
-    def remove_masked_tokens(
-        x: Tensor, mask: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Remove masked tokens from the tokens and masks.
-
-        Implementation from https://stackoverflow.com/a/68621610/2332296
-
-        On Input:
-        0 means this token should be removed
-        1 means this token should be kept
-
-        Args:
-            x: Tokens to remove masked tokens from
-            mask: Mask to remove masked tokens from
-
-        Returns:
-            tokens: [B, T, D]
-            indices: [B, T]
-            updated_mask: [B, T]
-            seqlens: [B]
-            max_length: [1]
-            where T is the max number of unmasked tokens for an instance
-        """
-        # log the shape of x and mask
-        logger.info(f"remove masked tokens shape of x: {x.shape}")
-        logger.info(f"remove masked tokens shape of mask: {mask.shape}")
-        sorted_mask, indices = torch.sort(mask, dim=1, descending=True, stable=True)
-        # Now all the places where we want to keep the token are at the front of the tensor
-        x = x.gather(1, indices[:, :, None].expand_as(x))
-        # Now all tokens that should be kept are first in the tensor
-
-        # set masked values to 0 (not really necessary since we'll ignore them anyway)
-        x = x * sorted_mask.unsqueeze(-1)
-
-        # cut off to the length of the longest sequence
-        seq_lengths = sorted_mask.sum(-1)
-        max_length = seq_lengths.max()
-        x = x[:, :max_length]
-        # New mask chopped to the longest sequence
-        updated_mask = sorted_mask[:, :max_length]
-
-        return x, indices, updated_mask, seq_lengths, max_length
-
     def apply_unpooled_attn(
         self,
         tokens_and_masks_dict: dict[str, Tensor],
@@ -507,10 +463,12 @@ class EncodeEarlyAttnPool(Encoder):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any] | None]:
         """Apply the attention to the tokens and masks.
 
-        ``only_decode_modalities`` is unsupported and must be empty.
+        ``only_decode_modalities`` is unsupported and must be empty; ``max_length`` is
+        ignored (the sequence lengths are read from the masks).
         """
         if only_decode_modalities:
             raise NotImplementedError(
@@ -652,6 +610,7 @@ class EncodeEarlyAttnPool(Encoder):
         location_query_patch_size: int | None = None,
         searchlight: "SearchlightSettings | None" = None,
         only_decode_modalities: list[str] = [],
+        max_length: int | None = None,
     ) -> dict[str, Any]:
         """Process masked input samples into token representations.
 
@@ -665,6 +624,7 @@ class EncodeEarlyAttnPool(Encoder):
                 None.
             searchlight: Unsupported (see ``nn/searchlight.py``); must be None.
             only_decode_modalities: Unsupported; must be empty.
+            max_length: Ignored: this encoder reads its sequence lengths from the masks.
 
         Returns:
             TokensAndMasks containing the encoded representations and their masks
@@ -861,6 +821,8 @@ class PooledModalityPredictor(PredictorBase):
         timestamps: Tensor,
         patch_size: int,
         input_res: int = BASE_GSD,
+        max_length_of_unmasked_tokens: int | None = None,
+        max_length_of_decoded_tokens: int | None = None,
     ) -> TokensAndMasks:
         """Generate predictions from encoded token representations.
 
@@ -871,6 +833,10 @@ class PooledModalityPredictor(PredictorBase):
             timestamps: Timestamps of the tokens
             patch_size: Patch size of the tokens
             input_res: Input resolution of the tokens
+            max_length_of_unmasked_tokens: Ignored: this predictor reads its sequence
+                lengths from the masks.
+            max_length_of_decoded_tokens: Ignored, as above.
+
         Returns:
             TokensAndMasks containing the predicted tokens and their masks
         """
