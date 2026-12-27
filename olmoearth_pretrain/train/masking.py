@@ -708,23 +708,34 @@ class ModalityCrossMaskingStrategy(MaskingStrategy):
             present_modalities_bandsets_for_sample = present_modalities_bandsets[
                 sample_idx
             ]
+            # Decode-only bandsets are never encoded. The encoder zeroes decode-only
+            # tokens, so an encoded decode-only bandset would only feed it zeros.
+            encodable = [
+                modality_bandset
+                for modality_bandset in present_modalities_bandsets_for_sample
+                if modality_bandset[0] not in self.only_decode_modalities
+            ]
+            # Only decode-only modalities are present: decode them all, as
+            # random_time_with_decode does.
+            if not encodable:
+                encoded_bandset_idxs = set()
+                decoded_bandset_idxs = set(present_modalities_bandsets_for_sample)
             # If there is only one modality, we only encode not decode
-            if len(present_modalities_bandsets_for_sample) == 1:
+            elif len(present_modalities_bandsets_for_sample) == 1:
                 encoded_bandset_idxs = set(present_modalities_bandsets_for_sample)
                 decoded_bandset_idxs = set()
-            # If there are two modalities, we encode one and decode the other
+            # If there are two modalities, we encode one and decode the other: the first
+            # one that may be encoded
             elif len(present_modalities_bandsets_for_sample) == 2:
-                encoded_bandset_idxs = set([present_modalities_bandsets_for_sample[0]])
-                decoded_bandset_idxs = set([present_modalities_bandsets_for_sample[1]])
+                encoded_bandset_idxs = {encodable[0]}
+                decoded_bandset_idxs = (
+                    set(present_modalities_bandsets_for_sample) - encoded_bandset_idxs
+                )
             # If there are more than two modalities, we randomly select some to encode and the rest to decode
             else:
                 # Select Indices to Encode
                 num_present_modalities = len(present_modalities_bandsets_for_sample)
-                encodable_modality_bandsets = [
-                    modality_bandset
-                    for modality_bandset in present_modalities_bandsets_for_sample
-                    if modality_bandset[0] not in self.only_decode_modalities
-                ]
+                encodable_modality_bandsets = encodable
                 num_encodable_modality_bandsets = len(encodable_modality_bandsets)
                 # if min and max are none we will always encode all encodable bandsets
                 # if min is none, max must be none
