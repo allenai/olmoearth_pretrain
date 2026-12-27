@@ -252,3 +252,47 @@ def test_band_dropout_enabled_by_train_module(
     # point) remains off so it always sees full spectral info.
     assert model.encoder.patch_embeddings.band_dropout_rate == 0.5
     assert model.target_encoder.patch_embeddings.band_dropout_rate == 0.0
+
+
+def test_cast_linear_weights_once_matches_autocast(
+    samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
+    latent_mim_model: LatentMIM,
+    train_module_config: LatentMIMTrainModuleConfig,
+) -> None:
+    """Cast-once Linear weights give the same loss and gradients as plain autocast."""
+    import copy
+
+    from olmo_core.config import DType
+
+    masking_strategy = MaskingConfig(strategy_config={"type": "random"}).build()
+    batch = collate_single_masked_batched(
+        samples_without_missing_modalities,
+        transform=None,
+        masking_strategy=masking_strategy,
+    )
+    results = []
+    for cast_once in (False, True):
+        config = copy.deepcopy(train_module_config)
+        config.autocast_precision = DType.bfloat16
+        config.cast_linear_weights_once = cast_once
+        model = copy.deepcopy(latent_mim_model)
+        with patch(
+            "olmoearth_pretrain.train.train_module.train_module.build_world_mesh"
+        ):
+            train_module = config.build(model, device=torch.device("cpu"))
+            assert (train_module.weight_caster is not None) == cast_once
+            mock_trainer = MockTrainer()
+            train_module.on_attach = MagicMock(return_value=None)  # type: ignore
+            train_module._attach_trainer(mock_trainer)
+            torch.manual_seed(0)
+            train_module.train_batch(batch)
+        grads = {
+            n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
+        }
+        results.append((mock_trainer._metrics["train/PatchDisc"], grads))
+
+    (loss_ref, grads_ref), (loss_test, grads_test) = results
+    assert torch.equal(loss_ref, loss_test)
+    assert grads_ref.keys() == grads_test.keys()
+    mismatched = [n for n in grads_ref if not torch.equal(grads_ref[n], grads_test[n])]
+    assert not mismatched, mismatched
