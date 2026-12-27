@@ -136,6 +136,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         patch_size: int,
         query_pixel_shift: torch.Tensor | None = None,
         location_query_patch_size: int | None = None,
+        only_decode_modalities: list[str] = [],
     ) -> tuple[
         TokensAndMasks,
         TokensAndMasks,
@@ -156,6 +157,8 @@ class LatentMIM(nn.Module, DistributedMixins):
                 the patch grid.
             location_query_patch_size: Pixels per location query along each side (see
                 ``Encoder.forward``). None = one location query per token.
+            only_decode_modalities: Modalities the masking never shows the encoder
+                (see ``Encoder.forward``).
 
         Returns:
             latent: embeddings from encoder
@@ -176,6 +179,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             x,
             patch_size=patch_size,
             location_query_patch_size=location_query_patch_size,
+            only_decode_modalities=only_decode_modalities,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(

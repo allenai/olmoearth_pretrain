@@ -84,12 +84,26 @@ def resolve_position_encoding(
     return position_encoding
 
 
-# Cumulative days at the start of each month (non-leap year). Index by 0-based
-# month. Used to convert (day, month, year) timestamps to a calendar-day count.
+# Cumulative days at the start of each month (non-leap year), by 0-based month.
+# Reference values for _days_before_month, which computes them on the device.
 _DAYS_BEFORE_MONTH = torch.tensor(
     [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334],
     dtype=torch.float32,
 )
+
+
+def _days_before_month(month: torch.Tensor) -> torch.Tensor:
+    """``_DAYS_BEFORE_MONTH[month]`` computed on ``month``'s device.
+
+    Indexing the CPU table would copy it to the GPU on every forward, and a copy
+    from pageable memory makes the CPU wait for the GPU to finish all queued work.
+    With March as month 0, month ``k`` starts ``floor((153k + 2) / 5)`` days into
+    the year; shifting to January and wrapping by 365 gives the table exactly,
+    including Python-style negative months (-12..-1).
+    """
+    march_based = (month + 10) % 12
+    days_from_march = torch.div(153 * march_based + 2, 5, rounding_mode="floor")
+    return ((days_from_march - 306) % 365).to(torch.float32)
 
 
 def timestamps_to_days(
@@ -120,7 +134,7 @@ def timestamps_to_days(
     day = timestamps[..., 0].to(torch.float32)
     month = timestamps[..., 1].to(torch.long)
     year = timestamps[..., 2].to(torch.float32)
-    offsets = _DAYS_BEFORE_MONTH.to(timestamps.device)[month]
+    offsets = _days_before_month(month)
     return (year - anchor_year) * 365.25 + offsets + (day - 1.0)
 
 
@@ -274,6 +288,36 @@ def apply_2d_axial_rope(
             ``(N, 2)``. The last coordinate dimension is ``(row, col)``.
         base: RoPE frequency base.
     """
+    return apply_rope_cos_sin(x, *axial_2d_rope_cos_sin(x, positions, base))
+
+
+def apply_rope_cos_sin(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Rotate ``x`` by precomputed (pair-interleaved) RoPE ``cos`` / ``sin`` tables.
+
+    This is the rotation every ``apply_*_rope`` function ends with. Building the
+    tables once and applying them to several tensors (q and k in self-attention,
+    which share positions) gives the same result as rotating each separately.
+    """
+    return (x * cos) + (rotate_half(x) * sin)
+
+
+def axial_2d_rope_cos_sin(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    base: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``(cos, sin)`` tables that :func:`apply_2d_axial_rope` rotates ``x`` by.
+
+    Returns tables broadcastable against ``x`` (same dtype), to pass to
+    :func:`apply_rope_cos_sin`. Values are identical to the per-axis
+    construction: the first half of the head dim is rotated by the row
+    coordinate and the second half by the column coordinate, each with the 1D
+    RoPE frequencies of a half-width head. Rotation pairs never straddle the
+    halves, so one table over the full head dim replaces two half-width passes
+    and the concatenation.
+    """
     if x.shape[-1] % 4 != 0:
         raise ValueError(
             f"2D RoPE head dimension must be divisible by 4, got {x.shape[-1]}"
@@ -284,30 +328,33 @@ def apply_2d_axial_rope(
         )
     if x.ndim not in (3, 4):
         raise ValueError(f"2D RoPE expects a 3D or 4D attention tensor, got {x.shape}")
+    if x.ndim == 4 and positions.ndim != 3:
+        raise ValueError(
+            "unpacked 2D RoPE expects positions with shape "
+            f"(B, N, 2), got {positions.shape}"
+        )
+    if x.ndim == 3 and positions.ndim != 2:
+        raise ValueError(
+            f"packed 2D RoPE expects positions with shape (N, 2), got {positions.shape}"
+        )
 
     half_dim = x.shape[-1] // 2
-    x_row, x_col = x[..., :half_dim], x[..., half_dim:]
-
-    if x.ndim == 4:
-        if positions.ndim != 3:
-            raise ValueError(
-                "unpacked 2D RoPE expects positions with shape "
-                f"(B, N, 2), got {positions.shape}"
-            )
-        row_pos = positions[:, None, :, 0]
-        col_pos = positions[:, None, :, 1]
-    else:
-        if positions.ndim != 2:
-            raise ValueError(
-                "packed 2D RoPE expects positions with shape "
-                f"(N, 2), got {positions.shape}"
-            )
-        row_pos = positions[:, None, 0]
-        col_pos = positions[:, None, 1]
-
-    x_row = apply_1d_rope(x_row, row_pos, base)
-    x_col = apply_1d_rope(x_col, col_pos, base)
-    return torch.cat([x_row, x_col], dim=-1)
+    # Same expression as apply_1d_rope on a half-width head.
+    inv_freq = 1.0 / (
+        base
+        ** (
+            torch.arange(0, half_dim, 2, device=x.device, dtype=torch.float32)
+            / half_dim
+        )
+    )
+    positions = positions.to(device=x.device, dtype=torch.float32)
+    # Insert the head axis: (B, 1, N, 2) unpacked, (N, 1, 2) packed.
+    positions = positions[:, None] if x.ndim == 4 else positions[:, None, :]
+    # (..., 2, D/4) -> (..., D/2): row angles, then column angles.
+    angles = (positions.unsqueeze(-1) * inv_freq).flatten(-2)
+    cos = torch.repeat_interleave(torch.cos(angles), repeats=2, dim=-1).to(x.dtype)
+    sin = torch.repeat_interleave(torch.sin(angles), repeats=2, dim=-1).to(x.dtype)
+    return cos, sin
 
 
 def axial_3d_dim_split(head_dim: int, temporal_dim_frac: float) -> tuple[int, int, int]:
@@ -472,6 +519,20 @@ def apply_3d_mixed_rope(
             Last dim is ``(t, row, col)``.
         freqs: Learnable 3D frequencies of shape ``(3, H, D // 2)``.
     """
+    return apply_rope_cos_sin(x, *mixed_3d_rope_cos_sin(x, positions, freqs))
+
+
+def mixed_3d_rope_cos_sin(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    freqs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ``(cos, sin)`` tables that :func:`apply_3d_mixed_rope` rotates ``x`` by.
+
+    ``x`` only supplies the shape, dtype and device. Returns tables
+    broadcastable against ``x`` (same dtype), to pass to
+    :func:`apply_rope_cos_sin`; gradients flow to ``freqs`` through them.
+    """
     head_dim = x.shape[-1]
     if head_dim % 2 != 0:
         raise ValueError(f"RoPE head dimension must be even, got {head_dim}")
@@ -538,7 +599,7 @@ def apply_3d_mixed_rope(
 
     cos = torch.repeat_interleave(torch.cos(angles), repeats=2, dim=-1).to(dtype=dtype)
     sin = torch.repeat_interleave(torch.sin(angles), repeats=2, dim=-1).to(dtype=dtype)
-    return (x * cos) + (rotate_half(x) * sin)
+    return cos, sin
 
 
 def init_2d_mixed_rope_freqs(
