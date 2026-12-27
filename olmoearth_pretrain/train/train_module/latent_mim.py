@@ -759,7 +759,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         ``feature_distill_teacher_patch_size`` (default ``patch_size``, the student's
         token grid); finer teacher tokens are average-pooled onto the student's grid.
         ``n`` follows ``feature_distill_cost_budget`` (counted at the teacher's patch
-        size). None if the batch has none of the modalities.
+        size). None (no feature-distillation loss on this microbatch) if the batch has
+        none of the modalities or its patch size is not a multiple of the teacher's
+        (e.g. the trainer's patch-size-1 dry-run batch).
         """
         teacher = self.feature_distill_teacher
         assert teacher is not None and self.feature_distill_modalities is not None
@@ -770,10 +772,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             return None
         teacher_patch_size = self.feature_distill_teacher_patch_size or patch_size
         if patch_size % teacher_patch_size:
-            raise ValueError(
-                f"student patch size {patch_size} is not a multiple of the "
-                f"feature-distillation teacher's {teacher_patch_size}"
-            )
+            return None
         n = batch.batch_size
         if self.feature_distill_cost_budget is not None:
             side = sample_side(batch, modalities)

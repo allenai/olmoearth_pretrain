@@ -127,18 +127,26 @@ def test_finer_teacher_trains_the_projector(
     assert all(p.grad is None for p in teacher.parameters())
 
 
-def test_teacher_patch_size_must_divide_the_students(
+def test_microbatch_skipped_unless_teacher_patch_size_divides_the_students(
     samples_without_missing_modalities: list[tuple[int, OlmoEarthSample]],
     model: LatentMIM,  # noqa: F811
     train_module_config: LatentMIMTrainModuleConfig,  # noqa: F811
 ) -> None:
-    """A teacher patch size that does not divide the batch's is an error."""
+    """No distillation loss when the teacher's patch size does not divide the batch's.
+
+    E.g. the trainer's dry-run batch at patch size 1; a patch size < 1 is an error.
+    """
     batch = _batch(samples_without_missing_modalities)[1]
     config = copy.deepcopy(train_module_config)
-    config.feature_distill_teacher_patch_size = 3
+    config.feature_distill_teacher_patch_size = TEACHER_PS
     train_module, _ = _build(copy.deepcopy(config), model)
-    with pytest.raises(ValueError, match="multiple"):
-        train_module.feature_distill_teacher_forward(batch, STUDENT_PS)
+    assert train_module.feature_distill_teacher_forward(batch, 3) is None
+    assert train_module.feature_distill_teacher_forward(batch, 1) is None
+    loss, _, _, _, extra = train_module.model_forward(
+        batch, 1, train_module.token_exit_cfg
+    )
+    check_loss_is_a_reasonable_value(loss)
+    assert "feature_distill_loss" not in (extra or {})
     config.feature_distill_teacher_patch_size = 0
     with pytest.raises(ValueError, match=">= 1"):
         _build(config, model)
