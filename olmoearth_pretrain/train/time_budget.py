@@ -64,6 +64,40 @@ and from the first step after it the train module trains only its optimizer's
 the optimizer must be a ``MuonAdamWConfig`` with ``student_lr_mult``). Every step logs
 ``time_budget/student_tail`` (1 for the steps that trained only the student).
 
+**Chained segments** (opt-in, ``TimeBudgetCallback.chain_total_s``): one long run split
+into consecutive jobs ("segments", e.g. to stay under a cluster's preemption-free job
+length), each resuming the previous one's checkpoint. ``chain_total_s`` is the whole
+run's training time, summed over its segments, where a segment's training time runs
+from the end of its first step (after its start-up and compile) to its stop;
+``chain_segment_s`` (None: no limit) is this segment's share of it, and ``budget_s``
+stays the job's wall-clock budget from job start, as for a single run. The training
+time done, the segment count and the warmup's end are the callback's state
+(:meth:`TimeBudgetCallback.state_dict`), so they travel in every checkpoint with the
+model, the optimizer, the step and the data loader's position. A segment:
+
+* resumes the schedule at ``done / (chain_total_s - student_tail_s)`` (the progress
+  above, over the whole run instead of one job): the LR schedule (and the student tail,
+  the last ``student_tail_s`` of the total) spans the whole run, so a chain follows the
+  curve of one job that trains ``chain_total_s`` at matching training seconds;
+* stops at the earliest of its deadline (``job_start + budget_s - reserve_s``), the end
+  of its share (``chain_segment_s`` of training) and the run's end (``chain_total_s``
+  done); a run end at most ``chain_finish_tolerance_s`` past the segment's stop is
+  trained to, so no segment is left with seconds of training;
+* saves a full checkpoint there (the checkpointer's ``post_train``, as a single run
+  does). After each save of a chained run the callback writes
+  ``<save_folder>/chain.json`` (that checkpoint's chain state: ``done_s``, ``total_s``,
+  ``finished``, ``segment``, each segment's steps and start-up) and appends it to
+  ``chain_log.jsonl``; the save whose state is ``finished`` (the run's end) also writes
+  ``<save_folder>/chain_finished``, the marker a job script checks before its evals;
+* with ``chain_save_every_s``, also saves a safety checkpoint every that many seconds of
+  its training (ephemeral: the segment's previous safety checkpoint is removed).
+
+``chain_resume`` makes a segment refuse to start without a chain checkpoint (the trainer
+loads the save folder's latest checkpoint before ``pre_train``). Each step of a chained
+run logs ``time_budget/chain_train_s`` (the run's training seconds so far) and
+``time_budget/chain_segment``. With ``chain_total_s`` None (the default) none of this
+runs and the callback saves no state.
+
 The progress lives in a module-level dict: both objects run in the same process (one
 trainer per rank), and every rank computes its own value from its own clock.
 """
@@ -71,16 +105,22 @@ trainer per rank), and every rank computes its own value from its own clock.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
+import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import torch
+from olmo_core.distributed.utils import get_rank
+from olmo_core.io import is_url
 from olmo_core.optim.scheduler import Scheduler
 from olmo_core.train.callbacks import Callback
 from olmo_core.train.common import Duration
@@ -147,6 +187,21 @@ def seconds_since_job_start(job_start_env: str = "FR_JOB_START") -> float | None
 def _reset_state() -> None:
     _STATE["progress"] = 0.0
     _STATE["warmup_end_progress"] = None
+
+
+# The files a chained run writes into its save folder (see the module docstring).
+CHAIN_STATE_FILE = "chain.json"
+CHAIN_LOG_FILE = "chain_log.jsonl"
+CHAIN_FINISHED_FILE = "chain_finished"
+
+
+def read_chain_state(save_folder: str) -> dict[str, Any] | None:
+    """A chained run's ``chain.json`` (its latest checkpoint's chain state), or None."""
+    path = os.path.join(save_folder, CHAIN_STATE_FILE)
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
 
 
 @Scheduler.register("time_budget_cos_with_warmup")
@@ -578,6 +633,9 @@ class TimeBudgetCallback(Callback):
     fewer than ``min_steps_per_s`` steps per second over the last
     ``min_steps_per_s_window_s`` once ``min_steps_per_s_after_s`` have passed since the
     first step (and, with ``min_steps_per_s_until_s``, only until that long after it).
+    ``chain_total_s`` (None: off): a chained run's total training seconds, of which
+    this segment trains ``chain_segment_s`` at most (see the module docstring, with
+    ``chain_resume``, ``chain_save_every_s`` and ``chain_finish_tolerance_s``).
     """
 
     budget_s: float = 4 * 3600.0
@@ -593,6 +651,16 @@ class TimeBudgetCallback(Callback):
     min_steps_per_s_window_s: float = 600.0
     # The slow-node check stops this long after the first step (None: it runs to the end).
     min_steps_per_s_until_s: float | None = None
+    # Chained segments (None: off): the whole run's training seconds over its segments.
+    chain_total_s: float | None = None
+    # This segment's training seconds at most (None: until its deadline).
+    chain_segment_s: float | None = None
+    # Refuse to start without a chain checkpoint to resume.
+    chain_resume: bool = False
+    # A safety checkpoint every this many seconds of a segment's training (None: off).
+    chain_save_every_s: float | None = None
+    # A run end at most this far past the segment's stop is trained to.
+    chain_finish_tolerance_s: float = 30.0
 
     def pre_train(self) -> None:
         """Fix the deadline (and the student tail's start); arm the watchdog."""
@@ -610,6 +678,8 @@ class TimeBudgetCallback(Callback):
             time.time() - self._job_start,
             self._deadline - time.time(),
         )
+        if self.chain_total_s is not None:
+            self._chain_pre_train()
         if self.student_tail_s > 0:
             # Fail now, not hours in, if the train module cannot train the student alone.
             self.trainer.train_module.student_tail_params()
@@ -618,6 +688,11 @@ class TimeBudgetCallback(Callback):
                 self.student_tail_s,
                 self._main_end - time.time(),
             )
+            if self.chain_total_s is not None and (
+                self._chain_done >= self._chain_main_span
+            ):
+                # The tail began in an earlier segment: only the student trains.
+                self.trainer.train_module.start_student_tail()
         self._step_lock = threading.Lock()
         self._watchdog: BudgetWatchdog | None = None
         if self.watchdog_grace_s is not None:
@@ -748,11 +823,273 @@ class TimeBudgetCallback(Callback):
             progress.step_started()
 
     def post_checkpoint_saved(self, path: object) -> None:
-        """A save between steps ended: the progress watchdog leaves out its pause."""
-        del path
+        """A save between steps ended: the progress watchdog leaves out its pause.
+
+        A chained run also writes the saved checkpoint's chain state (``chain.json``).
+        """
         progress = getattr(self, "_progress_watchdog", None)
         if progress is not None:
             progress.restart()
+        if self.chain_total_s is not None:
+            self._chain_write_state(path)
+
+    # ------------------------------------------------------------ chained segments
+
+    def state_dict(self) -> dict[str, Any]:
+        """A chained run's state (training seconds done, segments); else empty."""
+        if self.chain_total_s is None:
+            return {}
+        state = self._chain_state()
+        # post_checkpoint_saved writes it (an async save ends steps later).
+        snapshots: dict[int, dict[str, Any]] | None = getattr(
+            self, "_chain_snapshots", None
+        )
+        if snapshots is None:
+            snapshots = {}
+            self._chain_snapshots = snapshots
+        snapshots[state["step"]] = state
+        return {"chain": state}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Keep a loaded chain state for ``pre_train`` (the trainer loads before it)."""
+        chain = state_dict.get("chain")
+        if chain is not None and self.chain_total_s is None:
+            log.warning(
+                "time budget: the checkpoint is from a chained run, but chaining is off: "
+                "its schedule position (%.0f of %.0f training s) is ignored",
+                chain.get("done_s", 0.0),
+                chain.get("total_s", 0.0),
+            )
+        self._chain_loaded = chain
+
+    def _chain_pre_train(self) -> None:
+        """Resume a chain's training seconds and schedule position, or start one."""
+        assert self.chain_total_s is not None
+        total = float(self.chain_total_s)
+        tail = max(self.student_tail_s, 0.0)
+        if total <= tail:
+            raise ValueError(
+                f"chain_total_s ({total:g}) must exceed student_tail_s ({tail:g})"
+            )
+        tolerance = self.chain_finish_tolerance_s
+        if tolerance < 0 or (
+            self.watchdog_grace_s is not None and tolerance >= self.watchdog_grace_s
+        ):
+            raise ValueError(
+                f"chain_finish_tolerance_s ({tolerance:g}) must be >= 0 and below "
+                f"watchdog_grace_s ({self.watchdog_grace_s})"
+            )
+        for name in ("chain_segment_s", "chain_save_every_s"):
+            value = getattr(self, name)
+            if value is not None and value <= 0:
+                raise ValueError(f"{name} must be > 0, got {value}")
+        step = self.trainer.global_step
+        loaded = getattr(self, "_chain_loaded", None)
+        if loaded is None:
+            if self.chain_resume:
+                raise RuntimeError(
+                    "chained run: resume asked for, but no checkpoint with a chain state "
+                    f"was loaded (step {step})"
+                )
+            if step > 0:
+                raise RuntimeError(
+                    f"chained run: the loaded checkpoint (step {step}) has no chain state"
+                )
+            done, segment, history = 0.0, 1, []
+        else:
+            done = float(loaded["done_s"])
+            segment = int(loaded["segment"]) + 1
+            history = list(loaded.get("segments", []))
+            if float(loaded["total_s"]) != total:
+                log.warning(
+                    "time budget: chain total changed from %.0f to %.0f training s: the "
+                    "schedule continues at %.0f s of the new total",
+                    float(loaded["total_s"]),
+                    total,
+                    done,
+                )
+            _STATE["warmup_end_progress"] = loaded.get("warmup_end_progress")
+        if total - done <= tolerance:
+            raise RuntimeError(
+                f"chained run already finished: {done:.0f} of {total:.0f} training s done"
+            )
+        self._chain_done_before = done
+        self._chain_done = done
+        self._chain_segment = segment
+        self._chain_history = history
+        self._chain_start_step = step
+        self._chain_main_span = total - tail
+        self._chain_startup_s: float | None = None
+        self._chain_last_save = 0.0
+        _STATE["progress"] = done / self._chain_main_span
+        # Provisional (training starting now); fixed at the end of the first step.
+        self._main_end = time.time() + self._chain_main_span - done
+        log.info(
+            "time budget: chain segment %d at step %d: %.0f of %.0f training s done "
+            "(%.1f%%); this segment trains %s, until its deadline at most",
+            segment,
+            step,
+            done,
+            total,
+            100.0 * done / total,
+            f"the remaining {total - done:.0f} s"
+            if self.chain_segment_s is None or self.chain_segment_s >= total - done
+            else f"{self.chain_segment_s:.0f} s of the remaining {total - done:.0f} s",
+        )
+
+    def _chain_first_step(self, now: float) -> None:
+        """Place this segment's stop and the main schedule's end on its clock.
+
+        The segment ends at its deadline or after ``chain_segment_s`` of training,
+        whichever is first, or at the run's end if that is at most the tolerance later.
+        """
+        assert self.chain_total_s is not None
+        done = self._chain_done_before
+        self._chain_end = now + self.chain_total_s - done
+        self._main_end = now + self._chain_main_span - done
+        self._chain_startup_s = now - self._job_start
+        self._chain_last_save = now
+        segment_end = self._deadline
+        if self.chain_segment_s is not None:
+            segment_end = min(segment_end, now + self.chain_segment_s)
+        ends_run = self._chain_end <= segment_end + self.chain_finish_tolerance_s
+        self._stop_at = self._chain_end if ends_run else segment_end
+        log.info(
+            "time budget: chain segment %d trains from %.0f s after job start for "
+            "%.0f s, %s",
+            self._chain_segment,
+            self._chain_startup_s,
+            self._stop_at - now,
+            "to the run's end"
+            if ends_run
+            else (
+                "to its deadline"
+                if segment_end == self._deadline
+                else "its share (chain_segment_s)"
+            ),
+        )
+
+    def _chain_progress(self, now: float) -> float:
+        """The run's training seconds so far (recorded) and its schedule progress."""
+        done = self._chain_done_before + (now - (self._t0 or now))
+        self._chain_done = done
+        self.trainer.record_metric("time_budget/chain_train_s", done)
+        self.trainer.record_metric(
+            "time_budget/chain_segment", float(self._chain_segment)
+        )
+        return done / self._chain_main_span
+
+    def _due(self, now: float) -> bool:
+        """Whether training stops at this step: the deadline (chain: the segment's stop)."""
+        if self.chain_total_s is None:
+            return now >= self._deadline
+        return now >= self._stop_at
+
+    def _chain_state(self) -> dict[str, Any]:
+        """The chain state at the last finished step (what a checkpoint saves)."""
+        assert self.chain_total_s is not None
+        total = float(self.chain_total_s)
+        step = int(self.trainer.global_step)
+        if getattr(self, "_chain_segment", None) is None:
+            # Before pre_train (the checkpointer's step-0 save of a new run).
+            loaded = getattr(self, "_chain_loaded", None) or {}
+            done = float(loaded.get("done_s", 0.0))
+            return {
+                "version": 1,
+                "total_s": total,
+                "done_s": done,
+                "remaining_s": max(total - done, 0.0),
+                "finished": total - done <= self.chain_finish_tolerance_s,
+                "segment": int(loaded.get("segment", 0)) + 1,
+                "step": step,
+                "warmup_end_progress": loaded.get("warmup_end_progress"),
+                "segments": list(loaded.get("segments", [])),
+            }
+        done = self._chain_done
+        current = {
+            "segment": self._chain_segment,
+            "start_step": self._chain_start_step,
+            "end_step": step,
+            "train_s": done - self._chain_done_before,
+            "startup_s": self._chain_startup_s,
+            "job_start": self._job_start,
+        }
+        return {
+            "version": 1,
+            "total_s": total,
+            "done_s": done,
+            "remaining_s": max(total - done, 0.0),
+            "finished": total - done <= self.chain_finish_tolerance_s,
+            "segment": self._chain_segment,
+            "step": step,
+            "warmup_end_progress": _STATE["warmup_end_progress"],
+            "segments": [*self._chain_history, current],
+        }
+
+    def _chain_safety_save(self) -> None:
+        """An ephemeral checkpoint now; the segment's previous one is removed."""
+        from olmo_core.train.callbacks import CheckpointerCallback
+
+        for callback in self.trainer.callbacks.values():
+            if isinstance(callback, CheckpointerCallback) and callback.enabled:
+                path = callback._save_checkpoint(ephemeral=True)
+                # As the checkpointer's own ephemeral saves: keep only the newest.
+                callback._ephemeral_checkpoints.append(path)
+                while len(callback._ephemeral_checkpoints) > 1:
+                    callback._schedule_for_removal(
+                        callback._ephemeral_checkpoints.pop(0)
+                    )
+                log.info(
+                    "time budget: chain safety checkpoint %s (%.0f training s done)",
+                    path,
+                    self._chain_done,
+                )
+                return
+        log.warning("time budget: no enabled checkpointer, no chain safety checkpoint")
+
+    def _chain_write_state(self, path: object) -> None:
+        """Write the saved checkpoint's chain state into the save folder (rank 0).
+
+        ``chain.json`` (overwritten), a line of ``chain_log.jsonl``, and
+        ``chain_finished`` when the run's total is done. A failure is logged, not raised
+        (the checkpoint itself is saved).
+        """
+        try:
+            if get_rank() != 0:
+                return
+            folder = str(self.trainer.save_folder)
+            if is_url(folder):
+                log.warning("time budget: chain state files need a local save folder")
+                return
+            match = re.fullmatch(r"step(\d+)", os.path.basename(str(path).rstrip("/")))
+            snapshots = getattr(self, "_chain_snapshots", None) or {}
+            state = snapshots.pop(int(match.group(1)), None) if match else None
+            if state is None:
+                state = self._chain_state()
+            record = {
+                **state,
+                "checkpoint": str(path),
+                "saved_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            }
+            text = json.dumps(record, indent=1)
+            tmp = os.path.join(folder, f".{CHAIN_STATE_FILE}.tmp{os.getpid()}")
+            with open(tmp, "w") as f:
+                f.write(text + "\n")
+            os.replace(tmp, os.path.join(folder, CHAIN_STATE_FILE))
+            with open(os.path.join(folder, CHAIN_LOG_FILE), "a") as f:
+                f.write(json.dumps(record) + "\n")
+            if record["finished"]:
+                with open(os.path.join(folder, CHAIN_FINISHED_FILE), "w") as f:
+                    f.write(text + "\n")
+            log.info(
+                "time budget: chain state of %s: %.0f of %.0f training s done%s",
+                path,
+                record["done_s"],
+                record["total_s"],
+                " (finished)" if record["finished"] else "",
+            )
+        except Exception:  # the checkpoint is saved; only the state files failed
+            log.exception("time budget: could not write the chain state files")
 
     def _release_step(self) -> None:
         if getattr(self, "_holding", False):
@@ -791,8 +1128,13 @@ class TimeBudgetCallback(Callback):
                 "time budget: first step done %.0f s after job start",
                 now - self._job_start,
             )
-        span = max(self._main_end - self._t0, 1e-6)
-        progress = (now - self._t0) / span
+            if self.chain_total_s is not None:
+                self._chain_first_step(now)
+        if self.chain_total_s is None:
+            span = max(self._main_end - self._t0, 1e-6)
+            progress = (now - self._t0) / span
+        else:
+            progress = self._chain_progress(now)
         _STATE["progress"] = progress
         self.trainer.record_metric("time_budget/progress", progress)
         self.trainer.record_metric(
@@ -811,7 +1153,7 @@ class TimeBudgetCallback(Callback):
                     self._deadline - now,
                 )
                 train_module.start_student_tail()
-        if now >= self._deadline and not self._stopped:
+        if not self._stopped and self._due(now):
             self._stopped = True
             # The loop stops by itself: no watchdog.
             self._disarm()
@@ -821,4 +1163,22 @@ class TimeBudgetCallback(Callback):
                 step,
                 (now - self._job_start) / 3600.0,
             )
+            if self.chain_total_s is not None:
+                remaining = self.chain_total_s - self._chain_done
+                log.info(
+                    "time budget: chain segment %d ends: %.0f of %.0f training s done, %s",
+                    self._chain_segment,
+                    self._chain_done,
+                    self.chain_total_s,
+                    "the run is finished"
+                    if remaining <= self.chain_finish_tolerance_s
+                    else f"{remaining:.0f} s left for the next segments",
+                )
             self.trainer.hard_stop = Duration.steps(step)
+        elif (
+            self.chain_save_every_s is not None
+            and not self._stopped
+            and now - self._chain_last_save >= self.chain_save_every_s
+        ):
+            self._chain_safety_save()
+            self._chain_last_save = time.time()

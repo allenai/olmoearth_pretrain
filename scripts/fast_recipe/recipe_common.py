@@ -20,6 +20,27 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   only until ``s`` seconds after the first step. Neither saves a checkpoint;
   the codes (``time_budget.WATCHDOG_EXIT_STALL`` / ``WATCHDOG_EXIT_SLOW``; under
   torchrun, in its failure summary) mark a job to rerun on another node;
+* chained training segments (opt-in, off by default; :func:`chain_options`): one long
+  run as consecutive jobs that each resume the last checkpoint, with one LR schedule
+  over the whole run. ``FR_CHAIN_TOTAL_S=<s>``: the run's total training seconds
+  (summed over its segments, each counted from the end of its first step, so start-ups
+  and compiles are left out); ``FR_CHAIN_SEGMENT_S=<s>``: this job's share, the most
+  training seconds it trains (the job then lasts about its start-up + ``s`` + the
+  final save); ``FR_BUDGET_S`` stays the job's wall-clock cap from ``FR_JOB_START``
+  (default with a share: the share + :data:`RESERVE_S` +
+  :data:`CHAIN_STARTUP_ALLOWANCE_S`; set it to guarantee a job length, e.g. under 8 h);
+  ``FR_CHAIN_RESUME=1``: a later segment, which must load the save folder's latest
+  checkpoint (model, optimizer with Muon's state, step, data position, the training
+  seconds done); ``FR_CHAIN_SAVE_EVERY_S=<s>``: also a safety checkpoint every ``s``
+  seconds of training; ``FR_CHAIN_RUN=<name>``: the chain's checkpoint folder is
+  ``<name>``'s (default: this run's), so a segment relaunched under another name (e.g.
+  a requeue as ``<name>r``) resumes the same chain. Every segment saves a full
+  checkpoint at its end; ``<save_folder>/chain.json`` holds the latest checkpoint's
+  chain state and ``<save_folder>/chain_finished`` appears when the total is done (see
+  ``olmoearth_pretrain.train.time_budget``). The data order continues where the
+  previous segment stopped (the lean loader resumes at its saved epoch and batch, so
+  each step reads the rows it would have in one job; the random draws inside a step,
+  such as the masks, differ);
 * in-loop evals off (the final checkpoint is evaluated by separate jobs);
 * no intermediate permanent checkpoints (one final save at the deadline);
 * the chunked #705 H5 set with ``read_crop_only``.
@@ -858,6 +879,93 @@ def progress_watchdog_options() -> dict[str, float | None]:
     return options
 
 
+# The chained-segment variables that only mean something with FR_CHAIN_TOTAL_S.
+CHAIN_ENV = (
+    "FR_CHAIN_SEGMENT_S",
+    "FR_CHAIN_RESUME",
+    "FR_CHAIN_SAVE_EVERY_S",
+    "FR_CHAIN_RUN",
+)
+
+
+# A chained segment's wall-clock budget without FR_BUDGET_S: its training share, the
+# reserve, and this much for the start-up (a slower start-up only shortens its training).
+CHAIN_STARTUP_ALLOWANCE_S = 1800
+
+
+def chain_options() -> dict[str, Any]:
+    """The chained-segment settings from the environment (empty: off, the default).
+
+    ``FR_CHAIN_TOTAL_S`` unset, empty or an :data:`ENV_OFF` value: off (setting one of
+    :data:`CHAIN_ENV` to anything on then raises). On: ``total_s`` (the run's training
+    seconds); ``segment_s`` (``FR_CHAIN_SEGMENT_S``: this job's training seconds at
+    most, None: no share, until the wall-clock budget); ``budget_s`` (the job's
+    wall-clock budget from ``FR_JOB_START``: ``FR_BUDGET_S``, else ``segment_s`` +
+    :data:`RESERVE_S` + :data:`CHAIN_STARTUP_ALLOWANCE_S`, else
+    :data:`DEFAULT_BUDGET_S`); ``resume`` (``FR_CHAIN_RESUME``), ``save_every_s``
+    (``FR_CHAIN_SAVE_EVERY_S``, None: off) and ``run`` (``FR_CHAIN_RUN``, None: this
+    run's checkpoint folder).
+    """
+    raw = os.environ.get("FR_CHAIN_TOTAL_S", "")
+    if env_is_off(raw):
+        stray = [n for n in CHAIN_ENV if not env_is_off(os.environ.get(n, ""))]
+        if stray:
+            raise ValueError(f"{', '.join(stray)} need FR_CHAIN_TOTAL_S")
+        return {}
+
+    def optional(name: str) -> float | None:
+        """``name`` as a float > 0, or None when unset or off."""
+        if env_is_off(os.environ.get(name, "")):
+            return None
+        return _env_float(name, 0.0, 0.0, strict=True)
+
+    segment = optional("FR_CHAIN_SEGMENT_S")
+    if os.environ.get("FR_BUDGET_S", "").strip():
+        budget = _env_float("FR_BUDGET_S", 0.0, float(RESERVE_S), strict=True)
+    elif segment is not None:
+        budget = segment + RESERVE_S + CHAIN_STARTUP_ALLOWANCE_S
+    else:
+        budget = float(DEFAULT_BUDGET_S)
+    run = os.environ.get("FR_CHAIN_RUN", "").strip()
+    if "/" in run:
+        raise ValueError(f"FR_CHAIN_RUN must be a run name, got {run!r}")
+    return {
+        "total_s": _env_float("FR_CHAIN_TOTAL_S", 0.0, 0.0, strict=True),
+        "segment_s": segment,
+        "budget_s": budget,
+        "resume": env_bool("FR_CHAIN_RESUME"),
+        "save_every_s": optional("FR_CHAIN_SAVE_EVERY_S"),
+        "run": run or None,
+    }
+
+
+def apply_chain(trainer_config, chain: dict[str, Any]):
+    """Point a chained run's trainer at the chain's checkpoints (no-op when off).
+
+    ``resume``: the trainer must load a checkpoint (``LoadStrategy.always``; it loads the
+    save folder's latest before training, as it does for any run whose folder has one).
+    ``run``: the save folder becomes that run's (a sibling of this run's).
+    """
+    if not chain:
+        return trainer_config
+    from olmo_core.train.config import LoadStrategy
+
+    if chain["resume"]:
+        trainer_config.load_strategy = LoadStrategy.always
+    if chain["run"]:
+        trainer_config.save_folder = str(
+            Path(trainer_config.save_folder).parent / chain["run"]
+        )
+    share = chain["segment_s"]
+    logger.info(
+        f"chained run: {chain['total_s']:.0f} training s in all, this segment "
+        + ("until its budget" if share is None else f"{share:.0f} s at most")
+        + f" ({chain['budget_s']:.0f} s from job start), checkpoints in "
+        f"{trainer_config.save_folder}" + (" (resume)" if chain["resume"] else "")
+    )
+    return trainer_config
+
+
 def student_lr_mult() -> float | None:
     """``FR_STUDENT_LR_MULT``; 1.0 if only ``FR_STUDENT_TAIL_S`` is set; else None (off)."""
     value = os.environ.get("FR_STUDENT_LR_MULT")
@@ -922,6 +1030,8 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     """Budget callback, evals off, one final checkpoint; evals pointed at module_path.
 
     ``ema``: see :func:`weight_ema_callback` (default: FR_EMA, else no EMA).
+    Chained segments (:func:`chain_options`): the segment's budget, the chain fields of
+    the budget callback and the chain's checkpoint folder (:func:`apply_chain`).
     """
     # All 32 final-eval tasks, so final-eval jobs that rebuild this module find them.
     from fast_recipe_evals import set_final_eval_tasks
@@ -930,6 +1040,16 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     trainer_config.callbacks["downstream_evaluator"].enabled = False
     budget = float(os.environ.get("FR_BUDGET_S", DEFAULT_BUDGET_S))
     watchdog = env_bool("FR_BUDGET_WATCHDOG", True)
+    chain = chain_options()
+    chain_fields: dict[str, Any] = {}
+    if chain:
+        budget = chain["budget_s"]
+        chain_fields = {
+            "chain_total_s": chain["total_s"],
+            "chain_segment_s": chain["segment_s"],
+            "chain_resume": chain["resume"],
+            "chain_save_every_s": chain["save_every_s"],
+        }
     trainer_config.callbacks["time_budget"] = TimeBudgetCallback(
         budget_s=budget,
         reserve_s=RESERVE_S,
@@ -938,6 +1058,7 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
         watchdog_lock_timeout_s=WATCHDOG_LOCK_TIMEOUT_S,
         watchdog_save_timeout_s=RESERVE_S - WATCHDOG_GRACE_S - WATCHDOG_LOCK_TIMEOUT_S,
         **progress_watchdog_options(),
+        **chain_fields,
     )
     # The budget callback ends training; max_duration only has to be out of reach.
     trainer_config.max_duration = Duration.steps(100_000_000)
@@ -946,8 +1067,12 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     ckpt.ephemeral_save_interval = None
     ema_callback = weight_ema_callback(ema)
     if ema_callback is not None:
+        if chain:
+            # Its final swap puts the EMA weights into the segment's checkpoint, which
+            # the next segment would resume from (and its average restarts).
+            raise ValueError("FR_EMA does not work with chained segments")
         trainer_config.callbacks["weight_ema"] = ema_callback
-    return trainer_config
+    return apply_chain(trainer_config, chain)
 
 
 def build_dataset_config(common: CommonComponents):
