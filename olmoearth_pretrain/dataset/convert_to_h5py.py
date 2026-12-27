@@ -100,6 +100,12 @@ class ConvertToH5pyConfig(Config):
     # Allow writing into an h5 folder that already holds a build. Off by default, since
     # rewriting the files of a dataset that runs are reading corrupts it for them.
     overwrite: bool = False
+    # Chunk spatial modalities into spatial_chunk_px x spatial_chunk_px tiles in H and W
+    # (times the modality's image_tile_size_factor, capped at the array size), each
+    # holding every timestep and channel. Other items keep one chunk. A loader that
+    # reads only its crop then reads a fraction of each file. None keeps one chunk per
+    # item. Can't be combined with chunk_options.
+    spatial_chunk_px: int | None = None
 
     def build(self) -> "ConvertToH5py":
         """Build the ConvertToH5py object."""
@@ -111,6 +117,7 @@ class ConvertToH5pyConfig(Config):
                 for name, path in self.modality_tile_paths.items()
             },
             overwrite=self.overwrite,
+            spatial_chunk_px=self.spatial_chunk_px,
             supported_modalities=get_modality_specs_from_names(
                 self.supported_modality_names
             ),
@@ -169,6 +176,7 @@ class ConvertToH5py:
         output_root: UPath | None = None,
         modality_tile_paths: dict[ModalitySpec, UPath] | None = None,
         overwrite: bool = False,
+        spatial_chunk_px: int | None = None,
     ) -> None:
         """Initialize the ConvertToH5py object.
 
@@ -200,6 +208,8 @@ class ConvertToH5py:
             modality_tile_paths: Tile roots for modalities whose CSV and tiles are not
                 under tile_path.
             overwrite: Allow writing into an h5 folder that already holds a build.
+            spatial_chunk_px: Chunk size in H and W for spatial modalities (see
+                ConvertToH5pyConfig.spatial_chunk_px). None keeps one chunk per item.
         """
         self.tile_path = tile_path
         self.output_root = output_root if output_root is not None else tile_path
@@ -211,6 +221,14 @@ class ConvertToH5py:
                 f"{sorted(m.name for m in unsupported)}"
             )
         self.overwrite = overwrite
+        if spatial_chunk_px is not None:
+            if spatial_chunk_px <= 0:
+                raise ValueError(
+                    f"spatial_chunk_px must be positive, got {spatial_chunk_px}"
+                )
+            if chunk_options is not None:
+                raise ValueError("Set only one of spatial_chunk_px and chunk_options")
+        self.spatial_chunk_px = spatial_chunk_px
         self.supported_modalities = supported_modalities
         logger.info(f"Supported modalities: {self.supported_modalities}")
         time_only = [
@@ -736,7 +754,10 @@ class ConvertToH5py:
                             )
 
                         # Apply chunking based on self.chunk_options
-                        if self.chunk_options is True:  # auto-chunk
+                        spatial_chunks = self._spatial_chunks(item_name, data_item)
+                        if spatial_chunks is not None:
+                            create_kwargs["chunks"] = spatial_chunks
+                        elif self.chunk_options is True:  # auto-chunk
                             create_kwargs["chunks"] = True  # need to configure
                         elif (
                             isinstance(self.chunk_options, tuple)
@@ -760,6 +781,11 @@ class ConvertToH5py:
                                 data_item.shape
                             )  # use the dataset item shape as the chunk so it effectively does no chunking
 
+                    elif self.spatial_chunk_px is not None:
+                        spatial_chunks = self._spatial_chunks(item_name, data_item)
+                        if spatial_chunks is not None:
+                            create_kwargs["chunks"] = spatial_chunks
+
                     # Create the dataset per item
                     logger.info(
                         f"Creating dataset for {item_name} with kwargs: {create_kwargs}"
@@ -778,6 +804,23 @@ class ConvertToH5py:
                         # Boolean masks typically don't benefit from compression/shuffle
                         masks_group.create_dataset(mod_name, data=mask_array)
         return sample_dict
+
+    def _spatial_chunks(
+        self, item_name: str, data_item: np.ndarray
+    ) -> tuple[int, ...] | None:
+        """Chunk shape for a spatial modality's [H, W, ...] array, or None.
+
+        None for anything that is not a spatial modality of this build (latlon,
+        timestamps, non-spatial modalities) or when spatial_chunk_px is unset.
+        """
+        if self.spatial_chunk_px is None:
+            return None
+        spec = next((m for m in self.supported_modalities if m.name == item_name), None)
+        if spec is None or not spec.is_spatial or data_item.ndim < 2:
+            return None
+        size = int(self.spatial_chunk_px * spec.image_tile_size_factor)
+        height, width = data_item.shape[:2]
+        return (min(size, height), min(size, width), *data_item.shape[2:])
 
     def _log_modality_distribution(self, samples: list[SampleInformation]) -> None:
         """Log the modality distribution."""
@@ -945,12 +988,9 @@ class ConvertToH5py:
         samples = self._get_samples()
         return self._filter_samples(samples)
 
-    def save_compression_settings(self) -> None:
-        """Save compression settings to a JSON file."""
-        if self.h5py_dir is None:
-            raise ValueError("h5py_dir is not set")
-
-        settings = {
+    def _compression_settings(self) -> dict[str, Any]:
+        """The compression and chunk settings recorded in compression_settings.json."""
+        return {
             "compression": (
                 str(self.compression) if self.compression is not None else None
             ),
@@ -960,7 +1000,21 @@ class ConvertToH5py:
                 else None
             ),
             "shuffle": bool(self.shuffle) if self.shuffle is not None else None,
+            "spatial_chunk_px": self.spatial_chunk_px,
+            # As a list, so the value read back from JSON compares equal.
+            "chunk_options": (
+                [int(size) for size in self.chunk_options]
+                if isinstance(self.chunk_options, tuple | list)
+                else self.chunk_options
+            ),
         }
+
+    def save_compression_settings(self) -> None:
+        """Save compression settings to a JSON file."""
+        if self.h5py_dir is None:
+            raise ValueError("h5py_dir is not set")
+
+        settings = self._compression_settings()
 
         settings_path = self.h5py_dir / self.compression_settings_fname
         logger.info(f"Saving compression settings to {settings_path}")
@@ -1213,6 +1267,16 @@ class ConvertToH5py:
                 raise ValueError(
                     f"{self.h5py_dir} was prepared by another build than "
                     f"{self._filtered_samples_path}; not writing into it"
+                )
+            # Each write job takes its compression and chunking from its own settings,
+            # so check them against what prepare recorded for the folder.
+            with (self.h5py_dir / self.compression_settings_fname).open() as f:
+                prepared_settings = json.load(f)
+            if prepared_settings != self._compression_settings():
+                raise ValueError(
+                    f"{self.h5py_dir} was prepared with {prepared_settings}, but this "
+                    f"write job would write {self._compression_settings()}: give every "
+                    "stage the same compression and chunk settings"
                 )
             self._create_h5_files(
                 [
