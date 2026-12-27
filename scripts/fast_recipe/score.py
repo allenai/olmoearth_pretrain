@@ -93,6 +93,17 @@ class Store:
             self._api = wandb.Api(timeout=180)
         return self._api
 
+    def _runs(self, path: str, filters: dict):
+        """The runs listing with each run's summary (one query per page, not per run).
+
+        wandb >= 0.21 lists runs lazily by default: reading ``summary`` then fetches each
+        run on its own.
+        """
+        try:
+            return self.api.runs(path, filters=filters, lazy=False)
+        except TypeError:  # an older wandb: listings always carry the summary
+            return self.api.runs(path, filters=filters)
+
     def project_runs(self, project: str) -> list[dict]:
         """Finished eval runs in the project's eval groups: name, id, created, metrics."""
         if project in self.data:
@@ -104,10 +115,10 @@ class Store:
             if names:
                 alts = "|".join(re.escape(n) for n in names)
                 filters["display_name"] = {"$regex": f"^({alts})_"}
-            for r in self.api.runs(f"{ENTITY}/{project}", filters=filters):
+            for r in self._runs(f"{ENTITY}/{project}", filters):
                 if r.state != "finished":
                     continue
-                # A runs listing carries the summary as a JSON string.
+                # A full (lazy=False) listing carries the summary, as a JSON string.
                 summary = r.summary._json_dict
                 if isinstance(summary, str):
                     try:
