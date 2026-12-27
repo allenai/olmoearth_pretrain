@@ -9,6 +9,16 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   hangs across that deadline (``FR_BUDGET_WATCHDOG=0``: off). ``FR_JOB_START`` is epoch
   seconds (the job scripts' start), or ``container`` for the container's start (the
   budget then also counts the container setup before the script);
+* bad-node exits (opt-in, off by default; :func:`progress_watchdog_options`, the
+  budget callback's progress watchdog, armed at the end of the first step and off once
+  the loop stops, so never during start-up or the final save): ``FR_STALL_EXIT_S=<s>``
+  (e.g. 900) exits with code 77 when no step starts or ends for ``s`` seconds (a hung
+  node, instead of waiting for the deadline); ``FR_MIN_SPS=<steps/s>`` (e.g. 5) exits
+  with code 78 when, from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the first
+  step, the steps per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600),
+  checked once a minute, fall below it (a slow node). Neither saves a checkpoint;
+  the codes (``time_budget.WATCHDOG_EXIT_STALL`` / ``WATCHDOG_EXIT_SLOW``; under
+  torchrun, in its failure summary) mark a job to rerun on another node;
 * in-loop evals off (the final checkpoint is evaluated by separate jobs);
 * no intermediate permanent checkpoints (one final save at the deadline);
 * the chunked #705 H5 set with ``read_crop_only``.
@@ -138,6 +148,11 @@ RESERVE_S = 240
 # of RESERVE_S, so the process ends by the budget's end (FR_JOB_START + FR_BUDGET_S).
 WATCHDOG_GRACE_S = 60.0
 WATCHDOG_LOCK_TIMEOUT_S = 30.0
+# The progress watchdog's defaults (TimeBudgetCallback.min_steps_per_s_*; off unless
+# FR_MIN_SPS is set, see progress_watchdog_options): the slow-node check starts this
+# long after the first step and measures the steps/s over this window.
+MIN_SPS_AFTER_S = 1800.0
+MIN_SPS_WINDOW_S = 600.0
 
 
 # The values of a boolean environment variable (case-insensitive, stripped). An empty
@@ -792,6 +807,48 @@ def student_tail_s() -> float:
     return value
 
 
+def _env_float(name: str, default: float, minimum: float, strict: bool) -> float:
+    """``name`` as a float (unset or empty: ``default``), above (or at) ``minimum``."""
+    raw = os.environ.get(name, "").strip()
+    value = float(raw) if raw else default
+    if not (value > minimum if strict else value >= minimum):
+        raise ValueError(
+            f"{name} must be {'>' if strict else '>='} {minimum:g}, got {raw!r}"
+        )
+    return value
+
+
+def progress_watchdog_options() -> dict[str, float | None]:
+    """The progress watchdog's ``TimeBudgetCallback`` fields from the environment.
+
+    Off by default (``stall_exit_s`` and ``min_steps_per_s`` None; unset, empty or an
+    :data:`ENV_OFF` value such as ``0``: off).
+    ``FR_STALL_EXIT_S=<s>``: exit with code 77 (``WATCHDOG_EXIT_STALL``) after ``s``
+    seconds without a step boundary, from the end of the first step.
+    ``FR_MIN_SPS=<steps/s>``: exit with code 78 (``WATCHDOG_EXIT_SLOW``) when the steps
+    per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600) fall below it,
+    checked once a minute from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the
+    first step.
+    """
+    options: dict[str, float | None] = {}
+    for name, field in (
+        ("FR_STALL_EXIT_S", "stall_exit_s"),
+        ("FR_MIN_SPS", "min_steps_per_s"),
+    ):
+        raw = os.environ.get(name, "")
+        options[field] = (
+            None if env_is_off(raw) else _env_float(name, 0.0, 0.0, strict=True)
+        )
+    if options["min_steps_per_s"] is not None:
+        options["min_steps_per_s_after_s"] = _env_float(
+            "FR_MIN_SPS_AFTER_S", MIN_SPS_AFTER_S, 0.0, strict=False
+        )
+        options["min_steps_per_s_window_s"] = _env_float(
+            "FR_MIN_SPS_WINDOW_S", MIN_SPS_WINDOW_S, 0.0, strict=True
+        )
+    return options
+
+
 def student_lr_mult() -> float | None:
     """``FR_STUDENT_LR_MULT``; 1.0 if only ``FR_STUDENT_TAIL_S`` is set; else None (off)."""
     value = os.environ.get("FR_STUDENT_LR_MULT")
@@ -871,6 +928,7 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
         watchdog_grace_s=WATCHDOG_GRACE_S if watchdog else None,
         watchdog_lock_timeout_s=WATCHDOG_LOCK_TIMEOUT_S,
         watchdog_save_timeout_s=RESERVE_S - WATCHDOG_GRACE_S - WATCHDOG_LOCK_TIMEOUT_S,
+        **progress_watchdog_options(),
     )
     # The budget callback ends training; max_duration only has to be out of reach.
     trainer_config.max_duration = Duration.steps(100_000_000)

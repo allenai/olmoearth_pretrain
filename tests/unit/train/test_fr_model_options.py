@@ -731,6 +731,109 @@ def test_fast_trainer_arms_the_budget_watchdog(
     )
 
 
+PROGRESS_ENV = (
+    "FR_STALL_EXIT_S",
+    "FR_MIN_SPS",
+    "FR_MIN_SPS_AFTER_S",
+    "FR_MIN_SPS_WINDOW_S",
+)
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({}, {}),
+        ({"FR_STALL_EXIT_S": "0", "FR_MIN_SPS": "off"}, {}),
+        # The modifiers alone change nothing.
+        ({"FR_MIN_SPS_AFTER_S": "60", "FR_MIN_SPS_WINDOW_S": "60"}, {}),
+        ({"FR_STALL_EXIT_S": "900"}, {"stall_exit_s": 900.0}),
+        (
+            {"FR_MIN_SPS": "5.0"},
+            {
+                "min_steps_per_s": 5.0,
+                "min_steps_per_s_after_s": 1800.0,
+                "min_steps_per_s_window_s": 600.0,
+            },
+        ),
+        (
+            {
+                "FR_STALL_EXIT_S": "900",
+                "FR_MIN_SPS": "5",
+                "FR_MIN_SPS_AFTER_S": "0",
+                "FR_MIN_SPS_WINDOW_S": "300",
+            },
+            {
+                "stall_exit_s": 900.0,
+                "min_steps_per_s": 5.0,
+                "min_steps_per_s_after_s": 0.0,
+                "min_steps_per_s_window_s": 300.0,
+            },
+        ),
+    ],
+)
+def test_fast_trainer_progress_watchdog_env(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: dict[str, float]
+) -> None:
+    """FR_STALL_EXIT_S / FR_MIN_SPS (+ modifiers) reach the budget callback.
+
+    Unset (or off): the callback equals the one built before the options (all other
+    fields as they were), so the run is unchanged.
+    """
+    import dataclasses
+
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+    import lean_common as lc
+    import recipe_common as rc
+
+    from olmoearth_pretrain.train.time_budget import TimeBudgetCallback
+
+    for name in (*PROGRESS_ENV, "FR_BUDGET_WATCHDOG", "FR_BUDGET_S"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    config = lc.build_trainer_config(
+        lean_bench.common_components("t"), "scripts/fast_recipe/lean_v13_small.py"
+    )
+    callback = config.callbacks["time_budget"]
+    before = TimeBudgetCallback(
+        budget_s=rc.DEFAULT_BUDGET_S,
+        reserve_s=rc.RESERVE_S,
+        student_tail_s=0.0,
+        watchdog_grace_s=rc.WATCHDOG_GRACE_S,
+        watchdog_lock_timeout_s=rc.WATCHDOG_LOCK_TIMEOUT_S,
+        watchdog_save_timeout_s=rc.RESERVE_S
+        - rc.WATCHDOG_GRACE_S
+        - rc.WATCHDOG_LOCK_TIMEOUT_S,
+    )
+    assert callback == dataclasses.replace(before, **expected)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FR_STALL_EXIT_S": "-5"},
+        {"FR_STALL_EXIT_S": "15min"},
+        {"FR_MIN_SPS": "nan"},
+        {"FR_MIN_SPS": "5", "FR_MIN_SPS_AFTER_S": "-1"},
+        {"FR_MIN_SPS": "5", "FR_MIN_SPS_WINDOW_S": "0"},
+    ],
+)
+def test_progress_watchdog_env_refuses_bad_values(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    """A bad value fails when the config is built, not hours into the run."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import recipe_common as rc
+
+    for name in PROGRESS_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError):
+        rc.progress_watchdog_options()
+
+
 def test_removed_self_target_option_only_warns(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

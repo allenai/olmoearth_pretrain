@@ -299,3 +299,319 @@ def test_callback_without_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
     callback.pre_step({})
     callback.post_step()
     assert not callback._step_lock.locked()
+
+
+# ------------------------------------------------------------------ progress watchdog
+
+
+class _Clock:
+    """A settable monotonic clock."""
+
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _progress(**kwargs: Any) -> tuple[Any, _Exit, _Clock]:
+    """A ProgressWatchdog on a fake clock, exits recorded (no thread: call check())."""
+    clock = _Clock()
+    exit_fn = _Exit()
+    dog = time_budget.ProgressWatchdog(exit_fn=exit_fn, clock=clock, **kwargs)
+    return dog, exit_fn, clock
+
+
+def test_progress_stall_waits_for_the_first_step() -> None:
+    """Before the first step ends (compile, warm-ups) no stall counts, however long."""
+    dog, exit_fn, clock = _progress(stall_s=900.0)
+    assert dog.check() is None
+    dog.step_started()  # step 1: compiles for an hour
+    clock.now += 3600.0
+    assert dog.check() is None and not dog.armed and exit_fn.codes == []
+    dog.step_finished(1)
+    assert dog.armed
+    clock.now += 899.0
+    assert dog.check() is None and exit_fn.codes == []
+
+
+def test_progress_stall_fires_after_arming(caplog: pytest.LogCaptureFixture) -> None:
+    """No step boundary for stall_s after the first step: ERROR, WATCHDOG_EXIT_STALL."""
+    import logging
+
+    dog, exit_fn, clock = _progress(stall_s=900.0)
+    for step in range(1, 6):
+        dog.step_started()
+        clock.now += 0.1
+        dog.step_finished(step)
+        assert dog.check() is None
+    dog.step_started()  # step 6 hangs
+    clock.now += 901.0
+    with caplog.at_level(logging.ERROR):
+        assert dog.check() == time_budget.WATCHDOG_EXIT_STALL
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_STALL] == [77]
+    assert dog.fired == 77
+    assert "stuck inside step 6; last finished step 5" in caplog.text
+
+
+def test_progress_stall_between_steps(caplog: pytest.LogCaptureFixture) -> None:
+    """A hang after a step's end (a batch read) counts too, and says so."""
+    import logging
+
+    dog, exit_fn, clock = _progress(stall_s=60.0)
+    dog.step_started()
+    dog.step_finished(41)
+    clock.now += 61.0
+    with caplog.at_level(logging.ERROR):
+        assert dog.check() == time_budget.WATCHDOG_EXIT_STALL
+    assert "between steps (a batch read or callbacks) after step 41" in caplog.text
+
+
+def test_progress_stall_not_while_stopping() -> None:
+    """Once the loop stops (the final save and evals): no exit, disarmed."""
+    stopping = {"value": False}
+    dog, exit_fn, clock = _progress(stall_s=10.0, stopping=lambda: stopping["value"])
+    dog.step_finished(1)
+    stopping["value"] = True
+    clock.now += 600.0
+    assert dog.check() is None and exit_fn.codes == [] and dog.disarmed
+
+
+def _run_steps(
+    dog: Any, clock: _Clock, steps_per_s: float, seconds: float, step: int
+) -> tuple[int, float | None]:
+    """Steps at a fixed rate for ``seconds``, a check each simulated second.
+
+    Returns the last step and the training time (since the first step) of the first
+    exit, or None.
+    """
+    dt = 1.0 / steps_per_s
+    end = clock.now + seconds
+    next_check = clock.now + 1.0
+    while clock.now < end:
+        clock.now += dt
+        step += 1
+        dog.step_started()
+        dog.step_finished(step)
+        while clock.now >= next_check:
+            if dog.check() is not None:
+                assert dog._first is not None
+                return step, clock.now - dog._first
+            next_check += 1.0
+    return step, None
+
+
+def test_progress_slow_node_fires_after_after_s() -> None:
+    """2 steps/s against a minimum of 5: exit WATCHDOG_EXIT_SLOW, not before after_s."""
+    dog, exit_fn, clock = _progress(min_steps_per_s=5.0, after_s=1800.0, window_s=600.0)
+    _, fired_at = _run_steps(dog, clock, 2.0, 4000.0, 0)
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_SLOW] == [78]
+    assert fired_at is not None and 1800.0 <= fired_at < 1800.0 + 61.0
+
+
+def test_progress_slow_node_not_on_a_fast_node() -> None:
+    """11 steps/s for the whole run (and 5.5 steps/s, just above 5): no exit."""
+    for rate in (11.0, 5.5):
+        dog, exit_fn, clock = _progress(min_steps_per_s=5.0, after_s=1800.0)
+        _run_steps(dog, clock, rate, 4000.0, 0)
+        assert exit_fn.codes == [] and dog.fired is None
+
+
+def test_progress_slow_node_window_inside_training() -> None:
+    """A slow start-up or a checkpoint pause before restart() never enters the window.
+
+    A 400 s pause with no steps in a 600 s window at 11 steps/s would read ~3.7
+    steps/s; after restart() the window starts after it.
+    """
+    for restart in (True, False):
+        dog, exit_fn, clock = _progress(
+            min_steps_per_s=5.0, after_s=1800.0, window_s=600.0
+        )
+        dog.step_started()
+        clock.now += 3000.0  # the first step's compile: not training time
+        step, fired = _run_steps(dog, clock, 11.0, 2000.0, 0)
+        assert fired is None
+        clock.now += 400.0  # a checkpoint save between steps
+        if restart:
+            dog.restart()
+        _, fired = _run_steps(dog, clock, 11.0, 1500.0, step)
+        assert (fired is None) == restart, restart
+        assert exit_fn.codes == ([] if restart else [time_budget.WATCHDOG_EXIT_SLOW])
+
+
+def test_progress_watchdog_thread_exits_and_disarms() -> None:
+    """The thread: a stall exit through exit_fn; disarmed, it ends without one."""
+    import time
+
+    exit_fn = _Exit()
+    dog = time_budget.ProgressWatchdog(stall_s=0.1, poll_s=0.01, exit_fn=exit_fn)
+    dog.start()
+    time.sleep(0.3)  # not armed yet: the first step "compiles"
+    assert exit_fn.codes == []
+    dog.step_finished(1)
+    dog.join(5)
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_STALL]
+    exit_fn = _Exit()
+    dog = time_budget.ProgressWatchdog(stall_s=0.1, poll_s=0.01, exit_fn=exit_fn)
+    dog.start()
+    dog.step_finished(1)
+    dog.disarm()
+    dog.join(5)
+    assert exit_fn.codes == [] and dog.fired is None
+
+
+def _loop_trainer(global_step: int = 1) -> Any:
+    """A MagicMock trainer whose loop is running (not canceled, no stop due)."""
+    from olmo_core.train.common import Duration
+
+    trainer = MagicMock(global_step=global_step, callbacks={})
+    trainer.is_canceled = False
+    trainer.hard_stop = None
+    trainer.max_duration = Duration.steps(10**9)
+    trainer.global_train_tokens_seen = 0
+    trainer.epoch = 1
+    return trainer
+
+
+def _callback_with_progress(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[TimeBudgetCallback, _Exit]:
+    """A callback with a far deadline and the progress watchdog, exits recorded."""
+    import time
+
+    exit_fn = _Exit()
+    monkeypatch.setattr(time_budget.os, "_exit", exit_fn)
+    monkeypatch.setenv("FR_TEST_JOB_START", str(time.time()))
+    callback = TimeBudgetCallback(
+        budget_s=3600.0, reserve_s=0.0, job_start_env="FR_TEST_JOB_START", **kwargs
+    )
+    callback.trainer = _loop_trainer()
+    return callback, exit_fn
+
+
+def _step(callback: TimeBudgetCallback) -> None:
+    callback.trainer.global_step += 1
+    callback.pre_step({})
+    callback.post_step()
+
+
+def test_callback_stall_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """stall_exit_s: not during the first step; after it, no boundary -> exit 77."""
+    import time
+
+    callback, exit_fn = _callback_with_progress(monkeypatch, stall_exit_s=0.4)
+    callback.pre_train()
+    dog = callback._progress_watchdog
+    assert dog is not None and dog.poll_s == pytest.approx(0.04)
+    callback.trainer.global_step = 1
+    callback.pre_step({})
+    time.sleep(0.8)  # the first step compiles: not armed
+    assert exit_fn.codes == [] and not dog.armed
+    callback.post_step()
+    for _ in range(3):
+        _step(callback)
+    assert dog._last_step == 4
+    callback.trainer.global_step += 1
+    callback.pre_step({})  # step 5 hangs
+    dog.join(5)
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_STALL]
+    callback.close()
+
+
+def test_callback_slow_node_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """min_steps_per_s: far fewer steps than the minimum over the window -> exit 78."""
+    callback, exit_fn = _callback_with_progress(
+        monkeypatch,
+        min_steps_per_s=1000.0,
+        min_steps_per_s_after_s=0.0,
+        min_steps_per_s_window_s=0.2,
+    )
+    callback.pre_train()
+    dog = callback._progress_watchdog
+    assert dog is not None
+    assert dog.rate_every_s == pytest.approx(0.02) and dog.stall_s is None
+    for _ in range(3):
+        _step(callback)
+    dog.join(5)
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_SLOW]
+    callback.close()
+
+
+def test_callback_progress_off_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline stops the loop: the progress watchdog stands down for the save."""
+    import time
+
+    callback, exit_fn = _callback_with_progress(monkeypatch, stall_exit_s=0.1)
+    callback.budget_s = 0.05
+    callback.pre_train()
+    time.sleep(0.1)
+    _step(callback)  # past the deadline: hard_stop, both watchdogs disarmed
+    dog = callback._progress_watchdog
+    assert dog is not None and dog.disarmed
+    assert callback.trainer.hard_stop is not None
+    time.sleep(0.3)  # the final save
+    dog.join(5)
+    assert exit_fn.codes == []
+
+
+def test_callback_progress_not_after_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stop due (hard_stop, a cancel) holds the exit until post_train disarms.
+
+    The checkpointer's post_train (priority 1) saves before the callback's.
+    """
+    from olmo_core.train.common import Duration
+
+    for stop in ("hard_stop", "cancel"):
+        callback, exit_fn = _callback_with_progress(monkeypatch, stall_exit_s=0.1)
+        callback.pre_train()
+        _step(callback)
+        if stop == "hard_stop":
+            callback.trainer.hard_stop = Duration.steps(callback.trainer.global_step)
+        else:
+            callback.trainer.is_canceled = True
+        dog = callback._progress_watchdog
+        assert dog is not None
+        dog.join(5)  # it wakes, sees the stop, disarms
+        assert exit_fn.codes == [] and dog.disarmed and dog.fired is None
+
+
+def test_callback_checkpoint_saved_restarts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """post_checkpoint_saved restarts the progress watchdog's clocks."""
+    callback, _ = _callback_with_progress(monkeypatch, stall_exit_s=600.0)
+    callback.pre_train()
+    _step(callback)
+    dog = callback._progress_watchdog
+    assert dog is not None
+    before = dog._boundary
+    callback.post_checkpoint_saved("step2")
+    assert dog._restarted and dog._boundary >= before
+    callback.close()
+    dog.join(5)
+
+
+def test_callback_progress_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-positive thresholds fail at pre_train."""
+    for kwargs in (
+        {"stall_exit_s": 0.0},
+        {"min_steps_per_s": -1.0},
+        {"min_steps_per_s": 5.0, "min_steps_per_s_window_s": 0.0},
+    ):
+        callback, _ = _callback_with_progress(monkeypatch, **kwargs)
+        with pytest.raises(ValueError):
+            callback.pre_train()
+
+
+def test_callback_progress_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both options None (the default): no thread, the steps as before."""
+    import threading
+
+    callback, exit_fn = _callback_with_progress(monkeypatch)
+    assert callback.stall_exit_s is None and callback.min_steps_per_s is None
+    callback.pre_train()
+    assert callback._progress_watchdog is None
+    assert not any(t.name == "progress-watchdog" for t in threading.enumerate())
+    for _ in range(3):
+        _step(callback)
+    callback.post_checkpoint_saved("x")
+    callback.post_train()
+    assert exit_fn.codes == [] and not callback._step_lock.locked()

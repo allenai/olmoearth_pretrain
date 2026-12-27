@@ -28,6 +28,16 @@ settable from a module through the builders' arguments, and its opt-in model opt
 ``FR_POOLER_CONTENT_Q``; applied by ``recipe_common.build_v13_sized_model_config``, see
 ``apply_model_options``).
 
+Bad-node exits (default off; ``recipe_common.progress_watchdog_options``, the
+``TimeBudgetCallback`` progress watchdog of :mod:`olmoearth_pretrain.train.time_budget`):
+``FR_STALL_EXIT_S=<s>`` (e.g. 900) ends the process with exit code 77 when no step
+starts or ends for ``s`` seconds; ``FR_MIN_SPS=<steps/s>`` (e.g. 5.0) with exit code 78
+when the steps per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600) are below
+it, checked once a minute from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the
+first step. Both arm at the end of the first step (after the start-up compile and the
+bucket captures) and stand down once the loop stops (the deadline's final save); neither
+saves a checkpoint. The budget watchdog's codes are 75 and 76 (``FR_BUDGET_WATCHDOG``).
+
 Gradient accumulation (default off): ``FR_LEAN_ACCUM=<k>`` makes each optimizer step
 ``k`` microbatches of the recipe's batch size (one CUDA-graph replay each, same bucket):
 ``global_batch_size = k x batch``, ``rank_microbatch_size = batch``. With ``FR_ARGS``

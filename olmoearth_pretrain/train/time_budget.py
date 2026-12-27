@@ -31,6 +31,23 @@ it exits with :data:`WATCHDOG_EXIT_IN_STEP` without a checkpoint; a save that fa
 takes over ``watchdog_save_timeout_s`` exits with :data:`WATCHDOG_EXIT_SAVE`. A normal
 stop (or an error) disarms it. It never acts before the deadline, so it changes no step.
 
+**Progress watchdog** (opt-in, ``TimeBudgetCallback.stall_exit_s`` /
+``min_steps_per_s``; :class:`ProgressWatchdog`): a bad node can hang inside a step for
+hours, which the budget watchdog only ends at the deadline, or crawl at a fraction of
+the normal step rate for the whole budget. A second daemon thread, armed at the end of
+the first step (so never during the start-up compile and warm-ups), ends the process
+without a checkpoint, so the job can be rerun elsewhere: with
+:data:`WATCHDOG_EXIT_STALL` when no step starts or ends for ``stall_exit_s`` (the ERROR
+log names the last finished step and whether it hangs inside a step or between steps),
+and with :data:`WATCHDOG_EXIT_SLOW` when, once ``min_steps_per_s_after_s`` have passed
+since the first step, the steps per second over the last ``min_steps_per_s_window_s``
+(checked once a minute) are below ``min_steps_per_s``. The rate window never reaches
+back past the first step or a checkpoint save (``post_checkpoint_saved``). It does not
+act once the loop has stopped or stops at that step (the deadline, ``hard_stop``,
+``max_duration``, a cancel), so never during the end-of-training save and evals.
+Mid-run in-loop evals, and mid-run saves longer than ``stall_exit_s`` (neither happens
+in the fast recipes), are not left out: with them, set thresholds that allow for them.
+
 **Job start**: ``job_start_env`` holds epoch seconds, or ``container`` for the start of
 the container's PID 1 (:func:`container_start_time`, as ``ps -o lstart= -p 1``), so the
 budget counts the container's setup before the job script.
@@ -228,6 +245,10 @@ class TimeBudgetWSD(Scheduler):
 # took too long.
 WATCHDOG_EXIT_IN_STEP = 75
 WATCHDOG_EXIT_SAVE = 76
+# ProgressWatchdog exit codes (no checkpoint): no step boundary for stall_s (a hung
+# node); fewer than min_steps_per_s steps per second over the window (a slow node).
+WATCHDOG_EXIT_STALL = 77
+WATCHDOG_EXIT_SLOW = 78
 
 
 def _flush_streams() -> None:
@@ -357,6 +378,181 @@ class BudgetWatchdog:
         self._exit(WATCHDOG_EXIT_SAVE)
 
 
+class ProgressWatchdog:
+    """Ends a process whose training loop hangs or crawls (a bad node), from step 1 on.
+
+    The training loop reports each step's start and end (:meth:`step_started`,
+    :meth:`step_finished`); the first end (after the first step's compile) arms it.
+    A daemon thread then wakes every ``poll_s`` and:
+
+    * ``stall_s`` (None: off): with no step start or end for ``stall_s``, logs an
+      ERROR naming the last finished step and calls ``exit_fn(WATCHDOG_EXIT_STALL)``;
+    * ``min_steps_per_s`` (None: off): every ``rate_every_s``, once ``after_s`` have
+      passed since the first step's end, computes the steps finished per second over
+      the last ``window_s`` (at least; between its once-a-``rate_every_s`` samples) and
+      below ``min_steps_per_s`` logs an ERROR and calls ``exit_fn(WATCHDOG_EXIT_SLOW)``.
+      The window lies entirely after the first step's end and after the last
+      :meth:`restart` (a checkpoint save, for one), so start-up and such pauses never
+      count.
+
+    Before acting it asks ``stopping()``: True (the loop has ended or ends at this
+    step, so the end-of-training save and evals run) disarms it instead. :meth:`disarm`
+    stops it for good. ``exit_fn`` defaults to ``os._exit``; ``clock`` (monotonic
+    seconds) times the steps.
+    """
+
+    def __init__(
+        self,
+        stall_s: float | None = None,
+        min_steps_per_s: float | None = None,
+        after_s: float = 1800.0,
+        window_s: float = 600.0,
+        rate_every_s: float = 60.0,
+        poll_s: float = 10.0,
+        stopping: Callable[[], bool] | None = None,
+        exit_fn: Callable[[int], object] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Set up (disarmed until the first step ends; call :meth:`start` for the thread)."""
+        self.stall_s = stall_s
+        self.min_steps_per_s = min_steps_per_s
+        self.after_s = after_s
+        self.window_s = window_s
+        self.rate_every_s = rate_every_s
+        self.poll_s = poll_s
+        self.stopping = stopping
+        self.exit_fn = exit_fn if exit_fn is not None else os._exit
+        self.clock = clock
+        self._disarmed = threading.Event()
+        self.fired: int | None = None
+        # Written by the training thread, read by the watchdog's (plain attributes).
+        self._first: float | None = None  # the first step's end: armed from then
+        self._boundary = 0.0  # the last step start or end
+        self._finished = 0  # steps finished since arming
+        self._last_step = 0  # the trainer's step number of the last finished step
+        self._in_step = False
+        # The rate samples (time, steps finished), the oldest at or after the window's
+        # earliest allowed start; owned by the watchdog's thread (and check()).
+        self._samples: list[tuple[float, int]] = []
+        self._next_rate_check = 0.0
+        self._restarted = False
+        self._thread = threading.Thread(
+            target=self._run, name="progress-watchdog", daemon=True
+        )
+
+    def start(self) -> None:
+        """Start the thread."""
+        self._thread.start()
+
+    def disarm(self) -> None:
+        """Training ended (or is ending): never fire."""
+        self._disarmed.set()
+
+    @property
+    def disarmed(self) -> bool:
+        """Whether :meth:`disarm` was called."""
+        return self._disarmed.is_set()
+
+    @property
+    def armed(self) -> bool:
+        """Whether the first step has ended (and the watchdog is not disarmed)."""
+        return self._first is not None and not self._disarmed.is_set()
+
+    def join(self, timeout: float | None = None) -> None:
+        """Wait for the thread (tests)."""
+        self._thread.join(timeout)
+
+    def step_started(self) -> None:
+        """A step starts (its batch is in hand)."""
+        self._boundary = self.clock()
+        self._in_step = True
+
+    def step_finished(self, step: int) -> None:
+        """Step ``step`` (the trainer's number) finished; the first call arms."""
+        now = self.clock()
+        self._boundary = now
+        self._in_step = False
+        self._last_step = step
+        if self._first is None:
+            # The thread reads these once _first is set: set them first.
+            self._samples = [(now, 0)]
+            self._next_rate_check = now + self.rate_every_s
+            self._first = now
+        else:
+            self._finished += 1
+
+    def restart(self) -> None:
+        """A pause outside the steps ended (a checkpoint save): restart both clocks."""
+        self._boundary = self.clock()
+        self._restarted = True
+
+    def _run(self) -> None:
+        """The thread: a check every ``poll_s`` until disarmed or fired."""
+        while not self._disarmed.wait(self.poll_s):
+            try:
+                if self.check() is not None:
+                    return
+            except Exception:  # a bug here must not pass silently
+                log.exception("progress watchdog: check failed; watchdog off")
+                return
+
+    def check(self) -> int | None:
+        """One check (the thread's): the exit code it ended with, else None."""
+        if self._first is None or self._disarmed.is_set():
+            return None
+        now = self.clock()
+        if self.stall_s is not None and now - self._boundary > self.stall_s:
+            return self._fire(WATCHDOG_EXIT_STALL, self._stall_message(now))
+        if self.min_steps_per_s is None or now < self._next_rate_check:
+            return None
+        self._next_rate_check = now + self.rate_every_s
+        finished = self._finished
+        if self._restarted:
+            self._restarted = False
+            self._samples = [(now, finished)]
+            return None
+        self._samples.append((now, finished))
+        # Keep the newest sample at least window_s old as the window's start.
+        while len(self._samples) > 1 and self._samples[1][0] <= now - self.window_s:
+            self._samples.pop(0)
+        start, start_finished = self._samples[0]
+        if now - self._first < self.after_s or now - start < self.window_s:
+            return None
+        rate = (finished - start_finished) / (now - start)
+        if rate >= self.min_steps_per_s:
+            return None
+        return self._fire(
+            WATCHDOG_EXIT_SLOW,
+            f"{rate:.2f} steps/s over the last {now - start:.0f} s, below the minimum "
+            f"{self.min_steps_per_s:g} (a slow node?); last finished step "
+            f"{self._last_step}, {now - self._first:.0f} s after the first step",
+        )
+
+    def _stall_message(self, now: float) -> str:
+        """The stall's ERROR text: how long, and where the loop is stuck."""
+        where = (
+            f"inside step {self._last_step + 1}"
+            if self._in_step
+            else f"between steps (a batch read or callbacks) after step {self._last_step}"
+        )
+        return (
+            f"no step boundary for {now - self._boundary:.0f} s (over {self.stall_s:g} "
+            f"s): stuck {where}; last finished step {self._last_step}"
+        )
+
+    def _fire(self, code: int, message: str) -> int | None:
+        """Log and exit with ``code``, unless the loop is stopping (then disarm)."""
+        if self.stopping is not None and self.stopping():
+            # The loop ended (the end-of-training save or evals are running).
+            self.disarm()
+            return None
+        self.fired = code
+        log.error("progress watchdog: %s: exiting with code %d", message, code)
+        _flush_streams()
+        self.exit_fn(code)
+        return code
+
+
 @dataclass
 class TimeBudgetCallback(Callback):
     """End training at ``job_start + budget_s - reserve_s`` and publish the progress.
@@ -367,6 +563,11 @@ class TimeBudgetCallback(Callback):
     if the loop is still running (see the module docstring), waiting up to
     ``watchdog_lock_timeout_s`` for a step boundary and ``watchdog_save_timeout_s``
     for the save.
+    ``stall_exit_s`` / ``min_steps_per_s`` (None: off): the progress watchdog (see the
+    module docstring) ends a run with no step boundary for ``stall_exit_s``, or with
+    fewer than ``min_steps_per_s`` steps per second over the last
+    ``min_steps_per_s_window_s`` once ``min_steps_per_s_after_s`` have passed since the
+    first step.
     """
 
     budget_s: float = 4 * 3600.0
@@ -376,6 +577,10 @@ class TimeBudgetCallback(Callback):
     watchdog_grace_s: float | None = None
     watchdog_lock_timeout_s: float = 30.0
     watchdog_save_timeout_s: float = 300.0
+    stall_exit_s: float | None = None
+    min_steps_per_s: float | None = None
+    min_steps_per_s_after_s: float = 1800.0
+    min_steps_per_s_window_s: float = 600.0
 
     def pre_train(self) -> None:
         """Fix the deadline (and the student tail's start); arm the watchdog."""
@@ -418,6 +623,74 @@ class TimeBudgetCallback(Callback):
                 self.watchdog_grace_s,
                 self.reserve_s - self.watchdog_grace_s,
             )
+        self._progress_watchdog: ProgressWatchdog | None = None
+        if self.stall_exit_s is not None or self.min_steps_per_s is not None:
+            self._progress_watchdog = self._build_progress_watchdog()
+            self._progress_watchdog.start()
+
+    def _build_progress_watchdog(self) -> ProgressWatchdog:
+        """The progress watchdog of ``stall_exit_s`` / ``min_steps_per_s``."""
+        if self.stall_exit_s is not None and self.stall_exit_s <= 0:
+            raise ValueError(f"stall_exit_s must be > 0, got {self.stall_exit_s}")
+        if self.min_steps_per_s is not None and self.min_steps_per_s <= 0:
+            raise ValueError(f"min_steps_per_s must be > 0, got {self.min_steps_per_s}")
+        if self.min_steps_per_s_window_s <= 0 or self.min_steps_per_s_after_s < 0:
+            raise ValueError(
+                "min_steps_per_s_window_s must be > 0 and min_steps_per_s_after_s >= 0, "
+                f"got {self.min_steps_per_s_window_s} and {self.min_steps_per_s_after_s}"
+            )
+        # The rate once a minute (more often for windows under 10 min).
+        rate_every_s = min(60.0, self.min_steps_per_s_window_s / 10)
+        polls = [10.0]
+        if self.stall_exit_s is not None:
+            polls.append(self.stall_exit_s / 10)
+            log.info(
+                "time budget: stall exit (code %d) after %.0f s without a step boundary, "
+                "from the first step's end",
+                WATCHDOG_EXIT_STALL,
+                self.stall_exit_s,
+            )
+        if self.min_steps_per_s is not None:
+            polls.append(rate_every_s)
+            log.info(
+                "time budget: slow-node exit (code %d) below %g steps/s over the last "
+                "%.0f s, from %.0f s after the first step",
+                WATCHDOG_EXIT_SLOW,
+                self.min_steps_per_s,
+                self.min_steps_per_s_window_s,
+                self.min_steps_per_s_after_s,
+            )
+        return ProgressWatchdog(
+            stall_s=self.stall_exit_s,
+            min_steps_per_s=self.min_steps_per_s,
+            after_s=self.min_steps_per_s_after_s,
+            window_s=self.min_steps_per_s_window_s,
+            rate_every_s=rate_every_s,
+            poll_s=min(polls),
+            stopping=self._loop_stopping,
+        )
+
+    def _loop_stopping(self) -> bool:
+        """Whether the loop ended or ends at this step (the final save and evals follow).
+
+        Asked by the progress watchdog before it acts, from its thread.
+        """
+        if self._stopped:
+            return True
+        trainer = self.trainer
+        try:
+            if trainer.is_canceled:
+                return True
+            for duration in (trainer.hard_stop, trainer.max_duration):
+                if duration is not None and duration.due(
+                    step=trainer.global_step,
+                    tokens=trainer.global_train_tokens_seen,
+                    epoch=trainer.epoch,
+                ):
+                    return True
+        except Exception:  # the loop failed (on_error disarms the watchdog)
+            return True
+        return False
 
     def _watchdog_save(self) -> object:
         """The watchdog's save: stop at this step, the checkpointer's synchronous save."""
@@ -431,9 +704,10 @@ class TimeBudgetCallback(Callback):
         return trainer.save_checkpoint()
 
     def _disarm(self) -> None:
-        watchdog = getattr(self, "_watchdog", None)
-        if watchdog is not None:
-            watchdog.disarm()
+        for name in ("_watchdog", "_progress_watchdog"):
+            watchdog = getattr(self, name, None)
+            if watchdog is not None:
+                watchdog.disarm()
 
     def pre_step(self, batch: object) -> None:
         """Hold the step lock (the watchdog saves only between steps)."""
@@ -442,6 +716,16 @@ class TimeBudgetCallback(Callback):
         if lock is not None and not getattr(self, "_holding", False):
             lock.acquire()
             self._holding = True
+        progress = getattr(self, "_progress_watchdog", None)
+        if progress is not None:
+            progress.step_started()
+
+    def post_checkpoint_saved(self, path: object) -> None:
+        """A save between steps ended: the progress watchdog leaves out its pause."""
+        del path
+        progress = getattr(self, "_progress_watchdog", None)
+        if progress is not None:
+            progress.restart()
 
     def _release_step(self) -> None:
         if getattr(self, "_holding", False):
@@ -472,6 +756,8 @@ class TimeBudgetCallback(Callback):
 
     def _post_step(self) -> None:
         now = time.time()
+        if self._progress_watchdog is not None:
+            self._progress_watchdog.step_finished(self.trainer.global_step)
         if self._t0 is None:
             self._t0 = now
             log.info(
