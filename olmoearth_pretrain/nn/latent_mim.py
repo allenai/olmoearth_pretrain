@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 # ``extra_metrics`` key carrying the decoder's aux-head predictions (the EMA-target
 # latent predictions) from ``LatentMIM.forward`` to the train module, which pops it.
 AUX_DECODED_KEY = "_aux_decoded"
+# ``extra_metrics`` key carrying the encoder's captured intermediate block outputs
+# (``{str(depth): TokensAndMasks}``, see ``Encoder.capture_block_depths``) to the train
+# module's per-depth token-feature distillation, which pops it.
+BLOCK_TOKENS_KEY = "_block_tokens"
 
 
 class FrozenTargetProjection(nn.Module):
@@ -97,6 +101,7 @@ class LatentMIM(nn.Module, DistributedMixins):
         pixel_recon_head: PixelReconHead | None = None,
         ema_target_encoder: bool = False,
         feature_distill_projector: nn.Module | None = None,
+        feature_distill_block_projectors: nn.ModuleDict | None = None,
     ):
         """Initialize the Latent MIM Style.
 
@@ -124,6 +129,11 @@ class LatentMIM(nn.Module, DistributedMixins):
             feature_distill_projector: Optional training-only projection of the
                 encoder's output tokens to a frozen teacher's width, used by the
                 train module's token-feature distillation (never by the forward).
+            feature_distill_block_projectors: Optional training-only projections of
+                intermediate encoder block outputs to the teacher's width, keyed by
+                ``str(depth)``; the live encoder then returns those block outputs
+                (``Encoder.capture_block_depths``), which the forward hands to the
+                train module in ``extra_metrics[BLOCK_TOKENS_KEY]``.
         """
         super().__init__()
         self.encoder = encoder
@@ -146,6 +156,12 @@ class LatentMIM(nn.Module, DistributedMixins):
             for p in self.ema_target_encoder.parameters():
                 p.requires_grad = False
         self.feature_distill_projector = feature_distill_projector
+        self.feature_distill_block_projectors = feature_distill_block_projectors
+        if feature_distill_block_projectors is not None:
+            # Set after the target / EMA copies above, which must not capture.
+            self.encoder.capture_block_depths = tuple(
+                sorted(int(d) for d in feature_distill_block_projectors)
+            )
 
     def forward(
         self,
@@ -207,6 +223,7 @@ class LatentMIM(nn.Module, DistributedMixins):
             pixel_window=pixel_window,
         )
         token_norm_stats = output_dict.pop("token_norm_stats", None)
+        block_tokens = output_dict.pop("block_tokens", None)
         latent, latent_projected_and_pooled, decoder_kwargs = unpack_encoder_output(
             output_dict
         )
@@ -217,6 +234,8 @@ class LatentMIM(nn.Module, DistributedMixins):
         extra_metrics = {}
         if token_norm_stats is not None:
             extra_metrics["token_norm_stats"] = token_norm_stats
+        if block_tokens is not None:
+            extra_metrics[BLOCK_TOKENS_KEY] = block_tokens
         reconstructed = None
         if self.reconstructor:
             reconstructed = self.reconstructor(latent, x.timestamps, patch_size)
@@ -357,6 +376,11 @@ class LatentMIMConfig(Config):
     # Width of the frozen teacher of the train module's token-feature distillation:
     # adds a training-only linear projection of the encoder output tokens to it.
     feature_distill_dim: int | None = None
+    # Encoder block depths (1 = first block's output) also distilled against the same
+    # teacher depths, each through its own training-only projector (a non-affine
+    # LayerNorm, since block outputs precede the final norm, then a linear map to
+    # feature_distill_dim). Requires feature_distill_dim.
+    feature_distill_block_depths: list[int] | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -414,6 +438,16 @@ class LatentMIMConfig(Config):
                 "the supervision heads read the location-token grid, so "
                 "supervision_head_config requires the encoder AttentionPooler"
             )
+        if self.feature_distill_block_depths:
+            if self.feature_distill_dim is None:
+                raise ValueError(
+                    "feature_distill_block_depths requires feature_distill_dim"
+                )
+            depth = self.encoder_config.depth
+            if any(not 1 <= d <= depth for d in self.feature_distill_block_depths):
+                raise ValueError(
+                    f"feature_distill_block_depths must lie in 1..{depth}"
+                )
         if self.location_token_distillation_head_config is not None:
             attention_pooler_config = self.encoder_config.attention_pooler_config
             if (
@@ -473,6 +507,19 @@ class LatentMIMConfig(Config):
                 or self.encoder_config.embedding_size,
                 self.feature_distill_dim,
             )
+        feature_distill_block_projectors = None
+        if self.feature_distill_block_depths:
+            assert self.feature_distill_dim is not None
+            width = self.encoder_config.embedding_size
+            feature_distill_block_projectors = nn.ModuleDict(
+                {
+                    str(d): nn.Sequential(
+                        nn.LayerNorm(width, elementwise_affine=False),
+                        nn.Linear(width, self.feature_distill_dim),
+                    )
+                    for d in sorted(set(self.feature_distill_block_depths))
+                }
+            )
         return LatentMIM(
             encoder=encoder,
             decoder=decoder,
@@ -483,4 +530,5 @@ class LatentMIMConfig(Config):
             pixel_recon_head=pixel_recon_head,
             ema_target_encoder=self.ema_target_encoder,
             feature_distill_projector=feature_distill_projector,
+            feature_distill_block_projectors=feature_distill_block_projectors,
         )

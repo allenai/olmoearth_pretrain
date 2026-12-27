@@ -18,6 +18,7 @@ from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import (
     AUX_DECODED_KEY,
+    BLOCK_TOKENS_KEY,
     FrozenTargetProjection,
     LatentMIM,
 )
@@ -110,6 +111,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         feature_distill_loss_weight: Weight on the token-feature distillation loss.
         feature_distill_modalities: Modalities the teacher sees and whose tokens are
             distilled (encoder inputs only).
+        feature_distill_block_loss_weight: Weight on each intermediate-depth
+            token-feature loss (model ``feature_distill_block_projectors``: the student's
+            block-d output vs the teacher's block-d output); None = the
+            ``feature_distill_loss_weight``.
         max_forward_location_queries: If set, a microbatch with more location queries
             than this (samples x queries per sample) runs the model forward in
             ``ceil(total / max_forward_location_queries)`` batch chunks
@@ -147,6 +152,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     feature_distill_cost_budget: float | None = None
     feature_distill_loss_weight: float = 1.0
     feature_distill_modalities: list[str] | None = None
+    feature_distill_block_loss_weight: float | None = None
     max_forward_location_queries: int | None = None
 
     def build(
@@ -233,6 +239,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         feature_distill_cost_budget: float | None = None,
         feature_distill_loss_weight: float = 1.0,
         feature_distill_modalities: list[str] | None = None,
+        feature_distill_block_loss_weight: float | None = None,
         max_forward_location_queries: int | None = None,
     ):
         """Initialize the training module.
@@ -285,6 +292,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             feature_distill_cost_budget: Teacher cost per microbatch (None = all).
             feature_distill_loss_weight: Weight on the token-feature distillation.
             feature_distill_modalities: Modalities the teacher sees.
+            feature_distill_block_loss_weight: Weight on each intermediate-depth
+                token-feature loss (None = ``feature_distill_loss_weight``).
             max_forward_location_queries: Location queries above which a microbatch's
                 model forward runs in batch chunks (same loss, less memory).
         """
@@ -382,6 +391,17 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         self.feature_distill_cost_budget = feature_distill_cost_budget
         self.feature_distill_loss_weight = feature_distill_loss_weight
         self.feature_distill_modalities = feature_distill_modalities
+        self.feature_distill_block_loss_weight = (
+            feature_distill_loss_weight
+            if feature_distill_block_loss_weight is None
+            else feature_distill_block_loss_weight
+        )
+        block_projectors = getattr(self.model, "feature_distill_block_projectors", None)
+        if block_projectors is not None and feature_distill_teacher_checkpoint is None:
+            raise ValueError(
+                "the model's feature_distill_block_projectors need a "
+                "feature_distill_teacher_checkpoint"
+            )
         if feature_distill_teacher_checkpoint is not None:
             if not feature_distill_modalities:
                 raise ValueError(
@@ -405,6 +425,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     f"feature_distill_projector maps to {projector.out_features}, "
                     f"the teacher's tokens are {teacher_dim} wide"
                 )
+            if block_projectors is not None:
+                # The teacher returns the same block depths as the student encoder.
+                depths = self.model.encoder.capture_block_depths
+                if max(depths) > len(self.feature_distill_teacher.blocks):
+                    raise ValueError(
+                        f"block depths {depths} exceed the teacher's "
+                        f"{len(self.feature_distill_teacher.blocks)} blocks"
+                    )
+                self.feature_distill_teacher.capture_block_depths = depths
             logger.info(
                 "Loaded token-feature distillation teacher from "
                 f"{feature_distill_teacher_checkpoint}"
@@ -683,13 +712,23 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         student's token grid); ``n`` follows ``feature_distill_cost_budget``. None if
         the batch has none of the modalities.
         """
+        return self.feature_distill_teacher_outputs(batch, patch_size)[0]
+
+    def feature_distill_teacher_outputs(
+        self, batch: MaskedOlmoEarthSample, patch_size: int
+    ) -> tuple[TokensAndMasks | None, dict[str, TokensAndMasks] | None]:
+        """:meth:`feature_distill_teacher_forward` plus the teacher's block outputs.
+
+        The second item is ``{str(depth): TokensAndMasks}`` for the depths the model
+        distills (``feature_distill_block_projectors``), else None.
+        """
         teacher = self.feature_distill_teacher
         assert teacher is not None and self.feature_distill_modalities is not None
         modalities = [
             m for m in batch.modalities if m in self.feature_distill_modalities
         ]
         if not modalities:
-            return None
+            return None, None
         n = batch.batch_size
         if self.feature_distill_cost_budget is not None:
             side = sample_side(batch, modalities)
@@ -700,8 +739,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             output_dict = teacher(
                 teacher_input, patch_size=patch_size, skip_attention_pooler=True
             )
+        block_tokens = output_dict.pop("block_tokens", None)
         tokens_and_masks, _, _ = unpack_encoder_output(output_dict)
-        return tokens_and_masks
+        return tokens_and_masks, block_tokens
 
     def num_forward_chunks(
         self,
@@ -835,9 +875,10 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     batch, pixel_window
                 )
             teacher_features = None
+            teacher_block_features = None
             if self.feature_distill_teacher is not None:
-                teacher_features = self.feature_distill_teacher_forward(
-                    batch, patch_size
+                teacher_features, teacher_block_features = (
+                    self.feature_distill_teacher_outputs(batch, patch_size)
                 )
             (
                 latent,
@@ -857,6 +898,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             )
             aux_decoded = (
                 extra_metrics.pop(AUX_DECODED_KEY, None) if extra_metrics else None
+            )
+            student_block_features = (
+                extra_metrics.pop(BLOCK_TOKENS_KEY, None) if extra_metrics else None
             )
             ema_target = None
             if self.model.ema_target_encoder is not None:
@@ -1000,5 +1044,26 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         ),
                         device=self.device,
                     )
+
+                if teacher_block_features is not None:
+                    assert student_block_features is not None
+                    projectors = self.model.feature_distill_block_projectors
+                    assert projectors is not None
+                    if extra_metrics is None:
+                        extra_metrics = {}
+                    for depth, teacher_block in teacher_block_features.items():
+                        b_loss, b_cosine, b_tokens = token_feature_distill_loss(
+                            student_block_features[depth],
+                            teacher_block,
+                            projectors[depth],
+                        )
+                        loss = loss + self.feature_distill_block_loss_weight * b_loss
+                        extra_metrics[f"feature_distill_b{depth}_loss"] = (
+                            b_loss.detach()
+                        )
+                        if b_tokens > 0:
+                            extra_metrics[f"feature_distill_b{depth}_cosine"] = (
+                                b_cosine
+                            )
 
             return loss, latent, decoded, target_output, extra_metrics

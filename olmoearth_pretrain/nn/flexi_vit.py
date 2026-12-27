@@ -2264,6 +2264,12 @@ class Encoder(FlexiVitBase):
         )
 
         self._warned_searchlight_without_rope = False
+        # Training-only: block depths (1 = output of the first block) whose raw output
+        # tokens (before the final norm) apply_attn also returns, as ``block_tokens``
+        # of the forward output. Set on the model's live encoder (and a frozen teacher)
+        # by the token-feature distillation; never by fine-tuning or evals.
+        self.capture_block_depths: tuple[int, ...] = ()
+        self._captured_block_tokens: dict[str, TokensAndMasks] | None = None
 
         self.apply(self._init_weights)
 
@@ -2675,6 +2681,12 @@ class Encoder(FlexiVitBase):
             if positions is not None:
                 positions = self.add_register_positions(positions)
 
+        captured: dict[int, Tensor] = {}
+        for depth in self.capture_block_depths:
+            if not 1 <= depth <= len(self.blocks):
+                raise ValueError(
+                    f"capture depth {depth} outside 1..{len(self.blocks)} blocks"
+                )
         # Apply attn with varying encoder depths
         for i_blk, blk in enumerate(self.blocks):
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
@@ -2701,6 +2713,28 @@ class Encoder(FlexiVitBase):
                 attn_mask=attn_mask,
                 rope_positions=positions,
             )
+            if i_blk + 1 in self.capture_block_depths:
+                captured[i_blk + 1] = tokens
+
+        # Captured block outputs, on the output token grid (no final norm).
+        self._captured_block_tokens = None
+        if captured:
+            self._captured_block_tokens = {}
+            for depth, block_tokens in captured.items():
+                if self.has_register_tokens:
+                    block_tokens, _ = self.pop_register_tokens(block_tokens)
+                if self.use_flash_attn:
+                    block_tokens = self.unpack_tokens(block_tokens, new_mask, og_shape)
+                block_tokens = self._maybe_add_removed_tokens(
+                    block_tokens, indices, new_mask, fast_pass
+                )
+                per_modality = self.split_and_expand_per_modality(
+                    block_tokens, modalities_to_dims_dict
+                )
+                per_modality.update(original_masks_dict)
+                self._captured_block_tokens[str(depth)] = TokensAndMasks(
+                    **per_modality
+                )
 
         if self.has_register_tokens:
             tokens, register_tokens = self.pop_register_tokens(tokens)
@@ -2827,6 +2861,7 @@ class Encoder(FlexiVitBase):
             raise ValueError("token_exit_cfg cannot be set when fast_pass is True")
 
         patchified_tokens_and_masks = self.patch_embeddings.forward(x, patch_size)
+        self._captured_block_tokens = None
 
         location_token_output: dict[str, Any] | None = None
         token_norm_stats: dict[str, Any] | None = None
@@ -2860,6 +2895,10 @@ class Encoder(FlexiVitBase):
         }
         if token_norm_stats:
             output_dict["token_norm_stats"] = token_norm_stats
+        if self._captured_block_tokens is not None:
+            # {str(depth): TokensAndMasks}; see capture_block_depths.
+            output_dict["block_tokens"] = self._captured_block_tokens
+            self._captured_block_tokens = None
 
         if location_token_output is not None:
             output_dict["location_tokens"] = location_token_output["location_tokens"]
