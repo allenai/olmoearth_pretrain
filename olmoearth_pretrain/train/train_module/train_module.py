@@ -30,6 +30,7 @@ from olmo_core.train.common import ReduceType
 from olmo_core.train.train_module import EvalBatchSizeUnit, EvalBatchSpec, TrainModule
 from olmo_core.utils import gc_cuda, get_default_device
 from torch import nn
+from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
@@ -536,13 +537,16 @@ class OlmoEarthTrainModule(TrainModule):
             if p.grad is not None:
                 grads_by_dtype.setdefault(p.grad.dtype, []).append((p, p.grad))
         for grads in grads_by_dtype.values():
-            flat = torch.cat([g.reshape(-1) for _, g in grads])
+            tensors = [g for _, g in grads]
+            # The same concatenate and per-parameter views as slicing in a Python
+            # loop, built in C++: with hundreds of parameters the loop costs about a
+            # millisecond of CPU per step.
+            flat = _flatten_dense_tensors(tensors)
             dist.all_reduce(flat, group=group)
             flat.div_(world_size)
-            offset = 0
-            for p, g in grads:
-                p.grad = flat[offset : offset + g.numel()].view_as(g)
-                offset += g.numel()
+            views = _unflatten_dense_tensors(flat, tensors)
+            for (p, _), view in zip(grads, views, strict=True):
+                p.grad = view
 
     @contextlib.contextmanager
     def _train_microbatch_context(

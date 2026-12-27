@@ -312,11 +312,9 @@ def _crop_sample(
     new_data_dict: dict[str, ArrayTensor] = {}
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
-        cropped = _crop_array(
+        new_data_dict[attribute] = _crop_array(
             attribute, modality, start_t, max_t, start_h, start_w, sampled_hw
         )
-        if cropped is not None:
-            new_data_dict[attribute] = cropped
 
     return OlmoEarthSample(**new_data_dict)
 
@@ -333,8 +331,7 @@ def _crop_array(
     """Crop one attribute of a sample as _crop_sample does.
 
     ``modality`` may be an array or an h5py dataset; a dataset is read, and only the
-    crop is read when the dataset is sliced. Returns None for an attribute that
-    _crop_sample drops.
+    crop is read when the dataset is sliced.
     """
     if attribute == "timestamps":
         cropped = modality[start_t : start_t + max_t]
@@ -351,10 +348,8 @@ def _crop_array(
             cropped = modality[rows, cols]
         elif modality_spec.is_time_only_varying:
             cropped = modality[start_t : start_t + max_t]
-        elif modality_spec.is_static_in_space_and_time:
+        else:  # static in space and time
             cropped = modality
-        else:
-            return None
     if isinstance(cropped, h5py.Dataset):
         cropped = cropped[()]
     return cropped
@@ -999,19 +994,70 @@ class OlmoEarthDataset(Dataset):
                         h5file[Modality.WORLDCOVER.name][()], self.dtype
                     )
 
-                if (
-                    missing_mask_group_name
-                    := ConvertToH5py.missing_timesteps_mask_group_name
-                ) in h5file:
-                    missing_timesteps_masks = {
-                        k: v[()]
-                        for k, v in h5file[missing_mask_group_name].items()
-                        if k in self.training_modalities
-                    }
-                else:
-                    # To preserve backwards compatibility, we set missing_timesteps_masks to an empty dict if it doesn't exist in file
-                    missing_timesteps_masks = {}
+                missing_timesteps_masks = self._read_missing_timesteps_masks(h5file)
         return sample_dict, missing_timesteps_masks
+
+    def _read_missing_timesteps_masks(self, h5file: h5py.File) -> dict[str, Any]:
+        """Read the missing-timestep masks of the training modalities.
+
+        Files without the mask group (older builds) give an empty dict, for backwards
+        compatibility.
+        """
+        group_name = ConvertToH5py.missing_timesteps_mask_group_name
+        if group_name not in h5file:
+            return {}
+        return {
+            k: v[()]
+            for k, v in h5file[group_name].items()
+            if k in self.training_modalities
+        }
+
+    def _add_precomputed_modalities(
+        self, index: int, sample_dict: dict[str, Any], height: int, width: int
+    ) -> None:
+        """Add the sample's precomputed modality values to ``sample_dict``.
+
+        Samples without precomputed values leave the modality out, which marks it
+        missing.
+        """
+        for name, precomputed in self.precomputed_modalities.items():
+            factor = precomputed.spec.image_tile_size_factor
+            values = precomputed.get(index, height * factor, width * factor)
+            if values is not None:
+                sample_dict[name] = values.astype(self.dtype)
+
+    def _choose_crop(
+        self,
+        sample_dict: dict[str, Any],
+        height: int,
+        width: int,
+        num_timesteps: int,
+        current_length: int,
+        missing_timesteps_masks: dict[str, Any],
+        args: GetItemArgs,
+    ) -> tuple[int, int, int, int]:
+        """Choose the crop of a sample before its fill (see _choose_default_crop).
+
+        Returns:
+            start_t, max_t, start_h, start_w.
+        """
+        # Callers crop first only with a token budget.
+        assert args.token_budget is not None
+        return _choose_default_crop(
+            # the filled sample has every training modality
+            {*sample_dict, *self.training_modalities},
+            height,
+            width,
+            num_timesteps,
+            patch_size=args.patch_size,
+            max_tokens_per_instance=args.token_budget,
+            sampled_hw_p=args.sampled_hw_p,
+            current_length=current_length,
+            missing_timesteps_masks=missing_timesteps_masks,
+            tokenization_config=args.tokenization_config,
+            target_t=args.target_t,
+            budget_exclude_modalities=args.budget_exclude_modalities,
+        )
 
     def _read_h5_crop(
         self, index: int, h5_file_path: UPath, args: GetItemArgs
@@ -1032,10 +1078,11 @@ class OlmoEarthDataset(Dataset):
         # __getitem__ only takes this path with a token budget.
         assert args.token_budget is not None
         with _open_h5(self._cached_h5_path(h5_file_path)) as h5file:
-            # h5py datasets stand in for the arrays until the crop is known.
+            # h5py datasets stand in for the arrays until the crop is known. Iterate
+            # names, not items(): items() opens every object in the file.
             sample_dict: dict[str, Any] = {
-                k: v
-                for k, v in h5file.items()
+                k: h5file[k]
+                for k in h5file
                 if k in self.training_modalities or k == "timestamps"
             }
             # worldcover_onehot is encoded after the crop: one-hot is per pixel.
@@ -1046,16 +1093,7 @@ class OlmoEarthDataset(Dataset):
                 sample_dict[Modality.WORLDCOVER_ONEHOT.name] = h5file[
                     Modality.WORLDCOVER.name
                 ]
-            missing_mask_group_name = ConvertToH5py.missing_timesteps_mask_group_name
-            missing_timesteps_masks = (
-                {
-                    k: v[()]
-                    for k, v in h5file[missing_mask_group_name].items()
-                    if k in self.training_modalities
-                }
-                if missing_mask_group_name in h5file
-                else {}
-            )
+            missing_timesteps_masks = self._read_missing_timesteps_masks(h5file)
             timestamps, missing_timesteps_masks = self._crop_timestamps_and_masks(
                 sample_dict["timestamps"][()], missing_timesteps_masks
             )
@@ -1064,34 +1102,22 @@ class OlmoEarthDataset(Dataset):
             height, width, num_timesteps = self.extract_hwt_from_sample_dict(
                 sample_dict
             )
-            for name, precomputed in self.precomputed_modalities.items():
-                factor = precomputed.spec.image_tile_size_factor
-                values = precomputed.get(index, height * factor, width * factor)
-                if values is not None:
-                    sample_dict[name] = values.astype(self.dtype)
-            sampled_hw = args.sampled_hw_p * args.patch_size
-            start_t, max_t, start_h, start_w = _choose_default_crop(
-                # the filled sample has every training modality
-                {*sample_dict, *self.training_modalities},
+            self._add_precomputed_modalities(index, sample_dict, height, width)
+            start_t, max_t, start_h, start_w = self._choose_crop(
+                sample_dict,
                 height,
                 width,
                 num_timesteps,
-                patch_size=args.patch_size,
-                max_tokens_per_instance=args.token_budget,
-                sampled_hw_p=args.sampled_hw_p,
-                current_length=current_length,
-                missing_timesteps_masks=missing_timesteps_masks,
-                tokenization_config=args.tokenization_config,
-                target_t=args.target_t,
-                budget_exclude_modalities=args.budget_exclude_modalities,
+                current_length,
+                missing_timesteps_masks,
+                args,
             )
+            sampled_hw = args.sampled_hw_p * args.patch_size
             cropped: dict[str, Any] = {}
             for name, value in sample_dict.items():
                 array = _crop_array(
                     name, value, 0, num_timesteps, start_h, start_w, sampled_hw
                 )
-                if array is None:
-                    continue
                 if name == Modality.WORLDCOVER_ONEHOT.name:
                     array = one_hot_worldcover(array, self.dtype)
                 cropped[name] = array
@@ -1141,11 +1167,10 @@ class OlmoEarthDataset(Dataset):
             index = args.idx
         h5_file_path = self._get_h5_file_path(index)
 
-        if (
-            self.read_crop_only
-            and not self.apply_cutmix
-            and args.token_budget is not None
-        ):
+        # Without cutmix, a sample with a token budget is cropped in space before the
+        # fill and in time after it.
+        crop_first = not self.apply_cutmix and args.token_budget is not None
+        if self.read_crop_only and crop_first:
             (
                 sample_dict,
                 missing_timesteps_masks,
@@ -1161,36 +1186,24 @@ class OlmoEarthDataset(Dataset):
             )
             sample_dict["timestamps"] = timestamps
             sample_dict, current_length = self._pad_timestamps(sample_dict)
-            # Samples without precomputed values leave the modality out, which marks
-            # it missing.
             if self.precomputed_modalities:
                 height, width, _ = self.extract_hwt_from_sample_dict(sample_dict)
-                for name, precomputed in self.precomputed_modalities.items():
-                    factor = precomputed.spec.image_tile_size_factor
-                    values = precomputed.get(index, height * factor, width * factor)
-                    if values is not None:
-                        sample_dict[name] = values.astype(self.dtype)
-            if not self.apply_cutmix and args.token_budget is not None:
+                self._add_precomputed_modalities(index, sample_dict, height, width)
+            if crop_first:
                 # The fill works along time only, so cropping space first gives the
                 # same sample while only the crop is cast and filled.
                 height, width, num_timesteps = self.extract_hwt_from_sample_dict(
                     sample_dict
                 )
                 sampled_hw = args.sampled_hw_p * args.patch_size
-                start_t, max_t, start_h, start_w = _choose_default_crop(
-                    # the filled sample has every training modality
-                    {*sample_dict, *self.training_modalities},
+                start_t, max_t, start_h, start_w = self._choose_crop(
+                    sample_dict,
                     height,
                     width,
                     num_timesteps,
-                    patch_size=args.patch_size,
-                    max_tokens_per_instance=args.token_budget,
-                    sampled_hw_p=args.sampled_hw_p,
-                    current_length=current_length,
-                    missing_timesteps_masks=missing_timesteps_masks,
-                    tokenization_config=args.tokenization_config,
-                    target_t=args.target_t,
-                    budget_exclude_modalities=args.budget_exclude_modalities,
+                    current_length,
+                    missing_timesteps_masks,
+                    args,
                 )
                 sample_dict = _crop_sample(
                     OlmoEarthSample(**sample_dict),
@@ -1217,7 +1230,7 @@ class OlmoEarthDataset(Dataset):
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
             )
-        elif args.token_budget is not None:
+        elif crop_first:
             subset_sample = _crop_sample(sample, start_t, max_t, 0, 0, sampled_hw)
         else:
             subset_sample = subset_sample_default(
