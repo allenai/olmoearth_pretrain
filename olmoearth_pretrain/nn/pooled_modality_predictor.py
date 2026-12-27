@@ -362,53 +362,6 @@ class EncodeEarlyAttnPool(Encoder):
         # stack in the modality dimension
         return torch.cat(data_list, dim=4), torch.cat(mask_list, dim=4)
 
-    @staticmethod
-    def remove_masked_tokens(
-        x: Tensor, mask: Tensor, max_length: int | None = None
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | int]:
-        """Remove masked tokens from the tokens and masks.
-
-        Implementation from https://stackoverflow.com/a/68621610/2332296
-
-        On Input:
-        0 means this token should be removed
-        1 means this token should be kept
-
-        Args:
-            x: Tokens to remove masked tokens from
-            mask: Mask to remove masked tokens from
-            max_length: The most tokens any instance keeps, if known; None reads it
-                from ``mask``
-
-        Returns:
-            tokens: [B, T, D]
-            indices: [B, T]
-            updated_mask: [B, T]
-            seqlens: [B]
-            max_length: [1]
-            where T is the max number of unmasked tokens for an instance
-        """
-        # log the shape of x and mask
-        logger.info(f"remove masked tokens shape of x: {x.shape}")
-        logger.info(f"remove masked tokens shape of mask: {mask.shape}")
-        sorted_mask, indices = torch.sort(mask, dim=1, descending=True, stable=True)
-        # Now all the places where we want to keep the token are at the front of the tensor
-        x = x.gather(1, indices[:, :, None].expand_as(x))
-        # Now all tokens that should be kept are first in the tensor
-
-        # set masked values to 0 (not really necessary since we'll ignore them anyway)
-        x = x * sorted_mask.unsqueeze(-1)
-
-        # cut off to the length of the longest sequence
-        seq_lengths = sorted_mask.sum(-1)
-        if max_length is None:
-            max_length = seq_lengths.max()
-        x = x[:, :max_length]
-        # New mask chopped to the longest sequence
-        updated_mask = sorted_mask[:, :max_length]
-
-        return x, indices, updated_mask, seq_lengths, max_length
-
     def apply_unpooled_attn(
         self,
         tokens_and_masks_dict: dict[str, Tensor],

@@ -30,6 +30,35 @@ for modality in Modality.values():
         ALL_BANDSET_IDXS.append((modality.name, bandset_idx))
 
 
+def _mask_value_runs(
+    num_encode: int,
+    num_decode: int,
+    num_target: int,
+    device: torch.device | None,
+    dtype: torch.dtype = torch.uint8,
+) -> torch.Tensor:
+    """Encoder, then decoder, then target-encoder-only mask values, in one 1D tensor."""
+    return torch.cat(
+        [
+            torch.full(
+                (num_encode,),
+                MaskValue.ONLINE_ENCODER.value,
+                device=device,
+                dtype=dtype,
+            ),
+            torch.full(
+                (num_decode,), MaskValue.DECODER.value, device=device, dtype=dtype
+            ),
+            torch.full(
+                (num_target,),
+                MaskValue.TARGET_ENCODER_ONLY.value,
+                device=device,
+                dtype=dtype,
+            ),
+        ]
+    )
+
+
 class MaskingStrategy:
     """Abstract base class for masking strategies.
 
@@ -142,27 +171,8 @@ class MaskingStrategy:
         encode_tokens = int(num_tokens * encode_ratio)
         decode_tokens = int(num_tokens * decode_ratio)
         target_tokens = int(num_tokens - (encode_tokens + decode_tokens))
-        flat_mask_tokens = torch.cat(
-            [
-                torch.full(
-                    (encode_tokens,),
-                    MaskValue.ONLINE_ENCODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (decode_tokens,),
-                    MaskValue.DECODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (target_tokens,),
-                    MaskValue.TARGET_ENCODER_ONLY.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-            ]
+        flat_mask_tokens = _mask_value_runs(
+            encode_tokens, decode_tokens, target_tokens, device
         )
 
         if modality.is_spatial or modality.is_multitemporal:
@@ -222,27 +232,8 @@ class MaskingStrategy:
             decode_tokens = int(num_not_missing_tokens * decode_ratio)
 
         target_tokens = int(num_not_missing_tokens - (encode_tokens + decode_tokens))
-        flat_mask_tokens = torch.cat(
-            [
-                torch.full(
-                    (encode_tokens,),
-                    MaskValue.ONLINE_ENCODER.value,
-                    device=device,
-                    dtype=mask.dtype,
-                ),
-                torch.full(
-                    (decode_tokens,),
-                    MaskValue.DECODER.value,
-                    device=device,
-                    dtype=mask.dtype,
-                ),
-                torch.full(
-                    (target_tokens,),
-                    MaskValue.TARGET_ENCODER_ONLY.value,
-                    device=device,
-                    dtype=mask.dtype,
-                ),
-            ]
+        flat_mask_tokens = _mask_value_runs(
+            encode_tokens, decode_tokens, target_tokens, device, mask.dtype
         )
 
         flat_mask_tokens = flat_mask_tokens[
@@ -297,27 +288,8 @@ class TimeMaskingStrategy(MaskingStrategy):
             target_times,
         )
         # Create mask values only for the encodable timesteps
-        encodable_mask_values = torch.cat(
-            [
-                torch.full(
-                    (encode_times,),
-                    MaskValue.ONLINE_ENCODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (decode_times,),
-                    MaskValue.DECODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (target_times,),
-                    MaskValue.TARGET_ENCODER_ONLY.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-            ]
+        encodable_mask_values = _mask_value_runs(
+            encode_times, decode_times, target_times, device
         )
 
         # Create masks for each sample in the batch
@@ -456,27 +428,8 @@ class SpaceMaskingStrategy(MaskingStrategy):
         decode_patches = int(self.decode_ratio * patches)
         target_patches = patches - encode_patches - decode_patches
 
-        flat_mask = torch.cat(
-            [
-                torch.full(
-                    (encode_patches,),
-                    MaskValue.ONLINE_ENCODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (decode_patches,),
-                    MaskValue.DECODER.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-                torch.full(
-                    (target_patches,),
-                    MaskValue.TARGET_ENCODER_ONLY.value,
-                    device=device,
-                    dtype=torch.uint8,
-                ),
-            ]
+        flat_mask = _mask_value_runs(
+            encode_patches, decode_patches, target_patches, device
         )
 
         masks = [flat_mask[torch.randperm(patches, device=device)] for i in range(b)]
@@ -755,23 +708,34 @@ class ModalityCrossMaskingStrategy(MaskingStrategy):
             present_modalities_bandsets_for_sample = present_modalities_bandsets[
                 sample_idx
             ]
+            # Decode-only bandsets are never encoded. The encoder zeroes decode-only
+            # tokens, so an encoded decode-only bandset would only feed it zeros.
+            encodable = [
+                modality_bandset
+                for modality_bandset in present_modalities_bandsets_for_sample
+                if modality_bandset[0] not in self.only_decode_modalities
+            ]
+            # Only decode-only modalities are present: decode them all, as
+            # random_time_with_decode does.
+            if not encodable:
+                encoded_bandset_idxs = set()
+                decoded_bandset_idxs = set(present_modalities_bandsets_for_sample)
             # If there is only one modality, we only encode not decode
-            if len(present_modalities_bandsets_for_sample) == 1:
+            elif len(present_modalities_bandsets_for_sample) == 1:
                 encoded_bandset_idxs = set(present_modalities_bandsets_for_sample)
                 decoded_bandset_idxs = set()
-            # If there are two modalities, we encode one and decode the other
+            # If there are two modalities, we encode one and decode the other: the first
+            # one that may be encoded
             elif len(present_modalities_bandsets_for_sample) == 2:
-                encoded_bandset_idxs = set([present_modalities_bandsets_for_sample[0]])
-                decoded_bandset_idxs = set([present_modalities_bandsets_for_sample[1]])
+                encoded_bandset_idxs = {encodable[0]}
+                decoded_bandset_idxs = (
+                    set(present_modalities_bandsets_for_sample) - encoded_bandset_idxs
+                )
             # If there are more than two modalities, we randomly select some to encode and the rest to decode
             else:
                 # Select Indices to Encode
                 num_present_modalities = len(present_modalities_bandsets_for_sample)
-                encodable_modality_bandsets = [
-                    modality_bandset
-                    for modality_bandset in present_modalities_bandsets_for_sample
-                    if modality_bandset[0] not in self.only_decode_modalities
-                ]
+                encodable_modality_bandsets = encodable
                 num_encodable_modality_bandsets = len(encodable_modality_bandsets)
                 # if min and max are none we will always encode all encodable bandsets
                 # if min is none, max must be none
