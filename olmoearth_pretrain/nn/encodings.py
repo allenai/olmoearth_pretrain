@@ -271,7 +271,7 @@ def apply_1d_rope(
     angles = positions.to(device=x.device, dtype=torch.float32).unsqueeze(-1) * inv_freq
     cos = torch.repeat_interleave(torch.cos(angles), repeats=2, dim=-1).to(dtype=dtype)
     sin = torch.repeat_interleave(torch.sin(angles), repeats=2, dim=-1).to(dtype=dtype)
-    return (x * cos) + (rotate_half(x) * sin)
+    return apply_rope_cos_sin(x, cos, sin)
 
 
 def apply_2d_axial_rope(
@@ -299,8 +299,22 @@ def apply_rope_cos_sin(
     This is the rotation every ``apply_*_rope`` function ends with. Building the
     tables once and applying them to several tensors (q and k in self-attention,
     which share positions) gives the same result as rotating each separately.
+
+    Computes ``(x * cos) + (rotate_half(x) * sin)`` pair by pair, with the same
+    values bit for bit (``a + (-b)`` and ``a - b`` round alike), but without
+    materializing ``rotate_half(x)``. Under torch.compile that is a strided
+    ``stack`` of slices, which Inductor wrote out in its own kernel for each of q
+    and k ahead of the kernel that applies the tables; written pairwise, it is one
+    pointwise kernel.
     """
-    return (x * cos) + (rotate_half(x) * sin)
+    # torch.unflatten, not Tensor.unflatten: the method is Python that Dynamo cannot
+    # trace under a TorchFunctionMode such as torch.set_default_device's.
+    x_even, x_odd = torch.unflatten(x, -1, (-1, 2)).unbind(-1)
+    cos_even, cos_odd = torch.unflatten(cos, -1, (-1, 2)).unbind(-1)
+    sin_even, sin_odd = torch.unflatten(sin, -1, (-1, 2)).unbind(-1)
+    out_even = x_even * cos_even - x_odd * sin_even
+    out_odd = x_odd * cos_odd + x_even * sin_odd
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
 
 
 def axial_2d_rope_cos_sin(
@@ -730,4 +744,4 @@ def apply_2d_mixed_rope(
 
     cos = torch.repeat_interleave(torch.cos(angles), repeats=2, dim=-1).to(dtype=dtype)
     sin = torch.repeat_interleave(torch.sin(angles), repeats=2, dim=-1).to(dtype=dtype)
-    return (x * cos) + (rotate_half(x) * sin)
+    return apply_rope_cos_sin(x, cos, sin)

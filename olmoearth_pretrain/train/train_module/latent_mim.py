@@ -42,6 +42,17 @@ from olmoearth_pretrain.train.utils import split_masked_batch
 logger = getLogger(__name__)
 
 
+def _detach_tensors(value: Any) -> Any:
+    """``value`` with every tensor in it detached (tensors, NamedTuples, dicts)."""
+    if isinstance(value, torch.Tensor):
+        return value.detach()
+    if isinstance(value, dict):
+        return {k: _detach_tensors(v) for k, v in value.items()}
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return type(value)(*(_detach_tensors(v) for v in value))
+    return value
+
+
 @dataclass
 class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     """A configuration class for building :class:`LatentMIMTrainModule` instances.
@@ -718,11 +729,18 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     student_outputs["location_tokens"],
                     student_outputs["student_location_tokens"],
                 )
+            # Only the loss and the location tokens are backpropagated through.
+            # Returned with their autograd history, the other outputs would each
+            # get a zero-filled gradient (a kernel and an allocation) every
+            # backward, because autograd hands the compiled backward one per
+            # differentiable output. The regularizer, if any, needs ``latent``'s.
+            if self.regularizer is None:
+                latent = _detach_tensors(latent)
             return (
                 loss,
                 latent,
-                decoded,
+                _detach_tensors(decoded),
                 target_output,
-                extra_metrics,
+                _detach_tensors(extra_metrics),
                 location_tokens,
             )
