@@ -568,15 +568,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             into the compiled glue instead of running eagerly (it is static per bucket
             there, so the recompile its ``torch.compiler.disable`` avoids does not
             arise).
-        rope_kernel: Speed-up, same math up to float rounding (default off; needs
-            ``flash_varlen_attention``): the encoder's self-attention rotates q and k
-            with a fused Triton 3D RoPE-Mixed kernel on the flattened rows flash
-            attention reads (``nn/rope_kernels.py``), instead of Inductor's
-            ``[B, H, N, D]`` tables, permutes and layout copies.
-        fused_qkv: Speed-up, same math up to float rounding (default off): every
-            attention module computes q, k, v (self-attention) or k, v
-            (cross-attention) with one GEMM on its concatenated weights (the same
-            parameters and state dict).
         fast_resize: Speed-up, same math up to float rounding (default off): the patch
             embeddings' whole-image resize to the base patch size (bicubic, antialias)
             runs as two fused tap sums with torch's own weights
@@ -738,8 +729,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     fa3_attention: bool = False
     block_compile_mode: str | None = None
     compile_pooler: bool = False
-    rope_kernel: bool = False
-    fused_qkv: bool = False
     fast_resize: bool = False
     residual_bf16: bool = False
     s2_only_prob: float = 0.0
@@ -854,8 +843,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         fa3_attention: bool = False,
         block_compile_mode: str | None = None,
         compile_pooler: bool = False,
-        rope_kernel: bool = False,
-        fused_qkv: bool = False,
         fast_resize: bool = False,
         residual_bf16: bool = False,
         s2_only_prob: float = 0.0,
@@ -940,14 +927,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self.block_compile_mode = block_compile_mode
         if block_compile_mode is not None:
             self._recompile_blocks(block_compile_mode)
-        self.fused_qkv = fused_qkv
-        if fused_qkv:
-            self._enable_fused_qkv()
-        self.rope_kernel = rope_kernel
-        if rope_kernel:
-            if not flash_varlen_attention:
-                raise ValueError("rope_kernel needs flash_varlen_attention")
-            self._set_on_attention("rope_kernel")
         self.fast_resize = fast_resize
         if fast_resize:
             self._enable_fast_resize()
@@ -1668,28 +1647,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             f"compile_pooler: {len(blocks)} pooler blocks compiled; direct supervision "
             f"heads {'traced into the glue' if traced else 'unchanged'}"
         )
-
-    def _set_on_attention(self, flag: str) -> None:
-        """Set an opt-in ``Attention`` flag on every attention module."""
-        from olmoearth_pretrain.nn import attention
-
-        mods = [m for m in self.model.modules() if isinstance(m, attention.Attention)]
-        if not mods:
-            raise ValueError(f"{flag}: the model has no attention modules")
-        for module in mods:
-            setattr(module, flag, True)
-        logger.info(f"{flag}: {len(mods)} attention modules")
-
-    def _enable_fused_qkv(self) -> None:
-        """One q/k/v GEMM in every attention module (see the config)."""
-        from olmoearth_pretrain.nn import attention
-
-        mods = [m for m in self.model.modules() if isinstance(m, attention.Attention)]
-        if not mods:
-            raise ValueError("fused_qkv: the model has no attention modules")
-        for module in mods:
-            module.fused_qkv = True
-        logger.info(f"fused_qkv: {len(mods)} attention modules")
 
     def _enable_fast_resize(self) -> None:
         """The patch embeddings' resize as separable tap sums (see the config)."""
