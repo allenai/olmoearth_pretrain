@@ -81,6 +81,8 @@ class Store:
         if cache and Path(cache).exists() and not refresh:
             self.data = json.load(open(cache))
         self._api = None
+        # {project: run-name prefixes}: when set, only those runs are fetched (and not cached).
+        self.prefixes: dict[str, set[str]] = collections.defaultdict(set)
 
     @property
     def api(self):
@@ -95,13 +97,23 @@ class Store:
         """Finished eval runs in the project's eval groups: name, id, created, metrics."""
         if project in self.data:
             return self.data[project]
+        names = sorted(self.prefixes.get(project, ()))
         out = []
         for group in GROUPS:
-            for r in self.api.runs(f"{ENTITY}/{project}", filters={"group": group}):
+            filters: dict = {"group": group}
+            if names:
+                alts = "|".join(re.escape(n) for n in names)
+                filters["display_name"] = {"$regex": f"^({alts})_"}
+            for r in self.api.runs(f"{ENTITY}/{project}", filters=filters):
                 if r.state != "finished":
                     continue
-                # A runs listing carries the summary as a JSON string; fetch the run.
-                summary = self.api.run("/".join(r.path)).summary._json_dict
+                # A runs listing carries the summary as a JSON string.
+                summary = r.summary._json_dict
+                if isinstance(summary, str):
+                    try:
+                        summary = json.loads(summary)
+                    except ValueError:
+                        summary = self.api.run("/".join(r.path)).summary._json_dict
                 out.append(
                     {
                         "name": r.name,
@@ -116,7 +128,7 @@ class Store:
                     }
                 )
         self.data[project] = out
-        if self.cache:
+        if self.cache and not names:
             json.dump(self.data, open(self.cache, "w"))
         return out
 
@@ -191,6 +203,11 @@ def main() -> int:
     if not a.arms:
         p.error("give at least one ARM (or --list)")
 
+    if not a.cache:  # fetch only the runs this comparison needs
+        for arm in (*a.arms, a.ref, a.context):
+            if arm:
+                project, _, prefix = arm.rpartition(":")
+                store.prefixes[project or DEFAULT_PROJECT].add(prefix)
     screen_fit = None if a.configs == "all" else SCREENS[a.configs][1]
     configs = list(FINAL_TASKS if a.configs == "all" else SCREENS[a.configs][0])
     ref_label, ref_m, ref_runs = arm_metrics(store, a.ref, test=False)
