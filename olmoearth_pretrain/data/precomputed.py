@@ -118,6 +118,43 @@ class PrecomputedModality:
             raise OSError(f"{self.spec.name}: short read of row {pos}")
         return np.frombuffer(buf, dtype=store.dtype).reshape(store.row_shape)
 
+    def _read_image_rows(
+        self, store: _Store, pos: int, start: int, stop: int
+    ) -> np.ndarray:
+        """Image rows ``start:stop`` of sample ``pos`` (one pread: rows are contiguous)."""
+        width_bytes = store.row_bytes // store.row_shape[0]
+        n = (stop - start) * width_bytes
+        buf = os.pread(
+            store.fd, n, store.offset + pos * store.row_bytes + start * width_bytes
+        )
+        if len(buf) != n:
+            raise OSError(f"{self.spec.name}: short read of row {pos}")
+        return np.frombuffer(buf, dtype=store.dtype).reshape(
+            (stop - start, *store.row_shape[1:])
+        )
+
+    def locate(self, index: int, height: int, width: int) -> StoredCrop | None:
+        """A lazy ``StoredCrop`` of H5 sample index (nothing read yet), or None.
+
+        For ``min_valid_fraction == 0`` only: a sample whose pixels are all unlabelled
+        is not detected here and decodes to all ``fill_value`` instead of being missing.
+        Cropping the result and then calling ``read`` reads only the cropped rows.
+        """
+        if self.config.min_valid_fraction > 0:
+            raise ValueError("locate needs min_valid_fraction == 0")
+        if self._store is None:
+            self._store = self._open()
+        store = self._store
+        pos = int(np.searchsorted(store.idx, index))
+        if pos == len(store.idx) or store.idx[pos] != index:
+            return None
+        if store.row_shape[:2] != (height, width):
+            raise ValueError(
+                f"{self.spec.name}: sample {index} has shape {store.row_shape[:2]}, "
+                f"expected {(height, width)}"
+            )
+        return StoredCrop(self, pos, slice(0, height), slice(0, width))
+
     def get_stored(self, index: int, height: int, width: int) -> np.ndarray | None:
         """Stored values [H, W, 1, C] (store dtype) for H5 sample index, or None.
 
@@ -173,3 +210,66 @@ class PrecomputedModality:
         """
         stored = self.get_stored(index, height, width)
         return None if stored is None else self.decode(stored)
+
+
+class StoredCrop:
+    """A precomputed sample not read yet: the store row and the crop taken so far.
+
+    Supports the ``x[rows, cols]`` slicing the dataset's subsetting applies to static
+    spatial modalities and ``shape`` ([h, w, 1, C]); ``read`` then reads only the
+    cropped image rows, so a crop of a 128 x 128 x 128 int8 tile reads ``h / 128`` of
+    its 2 MB.
+    """
+
+    def __init__(
+        self, modality: PrecomputedModality, pos: int, rows: slice, cols: slice
+    ) -> None:
+        """Crop ``rows`` x ``cols`` (unit-step slices with explicit bounds) of row pos."""
+        self.modality = modality
+        self.pos = pos
+        self.rows = rows
+        self.cols = cols
+
+    @property
+    def shape(self) -> tuple[int, int, int, int]:
+        """[h, w, 1, C] of the crop."""
+        store = self.modality._store
+        assert store is not None
+        num_bands = 1 if len(store.row_shape) == 2 else store.row_shape[-1]
+        return (
+            self.rows.stop - self.rows.start,
+            self.cols.stop - self.cols.start,
+            1,
+            num_bands,
+        )
+
+    @staticmethod
+    def _compose(outer: slice, inner: slice) -> slice:
+        start, stop, step = inner.indices(outer.stop - outer.start)
+        if step != 1:
+            raise ValueError("StoredCrop supports unit-step slices only")
+        return slice(outer.start + start, outer.start + max(start, stop))
+
+    def __getitem__(self, key: Any) -> StoredCrop:
+        """The crop ``self[rows, cols]`` (trailing full slices are allowed)."""
+        if not isinstance(key, tuple):
+            key = (key,)
+        if not all(isinstance(k, slice) for k in key) or len(key) > 4:
+            raise TypeError(f"StoredCrop supports slices only, got {key!r}")
+        for k in key[2:]:
+            if k != slice(None):
+                raise ValueError("StoredCrop crops the spatial axes only")
+        rows = self._compose(self.rows, key[0])
+        cols = self._compose(self.cols, key[1]) if len(key) > 1 else self.cols
+        return StoredCrop(self.modality, self.pos, rows, cols)
+
+    def read(self) -> np.ndarray:
+        """Stored values [h, w, 1, C] of the crop (store dtype)."""
+        store = self.modality._store
+        assert store is not None
+        v = self.modality._read_image_rows(
+            store, self.pos, self.rows.start, self.rows.stop
+        )
+        if v.ndim == 2:
+            v = v[:, :, None]
+        return v[:, self.cols, None, :]

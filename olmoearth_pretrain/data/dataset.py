@@ -34,6 +34,7 @@ from olmoearth_pretrain.data.normalize import Normalizer, Strategy
 from olmoearth_pretrain.data.precomputed import (
     PrecomputedModality,
     PrecomputedModalityConfig,
+    StoredCrop,
 )
 from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
 from olmoearth_pretrain.datatypes import (
@@ -927,12 +928,18 @@ class OlmoEarthDataset(Dataset):
         sample_dict["timestamps"] = timestamps
         sample_dict, current_length = self._pad_timestamps(sample_dict)
         # Samples without precomputed values leave the modality out, which marks it missing.
-        # The stored values (e.g. int8) are cropped first and decoded after subsetting.
+        # The stored values (e.g. int8) are cropped first and decoded after subsetting;
+        # without a min_valid_fraction only the cropped rows are read (StoredCrop).
         if self.precomputed_modalities:
             height, width, _ = self.extract_hwt_from_sample_dict(sample_dict)
             for name, precomputed in self.precomputed_modalities.items():
                 factor = precomputed.spec.image_tile_size_factor
-                values = precomputed.get_stored(index, height * factor, width * factor)
+                h, w = height * factor, width * factor
+                values: np.ndarray | StoredCrop | None
+                if precomputed.config.min_valid_fraction > 0:
+                    values = precomputed.get_stored(index, h, w)
+                else:
+                    values = precomputed.locate(index, h, w)
                 if values is not None:
                     sample_dict[name] = values
         # fill sample currently takes like .08 seconds which may bottleneck smaller models
@@ -968,7 +975,10 @@ class OlmoEarthDataset(Dataset):
         sample_dict = subset_sample.as_dict()
         for name, precomputed in self.precomputed_modalities.items():
             if name in sample_dict and name not in missing_modalities:
-                sample_dict[name] = precomputed.decode(sample_dict[name]).astype(
+                values = sample_dict[name]
+                if isinstance(values, StoredCrop):
+                    values = values.read()
+                sample_dict[name] = precomputed.decode(values).astype(
                     self.dtype, copy=False
                 )
 
