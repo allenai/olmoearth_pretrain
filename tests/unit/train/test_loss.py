@@ -1,6 +1,7 @@
 """Test losses."""
 
 import logging
+from collections.abc import Iterator
 
 import pytest
 import torch
@@ -22,6 +23,22 @@ from olmoearth_pretrain.train.loss import (
     PatchDiscriminationLossNew,
 )
 from olmoearth_pretrain.train.masking import MaskValue
+
+
+@pytest.fixture(autouse=True)
+def _highest_matmul_precision() -> Iterator[None]:
+    """Run these comparisons with full-precision fp32 matmuls.
+
+    Importing some eval model wrappers (claymodel, terratorch's clay_v15) calls
+    torch.set_float32_matmul_precision("medium") for the whole process. In a pytest
+    session that collected one of them first, the gradient comparisons here then fail
+    on bf16 rounding.
+    """
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(previous)
+
 
 logger = logging.getLogger(__name__)
 
