@@ -3,10 +3,11 @@
 For checkpoint_sweep_evals only (TRAIN_SCRIPT_PATH): the model, train module and
 normalization are ``base.py``'s; the eval tasks are the catalog's pretrain-subset probes
 that read ``PRETRAIN_SUBSET_H5PY_DIR`` (the #705 snapshot), with a random and a
-geographic-holdout split each. They probe the 128-dim student at patch size 4 with one
-location query per pixel, as ``final_eval_tasks.py`` does for its student tasks, so a
-v1.3 checkpoint is scored on its shipped embedding. Used to compare the #705 data A/B
-runs on the WorldCereal labels the rebuild fixed.
+geographic-holdout split each. They probe the 128-dim student at patch size 4, one
+location token per patch, so a v1.3 checkpoint is scored on its shipped embedding.
+(One query per pixel would give a 128x128 embedding grid, which the linear probe's
+pixels-per-token rule, image size over grid size, rounds down to 0.) Used to compare
+the #705 data A/B runs on the WorldCereal labels the rebuild fixed.
 """
 
 import sys
@@ -48,13 +49,12 @@ STUDENT_DIM = 128
 
 
 def pretrain_probe_tasks() -> dict:
-    """The pretrain-subset probes on the 128-dim student, one location query per pixel."""
+    """The pretrain-subset probes on the 128-dim student, one location token per patch."""
     interval = Duration.steps(STUDENT_LOOP_EVAL_INTERVAL_STEPS)
     return {
         f"{name}_proj{STUDENT_DIM}": replace(
             EVAL_TASKS[name],
             patch_size=STUDENT_PATCH_SIZE,
-            location_query_patch_size=1,
             eval_on_student_location_tokens=True,
             eval_student_dim=STUDENT_DIM,
             eval_interval=interval,
