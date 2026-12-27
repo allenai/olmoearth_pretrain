@@ -3,9 +3,11 @@
 import numpy as np
 import torch
 
+from olmoearth_pretrain.data.constants import MISSING_VALUE, WORLDCEREAL_NODATA
 from olmoearth_pretrain.evals.datasets.pretrain_subset import (
     PretrainSubsetDataset,
 )
+from olmoearth_pretrain.evals.metrics import SEGMENTATION_IGNORE_LABEL
 
 
 def test_split_indices_are_disjoint_and_deterministic() -> None:
@@ -76,6 +78,21 @@ def test_osm_label_uses_argmax_and_ignores_empty_pixels() -> None:
 
     expected = torch.tensor([[1, 2], [-1, -1]])
     assert torch.equal(label, expected)
+
+
+def test_worldcereal_label_scores_not_crop_and_ignores_nodata() -> None:
+    """Band 0 is 100 for crop and 0 for not crop; negative values are ignored."""
+    raw = torch.zeros(2, 2, 1, 8)
+    raw[0, 0, 0, 0] = 100  # crop
+    raw[0, 1, 0, :] = 0  # not crop in every band: scored as not crop
+    raw[1, 0, 0, 0] = WORLDCEREAL_NODATA  # no data in band 0
+    raw[1, 0, 0, 1] = 100  # another band's value doesn't matter
+    raw[1, 1, 0, :] = MISSING_VALUE
+    label = PretrainSubsetDataset._worldcereal_label(raw)
+    assert label.tolist() == [
+        [1, 0],
+        [SEGMENTATION_IGNORE_LABEL, SEGMENTATION_IGNORE_LABEL],
+    ]
 
 
 def test_srtm_label_is_continuous() -> None:

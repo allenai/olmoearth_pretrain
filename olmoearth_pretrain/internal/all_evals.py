@@ -1237,7 +1237,9 @@ EVAL_TASKS = {
 # and silently changes the seed-derived eval splits. Snapshots are created with
 # scripts/tools/20260611_snapshot_pretrain_eval_subset.py; the trailing count
 # here must match the --total the snapshot was built with.
-PRETRAIN_SUBSET_H5PY_DIR = "/weka/dfive-default/presto_eval_sets/pretrain_subset/osm_sampling/h5py_data_w_missing_timesteps_zstd_3_128_x_4/cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/98304"
+# The same 98,304 locations as the 2025-09 snapshot (.../pretrain_subset/osm_sampling/...),
+# taken from the 2026-12-19 rebuild of osm_sampling (#705: WorldCereal nodata is -1).
+PRETRAIN_SUBSET_H5PY_DIR = "/weka/dfive-default/presto_eval_sets/pretrain_subset/osm_sampling_h5_20261219/h5py_data_w_missing_timesteps_zstd_3_128_x_4/cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/98304"
 
 # Auxiliary probe eval set: drawn from the osmbig corpus, which is disjoint
 # from the osm_sampling pretraining corpus used in scripts/official/*. Using
