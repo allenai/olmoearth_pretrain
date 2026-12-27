@@ -3,12 +3,16 @@
 import logging
 import random
 
+import numpy as np
+import pytest
 import torch
 
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.data.dataset import OlmoEarthSample
+from olmoearth_pretrain.nn.tokenization import ModalityTokenization, TokenizationConfig
 from olmoearth_pretrain.train.masking import (
     MaskedOlmoEarthSample,
+    MaskingConfig,
     MaskValue,
     ModalityCrossRandomMaskingStrategy,
     ModalityCrossSpaceMaskingStrategy,
@@ -1694,3 +1698,77 @@ def test_random_decode_masking_with_missing_modality_mask_in_instance() -> None:
             assert total_encoded_bandsets >= 1, (
                 f"Instance {idx} has no encoded bandsets across all modalities"
             )
+
+
+def test_get_missing_mask_for_one_and_several_band_sets() -> None:
+    """A band set is missing wherever any of its bands is missing."""
+    torch.manual_seed(0)
+    s2 = Modality.SENTINEL2_L2A
+    instance = torch.rand(2, 4, 4, 3, s2.num_bands)
+    instance[torch.rand_like(instance) < 0.05] = MISSING_VALUE
+    # One band set of every band, listed in another order than they are stored in
+    all_bands = TokenizationConfig(
+        overrides={
+            s2.name: ModalityTokenization(band_groups=[list(reversed(s2.band_order))])
+        }
+    )
+    for tokenization_config in (None, all_bands):
+        strategy = RandomMaskingStrategy()
+        strategy.tokenization_config = tokenization_config
+        band_sets = strategy._get_bandset_indices(s2.name)
+        mask = torch.zeros(*instance.shape[:-1], len(band_sets))
+        expected = torch.stack(
+            [
+                (instance[..., bands] == MISSING_VALUE).any(dim=-1)
+                for bands in band_sets
+            ],
+            dim=-1,
+        )
+        assert expected.any() and not expected.all()
+        assert torch.equal(strategy.get_missing_mask(instance, s2, mask), expected)
+
+
+@pytest.mark.parametrize(
+    "strategy_config",
+    [
+        {"type": "random"},
+        {"type": "space"},
+        {"type": "time"},
+        {"type": "modality_cross_random"},
+        {"type": "random_with_decode", "only_decode_modalities": ["worldcover"]},
+        {"type": "random_time_with_decode", "only_decode_modalities": ["worldcover"]},
+    ],
+)
+def test_masks_are_uint8_with_int64_values(
+    strategy_config: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Masks are uint8 and hold the values the same draws gave as int64 masks."""
+    b, h, w, t = 4, 8, 8, 6
+    sentinel1 = torch.rand((b, h, w, t, Modality.SENTINEL1.num_bands))
+    sentinel1[:, :, :, t // 2 :] = MISSING_VALUE
+    batch = OlmoEarthSample(
+        sentinel2_l2a=torch.rand((b, h, w, t, Modality.SENTINEL2_L2A.num_bands)),
+        sentinel1=sentinel1,
+        latlon=torch.rand((b, Modality.LATLON.num_bands)),
+        timestamps=torch.ones((b, t, 3), dtype=torch.long),
+        worldcover=torch.rand((b, h, w, Modality.WORLDCOVER.num_bands)),
+    )
+    strategy = MaskingConfig(strategy_config=strategy_config).build()
+
+    def masks() -> dict[str, torch.Tensor]:
+        np.random.seed(0)
+        torch.manual_seed(0)
+        sample = strategy.apply_mask(batch, patch_size=2)
+        return {k: v for k, v in sample.as_dict().items() if k.endswith("_mask")}
+
+    uint8_masks = masks()
+    full = torch.full
+    monkeypatch.setattr(
+        torch, "full", lambda *a, **k: full(*a, **{**k, "dtype": torch.int64})
+    )
+    int64_masks = masks()
+    assert uint8_masks.keys() == int64_masks.keys()
+    for name, mask in uint8_masks.items():
+        assert mask.dtype == torch.uint8, name
+        assert int64_masks[name].dtype == torch.int64, name
+        assert torch.equal(mask.long(), int64_masks[name]), name

@@ -355,3 +355,37 @@ def test_build_config_invalid_override_raises() -> None:
             visualize_config_builder=None,
             overrides=invalid_overrides,
         )
+
+
+def _draws() -> tuple[list[float], list[float], float]:
+    """A few numbers from each global RNG that seed_all seeds."""
+    import random
+
+    import numpy as np
+    import torch
+
+    return torch.rand(4).tolist(), np.random.rand(4).tolist(), random.random()
+
+
+def test_seed_rank_rngs_gives_each_rank_its_own_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank 0 keeps the shared seed's stream; every other rank gets its own, reproducibly."""
+    from olmo_core.utils import seed_all
+
+    from olmoearth_pretrain.internal import experiment
+
+    draws: dict[int, tuple[list[float], list[float], float]] = {}
+    for rank in (0, 1, 2, 1):
+        monkeypatch.setattr(experiment, "get_rank", lambda group=None, r=rank: r)
+        seed_all(123)
+        experiment.seed_rank_rngs(123)
+        current = _draws()
+        if rank in draws:
+            assert current == draws[rank]  # the same rank always gets the same stream
+        draws[rank] = current
+    seed_all(123)
+    assert draws[0] == _draws()  # rank 0 is not reseeded
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        for stream_a, stream_b in zip(draws[a], draws[b]):
+            assert stream_a != stream_b, (a, b)
