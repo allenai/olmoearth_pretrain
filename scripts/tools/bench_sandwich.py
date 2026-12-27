@@ -15,7 +15,8 @@ other coarse blocks, e.g. ``S1-2-3-4-5-6-7-9-10-11`` (dash-separated ids), and a
 ``_w<k>`` suffix windows the fine blocks' attention to k x k tokens (``S_w4``). A ``_pd<N>`` suffix overrides the attention
 pooler depth (e.g. ``A_ps8_pd1``).
 ``P2_f<f>`` = the released model at a native patch size 4 with ALGM cell merging after
-block 0 at merge fraction f (``nn/algm.py``), e.g. ``P2_f0.75``. ``TM_f<f>`` = the same with
+block 0 at merge fraction f (``nn/algm.py``), e.g. ``P2_f0.75``. ``W_ps4`` / ``WTM_f<f>`` = the ``--w_config`` model (e.g. round-4 W384) at ps4, without / with
+temporal merging at fraction f. ``TM_f<f>`` = the same with
 temporal merging (``nn/tmerge.py``) removing a fraction f of the tokens, e.g. ``TM_f0.5``. Each row also reports ``pooler_frac``, the share of
 forward time spent in the attention pooler (CUDA events around it, separate timed pass).
 """
@@ -152,6 +153,11 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--rc_config", required=True)
     ap.add_argument("--a_config", default=None)
+    ap.add_argument(
+        "--w_config",
+        default=None,
+        help="model config JSON for the W_ps4 / WTM_f<f> rows (e.g. round-4 W384)",
+    )
     ap.add_argument("--presets", default="s2s1_32,pastis,s2s1_64,solar")
     ap.add_argument("--configs", default="v13_ps4,v13_ps8,S")
     ap.add_argument("--max_batch", type=int, default=512)
@@ -161,6 +167,7 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     rc_model = json.load(open(a.rc_config))["model"]
     a_model = json.load(open(a.a_config))["model"] if a.a_config else None
+    w_model = json.load(open(a.w_config))["model"] if a.w_config else None
     results = []
     for cname in a.configs.split(","):
         base, _, pd = cname.partition("_pd")
@@ -172,6 +179,13 @@ def main() -> None:
         elif base.startswith("P2_f"):
             enc, ps = build_encoder(rc_model, 4, None, pdepth, algm=True), 4
             enc.algm.fraction_override = float(base[len("P2_f") :])
+        elif base == "W_ps4" or base.startswith("WTM_f"):
+            if w_model is None:
+                continue
+            tm = base.startswith("WTM_f")
+            enc, ps = build_encoder(w_model, 4, None, pdepth, tmerge=tm), 4
+            if tm:
+                enc.tmerge.fraction_override = float(base[len("WTM_f") :])
         elif base.startswith("TM_f"):
             enc, ps = build_encoder(rc_model, 4, None, pdepth, tmerge=True), 4
             enc.tmerge.fraction_override = float(base[len("TM_f") :])
