@@ -16,7 +16,8 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   node, instead of waiting for the deadline); ``FR_MIN_SPS=<steps/s>`` (e.g. 5) exits
   with code 78 when, from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the first
   step, the steps per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600),
-  checked once a minute, fall below it (a slow node). Neither saves a checkpoint;
+  checked once a minute, fall below it (a slow node), and (``FR_MIN_SPS_UNTIL_S=<s>``)
+  only until ``s`` seconds after the first step. Neither saves a checkpoint;
   the codes (``time_budget.WATCHDOG_EXIT_STALL`` / ``WATCHDOG_EXIT_SLOW``; under
   torchrun, in its failure summary) mark a job to rerun on another node;
 * in-loop evals off (the final checkpoint is evaluated by separate jobs);

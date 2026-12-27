@@ -41,8 +41,11 @@ without a checkpoint, so the job can be rerun elsewhere: with
 log names the last finished step and whether it hangs inside a step or between steps),
 and with :data:`WATCHDOG_EXIT_SLOW` when, once ``min_steps_per_s_after_s`` have passed
 since the first step, the steps per second over the last ``min_steps_per_s_window_s``
-(checked once a minute) are below ``min_steps_per_s``. The rate window never reaches
-back past the first step or a checkpoint save (``post_checkpoint_saved``). It does not
+(checked once a minute) are below ``min_steps_per_s``; with
+``min_steps_per_s_until_s`` set, this slow-node check stops that long after the first
+step, so a late slow window does not throw away a nearly finished run. The rate window
+never reaches back past the first step or a checkpoint save (``post_checkpoint_saved``).
+It does not
 act once the loop has stopped or stops at that step (the deadline, ``hard_stop``,
 ``max_duration``, a cancel), so never during the end-of-training save and evals.
 Mid-run in-loop evals, and mid-run saves longer than ``stall_exit_s`` (neither happens
@@ -393,7 +396,8 @@ class ProgressWatchdog:
       below ``min_steps_per_s`` logs an ERROR and calls ``exit_fn(WATCHDOG_EXIT_SLOW)``.
       The window lies entirely after the first step's end and after the last
       :meth:`restart` (a checkpoint save, for one), so start-up and such pauses never
-      count.
+      count. ``until_s`` (None: never): the check stops ``until_s`` after the first
+      step's end.
 
     Before acting it asks ``stopping()``: True (the loop has ended or ends at this
     step, so the end-of-training save and evals run) disarms it instead. :meth:`disarm`
@@ -573,7 +577,7 @@ class TimeBudgetCallback(Callback):
     module docstring) ends a run with no step boundary for ``stall_exit_s``, or with
     fewer than ``min_steps_per_s`` steps per second over the last
     ``min_steps_per_s_window_s`` once ``min_steps_per_s_after_s`` have passed since the
-    first step.
+    first step (and, with ``min_steps_per_s_until_s``, only until that long after it).
     """
 
     budget_s: float = 4 * 3600.0
@@ -647,6 +651,9 @@ class TimeBudgetCallback(Callback):
                 "min_steps_per_s_window_s must be > 0 and min_steps_per_s_after_s >= 0, "
                 f"got {self.min_steps_per_s_window_s} and {self.min_steps_per_s_after_s}"
             )
+        until_s = self.min_steps_per_s_until_s
+        if until_s is not None and until_s <= 0:
+            raise ValueError(f"min_steps_per_s_until_s must be > 0, got {until_s}")
         # The rate once a minute (more often for windows under 10 min).
         rate_every_s = min(60.0, self.min_steps_per_s_window_s / 10)
         polls = [10.0]
@@ -662,18 +669,29 @@ class TimeBudgetCallback(Callback):
             polls.append(rate_every_s)
             log.info(
                 "time budget: slow-node exit (code %d) below %g steps/s over the last "
-                "%.0f s, from %.0f s after the first step",
+                "%.0f s, from %.0f s after the first step%s",
                 WATCHDOG_EXIT_SLOW,
                 self.min_steps_per_s,
                 self.min_steps_per_s_window_s,
                 self.min_steps_per_s_after_s,
+                "" if until_s is None else f" until {until_s:.0f} s after it",
             )
+            first_check_s = max(
+                self.min_steps_per_s_after_s, self.min_steps_per_s_window_s
+            )
+            if until_s is not None and until_s <= first_check_s:
+                log.warning(
+                    "time budget: min_steps_per_s_until_s (%.0f s) is not past the first "
+                    "possible slow-node check (%.0f s after the first step): it never fires",
+                    until_s,
+                    first_check_s,
+                )
         return ProgressWatchdog(
             stall_s=self.stall_exit_s,
             min_steps_per_s=self.min_steps_per_s,
             after_s=self.min_steps_per_s_after_s,
             window_s=self.min_steps_per_s_window_s,
-            until_s=self.min_steps_per_s_until_s,
+            until_s=until_s,
             rate_every_s=rate_every_s,
             poll_s=min(polls),
             stopping=self._loop_stopping,

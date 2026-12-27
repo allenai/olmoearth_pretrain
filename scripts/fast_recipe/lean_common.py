@@ -34,7 +34,8 @@ Bad-node exits (default off; ``recipe_common.progress_watchdog_options``, the
 starts or ends for ``s`` seconds; ``FR_MIN_SPS=<steps/s>`` (e.g. 5.0) with exit code 78
 when the steps per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600) are below
 it, checked once a minute from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the
-first step. Both arm at the end of the first step (after the start-up compile and the
+first step (and, with ``FR_MIN_SPS_UNTIL_S=<s>``, only until ``s`` seconds after it).
+Both arm at the end of the first step (after the start-up compile and the
 bucket captures) and stand down once the loop stops (the deadline's final save); neither
 saves a checkpoint. The budget watchdog's codes are 75 and 76 (``FR_BUDGET_WATCHDOG``).
 

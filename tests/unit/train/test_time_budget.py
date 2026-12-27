@@ -595,6 +595,7 @@ def test_callback_progress_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         {"stall_exit_s": 0.0},
         {"min_steps_per_s": -1.0},
         {"min_steps_per_s": 5.0, "min_steps_per_s_window_s": 0.0},
+        {"min_steps_per_s": 5.0, "min_steps_per_s_until_s": 0.0},
     ):
         callback, _ = _callback_with_progress(monkeypatch, **kwargs)
         with pytest.raises(ValueError):
@@ -645,3 +646,51 @@ def test_slow_check_stops_after_until_s() -> None:
             wd.step_finished(step)
         wd.check()
     assert exits == []
+
+
+def test_slow_check_fires_before_until_s() -> None:
+    """until_s only ends the check late: a slow window before it still exits."""
+    from olmoearth_pretrain.train.time_budget import (
+        WATCHDOG_EXIT_SLOW,
+        ProgressWatchdog,
+    )
+
+    clock = [0.0]
+    exits: list[int] = []
+    wd = ProgressWatchdog(
+        min_steps_per_s=7.0,
+        after_s=100.0,
+        window_s=50.0,
+        until_s=300.0,
+        rate_every_s=10.0,
+        exit_fn=exits.append,
+        clock=lambda: clock[0],
+    )
+    step = 0
+    wd.step_started()
+    wd.step_finished(step)
+    # Fast until t=150, then slow (1 step/s): the window is all slow by t=200 < until_s.
+    while clock[0] < 300.0 and not exits:
+        clock[0] += 1.0
+        for _ in range(10 if clock[0] < 150.0 else 1):
+            step += 1
+            wd.step_started()
+            wd.step_finished(step)
+        wd.check()
+    assert exits == [WATCHDOG_EXIT_SLOW] and clock[0] < 300.0
+
+
+def test_callback_warns_when_until_s_never_reached(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An until_s at or before the first possible check is logged (the check is dead)."""
+    callback, _ = _callback_with_progress(
+        monkeypatch,
+        min_steps_per_s=5.0,
+        min_steps_per_s_after_s=1800.0,
+        min_steps_per_s_until_s=900.0,
+    )
+    with caplog.at_level("WARNING"):
+        callback.pre_train()
+    callback.post_train()
+    assert "it never fires" in caplog.text
