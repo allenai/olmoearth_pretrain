@@ -407,6 +407,7 @@ class ProgressWatchdog:
         min_steps_per_s: float | None = None,
         after_s: float = 1800.0,
         window_s: float = 600.0,
+        until_s: float | None = None,
         rate_every_s: float = 60.0,
         poll_s: float = 10.0,
         stopping: Callable[[], bool] | None = None,
@@ -418,6 +419,7 @@ class ProgressWatchdog:
         self.min_steps_per_s = min_steps_per_s
         self.after_s = after_s
         self.window_s = window_s
+        self.until_s = until_s
         self.rate_every_s = rate_every_s
         self.poll_s = poll_s
         self.stopping = stopping
@@ -505,6 +507,10 @@ class ProgressWatchdog:
             return self._fire(WATCHDOG_EXIT_STALL, self._stall_message(now))
         if self.min_steps_per_s is None or now < self._next_rate_check:
             return None
+        # Late in a run a slow window is not worth losing the run for (no checkpoint yet):
+        # the slow-node check stops until_s after the first step (None: never stops).
+        if self.until_s is not None and now - self._first > self.until_s:
+            return None
         self._next_rate_check = now + self.rate_every_s
         finished = self._finished
         if self._restarted:
@@ -581,6 +587,8 @@ class TimeBudgetCallback(Callback):
     min_steps_per_s: float | None = None
     min_steps_per_s_after_s: float = 1800.0
     min_steps_per_s_window_s: float = 600.0
+    # The slow-node check stops this long after the first step (None: it runs to the end).
+    min_steps_per_s_until_s: float | None = None
 
     def pre_train(self) -> None:
         """Fix the deadline (and the student tail's start); arm the watchdog."""
@@ -665,6 +673,7 @@ class TimeBudgetCallback(Callback):
             min_steps_per_s=self.min_steps_per_s,
             after_s=self.min_steps_per_s_after_s,
             window_s=self.min_steps_per_s_window_s,
+            until_s=self.min_steps_per_s_until_s,
             rate_every_s=rate_every_s,
             poll_s=min(polls),
             stopping=self._loop_stopping,

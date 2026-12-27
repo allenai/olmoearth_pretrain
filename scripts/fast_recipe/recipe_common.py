@@ -828,7 +828,8 @@ def progress_watchdog_options() -> dict[str, float | None]:
     ``FR_MIN_SPS=<steps/s>``: exit with code 78 (``WATCHDOG_EXIT_SLOW``) when the steps
     per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600) fall below it,
     checked once a minute from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the
-    first step.
+    first step, and (``FR_MIN_SPS_UNTIL_S``, default off) only until that many seconds
+    after the first step.
     """
     options: dict[str, float | None] = {}
     for name, field in (
@@ -846,6 +847,13 @@ def progress_watchdog_options() -> dict[str, float | None]:
         options["min_steps_per_s_window_s"] = _env_float(
             "FR_MIN_SPS_WINDOW_S", MIN_SPS_WINDOW_S, 0.0, strict=True
         )
+        # FR_MIN_SPS_UNTIL_S: stop the slow-node check this long after the first step, so a
+        # slow window late in a run (no checkpoint yet) does not throw the run away.
+        raw_until = os.environ.get("FR_MIN_SPS_UNTIL_S", "")
+        if not env_is_off(raw_until):
+            options["min_steps_per_s_until_s"] = _env_float(
+                "FR_MIN_SPS_UNTIL_S", 0.0, 0.0, strict=True
+            )
     return options
 
 

@@ -615,3 +615,33 @@ def test_callback_progress_off_by_default(monkeypatch: pytest.MonkeyPatch) -> No
     callback.post_checkpoint_saved("x")
     callback.post_train()
     assert exit_fn.codes == [] and not callback._step_lock.locked()
+
+
+def test_slow_check_stops_after_until_s() -> None:
+    """With until_s, a slow window late in the run does not exit (the run is kept)."""
+    from olmoearth_pretrain.train.time_budget import ProgressWatchdog
+
+    clock = [0.0]
+    exits: list[int] = []
+    wd = ProgressWatchdog(
+        min_steps_per_s=7.0,
+        after_s=100.0,
+        window_s=50.0,
+        until_s=300.0,
+        rate_every_s=10.0,
+        exit_fn=exits.append,
+        clock=lambda: clock[0],
+    )
+    step = 0
+    wd.step_started()
+    wd.step_finished(step)
+    # Fast until t=400 (10 steps/s), then slow (1 step/s): past until_s, so no exit.
+    while clock[0] < 1000.0:
+        clock[0] += 1.0
+        rate = 10 if clock[0] < 400.0 else 1
+        for _ in range(rate):
+            step += 1
+            wd.step_started()
+            wd.step_finished(step)
+        wd.check()
+    assert exits == []
