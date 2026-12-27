@@ -100,6 +100,12 @@ def main() -> None:
         help="warm up and capture only these indices (diagnosis; no mixed phase)",
     )
     p.add_argument("--trace", action="store_true", help="export the mixed trace")
+    p.add_argument(
+        "--digest-buckets",
+        default="",
+        help="bucket indices: one seeded step's metrics and gradient norms (to compare "
+        "variants' numerics)",
+    )
     p.add_argument("--out", required=True)
     p.add_argument(
         "--setup-only", action="store_true", help="build and draw batches, then exit"
@@ -293,6 +299,31 @@ def main() -> None:
     results["capture_s"] = time.monotonic() - t0
     results["peak_mem_gib_after_capture"] = torch.cuda.max_memory_allocated() / 2**30
     save()
+
+    if args.digest_buckets:
+        # The same batch and seeds in every variant: metrics and gradient norms per
+        # parameter group, to check that an option keeps the step's numerics.
+        names = {id(p): n for n, p in module.model.named_parameters()}
+        results["digest"] = {}
+        for i in [int(x) for x in args.digest_buckets.split(",")]:
+            torch.manual_seed(4321)
+            torch.cuda.manual_seed(4321)
+            _, values = module._run_batch(batches[i].data)
+            sync()
+            state = module._states[i]
+            groups: dict[str, float] = defaultdict(float)
+            for p in module._grad_params or []:
+                if p.grad is None:
+                    continue
+                name = names[id(p)]
+                key = ".".join(name.split(".")[:2])
+                groups[key] += float(p.grad.float().square().sum())
+            results["digest"][str(buckets[i])] = {
+                "metrics": dict(zip(state.metric_names, values.tolist())),
+                "grad_norms": {k: v**0.5 for k, v in sorted(groups.items())},
+            }
+            module.zero_grads()
+        save()
 
     def timed(fn: Any, n: int) -> float:
         sync()
