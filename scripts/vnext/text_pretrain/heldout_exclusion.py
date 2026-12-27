@@ -28,6 +28,10 @@ GEA_FILTER_TEXT_HELDX = f"{HELDX_DIR}/gea_788573_idx_text_usable_heldout_exclude
 GEA_FILTER_TEXT_PUBLIC_HELDX = (
     f"{HELDX_DIR}/gea_788573_idx_text_usable_public_heldout_excluded.npy"
 )
+# Cumulative versions that also drop the frozen final test set (heldout_datasets/final: swisscrop25,
+# abares_tree_crops, grid3_settlements, dk_protected_nature; report_final.json). Only models trained with these are
+# clean on the final set.
+FINAL_SUFFIX = "_final"
 
 _PIPER = "/weka/dfive-default/agent/piperbots"
 BANK_H5PY_DIRS = (
@@ -48,8 +52,20 @@ GEA_FILTERS = {
 }
 
 
-def heldout_filter(dataset: OlmoEarthDatasetConfig) -> str:
-    """The filter file that makes ``dataset`` clean of the held-out datasets (its existing filter AND the rule)."""
+def _final(path: str) -> str:
+    return path.removesuffix(".npy") + f"{FINAL_SUFFIX}.npy"
+
+
+def heldout_filter(dataset: OlmoEarthDatasetConfig, final: bool = False) -> str:
+    """The filter file that makes ``dataset`` clean of the held-out datasets (its existing filter AND the rule).
+
+    With ``final``, the cumulative filter that also excludes the frozen final test set.
+    """
+    path = _heldout_filter(dataset)
+    return _final(path) if final else path
+
+
+def _heldout_filter(dataset: OlmoEarthDatasetConfig) -> str:
     h5 = dataset.h5py_dir.rstrip("/")
     current = dataset.filter_idx_file
     if h5 == GEA_H5PY_DIR:
@@ -69,13 +85,14 @@ def heldout_filter(dataset: OlmoEarthDatasetConfig) -> str:
 
 def with_heldout_exclusion(
     config: OlmoEarthConcatDatasetConfig | OlmoEarthDatasetConfig,
+    final: bool = False,
 ) -> OlmoEarthConcatDatasetConfig | OlmoEarthDatasetConfig:
-    """Every dataset reads only samples clean of the held-out datasets; unknown datasets raise."""
+    """Every dataset reads only samples clean of the held-out datasets (and the final set if ``final``)."""
     datasets = (
         config.dataset_configs
         if isinstance(config, OlmoEarthConcatDatasetConfig)
         else [config]
     )
     for dataset in datasets:
-        dataset.filter_idx_file = heldout_filter(dataset)
+        dataset.filter_idx_file = heldout_filter(dataset, final=final)
     return config

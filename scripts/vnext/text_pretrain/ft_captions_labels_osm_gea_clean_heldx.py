@@ -31,10 +31,15 @@ def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     return config
 
 
-def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConfig:
-    """The OSM arm's datasets plus the GEA point windows, on the GEA vocabulary, without the held-out datasets."""
+def build_dataset_config(
+    common: CommonComponents, final: bool = False
+) -> OlmoEarthConcatDatasetConfig:
+    """The OSM arm's datasets plus the GEA point windows, on the GEA vocabulary, without the held-out datasets.
+
+    With ``final``, also without the frozen final test set.
+    """
     config = with_gea_labels(arm.build_dataset_config(common), VOCAB_GEMMA_GEA)
-    return with_heldout_exclusion(config)
+    return with_heldout_exclusion(config, final=final)
 
 
 if __name__ == "__main__":
