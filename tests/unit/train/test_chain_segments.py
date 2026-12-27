@@ -590,6 +590,7 @@ def test_recipe_trainer_unchanged_without_chain(
     )
     assert config.load_strategy == LoadStrategy.if_available
     assert config.save_folder == common.save_folder
+    assert config.callbacks["wandb"].restart_on_same_run
 
     monkeypatch.setenv("FR_CHAIN_TOTAL_S", "104400")
     monkeypatch.setenv("FR_CHAIN_SEGMENT_S", "25200")
@@ -605,6 +606,8 @@ def test_recipe_trainer_unchanged_without_chain(
         chain_resume=True,
     )
     assert chained.load_strategy == LoadStrategy.always
+    # A W&B run per segment (resuming one across Beaker jobs fails on its config).
+    assert not chained.callbacks["wandb"].restart_on_same_run
     assert chained.save_folder == str(Path(common.save_folder).parent / "fr_x29h")
     monkeypatch.setenv("FR_EMA", "0.999")
     with pytest.raises(ValueError, match="FR_EMA"):

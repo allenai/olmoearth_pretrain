@@ -40,7 +40,8 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   ``olmoearth_pretrain.train.time_budget``). The data order continues where the
   previous segment stopped (the lean loader resumes at its saved epoch and batch, so
   each step reads the rows it would have in one job; the random draws inside a step,
-  such as the masks, differ);
+  such as the masks, differ). Each segment logs its own W&B run of the run's name, with
+  ``time_budget/chain_train_s`` to put the segments on one axis;
 * in-loop evals off (the final checkpoint is evaluated by separate jobs);
 * no intermediate permanent checkpoints (one final save at the deadline);
 * the chunked #705 H5 set with ``read_crop_only``.
@@ -944,7 +945,8 @@ def apply_chain(trainer_config, chain: dict[str, Any]):
 
     ``resume``: the trainer must load a checkpoint (``LoadStrategy.always``; it loads the
     save folder's latest before training, as it does for any run whose folder has one).
-    ``run``: the save folder becomes that run's (a sibling of this run's).
+    ``run``: the save folder becomes that run's (a sibling of this run's). The W&B
+    callback starts a new W&B run per segment (``restart_on_same_run`` off).
     """
     if not chain:
         return trainer_config
@@ -956,6 +958,12 @@ def apply_chain(trainer_config, chain: dict[str, Any]):
         trainer_config.save_folder = str(
             Path(trainer_config.save_folder).parent / chain["run"]
         )
+    wandb = trainer_config.callbacks.get("wandb")
+    if wandb is not None and getattr(wandb, "restart_on_same_run", False):
+        # Each segment logs its own W&B run (same name): resuming the first one's fails
+        # when the Beaker callback changes its beaker_experiment_url (W&B refuses to
+        # change a config value), as every segment is a new Beaker job.
+        wandb.restart_on_same_run = False
     share = chain["segment_s"]
     logger.info(
         f"chained run: {chain['total_s']:.0f} training s in all, this segment "
