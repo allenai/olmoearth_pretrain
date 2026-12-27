@@ -37,7 +37,9 @@ def build_default_config() -> ConvertToH5pyConfig:
             Modality.OPENSTREETMAP_RASTER.name,
             Modality.WORLDCEREAL.name,
             Modality.SRTM.name,
-            Modality.ERA5_10.name,
+            # No time-only modality such as ERA5_10: the converter refuses to build
+            # one together with sentinel1 (see ConvertToH5py). Build ERA5 without S1
+            # by passing --supported_modality_names.
             Modality.NAIP_10.name,
         ],
         multiprocessed_h5_creation=True,
