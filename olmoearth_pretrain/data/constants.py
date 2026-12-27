@@ -28,6 +28,13 @@ BASE_GSD = 10
 # Default nodata value for Sentinel-1 data.
 SENTINEL1_NODATA = -32768
 
+# Sentinel-1 linear backscatter (gamma0) at or below this, about -37 dB, is GRD border
+# noise rather than signal: slanted strips of -60 to -40 dB at one edge of scenes
+# processed before ESA's IPF 2.90 (2018-03-13). Real backscatter, calm water included,
+# stays above about -30 dB. Values <= 0 count too. See the "S1 GRD edge errors" deck,
+# https://claude.ai/artifact/KpM42vVBpHfbvQtnyTdK4g.
+SENTINEL1_EDGE_NOISE_MAX_LINEAR = 2e-4
+
 # WorldCereal value for pixels with no data in a band (the product's 255). Stored values
 # are otherwise 0 (not this crop, including 254 "not cropland") or 100. It is negative
 # so that supervision with mask_negatives ignores it per band, and small so that it

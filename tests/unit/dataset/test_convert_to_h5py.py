@@ -1,18 +1,32 @@
 """Unit tests for convert_to_h5py module."""
 
 import dataclasses
+import pickle
 import random
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import h5py
 import numpy as np
 import pytest
+import rasterio
+from rasterio.transform import from_origin
 from upath import UPath
 
 import olmoearth_pretrain.dataset.convert_to_h5py as convert_to_h5py_module
-from olmoearth_pretrain.data.constants import Modality, ModalitySpec, TimeSpan
-from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
+from olmoearth_pretrain.data.constants import (
+    SENTINEL1_NODATA,
+    Modality,
+    ModalitySpec,
+    TimeSpan,
+)
+from olmoearth_pretrain.dataset.convert_to_h5py import (
+    PROCESSING_VERSION,
+    S1_TIMESTEP_EDGE_NOISE,
+    S1_TIMESTEP_NODATA,
+    ConvertToH5py,
+)
 from olmoearth_pretrain.dataset.parse import parse_dataset
 
 
@@ -368,6 +382,190 @@ def test_parse_dataset_modality_paths(tmp_path: Path) -> None:
         assert str(fname).startswith(str(default_root))
 
 
+def _converter(tmp_path: Path, modalities: list[ModalitySpec]) -> ConvertToH5py:
+    """A converter that splits each 256x256 tile into 4 subtiles, as the real builds do."""
+    return ConvertToH5py(
+        tile_path=UPath(tmp_path),
+        output_root=UPath(tmp_path / "out"),
+        supported_modalities=modalities,
+        multiprocessed_sample_processing=False,
+        multiprocessed_h5_creation=False,
+        tile_size=128,
+    )
+
+
+def _write_sentinel1_tile(path: Path, data: np.ndarray) -> None:
+    """Write a [2 * T, 256, 256] float32 Sentinel-1 tile (VV, VH per month)."""
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=256,
+        width=256,
+        count=data.shape[0],
+        dtype=np.float32,
+        crs="EPSG:32610",
+        transform=from_origin(0, 0, 10, 10),
+    ) as dst:
+        dst.write(data)
+
+
+def test_sentinel1_timestep_flags(tmp_path: Path) -> None:
+    """Nodata and edge noise are flagged per subtile and timestep; nodata wins."""
+    converter = _converter(tmp_path, [Modality.SENTINEL1])
+    image = np.full((256, 256, 3, 2), 0.05, dtype=np.float32)
+    image[5, 130, 0, 1] = SENTINEL1_NODATA  # subtile 1 (top right), t0
+    image[200, 10, 2, 0] = 1e-5  # subtile 2 (bottom left), t2: edge noise
+    image[250, 250, 1, 1] = 0.0  # subtile 3, t1: values <= 0 are edge noise too
+    image[5, 5, 1, 0] = SENTINEL1_NODATA  # subtile 0, t1: nodata ...
+    image[6, 6, 1, 1] = 1e-6  # ... and edge noise; nodata is reported
+    expected = np.zeros((4, 3), dtype=np.uint8)
+    expected[1, 0] = S1_TIMESTEP_NODATA
+    expected[2, 2] = S1_TIMESTEP_EDGE_NOISE
+    expected[3, 1] = S1_TIMESTEP_EDGE_NOISE
+    expected[0, 1] = S1_TIMESTEP_NODATA
+    np.testing.assert_array_equal(converter._sentinel1_timestep_flags(image), expected)
+
+
+def test_drop_timesteps_updates_mask() -> None:
+    """Timestep k is the k-th True entry of the mask; dropped ones become False."""
+    image = np.broadcast_to(np.arange(4.0)[None, None, :, None], (2, 2, 4, 1))
+    mask = np.array([True, True, False, True, True])
+    keep = np.array([True, False, True, True])
+    new_image, new_mask = ConvertToH5py._drop_timesteps(image, mask, keep)
+    np.testing.assert_array_equal(new_image[0, 0, :, 0], [0.0, 2.0, 3.0])
+    assert new_mask is not None
+    np.testing.assert_array_equal(new_mask, [True, False, False, True, True])
+    assert new_mask.sum() == new_image.shape[2]
+    np.testing.assert_array_equal(mask, [True, True, False, True, True])
+
+
+def test_h5_leaves_out_bad_sentinel1_timesteps(
+    tmp_path: Path,
+    prepare_samples_and_supported_modalities: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bad S1 months are left out of the affected subtile only (#725)."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    # 12 months x (VV, VH) of plausible backscatter, then the problems:
+    data = np.full((24, 256, 256), 0.05, dtype=np.float32)
+    data[3 * 2 + 0, 10, 10] = SENTINEL1_NODATA  # subtile 0, month 3: one nodata pixel
+    data[5 * 2 + 1, 200:, 250:] = 1e-5  # subtile 3, month 5: an edge-noise strip
+    for month in range(12):  # subtile 2: nodata in every month
+        data[month * 2, 130, 5] = SENTINEL1_NODATA
+    _write_sentinel1_tile(tmp_path / "s1_10m.tif", data)
+    monkeypatch.setattr(convert_to_h5py_module, "parse_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        convert_to_h5py_module, "image_tiles_to_samples", lambda *a, **k: samples
+    )
+    converter = _converter(
+        tmp_path, [m for m in supported_modalities if m != Modality.LATLON]
+    )
+    converter.run()
+    h5py_dir = converter.h5py_dir
+    assert h5py_dir is not None
+
+    metadata = (h5py_dir / converter.sample_metadata_fname).read_text().splitlines()
+    column = metadata[0].split(",").index(Modality.SENTINEL1.name)
+    assert [int(line.split(",")[column]) for line in metadata[1:]] == [1, 1, 0, 1]
+
+    dropped_month: dict[int, int | None] = {0: 3, 1: None, 3: 5}
+    for index in range(4):
+        with h5py.File(h5py_dir / f"sample_{index}.h5", "r") as h5file:
+            masks = h5file[converter.missing_timesteps_mask_group_name]
+            assert h5file["timestamps"].shape[0] == 12
+            if index == 2:
+                assert Modality.SENTINEL1.name not in h5file
+                assert Modality.SENTINEL1.name not in masks
+                continue
+            s1 = h5file[Modality.SENTINEL1.name][()]
+            mask = masks[Modality.SENTINEL1.name][()]
+            assert s1.shape[2] == mask.sum()
+            assert s1.min() > -37.0
+            dropped = dropped_month[index]
+            if dropped is None:
+                assert mask.all()
+            else:
+                assert mask.sum() == 11 and not mask[dropped]
+
+
+def test_old_process_pickles_are_not_reused(
+    tmp_path: Path, prepare_samples_and_supported_modalities: tuple
+) -> None:
+    """Pickles from older processing code are skipped when reusing."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    samples = prepare_samples(tmp_path)
+    reuse_dir = UPath(tmp_path / "previous")
+    reuse_dir.mkdir()
+    converter = ConvertToH5py(
+        tile_path=UPath(tmp_path),
+        supported_modalities=[m for m in supported_modalities if m != Modality.LATLON],
+        reuse_processed_dir=reuse_dir,
+    )
+
+    def reusable(signature: dict[str, Any] | None) -> int:
+        shard: dict[str, Any] = {
+            "num_samples": 1,
+            "fingerprint": "",
+            "samples": samples,
+        }
+        if signature is not None:
+            shard["signature"] = signature
+        with (reuse_dir / "processed_0_of_1.pkl").open("wb") as f:
+            pickle.dump(shard, f)
+        return len(converter._load_reusable_processed_samples())
+
+    signature = converter._build_signature()
+    assert reusable(None) == 0
+    assert reusable({**signature, "processing_version": PROCESSING_VERSION - 1}) == 0
+    assert reusable(signature) == len(samples)
+
+
+def test_required_sentinel1_drops_samples_with_an_emptied_subtile(
+    tmp_path: Path, prepare_samples_and_supported_modalities: tuple
+) -> None:
+    """With S1 required, a subtile left without S1 removes the sample, as before #725."""
+    prepare_samples, supported_modalities = prepare_samples_and_supported_modalities
+    modalities = [m for m in supported_modalities if m != Modality.LATLON]
+    data = np.full((24, 256, 256), 0.05, dtype=np.float32)
+    data[0, 10, 10] = SENTINEL1_NODATA  # subtile 0 drops month 0 only
+    for month in range(12):  # subtile 2 keeps no month
+        data[month * 2, 130, 5] = SENTINEL1_NODATA
+
+    def kept(**kwargs: Any) -> int:
+        samples = prepare_samples(tmp_path)
+        _write_sentinel1_tile(tmp_path / "s1_10m.tif", data)
+        converter = ConvertToH5py(
+            tile_path=UPath(tmp_path),
+            supported_modalities=modalities,
+            multiprocessed_sample_processing=False,
+            multiprocessed_h5_creation=False,
+            tile_size=128,
+            **kwargs,
+        )
+        return len(converter._filter_samples(samples))
+
+    assert kept() == 1
+    assert kept(required_modalities=[Modality.SENTINEL1]) == 0
+    data[1 * 2, 130, 5] = 0.05  # subtile 2 now keeps month 1
+    assert kept(required_modalities=[Modality.SENTINEL1]) == 1
+
+
+def test_timestep_flags_must_match_subtile_count() -> None:
+    """Flags computed for another tile_size are refused instead of misapplied."""
+    converter = ConvertToH5py(
+        tile_path=UPath("unused"),
+        supported_modalities=[Modality.SENTINEL1],
+        tile_size=128,
+    )
+    sample = SimpleNamespace(
+        dropped_timesteps={Modality.SENTINEL1.name: np.zeros((1, 12), dtype=np.uint8)}
+    )
+    with pytest.raises(ValueError, match="subtiles"):
+        converter._kept_timesteps(sample, Modality.SENTINEL1, 0)  # type: ignore[arg-type]
+
+
 def test_reuse_skips_samples_whose_tiles_changed(
     tmp_path: Path,
     prepare_samples_and_supported_modalities: tuple,
@@ -417,3 +615,29 @@ def test_reuse_skips_samples_whose_tiles_changed(
     current["samples"] = changed
     process("changed", reuse_processed_dir=previous)
     assert len(processed) == 1
+
+
+def test_signature_includes_required_modalities() -> None:
+    """Processed samples depend on required_modalities, so the signature does too."""
+
+    def signature(required: list[ModalitySpec]) -> dict[str, Any]:
+        return ConvertToH5py(
+            tile_path=UPath("unused"),
+            supported_modalities=[Modality.SENTINEL1, Modality.SENTINEL2_L2A],
+            required_modalities=required,
+        )._build_signature()
+
+    assert signature([]) != signature([Modality.SENTINEL1])
+
+
+def test_time_only_modalities_refused_with_sentinel1() -> None:
+    """Dropped S1 months could crop timestamps that ERA5 does not follow."""
+    with pytest.raises(ValueError, match="time-only"):
+        ConvertToH5py(
+            tile_path=UPath("unused"),
+            supported_modalities=[Modality.SENTINEL1, Modality.ERA5_10],
+        )
+    ConvertToH5py(
+        tile_path=UPath("unused"),
+        supported_modalities=[Modality.SENTINEL2_L2A, Modality.ERA5_10],
+    )

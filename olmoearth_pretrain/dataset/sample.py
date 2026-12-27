@@ -1,7 +1,7 @@
 """Construct training samples from parsed OlmoEarth Pretrain CSVs."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import numpy.typing as npt
@@ -44,6 +44,12 @@ class SampleInformation:
     # The time spans from which the ModalityTiles are sourced should either match the
     # time span of the sample, or should be TimeSpan.STATIC.
     modalities: dict[ModalitySpec, ModalityTile]
+
+    # Timesteps the h5 converter leaves out, by modality name: uint8 codes shaped
+    # [num_subtiles, T], nonzero where that subtile's timestep is left out (see
+    # ConvertToH5py._sentinel1_timestep_flags). Only set for modalities that have
+    # something to leave out.
+    dropped_timesteps: dict[str, np.ndarray] = field(default_factory=dict)
 
     def get_latlon(self) -> np.ndarray:
         """Get the latlon of the sample."""
