@@ -1772,3 +1772,61 @@ def test_masks_are_uint8_with_int64_values(
         assert mask.dtype == torch.uint8, name
         assert int64_masks[name].dtype == torch.int64, name
         assert torch.equal(mask.long(), int64_masks[name]), name
+
+
+def test_modality_cross_never_encodes_decode_only_bandsets() -> None:
+    """Decode-only bandsets are decoded, never encoded, however many are present."""
+    s2, s1 = (Modality.SENTINEL2_L2A.name, 0), (Modality.SENTINEL1.name, 0)
+    wc, srtm = (Modality.WORLDCOVER.name, 0), (Modality.SRTM.name, 0)
+    osm = (Modality.OPENSTREETMAP_RASTER.name, 0)
+    strategy = ModalityCrossRandomMaskingStrategy(
+        encode_ratio=0.5,
+        decode_ratio=0.5,
+        only_decode_modalities=[wc[0], srtm[0], osm[0]],
+    )
+    # (present bandsets) -> (encoded, decoded); these choices draw no random numbers.
+    fixed = {
+        (s2,): ({s2}, set()),
+        (s2, s1): ({s2}, {s1}),
+        (wc,): (set(), {wc}),
+        (s2, wc): ({s2}, {wc}),
+        (wc, s2): ({s2}, {wc}),
+        (wc, srtm): (set(), {wc, srtm}),
+        (wc, srtm, osm): (set(), {wc, srtm, osm}),
+    }
+    for present, expected in fixed.items():
+        assert strategy.select_encoded_decoded_bandsets([list(present)]) == [
+            expected
+        ], present
+    np.random.seed(0)
+    for _ in range(20):
+        [(encoded, decoded)] = strategy.select_encoded_decoded_bandsets(
+            [[s2, wc, s1, srtm]]
+        )
+        assert encoded and encoded <= {s2, s1}
+        assert {wc, srtm} <= decoded
+
+
+def test_modality_cross_decode_only_modality_gets_no_encoder_tokens() -> None:
+    """A sample whose only present modalities are decode-only encodes none of them."""
+    strategy = ModalityCrossRandomMaskingStrategy(
+        encode_ratio=0.5,
+        decode_ratio=0.5,
+        only_decode_modalities=[Modality.WORLDCOVER.name, Modality.SRTM.name],
+    )
+    b, h, w, t = 1, 4, 4, 3
+    batch = OlmoEarthSample(
+        sentinel2_l2a=torch.full(
+            (b, h, w, t, Modality.SENTINEL2_L2A.num_bands), float(MISSING_VALUE)
+        ),
+        worldcover=torch.ones((b, h, w, 1, Modality.WORLDCOVER.num_bands)),
+        srtm=torch.ones((b, h, w, 1, Modality.SRTM.num_bands)),
+        timestamps=torch.ones((b, t, 3), dtype=torch.long),
+    )
+    for seed in range(10):
+        torch.manual_seed(seed)
+        masked = strategy.apply_mask(batch, patch_size=1)
+        for name in (Modality.WORLDCOVER.name, Modality.SRTM.name):
+            mask = getattr(masked, f"{name}_mask")
+            assert not (mask == MaskValue.ONLINE_ENCODER.value).any(), (seed, name)
+            assert (mask == MaskValue.DECODER.value).any(), (seed, name)

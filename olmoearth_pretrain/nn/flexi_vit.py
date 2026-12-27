@@ -3400,20 +3400,20 @@ class Predictor(PredictorBase):
             max_length_of_decoded_tokens=max_length_of_decoded_tokens,
             max_length_of_unmasked_tokens=max_length_of_unmasked_tokens,
         )
-        # TODO: Factor this out into a more readable function
-        output_dict = {}
-        available_modalities = return_modalities_from_dict(tokens_and_masks)
         modalities_to_process = get_modalities_to_process(
-            available_modalities, self.supported_modality_names
+            return_modalities_from_dict(tokens_and_masks),
+            self.supported_modality_names,
         )
-        for modality in modalities_to_process:
-            masked_modality_name = MaskedOlmoEarthSample.get_masked_modality_name(
-                modality
-            )
-            modality_mask = tokens_and_masks[masked_modality_name]
-            output_dict[modality] = tokens_and_masks[modality]
-            output_dict[masked_modality_name] = modality_mask
-        return TokensAndMasks(**output_dict)
+        return TokensAndMasks(
+            **{
+                name: tokens_and_masks[name]
+                for modality in modalities_to_process
+                for name in (
+                    modality,
+                    MaskedOlmoEarthSample.get_masked_modality_name(modality),
+                )
+            }
+        )
 
 
 @dataclass
