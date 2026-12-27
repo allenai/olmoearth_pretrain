@@ -11,8 +11,8 @@ Base (ft_eff_E_mixtgt step 667200, d768):
   at visible positions to the teacher's width; smooth-L1 against the LayerNorm'd (no
   affine) pooled teacher tokens, weight 1.0
   (``olmoearth_pretrain.train.token_feature_distill``);
-* ``FEATURE_DISTILL_COST_BUDGET`` limits the teacher to the first samples of each
-  microbatch if the wall time needs it (None = every sample).
+* ``FEATURE_DISTILL_COST_BUDGET`` (100k, as the cross-scale EMA target) limits the
+  teacher to the first samples of each microbatch: all 64 samples would take 6.8 days.
 
 Fine-tune and deploy at patch size 8.
 """
@@ -47,8 +47,10 @@ FEATURE_DISTILL_MODALITIES = [
     Modality.LANDSAT.name,
 ]
 # Teacher cost per rank microbatch in linear-equivalent tokens (counted at the
-# teacher's ps4); None = every sample.
-FEATURE_DISTILL_COST_BUDGET: float | None = None
+# teacher's ps4); None = every sample. 8-GPU smokes (model / wall s/step): None
+# 0.783 / 0.881 (6.8 d, over the 5.5 d cap), 100k 0.504 / 0.665 (21.7 of 64 samples
+# per microbatch), 60k 0.479. 100k = the cross-scale EMA target's budget.
+FEATURE_DISTILL_COST_BUDGET: float | None = 100_000
 FEATURE_DISTILL_LOSS_WEIGHT = 1.0
 
 build_dataloader_config = r4_xscale.build_dataloader_config
