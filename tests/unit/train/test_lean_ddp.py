@@ -31,6 +31,7 @@ from olmoearth_pretrain.train.time_budget import TimeBudgetCallback
 from olmoearth_pretrain.train.train_module.lean_latent_mim import (
     LeanLatentMIMTrainModule,
 )
+from olmoearth_pretrain.train.train_module.train_module import OlmoEarthTrainModule
 from tests.unit.train.test_lean import (  # noqa: F401  (compact_dir is a fixture)
     MODALITIES,
     compact_dir,
@@ -335,5 +336,55 @@ def _grad_worker(rank: int, port: int, out_dir: str) -> None:
 def test_all_reduce_grads_in_place(tmp_path: Path) -> None:
     """Mean over 2 gloo ranks, every p.grad the same tensor (frozen params skipped)."""
     _run_ranks(_grad_worker, str(tmp_path))
+    assert (tmp_path / "rank0.txt").read_text() == "True"
+    assert (tmp_path / "rank1.txt").read_text() == "True"
+
+
+class _FakeResync:
+    """Just what _resync_replicas reads."""
+
+    _resync_replicas = LeanLatentMIMTrainModule._resync_replicas  # type: ignore[misc]
+    _broadcast_params = OlmoEarthTrainModule._broadcast_params  # type: ignore[misc]
+
+    def __init__(
+        self, model: torch.nn.Module, optimizer: torch.optim.Optimizer
+    ) -> None:
+        self.model = model
+        self.optimizer = optimizer
+        self.dp_process_group = None
+
+
+def _resync_worker(rank: int, port: int, out_dir: str) -> None:
+    _init(rank, port)
+    try:
+        torch.manual_seed(rank)  # different weights and optimizer state per rank
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.LayerNorm(3))
+        opt = torch.optim.AdamW(model.parameters(), lr=0.1)
+        model(torch.randn(2, 4)).square().sum().backward()
+        opt.step()
+        ptrs = [p.data_ptr() for p in model.parameters()]
+        _FakeResync(model, opt)._resync_replicas()  # type: ignore[misc]
+        flat = torch.cat(
+            [p.detach().reshape(-1) for p in model.parameters()]
+            + [
+                v.reshape(-1)
+                for st in opt.state.values()
+                for k, v in st.items()
+                if k != "step"
+            ]
+        )
+        ref = flat.clone()
+        dist.broadcast(ref, src=0)
+        ok = torch.equal(flat, ref) and ptrs == [
+            p.data_ptr() for p in model.parameters()
+        ]
+        Path(out_dir, f"rank{rank}.txt").write_text(str(bool(ok)))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_resync_copies_rank_0_in_place(tmp_path: Path) -> None:
+    """After the resync every rank holds rank 0's weights and optimizer state."""
+    _run_ranks(_resync_worker, str(tmp_path))
     assert (tmp_path / "rank0.txt").read_text() == "True"
     assert (tmp_path / "rank1.txt").read_text() == "True"

@@ -3043,8 +3043,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 "lean/all_sensors", float(data.bucket.all_sensors)
             )
 
-    # Data parallel: every this many optimizer steps, check the replicas still hold the
-    # same weights (metric dp/replica_param_spread; 0 when identical). 0: off.
+    # Data parallel: every this many optimizer steps, compare the replicas' weights
+    # (dp/replica_* metrics; 0 when identical), then copy rank 0's weights, buffers and
+    # optimizer state to every rank. Replicas apply the same averaged gradients, but
+    # kernels whose result depends on their launch config (e.g. per-rank autotuning of
+    # the compiled optimizer) can make them drift apart by rounding. 0: off.
     DP_REPLICA_CHECK_EVERY = 2000
 
     def _dp_world_size(self) -> int:
@@ -3094,20 +3097,58 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             step = self.trainer.global_step
             if step % every == 0:
                 self._record_replica_spread()
+                self._resync_replicas()
 
     def _record_replica_spread(self) -> None:
-        """Max minus min over the ranks of the sum of squared weights (0: identical)."""
+        """How far the replicas' weights differ, per parameter tensor (0: identical).
+
+        ``dp/replica_params_differing``: parameter tensors whose norm differs between
+        ranks; ``dp/replica_max_rel_diff``: the largest relative norm difference;
+        ``dp/replica_param_spread``: max minus min over the ranks of the summed squared
+        weights. Rounding drift touches many tensors by tiny amounts; a tensor whose
+        gradients were not averaged would stand out.
+        """
         params = [p.detach() for p in self._params]
-        local = torch.stack(
-            [n.double() ** 2 for n in torch._foreach_norm(params)]
-        ).sum()
-        hi, lo = local.clone(), local.clone()
+        norms = torch.stack(torch._foreach_norm(params)).double()
+        hi, lo = norms.clone(), norms.clone()
+        total_hi, total_lo = norms.square().sum(), norms.square().sum()
         group = self.dp_process_group
-        dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=group)
-        dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=group)
-        self.trainer.record_metric(
-            "dp/replica_param_spread", (hi - lo).float(), reduce_type=None
+        for value, op in (
+            (hi, dist.ReduceOp.MAX),
+            (lo, dist.ReduceOp.MIN),
+            (total_hi, dist.ReduceOp.MAX),
+            (total_lo, dist.ReduceOp.MIN),
+        ):
+            dist.all_reduce(value, op=op, group=group)
+        diff = hi - lo
+        record = self.trainer.record_metric
+        record(
+            "dp/replica_param_spread", (total_hi - total_lo).float(), reduce_type=None
         )
+        record(
+            "dp/replica_params_differing", (diff > 0).sum().float(), reduce_type=None
+        )
+        record(
+            "dp/replica_max_rel_diff",
+            (diff / hi.clamp_min(1e-30)).max().float(),
+            reduce_type=None,
+        )
+
+    def _resync_replicas(self) -> None:
+        """Copy rank 0's parameters, buffers and optimizer state tensors to every rank.
+
+        In place (``dist.broadcast`` writes into each tensor), so the CUDA graphs and the
+        compiled optimizer keep their tensors.
+        """
+        self._broadcast_params()
+        group = self.dp_process_group
+        # State on the parameters' device; host-side step counters stay (they are the
+        # same on every rank, and a GPU group cannot broadcast host tensors).
+        device = next(self.model.parameters()).device
+        for state in self.optimizer.state.values():
+            for value in state.values():
+                if isinstance(value, Tensor) and value.device == device:
+                    dist.broadcast(value, src=0, group=group)
 
     def zero_grads(self) -> None:
         """No-op once the gradient buffers are fixed: each step zeroes them itself."""
