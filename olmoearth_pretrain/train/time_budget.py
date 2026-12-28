@@ -781,6 +781,15 @@ class TimeBudgetCallback(Callback):
         # sets the same LR) and when to stop, save or start the student tail (so every
         # rank joins the same collectives), broadcast on a CPU (gloo) group.
         self._sync_group: Any = None
+        dump_s = float(os.environ.get("FR_DUMP_STACKS_S") or 0)
+        if dump_s > 0:
+            # Debugging start-up hangs: every thread's stack on stderr every dump_s
+            # seconds until the first step ends (the hard-exit backstop's first arm, or
+            # the first post_step, replaces this timer).
+            faulthandler.dump_traceback_later(dump_s, repeat=True, file=sys.stderr)
+            log.info(
+                "time budget: stack dumps every %.0f s until the first step", dump_s
+            )
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             self._sync_group = dist.new_group(backend="gloo")
             log.info(
@@ -1296,6 +1305,10 @@ class TimeBudgetCallback(Callback):
             self._backstop.kick()  # the first step's end arms it
         if self._t0 is None:
             self._t0 = now
+            if self._backstop is None and float(
+                os.environ.get("FR_DUMP_STACKS_S") or 0
+            ):
+                faulthandler.cancel_dump_traceback_later()
             log.info(
                 "time budget: first step done %.0f s after job start",
                 now - self._job_start,
