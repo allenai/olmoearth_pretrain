@@ -781,15 +781,6 @@ class TimeBudgetCallback(Callback):
         # sets the same LR) and when to stop, save or start the student tail (so every
         # rank joins the same collectives), broadcast on a CPU (gloo) group.
         self._sync_group: Any = None
-        dump_s = float(os.environ.get("FR_DUMP_STACKS_S") or 0)
-        if dump_s > 0:
-            # Debugging start-up hangs: every thread's stack on stderr every dump_s
-            # seconds until the first step ends (the hard-exit backstop's first arm, or
-            # the first post_step, replaces this timer).
-            faulthandler.dump_traceback_later(dump_s, repeat=True, file=sys.stderr)
-            log.info(
-                "time budget: stack dumps every %.0f s until the first step", dump_s
-            )
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
             self._sync_group = dist.new_group(backend="gloo")
             log.info(
@@ -987,6 +978,18 @@ class TimeBudgetCallback(Callback):
             watchdog = getattr(self, name, None)
             if watchdog is not None:
                 watchdog.disarm()
+
+    def pre_epoch(self) -> None:
+        """``FR_DUMP_STACKS_S``: one dump of every thread's stack if no step ends by then.
+
+        For debugging hangs before the first step (the watchdogs arm only after it). One
+        dump, not repeated ones: faulthandler reads running threads' frames without the
+        GIL, which can crash a busy process (it crashed one rank during a compile).
+        """
+        dump_s = float(os.environ.get("FR_DUMP_STACKS_S") or 0)
+        if dump_s > 0 and getattr(self, "_t0", None) is None:
+            faulthandler.dump_traceback_later(dump_s, repeat=False, file=sys.stderr)
+            log.info("time budget: one stack dump in %.0f s unless a step ends", dump_s)
 
     def pre_step(self, batch: object) -> None:
         """Hold the step lock (the watchdog saves only between steps)."""
