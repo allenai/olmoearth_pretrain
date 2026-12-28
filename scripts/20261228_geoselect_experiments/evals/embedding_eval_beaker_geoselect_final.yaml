@@ -1,0 +1,463 @@
+# Final-checkpoint EMBEDDING evals (AEF balanced trials + PASTIS LP) for the GeoSelect runs and
+# their baselines, on the d128 student at ps1 and ps2 (the shipped embedding):
+#   v1_3_s2_ctrl_s1 / ctrl_s2 (full data), v1_3_s2_sub_Qr_all (full data, random quadrant per window),
+#   v1_3_s2_global_GS285k (GeoSelect global, Qr_all sampling), v1_3_s2_global_GS285k_tiles (per tile).
+# Labels gsx_{arm}_ps{p}_d128; projects as for rc_pix512_final. GIT_SHA 3339d37fb (gabi/v1_3_s2_ctrl_s2:
+# the runs' training branch, which carries all five modules).
+version: v2
+budget: ai2/atec-olmoearth
+description: "Final AEF trials + PASTIS LP (ps1/ps2 d128) for ctrl_s1/s2, Qr_all, GS285k, GS285k_tiles"
+
+tasks:
+  - name: submit-geoselect-final-embedding-evals
+    envVars:
+      - name: OUR_PROJECT
+        value: 20260807_perceiver_updated_evals
+      - name: AEF_PROJECT
+        value: 20260811_aef_trials_w3
+      - name: GIT_SHA
+        value: 3339d37fb
+      - name: CHILD_PRIORITY
+        value: urgent
+      - name: TARGET_SHARD_HOURS
+        value: "4"
+      # Relaunch controls, as in the base yaml.
+      - name: ONLY_SHARDS
+        value: ""
+      - name: SHARD_SUFFIX
+        value: ""
+      - name: OE_LOAD_SKIP_MISMATCHED_KEYS
+        value: "1"
+      - name: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/gcp_credentials.json
+      - name: WANDB_API_KEY
+        secret: gabrielt_WANDB_API_KEY
+      - name: BEAKER_TOKEN
+        secret: gabrielt_BEAKER_TOKEN
+      - name: GITHUB_TOKEN
+        secret: gabrielt_GITHUB_TOKEN
+      - name: GCP_CREDENTIALS
+        secret: HELIOS_GCP_CREDENTIALS
+    image:
+      beaker: petew/olmo-core-tch271cu128-2025-09-15
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+
+        echo "$GCP_CREDENTIALS" > /etc/gcp_credentials.json
+
+        retry() {
+          for attempt in 1 2 3 4 5; do
+            if "$@"; then return 0; fi
+            if [ "$attempt" = 5 ]; then
+              echo "FATAL: $* failed 5 times" >&2
+              return 1
+            fi
+            echo "attempt $attempt of '$*' failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+        }
+
+        retry git clone https://github.com/allenai/olmoearth_pretrain.git .
+        git checkout "$GIT_SHA"
+        git submodule update --init --recursive
+
+        retry pip install uv
+        export PATH="/root/.local/bin:$PATH"
+        retry uv sync --locked --all-extras
+        venv_path=$(uv run python -c 'import sys; print(sys.executable)')
+        source "$(dirname "$venv_path")/activate"
+
+        python3 - <<'PY'
+        import argparse
+        import hashlib
+        import os
+        import re
+        import subprocess
+        import tempfile
+        import time
+        from datetime import datetime, timezone
+
+        from beaker import Beaker
+
+        from olmoearth_pretrain.internal.all_evals import (
+            AEF_MAX_TRIAL_CAPS,
+            EMBEDDING_EVAL_TASKS,
+        )
+        from olmoearth_pretrain.internal.embedding_eval_sweep import build_commands
+        from olmoearth_pretrain.internal.full_eval_sweep import LP_LRs
+
+        OEP_ROOT = "/weka/dfive-default/olmoearth_pretrain/checkpoints/gabrielt"
+        S = "scripts/official/v1_3/ablations"
+        WORKSPACE = "ai2/earth-systems"
+        OUR_PROJECT = os.environ["OUR_PROJECT"]
+        AEF_PROJECT = os.environ["AEF_PROJECT"]
+        PRIORITY = os.environ.get("CHILD_PRIORITY", "urgent")
+        WIDTH = 128
+        CLUSTERS = ["ai2/jupiter", "ai2/ceres", "ai2/saturn"]
+
+        # (arm label, checkpoint dir under OEP_ROOT, module file, eval width, patch size)
+        ARMS = [
+            (f"gsx_{name}_ps{ps}_d{w}", ckpt, mod, w, ps)
+            for name, ckpt, mod in (
+                ("ctrl1", "../favyen/v1_3_s2_ctrl_s1", "rc_ld1_pixtgt_pix512_s2_ctrl_s1.py"),
+                ("ctrl2", "v1_3_s2_ctrl_s2", "rc_ld1_pixtgt_pix512_s2_ctrl_s2.py"),
+                ("qrall", "v1_3_s2_sub_Qr_all", "rc_ld1_pixtgt_pix512_s2_sub_Qr_all.py"),
+                ("gs285k", "v1_3_s2_global_GS285k", "rc_ld1_pixtgt_pix512_s2_global_GS285k.py"),
+                ("gstile", "v1_3_s2_global_GS285k_tiles", "rc_ld1_pixtgt_pix512_s2_global_GS285k_tiles.py"),
+            )
+            for w, ps in ((128, 1), (128, 2))
+        ]
+        _labels = [a[0] for a in ARMS]
+        assert len(set(_labels)) == len(_labels) == 10, _labels
+        # No label may prefix another (the skip check and run-name lookups are prefix-based).
+        assert not any(x != y and y.startswith(x) for x in _labels for y in _labels), _labels
+
+        # ------------------------------------------------------------------
+        # Task selection: S1+S2+L8 ONLY.
+        #   trials arm: the 8 AEF year-aligned KNN tasks
+        #   our arm:    the single PASTIS LP task
+        # fullmatch on the body so no masking variant can sneak in.
+        # ------------------------------------------------------------------
+        _BODY = re.compile(r"sentinel1_sentinel2_landsat(_knn)?")
+        EXCLUDE_PREFIXES = ("ethiopia_crops_ccmos_",)
+        SELECTED = sorted(
+            k
+            for k in EMBEDDING_EVAL_TASKS
+            if "year_aligned" in k
+            and not k.startswith(EXCLUDE_PREFIXES)
+            and _BODY.fullmatch(k.split("_ps1_", 1)[1])
+        )
+        KNN_TASKS = [k for k in SELECTED if k.endswith("_knn")]
+        PASTIS_LP = [
+            k
+            for k in SELECTED
+            if not k.endswith("_knn")
+            and EMBEDDING_EVAL_TASKS[k].dataset == "pastis_year_aligned"
+        ]
+        assert len(KNN_TASKS) == 8, f"expected 8 KNN tasks, got {len(KNN_TASKS)}"
+        assert len(PASTIS_LP) == 1, f"expected 1 pastis LP task, got {PASTIS_LP}"
+        assert len({EMBEDDING_EVAL_TASKS[k].dataset for k in KNN_TASKS}) == 8
+
+        for k in KNN_TASKS:
+            bt = EMBEDDING_EVAL_TASKS[k].balanced_trial
+            ds = EMBEDDING_EVAL_TASKS[k].dataset
+            assert bt is not None, f"{k} has no balanced_trial at this GIT_SHA"
+            expected = next(
+                (c for p, c in AEF_MAX_TRIAL_CAPS.items() if ds.startswith(p)), None
+            )
+            assert expected is not None, f"{ds} is not in AEF_MAX_TRIAL_CAPS"
+            assert bt.cap == expected, f"{k}: cap {bt.cap} != AEF's {expected}"
+            assert bt.n_per_class is None, f"{k}: n_per_class overrides the cap"
+            assert bt.draw_pool == ("train", "val", "test"), f"{k}: {bt.draw_pool}"
+            # eval_split was removed at this pin (remainder is the only mode); the
+            # RC's 7fbd299cb cells used the remainder too.
+            assert getattr(bt, "eval_split", "remainder") == "remainder", k
+            assert bt.least_class_draw_fraction == 0.9, k
+            assert bt.knn_ks == (5, 20), f"{k}: knn_ks {bt.knn_ks} != (5, 20)"
+
+        print(f"selected {len(KNN_TASKS)} trial KNN + {len(PASTIS_LP)} pastis LP",
+              flush=True)
+        for k in SELECTED:
+            print(f"  {k}", flush=True)
+
+        WINDOWS = {
+            "ethiopia_crops_year_aligned": 2530,
+            "africa_crop_mask_year_aligned": 2556,
+            "canada_crops_fine_year_aligned": 14566,
+            "canada_crops_coarse_year_aligned": 16079,
+            "descals_year_aligned": 17477,
+            "lcmap_lu_year_aligned": 26513,
+            "glance_year_aligned": 34885,
+            "us_trees_year_aligned": 45382,
+        }
+        UNITS_PER_HOUR = 63755
+        TARGET_SHARD_HOURS = float(os.environ.get("TARGET_SHARD_HOURS", "4"))
+        TARGET_SHARD_COST = int(TARGET_SHARD_HOURS * UNITS_PER_HOUR)
+
+
+        def task_cost(task):
+            return WINDOWS[EMBEDDING_EVAL_TASKS[task].dataset] * 3  # 3 passes
+
+
+        def pack(tasks):
+            """FFD, deterministic; AEF tasks only (pastis is its own shard)."""
+            rest = sorted(tasks, key=lambda t: (-task_cost(t), t))
+            bins = []
+            for t in rest:
+                c = task_cost(t)
+                for b in bins:
+                    if b[0] + c <= TARGET_SHARD_COST:
+                        b[0] += c
+                        b[1].append(t)
+                        break
+                else:
+                    bins.append([c, [t]])
+            return [b[1] for b in bins]
+
+
+        PREFERRED_STEP = "step667200"
+        # Before this launch's own first child; no earlier experiment carries
+        # these arm names. From `date -u` on 2026-09-14.
+        CUTOFF = datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+
+
+        def resolve_step(ckpt_dir):
+            path = os.path.join(OEP_ROOT, ckpt_dir)
+            if not os.path.isdir(path):
+                return None, f"missing checkpoint dir {path}"
+            if os.path.isdir(os.path.join(path, PREFERRED_STEP)):
+                return PREFERRED_STEP, None
+            steps = sorted(
+                (int(m.group(1)), d)
+                for d in os.listdir(path)
+                for m in [re.fullmatch(r"step(\d+)", d)]
+                if m
+            )
+            if not steps:
+                return None, f"no stepN checkpoints under {path}"
+            return steps[-1][1], f"{PREFERRED_STEP} absent, using {steps[-1][1]}"
+
+
+        def already_done():
+            names = set()
+
+            import wandb
+
+            try:
+                api = wandb.Api()
+                for project in (OUR_PROJECT, AEF_PROJECT):
+                    n = 0
+                    for run in api.runs(f"eai-ai2/{project}", per_page=1000):
+                        if run.state == "finished":
+                            names.add(run.name)
+                            n += 1
+                    print(f"finished wandb runs in {project}: {n}", flush=True)
+            except Exception as e:
+                print(f"wandb lookup skipped ({type(e).__name__}: {e})", flush=True)
+
+            try:
+                b = Beaker.from_env()
+                b.workspace.iter_experiments
+            except Exception as e:
+                print(f"beaker skip check unavailable ({type(e).__name__}: {e})", flush=True)
+                return names
+            n_alive = n_dead = 0
+            for exp in (
+                e
+                for label, *_ in ARMS
+                for e in b.workspace.iter_experiments(workspace=WORKSPACE, match=label)
+            ):
+                if exp.created < CUTOFF or not exp.name:
+                    continue
+                jobs = exp.jobs or []
+                alive = not jobs or any(
+                    not getattr(j.status, "finalized", None) for j in jobs
+                )
+                ok = any(getattr(j.status, "exit_code", None) == 0 for j in jobs)
+                if alive or ok:
+                    names.add(exp.name.split("-evaluate-")[0])
+                    n_alive += 1
+                else:
+                    n_dead += 1
+                    print(f"WILL RESUBMIT {exp.name} (all jobs finalized non-zero)",
+                          flush=True)
+            print(f"beaker ablation-arm experiments since cutoff: {n_alive} alive/done, "
+                  f"{n_dead} dead and resubmittable", flush=True)
+            return names
+
+
+        def base_args(**kwargs):
+            args = argparse.Namespace(
+                cluster="ai2/jupiter",
+                checkpoint_path=None,
+                module_path=None,
+                model=None,
+                model_name=None,
+                project_name=None,
+                task_names=None,
+                select_best_val=False,
+                priority=PRIORITY,
+                window_size=None,
+                dry_run=False,
+                no_balanced_trials=False,
+                balanced_trial_max_folds=None,
+                balanced_trial_draw_pool=None,
+                balanced_trial_eval_split=None,
+            )
+            for k, v in kwargs.items():
+                setattr(args, k, v)
+            return args
+
+
+        def width_overrides(tasks, width, ps):
+            extra = []
+            for t in tasks:
+                key = f"--trainer.callbacks.downstream_evaluator.tasks.{t}"
+                extra.append(f"{key}.eval_on_student_registers=True")
+                extra.append(f"{key}.eval_student_dim={width}")
+                if ps != 1:
+                    # ps tokens; eval_latent_stride=1 keeps per-pixel latents/outputs.
+                    extra.append(f"{key}.patch_size={ps}")
+            return extra
+
+
+        SHARD_SUFFIX = os.environ.get("SHARD_SUFFIX", "")
+        ONLY_SHARDS = [
+            s.strip() for s in os.environ.get("ONLY_SHARDS", "").split(",") if s.strip()
+        ]
+
+        PASTIS_PROBES = [(f"lr{lr}", PASTIS_LP) for lr in LP_LRs]
+
+        jobs = []  # (shard model_name, command)
+        all_shard_names = set()
+        unresolved = []
+        for label, ckpt_dir, module, width, ps in ARMS:
+            cell = label
+            module_path = f"{S}/{module}"
+            assert os.path.exists(module_path), f"missing module: {module_path}"
+            step, note = resolve_step(ckpt_dir)
+            if step is None:
+                unresolved.append((cell, note))
+                print(f"UNRESOLVED {cell}: {note}", flush=True)
+                continue
+            if note:
+                print(f"NOTE {cell}: {note}", flush=True)
+            ckpt = f"{OEP_ROOT}/{ckpt_dir}/{step}"
+            assert os.path.isfile(os.path.join(ckpt, "config.json")), (
+                f"no config.json under {ckpt}"
+            )
+
+            # (arm label, project, probes, balanced trials off?)
+            arms = [
+                (label, OUR_PROJECT, PASTIS_PROBES, True),
+                (f"{label}_aeft3", AEF_PROJECT, [("knn", KNN_TASKS)], False),
+            ]
+            for label, project, probes, no_bt in arms:
+                for probe, full_tasks in probes:
+                    shards = (
+                        [full_tasks]
+                        if full_tasks == PASTIS_LP
+                        else pack(full_tasks)
+                    )
+                    _packed = [t for ts in shards for t in ts]
+                    assert sorted(_packed) == sorted(full_tasks), (label, probe)
+                    for shard in shards:
+                        tag = int(
+                            hashlib.sha1(",".join(shard).encode()).hexdigest()[:8],
+                            16,
+                        ) % 90000000 + 10000000
+                        model_name = f"{label}_s{tag}{SHARD_SUFFIX}"
+                        all_shard_names.add(f"s{tag}")
+                        if ONLY_SHARDS and f"s{tag}" not in ONLY_SHARDS:
+                            continue
+                        args = base_args(
+                            checkpoint_path=ckpt,
+                            module_path=module_path,
+                            model_name=model_name,
+                            project_name=project,
+                            task_names=",".join(shard),
+                            no_balanced_trials=no_bt,
+                        )
+                        cmds = build_commands(
+                            args,
+                            width_overrides(shard, width, ps)
+                            + [
+                                f"--launch.clusters=[{','.join(CLUSTERS)}]",
+                                "--launch.retries=1",
+                            ],
+                        )
+                        want = f"{model_name}_emb_{probe}"
+                        sel = [
+                            c
+                            for c in cmds
+                            if c.split("launch_evaluate ")[1].split()[0] == want
+                        ]
+                        assert len(sel) == 1, (want, len(sel), len(cmds))
+                        jobs.append((model_name, sel[0]))
+                        cost = sum(
+                            task_cost(t)
+                            for t in shard
+                            if EMBEDDING_EVAL_TASKS[t].dataset != "pastis_year_aligned"
+                        )
+                        print(f"  {want}: {len(shard)} tasks, "
+                              f"~{cost / UNITS_PER_HOUR:.1f} GPU-h (+pastis if any)",
+                              flush=True)
+
+        assert not unresolved, f"unresolved checkpoints: {unresolved}"
+        _unknown = [s for s in ONLY_SHARDS if s not in all_shard_names]
+        assert not _unknown, (
+            f"ONLY_SHARDS names no shard: {_unknown} (have {sorted(all_shard_names)})"
+        )
+
+        for label, cmd in jobs:
+            name = cmd.split("launch_evaluate ")[1].split()[0]
+            if "_aeft3_" in name:
+                assert name.endswith("_emb_knn"), f"non-KNN job in the AEF arm: {name}"
+                assert f"wandb.project={AEF_PROJECT}" in cmd, name
+                assert "balanced_trial.enabled=False" not in cmd, name
+            else:
+                assert "_emb_lr" in name, f"non-LP job in the pastis arm: {name}"
+                assert f"wandb.project={OUR_PROJECT}" in cmd, name
+
+        print(f"planning {len(jobs)} child jobs (1 GPU each, {PRIORITY})", flush=True)
+
+        skip = already_done()
+        print(f"skip list size: {len(skip)}", flush=True)
+
+        total = ok = skipped = failed = 0
+        failures = []
+        for label, cmd in jobs:
+            name = cmd.split("launch_evaluate ")[1].split()[0]
+            total += 1
+            if name in skip:
+                skipped += 1
+                print(f"SKIP {name}", flush=True)
+                continue
+            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as fh:
+                fh.write(cmd)
+                script = fh.name
+            for attempt in range(1, 5):
+                try:
+                    rc = subprocess.run(["bash", script], timeout=1800).returncode
+                    if rc == 0:
+                        ok += 1
+                        skip.add(name)
+                        print(f"OK {name}", flush=True)
+                        break
+                    print(f"RC={rc} attempt {attempt}/4 {name}", flush=True)
+                except subprocess.TimeoutExpired:
+                    print(f"TIMEOUT attempt {attempt}/4 {name}", flush=True)
+                time.sleep(30 * attempt)
+            else:
+                failed += 1
+                failures.append(name)
+                print(f"FAILED {name}", flush=True)
+
+        print(
+            f"SUMMARY total={total} submitted={ok} skipped={skipped} failed={failed}",
+            flush=True,
+        )
+        for f in failures:
+            print(f"  still missing: {f}", flush=True)
+        assert failed == 0, f"{failed} submissions failed"
+        PY
+    result:
+      path: /outputs
+    resources:
+      gpuCount: 0
+      sharedMemory: 32 GiB
+    context:
+      priority: high
+      preemptible: false
+    constraints:
+      cluster:
+        - ai2/jupiter
+        - ai2/ceres
+        - ai2/saturn
+    datasets:
+      - mountPath: /weka/dfive-default
+        source:
+          weka: dfive-default

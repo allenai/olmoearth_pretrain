@@ -1,0 +1,135 @@
+# Data-size x location-diversity subset runs (v1_3_s2_sub_*, ctrl_s1 recipe) scored exactly like ctrl_s1 and the
+# release in cropharvest_eval_beaker_ld1shared_paper.yaml: same eval pin, wrapper pin, 24 tasks, 36-child grid, eval_latent_stride=0 and W&B
+# project. Only the checkpoint and run names differ. The model is built from the release module
+# rc_ld1_pixtgt_pix512.py; ctrl_s1's extra slow-EMA encoder weights are ignored by the DCP load.
+version: v2
+budget: ai2/atec-olmoearth
+description: "v1.3 subset runs (v1_3_s2_global_joint v1_3_s2_global_tes_oe): paper-table knn/lp withhead, 24 tasks, 36 children"
+
+# Frozen KNN/LP sweep restricted to the 24 tasks of the v1.3 paper's kNN/LP table
+# (Table 5), on the d768 REGISTER grid ("+P" row) of the five finished pixel-target pix512 runs
+# (step667200): rc_pixtgt / rc_pixtgtpool (depth 4) and rc_ld2_pixtgt / _pixtgtind / _pixtgtpool
+# (depth 2). Their model configs are identical to rc_pix512 / rc_ld2_pix512 (pixel targets are
+# train-module only); same 24 tasks, split, pins and project as cropharvest_eval_beaker_rc_pix512_paper.yaml.
+# Two sweeps per model, because the probe LR only reaches the linear-probe tasks:
+#   knn: 11 tasks with no probe LR (geobench x5, AWF x3, Nandi x3) -> 2 norms x 2 poolings = 4 children
+#   lp:  13 tasks that take the swept LR (BreizhCrops, CropHarvest x6, cashew, SA-crop,
+#        PASTIS x2, MADOS, Sen1Floods11) -> 8 LRs x 2 norms x 2 poolings = 32 children
+# Every child runs val AND test (run_evals sets run_on_test=True), so best-val -> test
+# selection needs no re-run. Model names carry _knn / _lp so the two sweeps' run names
+# (and save folders) never collide.
+#
+# PINS: olmoearth_pretrain bc8321ab8 (gabi/rc-pix512-sweep) = the runs' training branch
+# ed6b1d5a0 + NormMethod-value overrides (olmo-core 2.6) + eval_latent_stride=0 + the eval
+# attention-mask fix (no-op on complete inputs; only Nandi/AWF can have missing months);
+# olmoearth_plus_cropharvest dfa443919 (olmo-core 2.6 compat, weka-copy install).
+# LATENTS: eval_latent_stride=0 = one latent per token cell (the sweep convention).
+# preemptible: FALSE on this 0-GPU submitter (check=True per hyperparameter).
+
+tasks:
+  - name: paper-knn-lp-withhead-subsets
+    envVars:
+      - name: RUNS
+        value: "v1_3_s2_global_joint v1_3_s2_global_tes_oe"
+      - name: SWEEP_MODULE
+        value: full_eval_sweep
+      - name: OE_UV_CACHE_DIR
+        value: /tmp/uv-cache
+      - name: PROJECT_NAME
+        value: 20261006_rc_pix512_d768_knn_lp_evals_withhead
+      - &env_gcp
+        name: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/gcp_credentials.json
+      - &env_wandb
+        name: WANDB_API_KEY
+        secret: gabrielt_WANDB_API_KEY
+      - &env_beaker
+        name: BEAKER_TOKEN
+        secret: gabrielt_BEAKER_TOKEN
+      - &env_github
+        name: GITHUB_TOKEN
+        secret: gabrielt_GITHUB_TOKEN
+      - &env_gcp_creds
+        name: GCP_CREDENTIALS
+        secret: HELIOS_GCP_CREDENTIALS
+    image: &image
+      beaker: petew/olmo-core-tch271cu128-2025-09-15
+    command: &sweep_command
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+
+        retry() {
+          for attempt in 1 2 3 4 5; do
+            if "$@"; then return 0; fi
+            echo "attempt $attempt failed: $* -- retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
+          echo "giving up after 5 attempts: $*" >&2
+          return 1
+        }
+
+        echo "$GCP_CREDENTIALS" > /etc/gcp_credentials.json
+
+        # olmoearth_pretrain is public: clone it anonymously. The gabrielt_GITHUB_TOKEN secret
+        # returned 401 Bad credentials on 2026-12-03, so nothing here depends on gh or the token.
+        retry env -u GITHUB_TOKEN -u GH_TOKEN git clone https://github.com/allenai/olmoearth_pretrain.git .
+        # bc8321ab8 (release eval pin) + OE_UV_CACHE_DIR launch override only (gabi/rc-pix512-sweep-uvlocal)
+        git checkout 7588af16b303e1fc0889369f83fbe1223c1c543d
+        git submodule update --init --recursive
+
+        retry pip install uv
+        export PATH="/root/.local/bin:$PATH"
+        retry uv sync --locked --all-extras
+
+        venv_path=$(uv run python -c 'import sys; print(sys.executable)')
+        source "$(dirname "$venv_path")/activate"
+
+        uv pip install breizhcrops==0.0.4.1
+
+        # The wrapper repo is private; install the pinned commit from the weka copy the release
+        # sweeps already wrote (children install from the same directory).
+        export OE_CROPHARVEST_PKG_DIR=/weka/dfive-default/gabrielt/cropharvest_pkgs/dfa4439191ff28464a515428b5eba58ac1815a22
+        test -f "$OE_CROPHARVEST_PKG_DIR/pyproject.toml" || { echo "missing wrapper copy $OE_CROPHARVEST_PKG_DIR" >&2; exit 1; }
+        uv pip install --no-deps "$OE_CROPHARVEST_PKG_DIR"
+
+        OEP=/weka/dfive-default/olmoearth_pretrain/checkpoints/gabrielt
+        echo "runs: $RUNS"
+        KNN_TASKS=m_bigearthnet,m_so2sat,m_brick_kiln,m_forestnet,m_eurosat,awf_landsat,awf_sentinel1,awf_sentinel2,nandi_landsat,nandi_sentinel1,nandi_sentinel2
+        LP_TASKS=breizhcrops,cropharvest_Peoples_Republic_of_China_6,cropharvest_Peoples_Republic_of_China_6_sentinel1,cropharvest_Peoples_Republic_of_China_6_sentinel1_sentinel2,cropharvest_Togo_12_sentinel1,cropharvest_Togo_12_sentinel2,cropharvest_Togo_12_sentinel2_sentinel1,m_cashew_plant,m_sa_crop_type,pastis_sentinel1,pastis_sentinel2,mados,sen1floods11
+
+        # Fail here, before submitting anything, if a checkpoint or module is wrong.
+        for run in $RUNS; do
+          test -f "$OEP/$run/step667200/config.json" || { echo "missing $OEP/$run/step667200" >&2; exit 1; }
+        done
+        test -f "scripts/official/v1_3/ablations/rc_ld1_pixtgt_pix512.py"
+
+        # NOTE the selector is --task-names (hyphens): the underscore form is forwarded
+        # as an unknown override and the sweep silently runs every task.
+        model=rc_ld1_pixtgt_pix512
+        for run in $RUNS; do
+          for group in knn lp; do
+            if [ "$group" = knn ]; then tasks=$KNN_TASKS; else tasks=$LP_TASKS; fi
+            BEAKER_PRIORITY=urgent python3 -m "olmoearth_plus_cropharvest.${SWEEP_MODULE}" \
+              --cluster=ai2/jupiter \
+              --module_path="scripts/official/v1_3/ablations/${model}.py" \
+              --checkpoint_path="$OEP/$run/step667200" \
+              --project_name="$PROJECT_NAME" \
+              --model_name="${run}_d768_step667200_${group}" \
+              --task-names="$tasks" \
+              --model.encoder_config.perceiver_config.eval_latent_stride=0
+          done
+        done
+    result: &result
+      path: /outputs
+    context: &context
+      priority: urgent
+      minRuntime: 4h
+    constraints: &constraints
+      hostname:
+        - jupiter-cs-aus-148.reviz.ai2.in
+    datasets: &datasets
+      - mountPath: /weka/dfive-default
+        source:
+          weka: dfive-default
