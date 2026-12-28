@@ -435,3 +435,73 @@ def test_helios_dataset_config_deprecation_warning(tmp_path: Path) -> None:
             h5py_dir=str(tmp_path),
             training_modalities=[Modality.SENTINEL2_L2A.name],
         )
+
+
+def _label_sample(labels: np.ndarray) -> OlmoEarthSample:
+    """A 32 x 32 sample with S2 (2 timesteps) and an ``open_set`` label layer."""
+    h, w = labels.shape
+    return OlmoEarthSample(
+        sentinel2_l2a=np.random.rand(h, w, 2, 12).astype(np.float32),
+        open_set=labels.astype(np.float32)[:, :, None, None],
+        timestamps=np.array([[1, 0, 2020], [1, 1, 2020]]),
+    )
+
+
+@pytest.mark.parametrize("y,x", [(16, 16), (0, 20), (31, 3), (5, 27)])
+def test_point_label_crop_keeps_the_pixel(y: int, x: int) -> None:
+    """Point-label samples: every crop contains the pixel; positions stay random."""
+    from olmoearth_pretrain.data.dataset import OPEN_SET_NODATA, point_label_position
+
+    labels = np.full((32, 32), OPEN_SET_NODATA)
+    labels[y, x] = 4820
+    sample = _label_sample(labels)
+    assert point_label_position(sample) == (y, x)
+    np.random.seed(0)
+    starts, hits = set(), 0
+    for _ in range(200):
+        sub = subset_sample_default(
+            sample,
+            patch_size=2,
+            max_tokens_per_instance=10_000,
+            sampled_hw_p=4,
+            current_length=2,
+            point_label_crop=True,
+        )
+        lab = sub.open_set[..., 0, 0]
+        assert lab.shape == (8, 8)
+        hits += int((lab == 4820).sum() == 1)
+        starts.add(lab.tobytes())
+    assert hits == 200
+    assert len(starts) > 1  # the pixel position within the crop varies
+
+
+def test_point_label_crop_off_or_dense_is_unchanged() -> None:
+    """Dense / unlabelled samples, and the flag off, draw exactly the old crops."""
+    from olmoearth_pretrain.data.dataset import OPEN_SET_NODATA, point_label_position
+
+    dense = np.full((32, 32), OPEN_SET_NODATA)
+    dense[3:6, 3:6] = 7
+    point = np.full((32, 32), OPEN_SET_NODATA)
+    point[30, 30] = 7
+    missing = np.full((32, 32), MISSING_VALUE)
+    assert point_label_position(_label_sample(dense)) is None
+    assert point_label_position(_label_sample(missing)) is None
+    for labels, flag in [(dense, True), (missing, True), (point, False)]:
+        sample = _label_sample(labels)
+        crops = []
+        for use_flag in (False, flag):
+            np.random.seed(1)
+            crops.append(
+                [
+                    subset_sample_default(
+                        sample,
+                        patch_size=1,
+                        max_tokens_per_instance=10_000,
+                        sampled_hw_p=8,
+                        current_length=2,
+                        point_label_crop=use_flag,
+                    ).sentinel2_l2a.tobytes()
+                    for _ in range(20)
+                ]
+            )
+        assert crops[0] == crops[1]

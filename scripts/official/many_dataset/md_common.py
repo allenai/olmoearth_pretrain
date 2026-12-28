@@ -35,6 +35,10 @@ fresh in every continuation (the release checkpoint has none), so growing the cl
 matrix needs no row copying. ``GEA17_N`` (the H5 sample count, its directory name) is
 the one switch between the 2,000-sample pilot and the final H5.
 
+``Arm.point_label_crop`` (R11): the label sub-datasets (bank + GEA-17) crop point-label
+samples (exactly one labelled ``open_set`` pixel) so the pixel is inside the crop, the
+crop position otherwise uniform; dense-label samples are cropped as before.
+
 Each arm script (``md_r*.py``) calls :func:`run` with its :class:`Arm`.
 """
 
@@ -178,6 +182,7 @@ class Arm:
     lr: float = RELEASE_PEAK_LR
     warmup: int = 8000
     gea17: bool = False  # add the GEA-17 H5 (see the module docstring)
+    point_label_crop: bool = False  # crop point-label samples around their pixel
     extra: dict = field(default_factory=dict)
 
 
@@ -215,6 +220,17 @@ ARMS = {
     # Wave 3: R6 + the GEA-17 bank extension (K50 U GEA-17 train, head grown to 2967).
     "r10": Arm(
         **{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 0.0, "gea17": True}
+    ),
+    # Wave 3: R10 + point-label crops (the labelled pixel of point samples always in
+    # the crop), so the crop effect is measured separately from the data.
+    "r11": Arm(
+        **{
+            **CONTINUATION,
+            "masked_weight": 1.0,
+            "unmasked_weight": 0.0,
+            "gea17": True,
+            "point_label_crop": True,
+        }
     ),
 }
 
@@ -387,6 +403,8 @@ def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConf
     open_set = config.dataset_configs[1]
     assert open_set.h5py_dir == O.OPEN_SET_H5_DIR
     open_set.filter_idx_file = KEEP_LISTS[arm.keep_list][0]
+    if arm.point_label_crop:
+        open_set.point_label_crop = True
     if arm.gea17:
         config.dataset_configs.append(
             dataclasses.replace(

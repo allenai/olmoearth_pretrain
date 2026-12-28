@@ -196,6 +196,35 @@ def _choose_start_t(
     return int(np.random.choice(valid_start_ts))
 
 
+# Raw open-set label value of unlabeled pixels (the bank's class_mapping nodata_value).
+OPEN_SET_NODATA = 65535
+
+
+def point_label_position(sample: OlmoEarthSample) -> tuple[int, int] | None:
+    """``(row, col)`` (base 10 m grid) of a point-label sample's one labelled pixel.
+
+    A point-label sample is one whose ``open_set`` layer has exactly one labelled pixel
+    (not nodata / missing), e.g. the GEA-17 extension and the bank's point slugs.
+    Returns None for every other sample (dense labels, no labels, no ``open_set``).
+    """
+    labels = getattr(sample, Modality.OPEN_SET.name, None)
+    if labels is None:
+        return None
+    lab = np.asarray(labels)
+    lab = lab.reshape(lab.shape[0], lab.shape[1], -1)[..., 0]
+    labelled = (lab >= 0) & (lab != OPEN_SET_NODATA)
+    if np.count_nonzero(labelled) != 1:
+        return None
+    y, x = np.argwhere(labelled)[0]
+    factor = lab.shape[0] // sample.height
+    if factor < 1 or factor * sample.height != lab.shape[0]:
+        raise ValueError(
+            f"open_set grid {lab.shape[:2]} is not a multiple of the sample "
+            f"height {sample.height}"
+        )
+    return int(y) // factor, int(x) // factor
+
+
 def subset_sample_default(
     sample: OlmoEarthSample,
     patch_size: int,
@@ -206,6 +235,7 @@ def subset_sample_default(
     tokenization_config: TokenizationConfig | None = None,
     target_t: int | None = None,
     budget_exclude_modalities: frozenset[str] = frozenset(),
+    point_label_crop: bool = False,
 ) -> OlmoEarthSample:
     """Subset a OlmoEarthSample using default rectangular cropping.
 
@@ -225,6 +255,9 @@ def subset_sample_default(
             (the historical behaviour).
         budget_exclude_modalities: Modalities not counted against the token budget
             (e.g. decode-only maps that are never encoded).
+        point_label_crop: For point-label samples (see :func:`point_label_position`)
+            draw the crop position uniformly among the crops that contain the
+            labelled pixel; every other sample is cropped as before.
 
     Returns:
         A subsetted OlmoEarthSample with rectangular cropping applied.
@@ -247,8 +280,18 @@ def subset_sample_default(
     new_data_dict: dict[str, ArrayTensor] = {}
 
     sampled_hw = sampled_hw_p * patch_size
-    start_h = np.random.choice(sample.height - sampled_hw + 1)
-    start_w = np.random.choice(sample.width - sampled_hw + 1)
+    point = point_label_position(sample) if point_label_crop else None
+    if point is None:
+        start_h = np.random.choice(sample.height - sampled_hw + 1)
+        start_w = np.random.choice(sample.width - sampled_hw + 1)
+    else:
+        # Crops [start, start + sampled_hw) containing the pixel: start in
+        # [pos - sampled_hw + 1, pos], clipped to the image.
+        y, x = point
+        lo_h = max(0, y - sampled_hw + 1)
+        lo_w = max(0, x - sampled_hw + 1)
+        start_h = lo_h + np.random.choice(min(y, sample.height - sampled_hw) - lo_h + 1)
+        start_w = lo_w + np.random.choice(min(x, sample.width - sampled_hw) - lo_w + 1)
 
     for attribute, modality in sample.as_dict().items():
         assert modality is not None
@@ -432,6 +475,7 @@ class OlmoEarthDataset(Dataset):
         apply_cutmix: bool = False,
         filter_idx_file: str | None = None,
         cache_min_free_gb: float = 0.0,
+        point_label_crop: bool = False,
     ):
         """Initialize the dataset.
 
@@ -460,6 +504,9 @@ class OlmoEarthDataset(Dataset):
             cache_min_free_gb: With cache_dir, stop adding files to the cache once the
                 cache filesystem has less than this much free space (GB); uncached
                 files are then read from h5py_dir. 0 = no limit.
+            point_label_crop: Crop point-label samples (exactly one labelled
+                ``open_set`` pixel) so the pixel is inside the crop (see
+                :func:`subset_sample_default`). Not supported with apply_cutmix.
 
         Returns:
             None
@@ -492,6 +539,9 @@ class OlmoEarthDataset(Dataset):
         self.sample_indices: np.ndarray | None = None
         self.latlon_distribution: np.ndarray | None = None
         self.apply_cutmix = apply_cutmix
+        if point_label_crop and apply_cutmix:
+            raise ValueError("point_label_crop is not supported with apply_cutmix")
+        self.point_label_crop = point_label_crop
         self.filter_idx_file = filter_idx_file
         if filter_idx_file is not None:
             self.indices_to_filter: np.ndarray | None = np.load(filter_idx_file)
@@ -988,6 +1038,7 @@ class OlmoEarthDataset(Dataset):
                 tokenization_config=args.tokenization_config,
                 target_t=args.target_t,
                 budget_exclude_modalities=args.budget_exclude_modalities,
+                point_label_crop=getattr(self, "point_label_crop", False),
             )
 
         sample_dict = subset_sample.as_dict()
@@ -1041,6 +1092,9 @@ class OlmoEarthDatasetConfig(Config):
     apply_cutmix: bool = False
     filter_idx_file: str | None = None
     cache_min_free_gb: float = 0.0
+    # Crop point-label samples so their one labelled open_set pixel is inside the
+    # crop (arm R11); off by default.
+    point_label_crop: bool = False
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
