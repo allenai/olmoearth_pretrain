@@ -733,6 +733,7 @@ def test_fast_trainer_arms_the_budget_watchdog(
 
 PROGRESS_ENV = (
     "FR_STALL_EXIT_S",
+    "FR_STALL_HARD_EXIT_S",
     "FR_MIN_SPS",
     "FR_MIN_SPS_AFTER_S",
     "FR_MIN_SPS_WINDOW_S",
@@ -746,7 +747,25 @@ PROGRESS_ENV = (
         ({"FR_STALL_EXIT_S": "0", "FR_MIN_SPS": "off"}, {}),
         # The modifiers alone change nothing.
         ({"FR_MIN_SPS_AFTER_S": "60", "FR_MIN_SPS_WINDOW_S": "60"}, {}),
-        ({"FR_STALL_EXIT_S": "900"}, {"stall_exit_s": 900.0}),
+        # The stall exit brings the GIL-free hard exit, 120 s later by default.
+        (
+            {"FR_STALL_EXIT_S": "900"},
+            {"stall_exit_s": 900.0, "stall_hard_exit_s": 1020.0},
+        ),
+        (
+            {"FR_STALL_EXIT_S": "900", "FR_STALL_HARD_EXIT_S": ""},
+            {"stall_exit_s": 900.0, "stall_hard_exit_s": 1020.0},
+        ),
+        (
+            {"FR_STALL_EXIT_S": "900", "FR_STALL_HARD_EXIT_S": "1500"},
+            {"stall_exit_s": 900.0, "stall_hard_exit_s": 1500.0},
+        ),
+        (
+            {"FR_STALL_EXIT_S": "900", "FR_STALL_HARD_EXIT_S": "0"},
+            {"stall_exit_s": 900.0},
+        ),
+        # Alone it changes nothing.
+        ({"FR_STALL_HARD_EXIT_S": "1500"}, {}),
         (
             {"FR_MIN_SPS": "5.0"},
             {
@@ -764,6 +783,7 @@ PROGRESS_ENV = (
             },
             {
                 "stall_exit_s": 900.0,
+                "stall_hard_exit_s": 1020.0,
                 "min_steps_per_s": 5.0,
                 "min_steps_per_s_after_s": 0.0,
                 "min_steps_per_s_window_s": 300.0,
@@ -814,6 +834,8 @@ def test_fast_trainer_progress_watchdog_env(
     [
         {"FR_STALL_EXIT_S": "-5"},
         {"FR_STALL_EXIT_S": "15min"},
+        {"FR_STALL_EXIT_S": "900", "FR_STALL_HARD_EXIT_S": "-1"},
+        {"FR_STALL_EXIT_S": "900", "FR_STALL_HARD_EXIT_S": "17min"},
         {"FR_MIN_SPS": "nan"},
         {"FR_MIN_SPS": "5", "FR_MIN_SPS_AFTER_S": "-1"},
         {"FR_MIN_SPS": "5", "FR_MIN_SPS_WINDOW_S": "0"},

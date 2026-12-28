@@ -19,7 +19,12 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   checked once a minute, fall below it (a slow node), and (``FR_MIN_SPS_UNTIL_S=<s>``)
   only until ``s`` seconds after the first step. Neither saves a checkpoint;
   the codes (``time_budget.WATCHDOG_EXIT_STALL`` / ``WATCHDOG_EXIT_SLOW``; under
-  torchrun, in its failure summary) mark a job to rerun on another node;
+  torchrun, in its failure summary) mark a job to rerun on another node. With
+  ``FR_STALL_EXIT_S``, a GIL-free hard exit (faulthandler) also ends the process with
+  code 1 and every thread's stack (``Timeout (h:mm:ss)!`` in the log) at
+  ``FR_STALL_HARD_EXIT_S`` (default ``FR_STALL_EXIT_S`` + :data:`STALL_HARD_EXIT_MARGIN_S`;
+  ``0``: off) without a step boundary, for a hang that stops the Python watchdogs too
+  (it also covers the final save; see ``time_budget``);
 * chained training segments (opt-in, off by default; :func:`chain_options`): one long
   run as consecutive jobs that each resume the last checkpoint, with one LR schedule
   over the whole run. ``FR_CHAIN_TOTAL_S=<s>``: the run's total training seconds
@@ -176,6 +181,10 @@ WATCHDOG_LOCK_TIMEOUT_S = 30.0
 # long after the first step and measures the steps/s over this window.
 MIN_SPS_AFTER_S = 1800.0
 MIN_SPS_WINDOW_S = 600.0
+# The hard exit's default (TimeBudgetCallback.stall_hard_exit_s, with FR_STALL_EXIT_S):
+# this long past the stall exit, so the progress watchdog's exit 77 goes first whenever
+# its thread can run (it polls every stall_exit_s / 10, at most 10 s).
+STALL_HARD_EXIT_MARGIN_S = 120.0
 
 
 # The values of a boolean environment variable (case-insensitive, stripped). An empty
@@ -847,7 +856,11 @@ def progress_watchdog_options() -> dict[str, float | None]:
     Off by default (``stall_exit_s`` and ``min_steps_per_s`` None; unset, empty or an
     :data:`ENV_OFF` value such as ``0``: off).
     ``FR_STALL_EXIT_S=<s>``: exit with code 77 (``WATCHDOG_EXIT_STALL``) after ``s``
-    seconds without a step boundary, from the end of the first step.
+    seconds without a step boundary, from the end of the first step; and the GIL-free
+    hard exit (``stall_hard_exit_s``: code 1, every thread's stack) after
+    ``FR_STALL_HARD_EXIT_S`` (unset or empty: ``s`` + :data:`STALL_HARD_EXIT_MARGIN_S`;
+    another :data:`ENV_OFF` value such as ``0``: off) without one, or after the loop's
+    stop.
     ``FR_MIN_SPS=<steps/s>``: exit with code 78 (``WATCHDOG_EXIT_SLOW``) when the steps
     per second over the last ``FR_MIN_SPS_WINDOW_S`` (default 600) fall below it,
     checked once a minute from ``FR_MIN_SPS_AFTER_S`` (default 1800) seconds after the
@@ -863,6 +876,16 @@ def progress_watchdog_options() -> dict[str, float | None]:
         options[field] = (
             None if env_is_off(raw) else _env_float(name, 0.0, 0.0, strict=True)
         )
+    stall_s = options["stall_exit_s"]
+    if stall_s is not None:
+        # A hang that also stops the progress watchdog's thread (the GIL held in a C call).
+        raw_hard = os.environ.get("FR_STALL_HARD_EXIT_S", "").strip()
+        if not raw_hard:  # unset or empty: the default
+            options["stall_hard_exit_s"] = stall_s + STALL_HARD_EXIT_MARGIN_S
+        elif not env_is_off(raw_hard):
+            options["stall_hard_exit_s"] = _env_float(
+                "FR_STALL_HARD_EXIT_S", 0.0, 0.0, strict=True
+            )
     if options["min_steps_per_s"] is not None:
         options["min_steps_per_s_after_s"] = _env_float(
             "FR_MIN_SPS_AFTER_S", MIN_SPS_AFTER_S, 0.0, strict=False

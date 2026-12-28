@@ -38,6 +38,9 @@ first step (and, with ``FR_MIN_SPS_UNTIL_S=<s>``, only until ``s`` seconds after
 Both arm at the end of the first step (after the start-up compile and the
 bucket captures) and stand down once the loop stops (the deadline's final save); neither
 saves a checkpoint. The budget watchdog's codes are 75 and 76 (``FR_BUDGET_WATCHDOG``).
+With ``FR_STALL_EXIT_S``, a GIL-free hard exit (code 1, ``Timeout (h:mm:ss)!`` and every
+thread's stack in the log) also ends a hang the Python watchdogs cannot, after
+``FR_STALL_HARD_EXIT_S`` (default ``FR_STALL_EXIT_S`` + 120 s; ``0``: off).
 
 Gradient accumulation (default off): ``FR_LEAN_ACCUM=<k>`` makes each optimizer step
 ``k`` microbatches of the recipe's batch size (one CUDA-graph replay each, same bucket):

@@ -51,6 +51,24 @@ act once the loop has stopped or stops at that step (the deadline, ``hard_stop``
 Mid-run in-loop evals, and mid-run saves longer than ``stall_exit_s`` (neither happens
 in the fast recipes), are not left out: with them, set thresholds that allow for them.
 
+**Hard exit** (opt-in, ``TimeBudgetCallback.stall_hard_exit_s``;
+:class:`HardExitBackstop`): both watchdogs above are Python threads that log before
+they exit, so they cannot end a process in which no Python thread runs any more: a
+thread blocked in a C call that holds the GIL (on a wedged GPU driver: Triton's
+launcher calls ``cuPointerGetAttribute`` before it releases the GIL, and a CUDA tensor
+freed from Python enters the caching allocator holding it), or one blocked while it
+holds the logging lock. Such a run hangs until the job's timeout. The backstop is
+:func:`faulthandler.dump_traceback_later`, whose timer is a C thread that needs neither:
+``stall_hard_exit_s`` after the last step boundary it writes every thread's Python stack
+to stderr (``Timeout (h:mm:ss)!``, then the stacks) and ends the process with
+``_exit(1)``. It is armed at the end of the first step, as the progress watchdog is, and
+stays armed when the loop stops (at the deadline, or for the budget watchdog's save):
+the stop re-arms it once, so the final save gets ``stall_hard_exit_s`` as well. It is
+cancelled in ``post_train`` (the checkpointer's final save, which runs first, is done)
+and on an error. Set it above ``stall_exit_s`` (the progress watchdog's exit
+:data:`WATCHDOG_EXIT_STALL` then goes first whenever it can run) and above the longest
+save.
+
 **Job start**: ``job_start_env`` holds epoch seconds, or ``container`` for the start of
 the container's PID 1 (:func:`container_start_time`, as ``ps -o lstart= -p 1``), so the
 budget counts the container's setup before the job script.
@@ -110,6 +128,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import faulthandler
 import json
 import logging
 import math
@@ -614,12 +633,96 @@ class ProgressWatchdog:
         if self.stopping is not None and self.stopping():
             # The loop ended (the end-of-training save or evals are running).
             self.disarm()
+            # Not "progress watchdog: ...": requeue scripts match that as a bad-node exit.
+            log.warning(
+                "time budget: %s, but the loop is stopping: the progress watchdog stands "
+                "down",
+                message,
+            )
             return None
         self.fired = code
         log.error("progress watchdog: %s: exiting with code %d", message, code)
         _flush_streams()
         self.exit_fn(code)
         return code
+
+
+class HardExitBackstop:
+    """A last-resort exit that needs no GIL: :func:`faulthandler.dump_traceback_later`.
+
+    faulthandler's timer is a C thread: ``timeout_s`` after the last :meth:`kick` it
+    writes every thread's Python stack to ``file`` (stderr) and ends the process with
+    ``_exit(1)``, even when no Python thread can run (see the module docstring).
+    :meth:`kick` re-arms it, at most once every ``rearm_every_s`` unless ``force`` (each
+    arm replaces faulthandler's timer thread), so it fires between ``timeout_s -
+    rearm_every_s`` and ``timeout_s`` after the last kick. There is one such timer per
+    process: arming replaces any other ``dump_traceback_later``. :meth:`cancel` ends it
+    for good (a later :meth:`kick`, e.g. from an async save's thread, is ignored), as
+    does a failure to arm (logged; e.g. a ``file`` without a file descriptor).
+    ``arm_fn`` / ``cancel_fn`` (tests) default to faulthandler's.
+    """
+
+    def __init__(
+        self,
+        timeout_s: float,
+        rearm_every_s: float = 10.0,
+        file: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+        arm_fn: Callable[..., object] | None = None,
+        cancel_fn: Callable[[], object] | None = None,
+    ) -> None:
+        """Set up, not armed (the first :meth:`kick` arms)."""
+        if not timeout_s > 0 or not 0 <= rearm_every_s < timeout_s:
+            raise ValueError(
+                f"need timeout_s > 0 and 0 <= rearm_every_s < timeout_s, got {timeout_s} "
+                f"and {rearm_every_s}"
+            )
+        self.timeout_s = timeout_s
+        self.rearm_every_s = rearm_every_s
+        self.file = file
+        self.clock = clock
+        self._arm_fn = arm_fn or faulthandler.dump_traceback_later
+        self._cancel_fn = cancel_fn or faulthandler.cancel_dump_traceback_later
+        self._lock = threading.Lock()  # kicks may come from a save's thread
+        self._armed_at: float | None = None
+        self._cancelled = False
+
+    @property
+    def armed(self) -> bool:
+        """Whether the timer runs (kicked, and not cancelled)."""
+        return self._armed_at is not None
+
+    def kick(self, force: bool = False) -> None:
+        """Arm, or re-arm ``timeout_s`` from now if the last arm is ``rearm_every_s`` old."""
+        with self._lock:
+            if self._cancelled:
+                return
+            now = self.clock()
+            if (
+                not force
+                and self._armed_at is not None
+                and now - self._armed_at < self.rearm_every_s
+            ):
+                return
+            try:
+                self._arm_fn(
+                    self.timeout_s,
+                    exit=True,
+                    file=self.file if self.file is not None else sys.stderr,
+                )
+            except Exception:  # e.g. a stderr without a file descriptor: run without it
+                self._cancelled = True
+                log.exception("hard exit: faulthandler's timer cannot be armed; off")
+                return
+            self._armed_at = now
+
+    def cancel(self) -> None:
+        """Stop the timer for good."""
+        with self._lock:
+            self._cancelled = True
+            if self._armed_at is not None:
+                self._armed_at = None
+                self._cancel_fn()
 
 
 @dataclass
@@ -637,6 +740,8 @@ class TimeBudgetCallback(Callback):
     fewer than ``min_steps_per_s`` steps per second over the last
     ``min_steps_per_s_window_s`` once ``min_steps_per_s_after_s`` have passed since the
     first step (and, with ``min_steps_per_s_until_s``, only until that long after it).
+    ``stall_hard_exit_s`` (None: off): the GIL-free hard exit (see the module docstring)
+    this long after the last step boundary, or after the loop's stop.
     ``chain_total_s`` (None: off): a chained run's total training seconds, of which
     this segment trains ``chain_segment_s`` at most (see the module docstring, with
     ``chain_resume``, ``chain_save_every_s`` and ``chain_finish_tolerance_s``).
@@ -655,6 +760,8 @@ class TimeBudgetCallback(Callback):
     min_steps_per_s_window_s: float = 600.0
     # The slow-node check stops this long after the first step (None: it runs to the end).
     min_steps_per_s_until_s: float | None = None
+    # faulthandler's exit 1 this long after the last step boundary or the stop (None: off).
+    stall_hard_exit_s: float | None = None
     # Chained segments (None: off): the whole run's training seconds over its segments.
     chain_total_s: float | None = None
     # This segment's training seconds at most (None: until its deadline).
@@ -698,6 +805,8 @@ class TimeBudgetCallback(Callback):
                 # The tail began in an earlier segment: only the student trains.
                 self.trainer.train_module.start_student_tail()
         self._step_lock = threading.Lock()
+        # Armed at the end of the first step (_post_step).
+        self._backstop = self._build_backstop()
         self._watchdog: BudgetWatchdog | None = None
         if self.watchdog_grace_s is not None:
             self._watchdog = BudgetWatchdog(
@@ -718,6 +827,47 @@ class TimeBudgetCallback(Callback):
         if self.stall_exit_s is not None or self.min_steps_per_s is not None:
             self._progress_watchdog = self._build_progress_watchdog()
             self._progress_watchdog.start()
+
+    def _build_backstop(self) -> HardExitBackstop | None:
+        """The hard exit of ``stall_hard_exit_s`` (None when off)."""
+        hard_s = self.stall_hard_exit_s
+        if hard_s is None:
+            return None
+        if not hard_s > 0:
+            raise ValueError(f"stall_hard_exit_s must be > 0, got {hard_s}")
+        rearm_every_s = min(10.0, hard_s / 10)
+        if (
+            self.stall_exit_s is not None
+            and hard_s - rearm_every_s <= self.stall_exit_s
+        ):
+            log.warning(
+                "time budget: stall_hard_exit_s (%.0f s) is not past stall_exit_s (%.0f s) "
+                "by %.0f s: a stall may end with exit 1 before the progress watchdog's %d",
+                hard_s,
+                self.stall_exit_s,
+                rearm_every_s,
+                WATCHDOG_EXIT_STALL,
+            )
+        log.info(
+            "time budget: hard exit (exit 1 with every thread's stack, needs no GIL) "
+            "after %.0f s without a step boundary, from the first step's end, and %.0f s "
+            "after the loop stops",
+            hard_s,
+            hard_s,
+        )
+        return HardExitBackstop(hard_s, rearm_every_s=rearm_every_s)
+
+    def _kick_backstop(self, force: bool = False) -> None:
+        """Re-arm the hard exit, if it is on and armed (the first step's end arms it)."""
+        backstop: HardExitBackstop | None = getattr(self, "_backstop", None)
+        if backstop is not None and backstop.armed:
+            backstop.kick(force=force)
+
+    def _cancel_backstop(self) -> None:
+        """End the hard exit for good (post_train, an error, close)."""
+        backstop = getattr(self, "_backstop", None)
+        if backstop is not None:
+            backstop.cancel()
 
     def _build_progress_watchdog(self) -> ProgressWatchdog:
         """The progress watchdog of ``stall_exit_s`` / ``min_steps_per_s``."""
@@ -804,6 +954,8 @@ class TimeBudgetCallback(Callback):
 
         trainer = self.trainer
         trainer.hard_stop = Duration.steps(trainer.global_step)
+        # The loop stops here: the save gets the hard exit's full time.
+        self._kick_backstop(force=True)
         for callback in trainer.callbacks.values():
             if isinstance(callback, CheckpointerCallback) and callback.enabled:
                 return callback._save_checkpoint(save_async=False)
@@ -825,6 +977,7 @@ class TimeBudgetCallback(Callback):
         progress = getattr(self, "_progress_watchdog", None)
         if progress is not None:
             progress.step_started()
+        self._kick_backstop()
 
     def post_checkpoint_saved(self, path: object) -> None:
         """A save between steps ended: the progress watchdog leaves out its pause.
@@ -834,6 +987,7 @@ class TimeBudgetCallback(Callback):
         progress = getattr(self, "_progress_watchdog", None)
         if progress is not None:
             progress.restart()
+        self._kick_backstop(force=True)
         if self.chain_total_s is not None:
             self._chain_write_state(path)
 
@@ -1098,19 +1252,22 @@ class TimeBudgetCallback(Callback):
             self._step_lock.release()
 
     def post_train(self) -> None:
-        """Training ended: disarm the watchdog."""
+        """Training ended: disarm the watchdogs (the final save is done: no hard exit)."""
         self._disarm()
+        self._cancel_backstop()
         self._release_step()
 
     def on_error(self, exc: BaseException) -> None:
-        """Training failed: disarm the watchdog."""
+        """Training failed: disarm the watchdogs."""
         del exc
         self._disarm()
+        self._cancel_backstop()
         self._release_step()
 
     def close(self) -> None:
-        """Disarm the watchdog."""
+        """Disarm the watchdogs."""
         self._disarm()
+        self._cancel_backstop()
 
     def post_step(self) -> None:
         """Update the progress; stop at the deadline."""
@@ -1123,6 +1280,8 @@ class TimeBudgetCallback(Callback):
         now = time.time()
         if self._progress_watchdog is not None:
             self._progress_watchdog.step_finished(self.trainer.global_step)
+        if self._backstop is not None:
+            self._backstop.kick()  # the first step's end arms it
         if self._t0 is None:
             self._t0 = now
             log.info(
@@ -1156,8 +1315,10 @@ class TimeBudgetCallback(Callback):
                 train_module.start_student_tail()
         if not self._stopped and self._due(now):
             self._stopped = True
-            # The loop stops by itself: no watchdog.
+            # The loop stops by itself: no watchdog, but the hard exit covers the final
+            # save (re-armed for its full time; post_train cancels it).
             self._disarm()
+            self._kick_backstop(force=True)
             step = self.trainer.global_step
             log.info(
                 "time budget: deadline reached at step %d (%.2f h after job start)",

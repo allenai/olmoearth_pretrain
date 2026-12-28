@@ -367,14 +367,21 @@ def test_progress_stall_between_steps(caplog: pytest.LogCaptureFixture) -> None:
     assert "between steps (a batch read or callbacks) after step 41" in caplog.text
 
 
-def test_progress_stall_not_while_stopping() -> None:
-    """Once the loop stops (the final save and evals): no exit, disarmed."""
+def test_progress_stall_not_while_stopping(caplog: pytest.LogCaptureFixture) -> None:
+    """Once the loop stops (the final save and evals): no exit, disarmed, logged.
+
+    The log line must not read "progress watchdog: ...", which the requeue script
+    takes for a bad-node exit.
+    """
     stopping = {"value": False}
     dog, exit_fn, clock = _progress(stall_s=10.0, stopping=lambda: stopping["value"])
     dog.step_finished(1)
     stopping["value"] = True
     clock.now += 600.0
-    assert dog.check() is None and exit_fn.codes == [] and dog.disarmed
+    with caplog.at_level("WARNING"):
+        assert dog.check() is None and exit_fn.codes == [] and dog.disarmed
+    assert "the progress watchdog stands down" in caplog.text
+    assert "progress watchdog:" not in caplog.text
 
 
 def _run_steps(
@@ -694,3 +701,299 @@ def test_callback_warns_when_until_s_never_reached(
         callback.pre_train()
     callback.post_train()
     assert "it never fires" in caplog.text
+
+
+# ------------------------------------------------------------------ hard exit (no GIL)
+
+
+@pytest.fixture(autouse=True)
+def no_leftover_faulthandler_timer() -> Any:
+    """No test leaves faulthandler's exit timer armed in the test process."""
+    import faulthandler
+
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
+
+class _FaultTimer:
+    """Records faulthandler's dump_traceback_later / cancel calls (nothing armed)."""
+
+    def __init__(self) -> None:
+        self.arms: list[tuple[float, bool]] = []
+        self.cancels = 0
+
+    def arm(
+        self, timeout: float, repeat: bool = False, file: Any = None, exit: bool = False
+    ) -> None:
+        del repeat, file
+        self.arms.append((timeout, exit))
+
+    def cancel(self) -> None:
+        self.cancels += 1
+
+
+def test_backstop_rearms_at_most_every_rearm_s() -> None:
+    """The first kick arms; kicks within rearm_every_s are free; force re-arms."""
+    timer, clock = _FaultTimer(), _Clock()
+    backstop = time_budget.HardExitBackstop(
+        60.0, rearm_every_s=10.0, clock=clock, arm_fn=timer.arm, cancel_fn=timer.cancel
+    )
+    assert not backstop.armed
+    backstop.kick()
+    assert backstop.armed and timer.arms == [(60.0, True)]
+    clock.now += 9.0
+    backstop.kick()
+    assert len(timer.arms) == 1
+    clock.now += 1.0
+    backstop.kick()
+    assert len(timer.arms) == 2
+    backstop.kick(force=True)
+    assert len(timer.arms) == 3
+    backstop.cancel()
+    assert not backstop.armed and timer.cancels == 1
+    backstop.kick(force=True)  # e.g. an async save's thread, after post_train
+    assert len(timer.arms) == 3 and not backstop.armed
+    backstop.cancel()
+    assert timer.cancels == 1
+    with pytest.raises(ValueError):
+        time_budget.HardExitBackstop(0.0)
+    # A stderr without a file descriptor: logged and off, the step goes on.
+    import io
+
+    unarmable = time_budget.HardExitBackstop(60.0, file=io.StringIO())
+    unarmable.kick()
+    assert not unarmable.armed
+    unarmable.kick(force=True)
+    assert not unarmable.armed
+    with pytest.raises(ValueError):
+        time_budget.HardExitBackstop(5.0, rearm_every_s=5.0)
+
+
+def _callback_with_backstop(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[TimeBudgetCallback, _FaultTimer]:
+    """A callback with the hard exit, faulthandler's timer recorded (never armed)."""
+    timer = _FaultTimer()
+    monkeypatch.setattr(time_budget.faulthandler, "dump_traceback_later", timer.arm)
+    monkeypatch.setattr(
+        time_budget.faulthandler, "cancel_dump_traceback_later", timer.cancel
+    )
+    callback, _ = _callback_with_progress(monkeypatch, **kwargs)
+    return callback, timer
+
+
+def test_callback_backstop_armed_from_the_first_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not during the first step (compile); armed at its end; post_train cancels."""
+    callback, timer = _callback_with_backstop(
+        monkeypatch, stall_exit_s=900.0, stall_hard_exit_s=1020.0
+    )
+    callback.pre_train()
+    backstop = callback._backstop
+    assert backstop is not None and backstop.rearm_every_s == 10.0
+    callback.trainer.global_step = 1
+    callback.pre_step({})
+    assert timer.arms == []  # the first step compiles: not armed
+    callback.post_step()
+    assert timer.arms == [(1020.0, True)]
+    for _ in range(5):
+        _step(callback)  # within 10 s: no re-arm
+    assert len(timer.arms) == 1
+    callback.post_checkpoint_saved("step6")  # a save between steps: re-armed
+    assert len(timer.arms) == 2
+    callback.post_train()
+    assert timer.cancels == 1 and not backstop.armed
+    callback.close()
+    assert timer.cancels == 1
+
+
+def test_callback_backstop_covers_the_final_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline stop re-arms it for the save (the Python watchdogs stand down)."""
+    import time
+
+    callback, timer = _callback_with_backstop(
+        monkeypatch, stall_exit_s=0.1, stall_hard_exit_s=60.0
+    )
+    callback.budget_s = 0.05
+    callback.pre_train()
+    time.sleep(0.1)
+    _step(callback)  # the first step ends past the deadline: armed, then the stop
+    dog = callback._progress_watchdog
+    assert dog is not None and dog.disarmed and callback.trainer.hard_stop is not None
+    assert timer.arms == [(60.0, True), (60.0, True)] and timer.cancels == 0
+    callback.post_train()  # the checkpointer's post_train (the save) ran before
+    assert timer.cancels == 1
+
+
+def test_callback_backstop_rearmed_for_the_budget_watchdog_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget watchdog's save (the loop hung across the deadline) gets its time."""
+    callback, timer = _callback_with_backstop(
+        monkeypatch, stall_exit_s=900.0, stall_hard_exit_s=1020.0
+    )
+    callback.pre_train()
+    _step(callback)
+    callback.trainer.save_checkpoint = lambda: "step2"
+    assert len(timer.arms) == 1
+    assert callback._watchdog_save() == "step2"
+    assert len(timer.arms) == 2 and callback.trainer.hard_stop is not None
+
+
+def test_callback_backstop_off_by_default_and_cancelled_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stall_hard_exit_s None: nothing armed; on_error cancels an armed one."""
+    callback, timer = _callback_with_backstop(monkeypatch, stall_exit_s=900.0)
+    callback.pre_train()
+    assert callback._backstop is None
+    _step(callback)
+    callback.post_train()
+    assert timer.arms == [] and timer.cancels == 0
+
+    callback, timer = _callback_with_backstop(monkeypatch, stall_hard_exit_s=100.0)
+    callback.pre_train()
+    _step(callback)
+    callback.on_error(RuntimeError("boom"))
+    assert len(timer.arms) == 1 and timer.cancels == 1
+    with pytest.raises(ValueError):
+        _callback_with_backstop(monkeypatch, stall_hard_exit_s=0.0)[0].pre_train()
+
+
+def test_callback_backstop_warns_when_not_past_the_stall_exit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A hard exit that could fire before the stall exit is logged."""
+    callback, _ = _callback_with_backstop(
+        monkeypatch, stall_exit_s=900.0, stall_hard_exit_s=905.0
+    )
+    with caplog.at_level("WARNING"):
+        callback.pre_train()
+    callback.close()
+    assert "is not past stall_exit_s" in caplog.text
+
+
+# A child process: the budget callback with the progress watchdog (stall_exit_s=0.3,
+# os._exit as in a run), a few steps, then a hang in a C call that holds the GIL (as a
+# thread blocked on a wedged GPU driver does), inside a step or in the final save.
+_HANG_CHILD = r"""
+import ctypes, os, sys, time
+from unittest.mock import MagicMock
+from olmo_core.train.common import Duration
+from olmoearth_pretrain.train.time_budget import TimeBudgetCallback
+
+where, hard = sys.argv[1], sys.argv[2]
+os.environ["FR_TEST_JOB_START"] = str(time.time())
+callback = TimeBudgetCallback(
+    budget_s=0.6 if where in ("final_save", "after_post_train") else 3600.0,
+    reserve_s=0.0,
+    job_start_env="FR_TEST_JOB_START",
+    stall_exit_s=0.3,
+    stall_hard_exit_s=None if hard == "off" else float(hard),
+)
+trainer = MagicMock(global_step=0, callbacks={})
+trainer.is_canceled = False
+trainer.hard_stop = None
+trainer.max_duration = Duration.steps(10**9)
+trainer.global_train_tokens_seen = 0
+trainer.epoch = 1
+callback.trainer = trainer
+callback.pre_train()
+
+def step():
+    trainer.global_step += 1
+    callback.pre_step({})
+    callback.post_step()
+
+def hold_the_gil(seconds):
+    # PyDLL: the GIL is not released during the call.
+    ctypes.PyDLL(None).sleep(seconds)
+
+while not callback._stopped and trainer.global_step < 3:
+    step()
+    time.sleep(0.25)
+if where == "in_step":
+    trainer.global_step += 1
+    callback.pre_step({})
+    print("HANGING", flush=True, file=sys.stderr)
+    hold_the_gil(3)
+    time.sleep(5)  # the GIL is free again: the progress watchdog's thread can run
+elif where in ("final_save", "after_post_train"):
+    while not callback._stopped:
+        step()
+        time.sleep(0.05)
+    if where == "final_save":
+        print("HANGING", flush=True, file=sys.stderr)
+        hold_the_gil(3)
+    else:
+        callback.post_train()
+        print("HANGING", flush=True, file=sys.stderr)
+        time.sleep(1.5)  # a slow shutdown after the save: not ended
+print("RETURNED", flush=True, file=sys.stderr)
+callback.close()
+"""
+
+
+@pytest.mark.parametrize(
+    "where,hard,code,lo,hi",
+    [
+        # Today's failure: the stall exit (0.3 s) cannot run while the GIL is held; it
+        # exits only once the C call returns (3 s), so a call that never returns hangs.
+        ("in_step", "off", time_budget.WATCHDOG_EXIT_STALL, 2.5, 20.0),
+        # The hard exit needs no GIL: exit 1 one second after the last boundary.
+        ("in_step", "1.0", 1, 0.5, 2.5),
+        # The final save after the deadline stop is covered too.
+        ("final_save", "1.0", 1, 0.5, 2.5),
+        # post_train cancels it: a slow shutdown after the save is not ended.
+        ("after_post_train", "1.0", 0, 1.4, 20.0),
+    ],
+)
+def test_hard_exit_ends_a_process_whose_threads_cannot_run(
+    tmp_path: Any, where: str, hard: str, code: int, lo: float, hi: float
+) -> None:
+    """A child whose main thread holds the GIL in a C call: only the hard exit ends it."""
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    import time
+
+    if not hasattr(__import__("ctypes"), "PyDLL"):
+        pytest.skip("needs ctypes.PyDLL")
+    script = tmp_path / "hang_child.py"
+    script.write_text(_HANG_CHILD)
+    # The child imports this test's copy of the package.
+    root = str(pathlib.Path(time_budget.__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=root, OMP_NUM_THREADS="1")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), where, hard],
+        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+        env=env,
+        cwd=root,
+    )
+    assert proc.stderr is not None
+    lines = []
+    for line in proc.stderr:  # until the hang starts (imports take a while)
+        lines.append(line)
+        if line.startswith("HANGING"):
+            break
+    start = time.monotonic()
+    _, rest = proc.communicate(timeout=60)
+    elapsed = time.monotonic() - start
+    err = "".join(lines) + rest
+    assert proc.returncode == code, err[-3000:]
+    assert lo <= elapsed <= hi, (elapsed, err[-3000:])
+    if code == 1:
+        # faulthandler's dump: the header, and the main thread in the blocking call.
+        assert "Timeout (0:00:01)!" in err
+        assert "hold_the_gil" in err
+        assert "progress watchdog:" not in err  # its thread never ran
+    elif code == time_budget.WATCHDOG_EXIT_STALL:
+        assert "progress watchdog: no step boundary" in err
+    else:
+        assert "RETURNED" in err and "Timeout" not in err
