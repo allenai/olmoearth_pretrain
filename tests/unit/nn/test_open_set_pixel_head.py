@@ -572,3 +572,82 @@ def test_finalize_open_set_metrics_any_prefix() -> None:
     assert float(acc["open_set/ce"]) == 2.0
     assert float(acc["open_set_unmasked_student/ce"]) == 4.0
     assert float(acc["open_set_unmasked_student/acc"]) == 0.25
+
+
+def test_new_class_metrics(tmp_path: Path) -> None:
+    """new_ce / new_acc cover only targets with global id >= the threshold; loss unchanged."""
+    torch.manual_seed(0)
+    counts = {"a": 900, "b": 100, "c": 50, "d": 50}
+    base = _md_head(
+        tmp_path,
+        {},
+        softmax_scope="dataset",
+        dataset_balance="dataset_temperature",
+        counts=counts,
+    )
+    head = _md_head(
+        tmp_path,
+        {},
+        softmax_scope="dataset",
+        dataset_balance="dataset_temperature",
+        counts=counts,
+        new_class_min_global_id=2,
+    )
+    head.load_state_dict(base.state_dict())
+    # sample 0: dataset a only (old); sample 1: b:wheat (new) + a:maize (old)
+    labels = torch.tensor([[[0.0, 1.0], [0.0, 1.0]], [[2.0, 1.0], [65535.0, 65535.0]]])
+    tokens = torch.randn(2, 1, 1, D)
+    torch.manual_seed(1)
+    loss0, m0 = base(tokens, _batch(labels[..., None, None]))
+    torch.manual_seed(1)
+    loss, m = head(tokens, _batch(labels[..., None, None]))
+    torch.testing.assert_close(loss, loss0)
+    assert "open_set/new_ce_sum" not in m0
+    assert m["open_set/new_ce_samples"] == 1 and m["open_set/new_ce_pixels"] == 1
+    emb = head.pixel_embeddings(tokens, 2, 2)[1, 0, 0]
+    logits = head.cls_head(emb)[[0, 2]]  # dataset b: wheat, built
+    torch.testing.assert_close(
+        m["open_set/new_ce_sum"], F.cross_entropy(logits[None], torch.tensor([0]))
+    )
+    acc = {
+        k: v
+        for k, v in m.items()
+        if k.endswith(("_sum", "_samples", "_correct", "_pixels"))
+    }
+    cnt = dict.fromkeys(acc, 1)
+    finalize_open_set_metrics(acc, cnt)
+    assert "open_set/new_ce" in acc and "open_set/new_acc" in acc
+
+
+def test_concat_repeats(tmp_path: Path) -> None:
+    """A sub dataset with repeat r is built once and appears r times."""
+    from olmoearth_pretrain.data.concat import OlmoEarthConcatDatasetConfig
+
+    class _Ds:
+        built = 0
+
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+        def prepare(self) -> None:
+            pass
+
+        def __len__(self) -> int:
+            return self.n
+
+    class _Cfg:
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+        def build(self) -> _Ds:
+            _Ds.built += 1
+            return _Ds(self.n)
+
+    cfg = OlmoEarthConcatDatasetConfig(
+        dataset_configs=[_Cfg(5), _Cfg(2)], repeats=[1, 3]
+    )
+    ds = cfg.build()
+    assert len(ds) == 11 and _Ds.built == 2
+    assert ds.datasets[1] is ds.datasets[3]
+    with pytest.raises(ValueError):
+        OlmoEarthConcatDatasetConfig(dataset_configs=[_Cfg(1)], repeats=[1, 1]).build()

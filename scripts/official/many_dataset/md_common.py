@@ -24,6 +24,17 @@ head on the location tokens, regression head on) with the shared supervision rec
 * Trainer: arm A's (no in-loop evals), permanent checkpoints every ``save_interval``
   steps, all kept, W&B project ``2026_12_24_many_dataset``.
 
+GEA-17 arms (``Arm.gea17``, R10): a third sub-dataset, the GEA-17 128 px bank extension
+H5 (``GEA17_H5_DIR``; one labeled pixel per sample, global ids 3871-4888), restricted to
+``GEA17_KEEP`` (joer's train split, one sample per dup10m group, the bank-v2 block
+holdout; built by ``S/train_gea/bin/build_gea17_keep.py``), concatenated with natural
+sampling. The head uses the extended label files (``GEA17_LABELS``: bank + GEA-17 classes,
+one softmax-scope group per GEA-17 slug, 2967 canonical classes; O's exclusions
+unchanged) and the dataset-temperature counts of K50 + the GEA-17 keep-list. The head is
+fresh in every continuation (the release checkpoint has none), so growing the class
+matrix needs no row copying. ``GEA17_N`` (the H5 sample count, its directory name) is
+the one switch between the 2,000-sample pilot and the final H5.
+
 Each arm script (``md_r*.py``) calls :func:`run` with its :class:`Arm`.
 """
 
@@ -92,6 +103,38 @@ COUNTS_SHA256: dict[str, str | None] = {
     "kall": "f486185272c1b7eea115978c21520c91befecbad3706f65bbd655f2009fb1571",
 }
 
+# GEA-17 bank extension (arm R10). GEA17_N = sample count of the GEA-17 H5 (its directory
+# name): 2000 = the pilot H5 (smoke only). Switch to the final H5 by setting it to the
+# final count (after running S/train_gea/bin/build_gea17_keep.py on its per-sample CSV,
+# which writes the keep-list and counts named below).
+GEA17_N = 2000
+TRAIN_GEA_DIR = (
+    "/weka/dfive-default/agent/favyen/2026-12-24-favyen-many-dataset-ft/train_gea"
+)
+GEA17_H5_DIR = (
+    "/weka/dfive-default/helios/dataset/md_gea17_128/"
+    "h5py_data_w_missing_timesteps_zstd_3_128_x_1/"
+    "cdl_landsat_open_set_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_"
+    f"worldcereal_worldcover_wri_canopy_height_map/{GEA17_N}"
+)
+GEA17_KEEP = f"{TRAIN_GEA_DIR}/filters/md_gea17_train_{GEA17_N}.npy"
+GEA17_COUNTS = f"{TRAIN_GEA_DIR}/filters/md_k50_gea17_{GEA17_N}_slug_counts.json"
+# Per-H5 NVMe cache dir: the H5 files of every build are named sample_<idx>.h5.
+GEA17_CACHE_DIR = f"{O.H5_CACHE_DIR}/md_gea17_{GEA17_N}"
+# Bank class mapping + GEA-17 classes / canonical classes (S/train_gea/bin/build_labels.py),
+# fixed for every GEA-17 H5 build.
+GEA17_LABELS = {
+    "class_mapping": (
+        f"{TRAIN_GEA_DIR}/labels/class_mapping_md_gea17.json",
+        "4e037fa475a1fbf939de9d7071c6c9e1f79440a9f623baebedf17aee3330334f",
+    ),
+    "canonical_classes": (
+        f"{TRAIN_GEA_DIR}/labels/canonical_classes_md_gea17.json",
+        "f346c8b69ce7836372e15bfa10d275c1b25a078fac3f09122f2cd6b39f2fd7a8",
+    ),
+}
+GEA17_FIRST_GLOBAL_ID = 3871
+
 INIT_DIR = "/weka/dfive-default/favyen/ftmodel/md_train_init"
 # convert_legacy_checkpoint.py of the raw olmo_core checkpoints (verified to reload
 # identically): gabrielt/v1_3_rc_ld1_pixtgt_pix512/step667200 (= HF v1.3 Base) and
@@ -134,6 +177,7 @@ class Arm:
     large: bool = False
     lr: float = RELEASE_PEAK_LR
     warmup: int = 8000
+    gea17: bool = False  # add the GEA-17 H5 (see the module docstring)
     extra: dict = field(default_factory=dict)
 
 
@@ -168,6 +212,10 @@ ARMS = {
     "r8": Arm(**{**CONTINUATION, "masked_weight": 3.0, "unmasked_weight": 0.0}),
     # Wave 2: both views (R6 masked 1.0 + R1 unmasked 1.0).
     "r9": Arm(**{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 1.0}),
+    # Wave 3: R6 + the GEA-17 bank extension (K50 U GEA-17 train, head grown to 2967).
+    "r10": Arm(
+        **{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 0.0, "gea17": True}
+    ),
 }
 
 # Imagery the encoder sees (the masked view's encoder inputs): every training modality
@@ -207,6 +255,29 @@ def build_common_components(script, cmd, run_name, cluster, overrides):
 
 def _head_config(arm: Arm) -> OpenSetPixelHeadConfig:
     counts_path = KEEP_LISTS[arm.keep_list][1]
+    if arm.gea17:
+        assert arm.keep_list == "k50", "GEA-17 counts are built on top of K50"
+        mapping, mapping_sha = GEA17_LABELS["class_mapping"]
+        canonical, canonical_sha = GEA17_LABELS["canonical_classes"]
+        return OpenSetPixelHeadConfig(
+            pixel_embedding_dim=O.PIXEL_EMBEDDING_DIM,
+            max_pixels_per_sample=O.MAX_PIXELS_PER_SAMPLE,
+            loss_weight=1.0,
+            class_mapping_path=mapping,
+            class_mapping_sha256=mapping_sha,
+            canonical_classes_path=canonical,
+            canonical_classes_sha256=canonical_sha,
+            exclusions_path=O.EXCLUSIONS_PATH,
+            exclusions_sha256=O.EXCLUSIONS_SHA256,
+            softmax_scope="dataset",
+            dataset_balance="dataset_temperature",
+            balance_temperature=BALANCE_TEMPERATURE,
+            dataset_counts_path=GEA17_COUNTS,
+            # Written once per GEA-17 H5 build (build_gea17_keep.py refuses to
+            # overwrite); pinned to the file as found when the config is built.
+            dataset_counts_sha256=O._sha256(GEA17_COUNTS),
+            new_class_min_global_id=GEA17_FIRST_GLOBAL_ID,
+        )
     return OpenSetPixelHeadConfig(
         pixel_embedding_dim=O.PIXEL_EMBEDDING_DIM,
         max_pixels_per_sample=O.MAX_PIXELS_PER_SAMPLE,
@@ -316,6 +387,15 @@ def build_dataset_config(common: CommonComponents) -> OlmoEarthConcatDatasetConf
     open_set = config.dataset_configs[1]
     assert open_set.h5py_dir == O.OPEN_SET_H5_DIR
     open_set.filter_idx_file = KEEP_LISTS[arm.keep_list][0]
+    if arm.gea17:
+        config.dataset_configs.append(
+            dataclasses.replace(
+                open_set,
+                h5py_dir=GEA17_H5_DIR,
+                cache_dir=GEA17_CACHE_DIR,
+                filter_idx_file=GEA17_KEEP,
+            )
+        )
     return config
 
 

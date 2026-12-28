@@ -110,18 +110,29 @@ class OlmoEarthConcatDatasetConfig(Config):
     # Optional overrides for each sub dataset
     dataset_percentage: float | None = None
     seed: int | None = None
+    # Optional per-sub-dataset repeat counts (same length as dataset_configs): a sub
+    # dataset with repeat r is built once and appears r times in the concatenation,
+    # i.e. it is drawn r times as often under natural sampling. (Repeating indices in
+    # a filter_idx_file does not work: the dataset deduplicates them.)
+    repeats: list[int] | None = None
 
     def validate(self) -> None:
         """Validate the configuration."""
         if len(self.dataset_configs) == 0:
             raise ValueError("at least one dataset config must be provided")
+        if self.repeats is not None:
+            if len(self.repeats) != len(self.dataset_configs):
+                raise ValueError("repeats must have one entry per dataset config")
+            if any(int(r) < 1 for r in self.repeats):
+                raise ValueError("repeats must be >= 1")
 
     def build(self) -> OlmoEarthConcatDataset:
         """Build the dataset."""
         self.validate()
         logging.info(f"concatenating {len(self.dataset_configs)} sub datasets")
         datasets: list[Dataset] = []
-        for dataset_config in self.dataset_configs:
+        repeats = self.repeats or [1] * len(self.dataset_configs)
+        for dataset_config, repeat in zip(self.dataset_configs, repeats):
             if self.dataset_percentage is not None:
                 dataset_config.dataset_percentage = self.dataset_percentage
             if self.seed is not None:
@@ -130,7 +141,11 @@ class OlmoEarthConcatDatasetConfig(Config):
             # Dataset must be prepared before passing to OlmoEarthConcatDataset so it has
             # a defined length.
             dataset.prepare()
-            datasets.append(dataset)
+            if repeat > 1:
+                logging.info(
+                    f"repeating sub dataset ({len(dataset)} samples) {repeat}x"
+                )
+            datasets.extend([dataset] * int(repeat))
         return OlmoEarthConcatDataset(datasets)
 
 

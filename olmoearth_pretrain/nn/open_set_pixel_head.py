@@ -43,6 +43,11 @@ Many-dataset options (card t-98gx9j, ``favyen/20261224-md-train``), both off by 
   ``OpenSetProbe._dataset_balance_weights`` from ``favyen/20260712-open-set``):
   sample-level weighting in the head loss, which emulates drawing datasets with
   probability ``~ n_d ** tau`` for this loss only (the sampler is unchanged).
+
+Monitoring (``new_class_min_global_id``, off by default): also log the CE / accuracy
+restricted to targets with global id >= that threshold, e.g. the classes appended for
+the GEA-17 bank extension (arm R10), as ``<prefix>/new_ce`` (unweighted per-sample CE)
+and ``<prefix>/new_acc``. Metrics only; the loss is unchanged.
 """
 
 from __future__ import annotations
@@ -260,6 +265,8 @@ class OpenSetPixelHeadConfig(Config):
         dataset_counts_path: JSON ``{slug: training samples}`` (counts over the
             training keep-list); required for ``dataset_temperature``.
         dataset_counts_sha256: Expected sha256 of that file.
+        new_class_min_global_id: If set, also log ``new_ce`` / ``new_acc`` over the
+            targets with global id >= this (metrics only).
     """
 
     pixel_embedding_dim: int = 256
@@ -278,6 +285,7 @@ class OpenSetPixelHeadConfig(Config):
     balance_temperature: float = 0.5
     dataset_counts_path: str | None = None
     dataset_counts_sha256: str | None = None
+    new_class_min_global_id: int | None = None
 
     def validate(self) -> None:
         """Both curated files or neither; known scope / balance modes."""
@@ -341,6 +349,7 @@ class OpenSetPixelHeadConfig(Config):
             pooled_groups=pooled_groups,
             class_balance_weight=class_weight,
             reg_balance_weight=reg_weight,
+            new_class_min_global_id=self.new_class_min_global_id,
         )
 
 
@@ -396,15 +405,18 @@ class OpenSetPixelHead(nn.Module):
         pooled_groups: Tensor | None = None,
         class_balance_weight: Tensor | None = None,
         reg_balance_weight: Tensor | None = None,
+        new_class_min_global_id: int | None = None,
     ) -> None:
         """Initialize the head (see :class:`OpenSetPixelHeadConfig`).
 
         ``dataset_scope`` (``[G, C]``, with ``group_of_global`` ``[num_global]`` and
         ``pooled_groups`` ``[G]``) switches to the per-dataset softmax scope;
         ``class_balance_weight`` (``[num_global]``) / ``reg_balance_weight``
-        (``[num_reg]``) to dataset-temperature loss weights.
+        (``[num_reg]``) to dataset-temperature loss weights;
+        ``new_class_min_global_id`` adds the ``new_ce`` / ``new_acc`` metrics.
         """
         super().__init__()
+        self.new_class_min_global_id = new_class_min_global_id
         self.max_patch_size = max_patch_size
         self.pixel_embedding_dim = pixel_embedding_dim
         self.max_pixels_per_sample = max_pixels_per_sample
@@ -713,6 +725,7 @@ class OpenSetPixelHead(nn.Module):
                     ignore_index=-1,
                     reduction="none",
                 ).view(keep.shape)
+                raw_per_pixel = per_pixel
                 if self.balanced:
                     per_pixel = (
                         per_pixel
@@ -727,6 +740,13 @@ class OpenSetPixelHead(nn.Module):
                 metrics[f"{prefix}/ce_samples"] = n_ce.detach().float()
                 metrics[f"{prefix}/ce_correct"] = correct.sum().float()
                 metrics[f"{prefix}/ce_pixels"] = keep.sum().float()
+                if self.new_class_min_global_id is not None:
+                    new = keep & (target_global >= self.new_class_min_global_id)
+                    new_ce, n_new = self._sample_mean(raw_per_pixel, new)
+                    metrics[f"{prefix}/new_ce_sum"] = (new_ce * n_new).detach()
+                    metrics[f"{prefix}/new_ce_samples"] = n_new.detach().float()
+                    metrics[f"{prefix}/new_ce_correct"] = (correct & new).sum().float()
+                    metrics[f"{prefix}/new_ce_pixels"] = new.sum().float()
             if open_set_reg is not None:
                 keep = reg_keep
                 ds = reg_ds.gather(1, reg_pix).clamp(min=0)
@@ -750,6 +770,8 @@ _OPEN_SET_RATIOS = (
     ("ce", "ce_sum", "ce_samples"),
     ("acc", "ce_correct", "ce_pixels"),
     ("mse", "mse_sum", "mse_samples"),
+    ("new_ce", "new_ce_sum", "new_ce_samples"),
+    ("new_acc", "new_ce_correct", "new_ce_pixels"),
 )
 
 
