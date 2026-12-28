@@ -998,36 +998,32 @@ class TimeBudgetCallback(Callback):
             # Before pre_train (the checkpointer's step-0 save of a new run).
             loaded = getattr(self, "_chain_loaded", None) or {}
             done = float(loaded.get("done_s", 0.0))
-            return {
-                "version": 1,
-                "total_s": total,
-                "done_s": done,
-                "remaining_s": max(total - done, 0.0),
-                "finished": total - done <= self.chain_finish_tolerance_s,
-                "segment": int(loaded.get("segment", 0)) + 1,
-                "step": step,
-                "warmup_end_progress": loaded.get("warmup_end_progress"),
-                "segments": list(loaded.get("segments", [])),
+            segment = int(loaded.get("segment", 0)) + 1
+            warmup_end = loaded.get("warmup_end_progress")
+            segments = list(loaded.get("segments", []))
+        else:
+            done = self._chain_done
+            segment = self._chain_segment
+            warmup_end = _STATE["warmup_end_progress"]
+            current = {
+                "segment": segment,
+                "start_step": self._chain_start_step,
+                "end_step": step,
+                "train_s": done - self._chain_done_before,
+                "startup_s": self._chain_startup_s,
+                "job_start": self._job_start,
             }
-        done = self._chain_done
-        current = {
-            "segment": self._chain_segment,
-            "start_step": self._chain_start_step,
-            "end_step": step,
-            "train_s": done - self._chain_done_before,
-            "startup_s": self._chain_startup_s,
-            "job_start": self._job_start,
-        }
+            segments = [*self._chain_history, current]
         return {
             "version": 1,
             "total_s": total,
             "done_s": done,
             "remaining_s": max(total - done, 0.0),
             "finished": total - done <= self.chain_finish_tolerance_s,
-            "segment": self._chain_segment,
+            "segment": segment,
             "step": step,
-            "warmup_end_progress": _STATE["warmup_end_progress"],
-            "segments": [*self._chain_history, current],
+            "warmup_end_progress": warmup_end,
+            "segments": segments,
         }
 
     def _chain_safety_save(self) -> None:
@@ -1059,15 +1055,16 @@ class TimeBudgetCallback(Callback):
         (the checkpoint itself is saved).
         """
         try:
+            # Every rank drops the saved step's snapshot (only rank 0 writes).
+            match = re.fullmatch(r"step(\d+)", os.path.basename(str(path).rstrip("/")))
+            snapshots = getattr(self, "_chain_snapshots", None) or {}
+            state = snapshots.pop(int(match.group(1)), None) if match else None
             if get_rank() != 0:
                 return
             folder = str(self.trainer.save_folder)
             if is_url(folder):
                 log.warning("time budget: chain state files need a local save folder")
                 return
-            match = re.fullmatch(r"step(\d+)", os.path.basename(str(path).rstrip("/")))
-            snapshots = getattr(self, "_chain_snapshots", None) or {}
-            state = snapshots.pop(int(match.group(1)), None) if match else None
             if state is None:
                 state = self._chain_state()
             record = {

@@ -450,6 +450,25 @@ def test_chain_state_files(
     assert (tmp_path / CHAIN_STATE_FILE).exists()
 
 
+def test_chain_state_files_only_on_rank_0(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Other ranks write nothing, and drop each saved step's snapshot too."""
+    monkeypatch.setattr(time_budget, "get_rank", lambda: 1)
+    trainer = _trainer(str(tmp_path))
+    cb = _segment(monkeypatch, clock, 0.0, budget_s=1000.0, chain_total_s=100.0)
+    cb.trainer = trainer
+    cb.pre_train()
+    for _ in range(3):
+        clock.now += 10.0
+        trainer.global_step += 1
+        cb.post_step()
+        cb.state_dict()
+        cb.post_checkpoint_saved(str(tmp_path / f"step{trainer.global_step}"))
+    assert cb._chain_snapshots == {}
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_chain_safety_checkpoints(
     clock: _Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
