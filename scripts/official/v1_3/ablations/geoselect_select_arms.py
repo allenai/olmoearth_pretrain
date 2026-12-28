@@ -73,10 +73,19 @@ TES_FOLDERS = [
     ("tes_pass7", 12),
 ]
 ALL_FOLDERS = OE_FOLDERS + JOINT_FOLDERS + TES_FOLDERS
+# The current pretraining pool (osm_sampling), as in the release recipe.
+CURRENT_H5 = (
+    "/weka/dfive-default/helios/dataset/osm_sampling/h5py_data_w_missing_timesteps_zstd_3_128_x_4/"
+    "cdl_gse_landsat_openstreetmap_raster_sentinel1_sentinel2_l2a_srtm_worldcereal_worldcover_worldpop_wri_canopy_height_map/1138828"
+)
 
 
-def make_select_arm(arm: str, module_path: str, scale: float = 1.0) -> SimpleNamespace:
-    """Builders for ``arm``; folders whose filter file selects nothing are left out.
+def make_select_arm(
+    arm: str, module_path: str, scale: float = 1.0, with_current: bool = False
+) -> SimpleNamespace:
+    """Builders for ``arm``; folders without a filter file, or whose file selects nothing, are left out.
+
+    ``with_current`` adds the whole current pool (``CURRENT_H5``) in front of the selection folders.
 
     ``scale`` stretches the schedule like ``strata2_duration_arms`` (the cosine LR reads
     ``trainer.max_steps``; warmup stays 8,000 steps).
@@ -91,15 +100,26 @@ def make_select_arm(arm: str, module_path: str, scale: float = 1.0) -> SimpleNam
 
     def build_dataset_config(common):
         training_modalities = base.build_dataset_config(common).training_modalities
+        current = (
+            [
+                OlmoEarthDatasetConfig(
+                    h5py_dir=CURRENT_H5, training_modalities=training_modalities
+                )
+            ]
+            if with_current
+            else []
+        )
         return OlmoEarthConcatDatasetConfig(
-            dataset_configs=[
+            dataset_configs=current
+            + [
                 OlmoEarthDatasetConfig(
                     h5py_dir=f"{ROOT}/olmoearth/{name}/{_SUB}/{n}",
                     training_modalities=training_modalities,
                     filter_idx_file=f"{ROOT}/arm_filters/{arm}/{name}.npy",
                 )
                 for name, n in ALL_FOLDERS
-                if len(np.load(f"{ROOT}/arm_filters/{arm}/{name}.npy")) > 0
+                if Path(f"{ROOT}/arm_filters/{arm}/{name}.npy").exists()
+                and len(np.load(f"{ROOT}/arm_filters/{arm}/{name}.npy")) > 0
             ]
         )
 
