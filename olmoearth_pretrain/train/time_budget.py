@@ -90,7 +90,11 @@ model, the optimizer, the step and the data loader's position. A segment:
   ``chain_log.jsonl``; the save whose state is ``finished`` (the run's end) also writes
   ``<save_folder>/chain_finished``, the marker a job script checks before its evals;
 * with ``chain_save_every_s``, also saves a safety checkpoint every that many seconds of
-  its training (ephemeral: the segment's previous safety checkpoint is removed).
+  its training (ephemeral: the segment's previous safety checkpoint is removed), but
+  none within ``chain_finish_tolerance_s`` of its stop, where the final save follows (so
+  only the run's last save is ``finished``). A rerun of a segment that died resumes
+  from the latest one: the training seconds after it were not saved, so they are
+  trained (and counted) again.
 
 ``chain_resume`` makes a segment refuse to start without a chain checkpoint (the trainer
 loads the save folder's latest checkpoint before ``pre_train``). Each step of a chained
@@ -1179,6 +1183,9 @@ class TimeBudgetCallback(Callback):
             self.chain_save_every_s is not None
             and not self._stopped
             and now - self._chain_last_save >= self.chain_save_every_s
+            # Not within the tolerance of the stop: the final save follows, and a save
+            # there would already count as the run's end (chain_finished twice).
+            and self._stop_at - now > self.chain_finish_tolerance_s
         ):
             self._chain_safety_save()
             self._chain_last_save = time.time()

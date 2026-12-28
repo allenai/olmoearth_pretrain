@@ -660,6 +660,8 @@ def _fit_segment(
     segment_s: float | None,
     total_s: float,
     resume: bool = False,
+    save_every_s: float | None = None,
+    extra_callbacks: dict[str, Callback] | None = None,
 ) -> tuple[Any, _Tick]:
     """One job of a tiny lean model on CPU under a real olmo-core Trainer."""
     clock.now = job_start
@@ -686,10 +688,12 @@ def _fit_segment(
                 chain_total_s=total_s,
                 chain_segment_s=segment_s,
                 chain_resume=resume,
+                chain_save_every_s=save_every_s,
             ),
             "checkpointer": CheckpointerCallback(
                 save_interval=10**8, ephemeral_save_interval=None, save_async=False
             ),
+            **(extra_callbacks or {}),
         },
     ).build(module, loader)
     trainer.fit()
@@ -756,3 +760,129 @@ def test_real_trainer_resumes_a_chain(
     assert second_trainer.global_step == rows[-1]["step"]
     steps = sorted(int(p.name[4:]) for p in folder.glob("step*"))
     assert steps == [0, first.rows[-1]["step"], rows[-1]["step"]]
+
+
+class _Crash(Callback):
+    """Fails the job after step ``step``, as a node failure would.
+
+    Keeps the optimizer state after step ``keep_step`` (after the budget callback's
+    ``post_step`` and its saves).
+    """
+
+    priority = -10  # after the budget callback
+
+    def __init__(self, step: int, keep_step: int) -> None:
+        self.crash_step = step
+        self.keep_step = keep_step
+        self.kept: dict[str, Any] | None = None
+
+    def post_step(self) -> None:
+        if self.trainer.global_step == self.keep_step:
+            self.kept = copy.deepcopy(self.trainer.train_module.optimizer.state_dict())
+        if self.trainer.global_step == self.crash_step:
+            raise RuntimeError("simulated node failure")
+
+
+@pytest.mark.usefixtures("restore_matmul_precision")
+def test_real_trainer_resumes_a_crashed_segment_from_its_safety_checkpoint(
+    clock: _Clock,
+    compact_dir: Path,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A segment that dies mid-way is rerun from its latest safety checkpoint.
+
+    The rerun loads that checkpoint's step, optimizer state, data position and training
+    seconds (the seconds trained after it are not counted twice), follows the single
+    job's LR curve, and only its end is marked finished (once).
+    """
+    _, single = _fit_segment(
+        compact_dir, tmp_path / "single", clock, monkeypatch, 1000.0, None, 120.0
+    )
+    folder = tmp_path / "chain"
+    # Safety saves every 30 training s: steps 4 (30 s), 7 (60 s); dies after step 9.
+    crash = _Crash(step=9, keep_step=7)
+    with pytest.raises(RuntimeError, match="simulated node failure"):
+        _fit_segment(
+            compact_dir,
+            folder,
+            clock,
+            monkeypatch,
+            1000.0,
+            None,
+            120.0,
+            save_every_s=30.0,
+            extra_callbacks={"crash": crash},
+        )
+    state = read_chain_state(str(folder))
+    assert state is not None and state["step"] == 7 and not state["finished"]
+    assert state["done_s"] == pytest.approx(60.0)
+    second_trainer, second = _fit_segment(
+        compact_dir,
+        folder,
+        clock,
+        monkeypatch,
+        90_000.0,
+        None,
+        120.0,
+        resume=True,
+        save_every_s=30.0,
+    )
+    assert second.rows[0]["step"] == 8
+    assert crash.kept is not None and crash.kept["state"]
+    for index, value in crash.kept["state"].items():
+        for name, tensor in value.items():
+            loaded = second.loaded_optim["state"][index][name]  # type: ignore[index]
+            assert torch.equal(torch.as_tensor(loaded), torch.as_tensor(tensor)), name
+    by_step = {r["step"]: r for r in single.rows}
+    for r in second.rows:
+        if r["step"] in by_step:
+            assert r["batch"] == by_step[r["step"]]["batch"], r["step"]
+
+    def at(row: dict[str, Any]) -> tuple[float, int]:
+        return round(row["progress"] * 120.0, 6), min(row["step"], 3)
+
+    single_lr = {at(r): r["lrs"] for r in single.rows}
+    for r in second.rows:
+        assert r["lrs"] == pytest.approx(single_lr[at(r)], rel=1e-12), r["step"]
+    # 60 s done at step 7; the rerun's first step (8) is not counted: 60 more s to 14.
+    assert second_trainer.global_step == 14
+    end = read_chain_state(str(folder))
+    assert end is not None and end["finished"] and end["done_s"] == pytest.approx(120.0)
+    assert end["segment"] == 2 and [s["segment"] for s in end["segments"]] == [1, 2]
+    assert end["segments"][0]["end_step"] == 7
+    # The rerun's safety save at 90 s (step 11) would be within the 30 s tolerance of
+    # the run's end: skipped, so only the end is finished (and writes chain_finished).
+    log = [json.loads(x) for x in (folder / CHAIN_LOG_FILE).read_text().splitlines()]
+    assert [x["step"] for x in log] == [0, 4, 7, 14]
+    assert [x["finished"] for x in log] == [False, False, False, True]
+    assert (folder / CHAIN_FINISHED_FILE).exists()
+
+
+def test_no_safety_checkpoint_within_the_tolerance_of_the_stop(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A safety save due within chain_finish_tolerance_s of the stop is skipped."""
+    ckpt = CheckpointerCallback(save_interval=10**8, ephemeral_save_interval=None)
+    paths: list[str] = []
+
+    def save(save_async: Any = None, ephemeral: bool = False) -> str:
+        paths.append(f"step{trainer.global_step}")
+        return paths[-1]
+
+    ckpt._save_checkpoint = save  # type: ignore[method-assign]
+    trainer = _trainer()
+    trainer.callbacks = {"checkpointer": ckpt}
+    # First step at 10 s, the run's end at 180: saves due at 60, 110 and 160, the last
+    # 20 s before the end (tolerance 30 s).
+    cb = _segment(
+        monkeypatch,
+        clock,
+        0.0,
+        budget_s=1000.0,
+        chain_total_s=170.0,
+        chain_save_every_s=50.0,
+    )
+    _run(cb, clock, trainer, TimeBudgetCosWithWarmup(warmup=0))
+    assert paths == ["step6", "step11"]
+    assert cb.state_dict()["chain"]["finished"] and trainer.global_step == 18
