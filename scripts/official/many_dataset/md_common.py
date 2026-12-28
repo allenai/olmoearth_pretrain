@@ -111,7 +111,7 @@ COUNTS_SHA256: dict[str, str | None] = {
 # name): 2000 = the pilot H5 (smoke only). Switch to the final H5 by setting it to the
 # final count (after running S/train_gea/bin/build_gea17_keep.py on its per-sample CSV,
 # which writes the keep-list and counts named below).
-GEA17_N = 2000
+GEA17_N = 529795
 TRAIN_GEA_DIR = (
     "/weka/dfive-default/agent/favyen/2026-12-24-favyen-many-dataset-ft/train_gea"
 )
