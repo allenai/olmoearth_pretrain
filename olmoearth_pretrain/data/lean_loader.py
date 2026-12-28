@@ -106,7 +106,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from olmo_core.data.data_loader import DataLoaderBase
-from olmo_core.distributed.utils import get_rank, get_world_size
+from olmo_core.distributed.utils import get_fs_local_rank, get_rank, get_world_size
 from upath import UPath
 
 from olmoearth_pretrain.config import Config
@@ -3040,6 +3040,7 @@ class LeanDataLoaderConfig(OlmoEarthDataLoaderConfig):
             prefetch_batches=self.prefetch_batches,
             dp_world_size=get_world_size(dp_process_group),
             dp_rank=get_rank(dp_process_group),
+            fs_local_rank=get_fs_local_rank(),
             curriculum=get_curriculum(self.curriculum),
             curriculum_steps=self.curriculum_steps,
             extra_sources=extra_sources,
