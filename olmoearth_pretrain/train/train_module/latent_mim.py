@@ -26,6 +26,7 @@ from olmoearth_pretrain.nn.pixel_targets import (
 from olmoearth_pretrain.nn.supervision_head import compute_supervision_loss
 from olmoearth_pretrain.nn.text_alignment import (
     label_alignment_loss,
+    label_set_alignment_loss,
     text_alignment_loss,
 )
 from olmoearth_pretrain.nn.utils import unpack_encoder_output
@@ -471,6 +472,14 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     if head.labels is not None and text_label is not None:
                         text_terms.append(
                             label_alignment_loss(head, tokens, text_label, pixels)
+                        )
+                    if (
+                        head.labels is not None
+                        and text_label is not None
+                        and head.label_set_weight > 0
+                    ):
+                        text_terms.append(
+                            label_set_alignment_loss(head, tokens, text_label, pixels)
                         )
                     for text_loss, text_metrics in text_terms:
                         loss = loss + text_loss
