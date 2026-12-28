@@ -232,6 +232,15 @@ ARMS = {
             "point_label_crop": True,
         }
     ),
+    # Wave 3: R6 + point-label crops, bank only (no GEA-17): the crop effect alone.
+    "r12": Arm(
+        **{
+            **CONTINUATION,
+            "masked_weight": 1.0,
+            "unmasked_weight": 0.0,
+            "point_label_crop": True,
+        }
+    ),
 }
 
 # Imagery the encoder sees (the masked view's encoder inputs): every training modality
