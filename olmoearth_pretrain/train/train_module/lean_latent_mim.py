@@ -249,7 +249,9 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from olmo_core.distributed.utils import get_world_size
 from olmo_core.train.common import ReduceType
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -884,7 +886,13 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             )
         super().__init__(*args, **kwargs)
         if self.is_fsdp:
-            raise ValueError("the lean train module is single-GPU (no FSDP)")
+            raise ValueError(
+                "the lean train module replicates the model (data parallel 'ddp'); "
+                "FSDP is not supported"
+            )
+        # Data parallel: one persistent flat buffer per gradient dtype for the
+        # all-reduce (see _all_reduce_grads).
+        self._dp_flat: dict[torch.dtype, Tensor] = {}
         if not isinstance(self.masking_strategy, RandomTimeWithDecodeMaskingStrategy):
             raise ValueError(
                 "the lean train module masks on the GPU with the random_time_with_decode "
@@ -1960,7 +1968,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 f"({loader.global_batch_size}) is the samples per optimizer step, so "
                 f"each microbatch has {loader.microbatch_size}, but "
                 f"rank_microbatch_size is {self.rank_microbatch_size}; set "
-                f"global_batch_size = {k} x rank_microbatch_size"
+                f"global_batch_size = {k} x {loader.dp_world_size} (ranks) x "
+                "rank_microbatch_size"
             )
         self.grad_accum_steps = k
         if k > 1:
@@ -3033,6 +3042,72 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self.trainer.record_metric(
                 "lean/all_sensors", float(data.bucket.all_sensors)
             )
+
+    # Data parallel: every this many optimizer steps, check the replicas still hold the
+    # same weights (metric dp/replica_param_spread; 0 when identical). 0: off.
+    DP_REPLICA_CHECK_EVERY = 2000
+
+    def _dp_world_size(self) -> int:
+        if not (dist.is_available() and dist.is_initialized()):
+            return 1
+        return get_world_size(self.dp_process_group)
+
+    def _all_reduce_grads(self) -> None:
+        """Mean-reduce the gradients over the data-parallel ranks, in place.
+
+        The base class points each ``p.grad`` at a view of a new flat buffer. The lean
+        step's gradients live in buffers its CUDA graphs write (the persistent buffers,
+        or each bucket's own with ``graph_owned_grads``), so they are instead copied
+        into one persistent flat buffer per dtype, reduced there and copied back: every
+        ``p.grad`` keeps its tensor. One collective per dtype per step, outside the
+        graphs.
+        """
+        world_size = self._dp_world_size()
+        if world_size == 1:
+            return
+        group = self.dp_process_group
+        by_dtype: dict[torch.dtype, list[Tensor]] = {}
+        for p in self._params:
+            if p.grad is not None:
+                by_dtype.setdefault(p.grad.dtype, []).append(p.grad)
+        for dtype, grads in by_dtype.items():
+            numel = sum(g.numel() for g in grads)
+            flat = self._dp_flat.get(dtype)
+            if flat is None or flat.numel() != numel:
+                flat = torch.empty(numel, dtype=dtype, device=grads[0].device)
+                self._dp_flat[dtype] = flat
+            views = []
+            offset = 0
+            for g in grads:
+                views.append(flat[offset : offset + g.numel()].view_as(g))
+                offset += g.numel()
+            torch._foreach_copy_(views, grads)
+            dist.all_reduce(flat, group=group)
+            flat.div_(world_size)
+            torch._foreach_copy_(grads, views)
+
+    def optim_step(self) -> None:
+        """The base optimizer step (after the gradient all-reduce), then a replica check."""
+        super().optim_step()
+        every = self.DP_REPLICA_CHECK_EVERY
+        if every > 0 and self._dp_world_size() > 1:
+            step = self.trainer.global_step
+            if step % every == 0:
+                self._record_replica_spread()
+
+    def _record_replica_spread(self) -> None:
+        """Max minus min over the ranks of the sum of squared weights (0: identical)."""
+        params = [p.detach() for p in self._params]
+        local = torch.stack(
+            [n.double() ** 2 for n in torch._foreach_norm(params)]
+        ).sum()
+        hi, lo = local.clone(), local.clone()
+        group = self.dp_process_group
+        dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=group)
+        dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=group)
+        self.trainer.record_metric(
+            "dp/replica_param_spread", (hi - lo).float(), reduce_type=None
+        )
 
     def zero_grads(self) -> None:
         """No-op once the gradient buffers are fixed: each step zeroes them itself."""

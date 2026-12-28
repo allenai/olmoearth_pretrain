@@ -142,6 +142,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from olmo_core.distributed.utils import get_rank
 from olmo_core.io import is_url
 from olmo_core.optim.scheduler import Scheduler
@@ -776,6 +777,17 @@ class TimeBudgetCallback(Callback):
     def pre_train(self) -> None:
         """Fix the deadline (and the student tail's start); arm the watchdog."""
         _reset_state()
+        # Data parallel: rank 0's clock decides each step's progress (so every rank
+        # sets the same LR) and when to stop, save or start the student tail (so every
+        # rank joins the same collectives), broadcast on a CPU (gloo) group.
+        self._sync_group: Any = None
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            self._sync_group = dist.new_group(backend="gloo")
+            log.info(
+                "time budget: %d ranks follow rank 0's progress and stop/save "
+                "decisions",
+                dist.get_world_size(),
+            )
         start = job_start_time(self.job_start_env)
         self._job_start = start if start is not None else time.time()
         self._deadline = self._job_start + self.budget_s - self.reserve_s
@@ -1295,25 +1307,41 @@ class TimeBudgetCallback(Callback):
             progress = (now - self._t0) / span
         else:
             progress = self._chain_progress(now)
+        train_module = self.trainer.train_module
+        start_tail = (
+            self.student_tail_s > 0
+            and now >= self._main_end
+            and not train_module.student_tail
+        )
+        stop = not self._stopped and self._due(now)
+        save = (
+            not stop
+            and self.chain_save_every_s is not None
+            and not self._stopped
+            and now - self._chain_last_save >= self.chain_save_every_s
+            # Not within the tolerance of the stop: the final save follows, and a save
+            # there would already count as the run's end (chain_finished twice).
+            and self._stop_at - now > self.chain_finish_tolerance_s
+        )
+        progress, start_tail, stop, save = self._agree(progress, start_tail, stop, save)
         _STATE["progress"] = progress
         self.trainer.record_metric("time_budget/progress", progress)
         self.trainer.record_metric(
             "time_budget/elapsed_h", (now - self._job_start) / 3600.0
         )
         if self.student_tail_s > 0:
-            train_module = self.trainer.train_module
             # Whether this step trained only the student; then start the tail.
             self.trainer.record_metric(
                 "time_budget/student_tail", float(train_module.student_tail)
             )
-            if now >= self._main_end and not train_module.student_tail:
+            if start_tail:
                 log.info(
                     "time budget: student tail from step %d (%.0f s before the deadline)",
                     self.trainer.global_step + 1,
                     self._deadline - now,
                 )
                 train_module.start_student_tail()
-        if not self._stopped and self._due(now):
+        if stop:
             self._stopped = True
             # The loop stops by itself: no watchdog, but the hard exit covers the final
             # save (re-armed for its full time; post_train cancels it).
@@ -1337,13 +1365,25 @@ class TimeBudgetCallback(Callback):
                     else f"{remaining:.0f} s left for the next segments",
                 )
             self.trainer.hard_stop = Duration.steps(step)
-        elif (
-            self.chain_save_every_s is not None
-            and not self._stopped
-            and now - self._chain_last_save >= self.chain_save_every_s
-            # Not within the tolerance of the stop: the final save follows, and a save
-            # there would already count as the run's end (chain_finished twice).
-            and self._stop_at - now > self.chain_finish_tolerance_s
-        ):
+        elif save:
             self._chain_safety_save()
             self._chain_last_save = time.time()
+
+    def _agree(
+        self, progress: float, start_tail: bool, stop: bool, save: bool
+    ) -> tuple[float, bool, bool, bool]:
+        """Rank 0's values of this step's progress and decisions (data parallel)."""
+        group = getattr(self, "_sync_group", None)
+        if group is None:
+            return progress, start_tail, stop, save
+        values = torch.tensor(
+            [progress, float(start_tail), float(stop), float(save)],
+            dtype=torch.float64,
+        )
+        dist.broadcast(values, src=0, group=group)
+        return (
+            float(values[0]),
+            bool(values[1]),
+            bool(values[2]),
+            bool(values[3]),
+        )

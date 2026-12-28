@@ -1,4 +1,4 @@
-"""Data loader for the lean 1-GPU training path: raw compact crops, fixed shape buckets.
+"""Data loader for the lean training path: raw compact crops, fixed shape buckets.
 
 The source is a compact crop set (one fixed ``crop_px`` x ``crop_px`` window per sample,
 stored uncompressed, one ``.npy`` per modality plus small per-row index arrays; format
@@ -71,6 +71,15 @@ replays the bucket's step once per microbatch (row slices,
 :meth:`LeanRawBatch.microbatches`). So the same seed, ``global_batch_size`` and step
 give the same rows and windows for every ``k`` (for buckets without their own batch
 size).
+
+Data parallel (``dp_world_size = W > 1``): ``global_batch_size`` stays the samples per
+optimizer step, over all ranks. Every rank draws the step's bucket, source, rows and
+windows for all ``W`` ranks' rows with the same seeded generators, then keeps its own
+contiguous slice (:meth:`LeanDataLoader.rank_slice`). So ``W`` ranks read exactly the
+rows and windows one GPU reads at the same ``global_batch_size`` (for buckets without
+their own batch size); only the masking draws, made on each rank's GPU, differ. Local
+copies (``CompactSourceConfig.local_cache_dir``) are made once per node and shared by
+its ranks (:class:`_LocalCopy`).
 """
 
 from __future__ import annotations
@@ -83,6 +92,7 @@ import logging
 import mmap
 import os
 import queue
+import shutil
 import threading
 import time
 import uuid
@@ -538,6 +548,9 @@ _LOCAL_RESERVE_SHARE = 0.10
 _LOCAL_ALLOC_LOCK = threading.Lock()
 # Attempts of a chunk's read from the set before the chunk is left to the set's reads.
 _LOCAL_COPY_ATTEMPTS = 3
+# Shared copies: how long the node's other ranks wait for local rank 0 to publish its
+# copy (its manifest) before reading the set instead.
+_FOLLOWER_WAIT_S = 3600.0
 
 
 def _align_up(n: int) -> int:
@@ -579,6 +592,9 @@ class _CachedFile:
     read_fd: int = -1  # O_DIRECT where supported
     direct_write: bool = False
     direct_read: bool = False
+    # Shared copies: the node's status map (num_chunks ready bytes, then a failed byte),
+    # which ``ready`` views.
+    status: Any = None
 
     def __post_init__(self) -> None:
         self.num_chunks = -(-self.nbytes // self.chunk_bytes)
@@ -620,6 +636,14 @@ class _LocalCopy(_ChunkWorkers):
     ends the copy of that file and a failed local read sends that file's reads back to
     the set: neither stops training. :meth:`run` copies in the caller's thread (the
     source runs it in a background thread).
+
+    ``shared=True`` (several ranks of one job on a node): the node holds one copy.
+    The ``leader`` (local rank 0) copies into named files in :meth:`shared_dir` and
+    keeps each file's chunk flags in a small shared status file (one byte per chunk,
+    then a failed byte), published with a manifest once every file is allocated. The
+    other ranks copy nothing: they open the leader's files and map its status files, so
+    ``ready`` (and so :meth:`reader`) is the leader's, and a file the leader drops is
+    dropped by all.
     """
 
     label = "local copy"
@@ -634,11 +658,19 @@ class _LocalCopy(_ChunkWorkers):
         chunk_bytes: int,
         reserve_bytes: int | None = None,
         log_every_s: float = 60.0,
+        shared: bool = False,
+        leader: bool = True,
+        follower_wait_s: float = 3600.0,
     ) -> None:
         """Plan the copy (files are created and allocated in :meth:`run`)."""
         super().__init__(threads, log_every_s)
         self.source = source
         self.cache_dir = cache_dir
+        self.num_rows = num_rows
+        self.shared = shared
+        # Without sharing every process is its own leader.
+        self.leader = leader or not shared
+        self.follower_wait_s = follower_wait_s
         self.chunk_bytes = max(
             _DIRECT_ALIGN, chunk_bytes // _DIRECT_ALIGN * _DIRECT_ALIGN
         )
@@ -664,6 +696,24 @@ class _LocalCopy(_ChunkWorkers):
 
     # ------------------------------------------------------------ setup
 
+    def shared_dir(self) -> str:
+        """The node's shared copy of this set (``shared``): one folder per job and set."""
+        key = hashlib.sha1(
+            "|".join(
+                [
+                    os.path.realpath(self.source.compact_dir),
+                    str(self.num_rows),
+                    str(self.chunk_bytes),
+                    ",".join(sorted(self.files)),
+                    os.environ.get("BEAKER_JOB_ID", ""),
+                    os.environ.get("TORCHELASTIC_RUN_ID", ""),
+                ]
+            ).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:12]
+        base = os.path.basename(os.path.normpath(self.source.compact_dir))
+        return os.path.join(self.cache_dir, f"shared-{base}-{key}")
+
     def _open(self) -> None:
         """Create, allocate and open the copies; queue their chunks."""
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -671,11 +721,22 @@ class _LocalCopy(_ChunkWorkers):
             f"{os.path.basename(os.path.normpath(self.source.compact_dir))}-"
             f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         )
+        folder = self.shared_dir() if self.shared else self.cache_dir
+        if self.shared:
+            # Leftovers of an earlier attempt of this job in this container.
+            shutil.rmtree(folder, ignore_errors=True)
+            os.makedirs(folder)
         # Largest first: when space runs out, the most bytes are local.
         for f in sorted(self.files.values(), key=lambda f: -f.nbytes):
-            path = os.path.join(self.cache_dir, f".{tag}-{f.name}.npy")
+            path = (
+                os.path.join(folder, f"{f.name}.npy")
+                if self.shared
+                else os.path.join(self.cache_dir, f".{tag}-{f.name}.npy")
+            )
             try:
                 self._create(f, path)
+                if self.shared:
+                    self._map_status(f, os.path.join(folder, f"{f.name}.status"), True)
             except OSError as exc:
                 f.skipped = str(exc)
                 self._close_file(f)
@@ -683,6 +744,8 @@ class _LocalCopy(_ChunkWorkers):
                     f"CompactSource: {f.name} of {self.source.compact_dir} is not "
                     f"copied to {self.cache_dir} (read from the set): {exc}"
                 )
+        if self.shared:
+            self._write_manifest(folder)
         tasks = []
         for order, f in enumerate(self.files.values()):
             if f.skipped:
@@ -692,8 +755,112 @@ class _LocalCopy(_ChunkWorkers):
         tasks.sort(key=lambda t: t[0])
         self._tasks.extend(t for _, t in tasks)
 
+    def _map_status(self, f: _CachedFile, path: str, create: bool) -> None:
+        """Map a shared copy's status file; ``f.ready`` becomes a view of it."""
+        n = f.num_chunks + 1
+        if create:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+            try:
+                os.ftruncate(fd, n)
+                status = mmap.mmap(
+                    fd, n, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
+                )
+            finally:
+                os.close(fd)
+        else:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                status = mmap.mmap(fd, n, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            finally:
+                os.close(fd)
+        f.status = status
+        f.ready = np.frombuffer(status, dtype=np.bool_, count=f.num_chunks)
+
+    def _write_manifest(self, folder: str) -> None:
+        """Publish the leader's files to the node's other ranks (atomically)."""
+        record = {
+            "chunk_bytes": self.chunk_bytes,
+            "num_rows": self.num_rows,
+            "files": {
+                f.name: {
+                    "nbytes": f.nbytes,
+                    "num_chunks": f.num_chunks,
+                    "skipped": f.skipped,
+                }
+                for f in self.files.values()
+            },
+        }
+        tmp = os.path.join(folder, f".manifest.tmp{os.getpid()}")
+        with open(tmp, "w") as out:
+            json.dump(record, out)
+        os.replace(tmp, os.path.join(folder, "manifest.json"))
+
+    def _open_follower(self) -> None:
+        """Open the leader's copies and status maps once its manifest is there."""
+        folder = self.shared_dir()
+        manifest_path = os.path.join(folder, "manifest.json")
+        deadline = time.monotonic() + self.follower_wait_s
+        while not os.path.exists(manifest_path):
+            if self._stop or time.monotonic() > deadline:
+                why = "the node's copying rank published no copy"
+                for f in self.files.values():
+                    f.skipped = why
+                logger.warning(
+                    f"CompactSource: {why} of {self.source.compact_dir} in {folder}; "
+                    "this rank reads the set"
+                )
+                return
+            time.sleep(0.5)
+        with open(manifest_path) as src:
+            manifest = json.load(src)
+        for f in self.files.values():
+            entry = manifest["files"].get(f.name)
+            if (
+                entry is None
+                or manifest["chunk_bytes"] != self.chunk_bytes
+                or entry["nbytes"] != f.nbytes
+            ):
+                f.skipped = "not in the node's copy"
+                continue
+            if entry["skipped"]:
+                f.skipped = entry["skipped"]
+                continue
+            path = os.path.join(folder, f"{f.name}.npy")
+            try:
+                f.rw_fd = os.open(path, os.O_RDONLY)
+                try:
+                    f.read_fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                    f.direct_read = True
+                except OSError:
+                    f.read_fd = -1
+                self._probe_direct_read(f)
+                self._map_status(f, os.path.join(folder, f"{f.name}.status"), False)
+            except OSError as exc:
+                f.skipped = str(exc)
+                self._close_file(f)
+                logger.warning(
+                    f"CompactSource: cannot read the node's copy of {f.name} of "
+                    f"{self.source.compact_dir} ({exc}); read from the set"
+                )
+
+    def _probe_direct_read(self, f: _CachedFile) -> None:
+        """Buffered reads if the file system rejects an ``O_DIRECT`` read of the copy."""
+        if f.direct_read:
+            probe = mmap.mmap(
+                -1, _DIRECT_ALIGN, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            )
+            try:
+                os.preadv(f.read_fd, [probe], 0)
+            except OSError:
+                f.direct_read = False
+            finally:
+                probe.close()
+        if not f.direct_read and hasattr(os, "posix_fadvise"):
+            # Buffered reads of whole crops at random rows: no read-ahead.
+            os.posix_fadvise(f.rw_fd, 0, 0, os.POSIX_FADV_RANDOM)
+
     def _create(self, f: _CachedFile, path: str) -> None:
-        """Allocate and open one copy (unnamed once open) and its source."""
+        """Allocate and open one copy (unnamed once open, unless the copy is shared)."""
         f.src_fd = os.open(f.src_path, os.O_RDONLY)
         try:
             f.src_direct_fd = os.open(f.src_path, os.O_RDONLY | os.O_DIRECT)
@@ -726,23 +893,11 @@ class _LocalCopy(_ChunkWorkers):
                 except OSError:
                     f.read_fd = -1
             finally:
-                # Unnamed from here on: freed when this process closes it or exits.
-                os.unlink(path)
+                if not self.shared:
+                    # Unnamed from here on: freed when this process closes it or exits.
+                    os.unlink(path)
             os.posix_fallocate(f.rw_fd, 0, f.nbytes)
-        if f.direct_read:
-            # Probe: an O_DIRECT read the file system rejects means buffered reads.
-            probe = mmap.mmap(
-                -1, _DIRECT_ALIGN, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-            )
-            try:
-                os.preadv(f.read_fd, [probe], 0)
-            except OSError:
-                f.direct_read = False
-            finally:
-                probe.close()
-        if not f.direct_read and hasattr(os, "posix_fadvise"):
-            # Buffered reads of whole crops at random rows: no read-ahead.
-            os.posix_fadvise(f.rw_fd, 0, 0, os.POSIX_FADV_RANDOM)
+        self._probe_direct_read(f)
 
     def _close_file(self, f: _CachedFile) -> None:
         for fd in f.fds():
@@ -895,6 +1050,9 @@ class _LocalCopy(_ChunkWorkers):
             f.failed = why
             f.complete = False
             self.bytes_ready -= f.bytes_ready
+            if self.shared and self.leader and f.status is not None:
+                # The node's other ranks stop reading this copy too.
+                f.status[f.num_chunks] = 1
         logger.warning(
             f"CompactSource: the local copy of {f.name} ({self.cache_dir}) {why}; "
             "its reads go to the set from now on"
@@ -918,12 +1076,16 @@ class _LocalCopy(_ChunkWorkers):
         gib = self.bytes_ready / 2**30
         files = [f for f in self.files.values() if f.rw_fd >= 0 or f.failed]
         reads = self.local_reads + self.set_reads
+        where = self.cache_dir
+        if self.shared:
+            role = "this rank copies" if self.leader else "made by local rank 0"
+            where = f"{self.shared_dir()} (the node's shared copy; {role})"
         text = (
             f"{gib:.1f} of {self.total_bytes / 2**30:.1f} GiB in {seconds:.0f}s "
             f"({gib / max(seconds, 1e-6):.2f} GiB/s, {self.threads} threads, "
             f"{self.chunk_bytes / 2**20:g} MiB chunks; O_DIRECT writes "
             f"{sum(f.direct_write for f in files)}/{len(files)} files, reads "
-            f"{sum(f.direct_read for f in files)}/{len(files)}) to {self.cache_dir}; "
+            f"{sum(f.direct_read for f in files)}/{len(files)}) to {where}; "
             f"{self.local_reads / max(reads, 1):.0%} of {reads} reads from the copy"
         )
         skipped = [f.name for f in self.files.values() if f.skipped]
@@ -937,7 +1099,13 @@ class _LocalCopy(_ChunkWorkers):
         return text
 
     def run(self) -> None:
-        """Create the copies and copy until done (or :meth:`stop`); log progress."""
+        """Create the copies and copy until done (or :meth:`stop`); log progress.
+
+        A shared copy's follower copies nothing: it follows the leader's status maps.
+        """
+        if not self.leader:
+            self._follow()
+            return
         try:
             self._open()
             super().run()
@@ -948,6 +1116,44 @@ class _LocalCopy(_ChunkWorkers):
                     if fd >= 0:
                         os.close(fd)
                 f.write_fd = f.src_fd = f.src_direct_fd = -1
+
+    def _follow(self) -> None:
+        """A follower: open the node's copy, then track its chunks until complete."""
+        self._started = time.monotonic()
+        self._open_follower()
+        next_log = self._started + self.log_every_s
+        while not self._stop:
+            pending = False
+            total = 0
+            for f in self.files.values():
+                if f.skipped or f.failed or f.status is None:
+                    continue
+                if f.status[f.num_chunks]:
+                    self.fail(f, "was dropped by the node's copying rank")
+                    continue
+                if not f.complete:
+                    done = int(np.count_nonzero(f.ready))
+                    last = bool(f.ready[-1])
+                    tail = f.nbytes - (f.num_chunks - 1) * self.chunk_bytes
+                    f.chunks_done = done
+                    f.bytes_ready = (done - last) * self.chunk_bytes + last * tail
+                    if done == f.num_chunks:
+                        f.complete = True
+                    else:
+                        pending = True
+                total += f.bytes_ready
+            with self._lock:
+                self.bytes_ready = total
+            if not pending:
+                break
+            now = time.monotonic()
+            if now >= next_log:
+                next_log = now + self.log_every_s
+                logger.info(
+                    f"CompactSource: {self.label} {self.fraction:.0%}: {self.describe()}"
+                )
+            time.sleep(1.0)
+        self.seconds = time.monotonic() - self._started
 
     def close(self) -> None:
         """Stop and close every file (only once nothing reads through the copy)."""
@@ -1370,6 +1576,10 @@ class CompactSource:
         In background threads; reads switch to the copy chunk by chunk.
         """
         assert self.local_cache_dir is not None
+        # Several ranks of this job on the node (torchrun): one copy, made by local
+        # rank 0 and read by all.
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE") or 1)
+        local_rank = int(os.environ.get("LOCAL_RANK") or 0)
         copy = _LocalCopy(
             self,
             self.local_cache_dir,
@@ -1381,6 +1591,9 @@ class CompactSource:
                 if self.local_cache_reserve_gib is None
                 else int(self.local_cache_reserve_gib * 2**30)
             ),
+            shared=local_world > 1,
+            leader=local_rank == 0,
+            follower_wait_s=_FOLLOWER_WAIT_S,
         )
         self._local = copy
 
@@ -1807,19 +2020,22 @@ class LeanDataLoader(DataLoaderBase):
             dp_rank=dp_rank,
             fs_local_rank=fs_local_rank,
         )
-        if dp_world_size != 1:
-            raise ValueError("the lean loader is single-GPU (dp_world_size must be 1)")
         if not buckets:
             raise ValueError("the lean loader needs at least one bucket")
-        if grad_accum_steps < 1 or global_batch_size % grad_accum_steps:
+        if grad_accum_steps < 1 or global_batch_size % (
+            grad_accum_steps * dp_world_size
+        ):
             raise ValueError(
-                f"grad_accum_steps ({grad_accum_steps}) must be >= 1 and divide "
-                f"global_batch_size ({global_batch_size})"
+                f"grad_accum_steps ({grad_accum_steps}) must be >= 1, and "
+                f"grad_accum_steps x dp_world_size ({grad_accum_steps * dp_world_size}) "
+                f"must divide global_batch_size ({global_batch_size})"
             )
         self.grad_accum_steps = grad_accum_steps
-        # Samples per microbatch (one replay of a bucket's step); buckets' own batch
-        # sizes apply to it.
-        self.microbatch_size = global_batch_size // grad_accum_steps
+        # Samples per microbatch on this rank (one replay of a bucket's step); buckets'
+        # own batch sizes apply to it. Data parallel: every rank plans the step's rows
+        # for all ranks with the same generators and takes its own contiguous slice
+        # (_make_batch), so one rank gives exactly the single-GPU batches.
+        self.microbatch_size = global_batch_size // (grad_accum_steps * dp_world_size)
         self.dataset = source
         self.extra_sources: dict[str, CompactSource] = dict(extra_sources or {})
         for name, extra in self.extra_sources.items():
@@ -1854,7 +2070,7 @@ class LeanDataLoader(DataLoaderBase):
             if bucket.timesteps > MAX_SEQUENCE_LENGTH:
                 raise ValueError(f"bucket {bucket} has more than 12 timesteps")
             # At most the global batch, and at most the rows of an extra source.
-            rows = self.step_batch_size(bucket)
+            rows = self.global_step_batch_size(bucket)
             if bucket.source is not None and rows > len(bucket_source):
                 raise ValueError(
                     f"bucket {bucket} takes {rows} rows per step, source "
@@ -2234,25 +2450,41 @@ class LeanDataLoader(DataLoaderBase):
         return bucket.source
 
     def microbatch_rows(self, bucket: LeanBucket) -> int:
-        """Samples per microbatch of a bucket: its CUDA graph's static batch."""
-        return bucket.resolved_batch_size(self.microbatch_size)
+        """Samples per microbatch of a bucket on this rank: its CUDA graph's static batch.
+
+        Data parallel: the bucket's batch over all ranks (its own batch size or fraction
+        of the microbatches of every rank), split evenly, rounded up.
+        """
+        if self.dp_world_size == 1:
+            return bucket.resolved_batch_size(self.microbatch_size)
+        total = bucket.resolved_batch_size(self.microbatch_size * self.dp_world_size)
+        return max(1, -(-total // self.dp_world_size))
 
     def step_batch_size(self, bucket: LeanBucket) -> int:
-        """Samples per step of a bucket: ``grad_accum_steps`` microbatches."""
+        """Samples per step of a bucket on this rank: ``grad_accum_steps`` microbatches."""
         return self.grad_accum_steps * self.microbatch_rows(bucket)
+
+    def global_step_batch_size(self, bucket: LeanBucket) -> int:
+        """Samples per step of a bucket over every data-parallel rank."""
+        return self.dp_world_size * self.step_batch_size(bucket)
+
+    def rank_slice(self, bucket: LeanBucket) -> slice:
+        """This rank's rows of a step's :meth:`global_step_batch_size` planned rows."""
+        b = self.step_batch_size(bucket)
+        return slice(self.dp_rank * b, (self.dp_rank + 1) * b)
 
     def step_rows(
         self, bucket: LeanBucket, step: int, source: str | None | object = BUCKET_SOURCE
     ) -> np.ndarray:
-        """A step's rows (indices into its source's prepared rows).
+        """A step's rows over every rank (indices into its source's prepared rows).
 
-        Main source: the first ``batch`` (:meth:`step_batch_size`) of the step's
+        Main source: the first ``batch`` (:meth:`global_step_batch_size`) of the step's
         ``global_batch_size`` slot of the epoch order. Extra source: ``batch`` rows of
         its epoch permutation from position ``step * global_batch_size``, wrapping
         around. ``source``: the step's drawn source (default: the bucket's).
         """
         assert self._perm is not None
-        b = self.step_batch_size(bucket)
+        b = self.global_step_batch_size(bucket)
         start = step * self.global_batch_size
         name = bucket.source if source is BUCKET_SOURCE else source
         if name is None:
@@ -2540,8 +2772,13 @@ class LeanDataLoader(DataLoaderBase):
         # global_batch_size rows, so every step keeps its place in the epoch's order.
         # With gradient accumulation the batch holds every microbatch's rows.
         rows = self.step_rows(bucket, step, source)
-        b = len(rows)
         plan = self.plan(bucket, rows, rng, source)
+        if self.dp_world_size > 1:
+            # Every rank drew the same plan for every rank's rows: keep this rank's.
+            sel = self.rank_slice(bucket)
+            rows = rows[sel]
+            plan = {key: value[sel] for key, value in plan.items()}
+        b = len(rows)
         raw = self._alloc_raw(bucket, b, source)
         src = self.source_of(bucket, source)
         assert src.sample_indices is not None
