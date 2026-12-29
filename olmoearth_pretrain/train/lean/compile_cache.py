@@ -1,8 +1,8 @@
 """Start-up of the compiled lean step: compile caches and compile statistics.
 
-Three opt-in start-up savings for the lean step's compiled code (per-block compile, the
-compiled glue of every bucket, the compiled pooler and Muon update), each a cache of
-work a previous run did, none changing which code a graph compiles to:
+Opt-in start-up savings for the lean step's compiled code (per-block compile, the
+compiled glue of every bucket, the compiled pooler and Muon update), each reusing work a
+previous run cached instead of redoing it at every start:
 
 * :func:`allow_custom_autograd_in_aot_cache`: graphs that trace a custom
   ``torch.autograd.Function`` (the flash-attention wrappers) skip the AOTAutograd cache by
@@ -10,6 +10,10 @@ work a previous run did, none changing which code a graph compiles to:
   so every start re-traces their joint graph and partitions it. With it they hit the
   cache like any other graph (the function's forward and backward are traced into the
   graph as subgraphs, so the cache key covers them).
+* :func:`cache_graphs_with_aliased_outputs`: graphs that return a view of an input
+  (e.g. a ``rearrange`` of the location tokens) cannot be saved to the AOTAutograd
+  cache with torch's view replay; rebuilding those outputs with ``as_strided`` lets
+  them be cached.
 * :func:`reuse_cached_coordesc_configs`: with coordinate-descent tuning
   (``FR_BLOCK_COMPILE=cdt``) torch 2.9 tunes ~160 kernels again at every start: a
   statically launched kernel loaded from the FX graph cache keeps a cached best config
@@ -110,7 +114,24 @@ def source_digest(roots: Iterable[Path]) -> str:
 
 def allow_custom_autograd_in_aot_cache() -> None:
     """Let graphs with custom autograd functions use the AOTAutograd cache (module doc)."""
-    torch._functorch.config.autograd_cache_allow_custom_autograd_functions = True
+    import torch._functorch.config as functorch_config
+
+    functorch_config.autograd_cache_allow_custom_autograd_functions = True
+
+
+def cache_graphs_with_aliased_outputs() -> None:
+    """Let graphs that return views of their inputs use the AOTAutograd cache.
+
+    By default AOTAutograd rebuilds such an output by replaying its view ops, from
+    metadata that holds a FunctionalTensor, which does not pickle ("view replay is
+    currently not compatible with AOTAutogradCache", torch 2.9's functorch config):
+    the graph is traced and partitioned again at every start. Without view replay the
+    output is rebuilt with ``as_strided`` on the same storage (the same values; its
+    backward copies the gradient into place, also the same values).
+    """
+    import torch._functorch.config as functorch_config
+
+    functorch_config.view_replay_for_aliased_outputs = False
 
 
 def reuse_cached_coordesc_configs() -> bool:

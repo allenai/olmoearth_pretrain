@@ -445,3 +445,33 @@ def test_cached_coordesc_config_is_applied(
         os.path.join("ab", Path(cache.local_cache[1]).name)
     ]
     assert Path(cache.local_cache[1]).parent == tmp_path / "inductor" / "ab"
+
+
+class _Flatten(torch.nn.Module):
+    """Returns a view of an intermediate and the intermediate (as rearranges do)."""
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = torch.tanh(x) * 2.0
+        return y.view(y.shape[0], -1), y
+
+
+def test_aliased_outputs_without_view_replay(
+    fresh_compile: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without view replay (as_strided aliases), the same outputs and gradients."""
+    import torch._functorch.config as functorch_config
+
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
+        fresh_compile()
+        x = torch.linspace(-2.0, 2.0, 24).reshape(2, 3, 4).requires_grad_()
+        flat, full = torch.compile(_Flatten(), dynamic=False)(x)
+        (flat.square().sum() + full.sum()).backward()
+        assert x.grad is not None
+        return flat.detach().clone(), x.grad.clone()
+
+    monkeypatch.setattr(functorch_config, "view_replay_for_aliased_outputs", True)
+    replayed = run()
+    compile_cache.cache_graphs_with_aliased_outputs()
+    assert not functorch_config.view_replay_for_aliased_outputs
+    for a, b in zip(replayed, run()):
+        assert torch.equal(a, b)

@@ -82,7 +82,9 @@ Start-up options (default off; ``research/startup.md`` of fast_short;
 :mod:`olmoearth_pretrain.train.lean.compile_cache`), each reusing compile work a
 previous run cached, none changing the compiled code: ``FR_AOT_CACHE_CUSTOM_AUTOGRAD=1``
 (graphs with custom autograd functions, i.e. flash-attention, use the AOTAutograd cache
-instead of re-tracing their joint graph at every start), ``FR_CDT_CACHE=1`` (with
+instead of re-tracing their joint graph at every start), ``FR_AOT_CACHE_ALIASED_OUTPUTS=1``
+(graphs that return views of their inputs use it too: those outputs rebuilt with
+``as_strided`` instead of torch's view replay), ``FR_CDT_CACHE=1`` (with
 ``FR_BLOCK_COMPILE=cdt``: kernels run the cached coordinate-descent config instead of
 being tuned again at every start), ``FR_MEGA_CACHE=<dir>`` (the compiled code one run
 configuration needs in ONE file, ``<dir>/<key>.tar``, unpacked to local disk at start
@@ -794,9 +796,9 @@ def view_settings(
 
 
 # FR_* variables that change no compiled graph and no cache key (run identity, clocks,
-# watchdogs, chained segments, cache and I/O locations, the start-up options; not
-# FR_AOT_CACHE_CUSTOM_AUTOGRAD, which is in every AOTAutograd cache key): left out of
-# the mega-cache key.
+# watchdogs, chained segments, cache and I/O locations, the start-up options; not the
+# FR_AOT_CACHE_* options, which are in every AOTAutograd cache key): left out of the
+# mega-cache key.
 MEGA_CACHE_KEY_IGNORED = re.compile(
     r"FR_(RUN_NAME|BUDGET_S|BUDGET_WATCHDOG|JOB_START|POST_EVAL|RESERVE_S|"
     r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|CHAIN_.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
@@ -909,6 +911,7 @@ def build_train_module_config(
         compile_pooler=_env_flag("FR_LEAN_COMPILE_POOLER", False),
         fast_resize=_env_flag("FR_LEAN_FAST_RESIZE", False),
         aot_cache_custom_autograd=_env_flag("FR_AOT_CACHE_CUSTOM_AUTOGRAD", False),
+        aot_cache_aliased_outputs=_env_flag("FR_AOT_CACHE_ALIASED_OUTPUTS", False),
         reuse_coordesc_configs=_env_flag("FR_CDT_CACHE", False),
         mega_cache=mega_cache_path(),
         mega_cache_local_dir=os.environ.get("FR_MEGA_CACHE_LOCAL") or None,
