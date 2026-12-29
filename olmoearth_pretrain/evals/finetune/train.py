@@ -169,6 +169,29 @@ def _save_best_and_cleanup(
         logger.info(f"Removed resume checkpoint {resume_checkpoint_path}")
 
 
+def _load_head_init(ft: BackboneWithHead, path: str) -> None:
+    """Copy {"weight", "bias"} from ``path`` into the linear FT head (shapes must match)."""
+    head = ft._head
+    if not isinstance(head, nn.Linear):
+        raise ValueError(f"head init needs a linear head, got {type(head).__name__}")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    w, b = state["weight"], state["bias"]
+    if tuple(w.shape) != tuple(head.weight.shape) or tuple(b.shape) != tuple(
+        head.bias.shape
+    ):
+        raise ValueError(
+            f"head init {path}: weight {tuple(w.shape)} / bias {tuple(b.shape)} vs head "
+            f"{tuple(head.weight.shape)} / {tuple(head.bias.shape)}"
+        )
+    with torch.no_grad():
+        head.weight.copy_(w.to(head.weight))
+        head.bias.copy_(b.to(head.bias))
+    logger.info(
+        f"Loaded FT head init from {path}: weight {tuple(w.shape)} "
+        f"(norm {w.float().norm():.4f}), bias norm {b.float().norm():.4f}"
+    )
+
+
 def compute_eval_metrics(
     ft: nn.Module,
     task_config: EvalDatasetConfig,
@@ -300,6 +323,9 @@ def run_finetune_eval(
     random_flip_aug: bool = False,
     llrd_decay: float | None = None,
     llrd_head_warmup: bool = False,
+    head_warmup_epochs: int | None = None,
+    head_init_path: str | None = None,
+    eval_at_init: bool = False,
     multilevel_blocks: tuple[int, ...] = DEFAULT_MULTILEVEL_BLOCKS,
     use_center_token: bool = False,
     extra_test_loaders: dict[str, DataLoader] | None = None,
@@ -314,6 +340,10 @@ def run_finetune_eval(
     llrd_head_warmup: with llrd_decay, keep the frozen-backbone phase (first 20% of epochs,
         head only) and then unfreeze with the LLRD group LRs unchanged (no x0.1), as rslearn's
         SimpleFreeze composes with LayerDecayAdamW.
+    head_warmup_epochs: with llrd_head_warmup, frozen-backbone epochs (default 20%).
+    head_init_path: torch file {"weight", "bias"} loaded into the linear head after it is
+        built (see DownstreamTaskConfig.ft_head_init_path).
+    eval_at_init: score val/test once before training (RNG state restored afterwards).
     use_center_token: per-sample tasks (classification, scalar regression) read the
         center cell of the token / location-token grid instead of pooling it (as the
         probe does); random flips then keep the center pixel in place.
@@ -346,6 +376,9 @@ def run_finetune_eval(
     with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
         sample_batch, label = next(iter(train_loader))
         _, _ = ft(to_device(sample_batch, device), label.to(device))
+
+    if head_init_path:
+        _load_head_init(ft, head_init_path)
 
     if task_config.task_type in _REGRESSION_TYPES:
         # Standardize regression targets with train-label stats (as the linear probe
@@ -387,6 +420,8 @@ def run_finetune_eval(
     freeze_epochs = math.ceil(FREEZE_EPOCH_FRACTION * epochs) if epochs > 0 else 0
     if llrd_decay is not None and not llrd_head_warmup:
         freeze_epochs = 0
+    elif llrd_head_warmup and head_warmup_epochs is not None:
+        freeze_epochs = min(max(head_warmup_epochs, 0), epochs)
     backbone_unfrozen = freeze_epochs == 0
     if not backbone_unfrozen:
         set_backbone_trainable(ft.backbone, False)
@@ -468,6 +503,34 @@ def run_finetune_eval(
                 extra_test_loaders=extra_test_loaders,
                 task_name=task_name,
             )
+
+    if eval_at_init and start_epoch == 0:
+        rng = (
+            random.getstate(),
+            np.random.get_state(),
+            torch.get_rng_state(),
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        )
+        init = compute_eval_metrics(
+            ft,
+            task_config,
+            val_loader,
+            test_loader,
+            device,
+            patch_size,
+            primary_metric=primary_metric,
+            primary_metric_class=primary_metric_class,
+            task_name=task_name,
+        )
+        logger.info(
+            f"Finetune {task_name} init val score: {init.val_result}, "
+            f"init test score: {init.test_result}"
+        )
+        random.setstate(rng[0])
+        np.random.set_state(rng[1])
+        torch.set_rng_state(rng[2])
+        if rng[3] is not None:
+            torch.cuda.set_rng_state_all(rng[3])
 
     ft.train()
     wandb_logger = _get_wandb_logger(trainer)

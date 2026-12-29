@@ -347,6 +347,16 @@ class DownstreamTaskConfig:
     # With ft_llrd_decay: keep the frozen-backbone head warmup (first 20% of epochs), then
     # unfreeze with the LLRD group LRs unchanged.
     ft_llrd_head_warmup: bool = False
+    # With ft_llrd_head_warmup: length of the frozen-backbone (head only) phase in epochs
+    # instead of the first 20% of epochs (e.g. 1-2 epochs of LP before full FT).
+    ft_head_warmup_epochs: int | None = None
+    # Head init (2026-12-29, md-headft): a torch file {"weight": [out, in], "bias": [out]}
+    # copied into the linear FT head after it is built (shapes must match), e.g. a pretrained
+    # open-set head composed down to the task's classes. None = the default random init.
+    ft_head_init_path: str | None = None
+    # Score val and test once before training (logged as "init val score" / "init test
+    # score"); the RNG state is restored afterwards so training draws are unchanged.
+    ft_eval_at_init: bool = False
     # ft_head_type multilevel / multilevelskip: encoder blocks (1-indexed counts) whose
     # outputs are fused with the location tokens (finetune/multilevel_head.py).
     ft_multilevel_blocks: tuple[int, ...] = (3, 6, 9)
@@ -514,6 +524,9 @@ class DownstreamEvaluator:
         self.ft_random_flip = task.ft_random_flip
         self.ft_llrd_decay = task.ft_llrd_decay
         self.ft_llrd_head_warmup = task.ft_llrd_head_warmup
+        self.ft_head_warmup_epochs = task.ft_head_warmup_epochs
+        self.ft_head_init_path = task.ft_head_init_path
+        self.ft_eval_at_init = task.ft_eval_at_init
         self.ft_multilevel_blocks = tuple(task.ft_multilevel_blocks)
         self.fast_keep_dir = task.fast_keep_dir
         self.fast_train_fraction = task.fast_train_fraction
@@ -1425,6 +1438,9 @@ class DownstreamEvaluator:
             random_flip_aug=self.ft_random_flip,
             llrd_decay=self.ft_llrd_decay,
             llrd_head_warmup=self.ft_llrd_head_warmup,
+            head_warmup_epochs=self.ft_head_warmup_epochs,
+            head_init_path=self.ft_head_init_path,
+            eval_at_init=self.ft_eval_at_init,
             multilevel_blocks=self.ft_multilevel_blocks,
             use_center_token=self.use_center_token,
             extra_test_loaders=extra_test_loaders or None,
