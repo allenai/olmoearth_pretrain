@@ -646,8 +646,6 @@ def kept_buckets(preset: str) -> list[LeanBucket] | None:
     (fewer shapes to compile: a shorter start-up). The kept buckets keep their relative
     weights. Names are ``LeanBucket.__str__`` (``ps2_g8_t12_q1``, ``..._f0.25@wide``).
     """
-    import re
-
     pattern = os.environ.get("FR_LEAN_BUCKET_KEEP", "").strip()
     if not pattern:
         return None
