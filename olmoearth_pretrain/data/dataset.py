@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -956,9 +958,14 @@ class OlmoEarthDataset(Dataset):
             logger.debug(f"Caching H5 file {h5_file_path} to {cache_file_path}")
             if not cache_file_path.exists():
                 self._apply_throttling()
-                # Copy to a temp file first and then atomically rename it to avoid
-                # concurrency issues.
-                tmp_file_path = self.cache_dir / (h5_file_path.name + ".tmp")
+                # Copy to a temp file of this writer's own, then atomically rename it:
+                # two workers can cache the same file at once (with
+                # prefetch_across_epochs, the next epoch can reach a sample whose copy
+                # from the previous epoch is still in progress), and a shared temp
+                # name would let them truncate each other's copy.
+                tmp_file_path = self.cache_dir / (
+                    f"{h5_file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
                 with h5_file_path.open("rb") as src, tmp_file_path.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
                 tmp_file_path.rename(cache_file_path)
