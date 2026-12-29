@@ -455,7 +455,7 @@ class OlmoEarthTrainModule(TrainModule):
             self._all_reduce_grads()
 
         # Debug (c2f grad-norm check): per-parameter grad norms of the first N steps.
-        debug_steps = int(os.environ.get("OLMOEARTH_DEBUG_GRAD_NORMS", "0"))
+        debug_steps = int(os.environ.get("OLMOEARTH_DEBUG_GRAD_NORMS", "12"))
         if self.trainer.global_step <= debug_steps and dist.get_rank() == 0:
             norms = {
                 n: get_local_tensor(p.grad).float().norm().item()
