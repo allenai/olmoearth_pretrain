@@ -8,6 +8,10 @@ for the whole batch), which bounds the teacher's sequence length. A student toke
 ``k = token_pixels / teacher_patch_size``. When the token is smaller than a teacher
 patch (8 vs 16) the teacher reads the window upsampled (bilinear) by
 ``teacher_patch_size / token_pixels``, so one teacher patch covers one token (``k = 1``).
+``teacher_upsample`` overrides that factor: with 16 px tokens and ``teacher_upsample = 2``
+a token covers ``2 x 2`` teacher patches of 8 px each, and the encoder head is a
+pixel-shuffle head whose output (:meth:`HighresDistillationHead.feature_map`) is a
+feature map at twice the token resolution.
 The highres tokens may sit on a fine grid (``m x m`` per base token): the window and
 both terms are in highres tokens.
 
@@ -70,6 +74,10 @@ class HighresDistillationHeadConfig(Config):
         encoder_weight, decoder_weight: Weights of the two cosine terms in the total.
         max_window_tokens: Side (in student tokens) of the largest window the teacher
             sees; larger grids are randomly cropped to it.
+        teacher_upsample: Factor the teacher's input is upsampled by (bilinear). None =
+            ``teacher_patch_size / token_pixels`` when the token is smaller than a
+            teacher patch, else 1. ``token_pixels * teacher_upsample`` must be a multiple
+            of ``teacher_patch_size``.
     """
 
     modality: str = Modality.HIGHRES.name
@@ -83,6 +91,7 @@ class HighresDistillationHeadConfig(Config):
     encoder_weight: float = 1.0
     decoder_weight: float = 1.0
     max_window_tokens: int = 10
+    teacher_upsample: int | None = None
 
     def __post_init__(self) -> None:
         """Validate."""
@@ -101,6 +110,15 @@ class HighresDistillationHeadConfig(Config):
             )
         if self.max_window_tokens < 1:
             raise ValueError("max_window_tokens must be >= 1")
+        if self.teacher_upsample is not None and (
+            self.teacher_upsample < 1
+            or (spec.token_pixels * self.teacher_upsample) % self.teacher_patch_size
+        ):
+            raise ValueError(
+                f"teacher_upsample {self.teacher_upsample}: token_pixels "
+                f"{spec.token_pixels} x teacher_upsample must be a multiple of the "
+                f"teacher patch size {self.teacher_patch_size}"
+            )
 
     def build(self, encoder_dim: int, decoder_dim: int) -> HighresDistillationHead:
         """Build the heads on encoder / decoder outputs of the given widths."""
@@ -125,7 +143,12 @@ class HighresDistillationHead(nn.Module):
         assert spec.token_pixels is not None
         self.token_pixels: int = spec.token_pixels
         # Tokens smaller than a teacher patch: the teacher sees the pixels upsampled.
-        self.teacher_upsample = max(1, config.teacher_patch_size // self.token_pixels)
+        if config.teacher_upsample is not None:
+            self.teacher_upsample = config.teacher_upsample
+        else:
+            self.teacher_upsample = max(
+                1, config.teacher_patch_size // self.token_pixels
+            )
         self.patches_per_token = (
             self.token_pixels * self.teacher_upsample // config.teacher_patch_size
         )
@@ -141,6 +164,20 @@ class HighresDistillationHead(nn.Module):
         std = torch.tensor(config.teacher_std, dtype=torch.float32)
         self.register_buffer("pixel_scale", (hi_t - lo_t) / 255 / std, persistent=False)
         self.register_buffer("pixel_shift", (lo_t / 255 - mean) / std, persistent=False)
+
+    def feature_map(self, tokens: Tensor) -> Tensor:
+        """Encoder-head features at ``k x`` the token resolution.
+
+        ``tokens``: ``[..., h, w, D]`` encoder outputs of the distilled modality. Returns
+        ``[..., h * k, w * k, teacher_dim]``: each token's ``k x k`` predicted teacher patch
+        features in place (the same layout the encoder term is trained on).
+        """
+        k = self.patches_per_token
+        *lead, h, w, _ = tokens.shape
+        out = self.encoder_head(tokens).reshape(*lead, h, w, k, k, -1)
+        n = len(lead)
+        out = out.permute(*range(n), n, n + 2, n + 1, n + 3, n + 4)
+        return out.reshape(*lead, h * k, w * k, out.shape[-1])
 
     def build_teacher(self) -> nn.Module:
         """The frozen teacher (eval mode, no gradients). Not registered on the head."""
