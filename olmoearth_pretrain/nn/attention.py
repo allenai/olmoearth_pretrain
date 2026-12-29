@@ -856,13 +856,12 @@ def mimetic_init_attention(
             f"{attn.k.in_features}"
         )
     hd = attn.head_dim
-    if hd > dim or (
-        not attn.cross_attn and attn.v.out_features > attn.proj.out_features
-    ):
+    attn_dim = attn.v.out_features
+    if hd > dim or (not attn.cross_attn and attn_dim > dim):
         raise ValueError(
             "mimetic init needs the heads (and, in self-attention, the attention width) "
-            f"no wider than the input: head_dim {hd}, attention width "
-            f"{attn.v.out_features}, input {dim}"
+            f"no wider than the input: head_dim {hd}, attention width {attn_dim}, "
+            f"input {dim}"
         )
     wq = torch.empty(attn.q.weight.shape, dtype=torch.float64)
     wk = torch.empty(attn.k.weight.shape, dtype=torch.float64)
@@ -874,15 +873,8 @@ def mimetic_init_attention(
     attn.k.weight.copy_(wk)
     if attn.cross_attn:
         return
-    out_dim = attn.proj.out_features
-    if attn.v.in_features != out_dim:
-        raise ValueError(
-            f"mimetic init needs values read from and written to one width, got "
-            f"{attn.v.in_features} and {out_dim}"
-        )
-    left, right = _mimetic_factors(
-        alpha2, -beta2, attn.v.out_features, out_dim, generator
-    )
+    # v reads k's width (checked above to be dim) and proj writes dim.
+    left, right = _mimetic_factors(alpha2, -beta2, attn_dim, dim, generator)
     attn.proj.weight.copy_(left)
     attn.v.weight.copy_(right)
 
