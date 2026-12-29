@@ -451,6 +451,15 @@ class OlmoEarthTrainModule(TrainModule):
         """Optimize the model."""
         # For replicated data parallelism, average gradients across ranks first
         # so clipping and the optimizer step see the same gradients DDP/FSDP would.
+        debug_steps = int(os.environ.get("OLMOEARTH_DEBUG_GRAD_NORMS", "12"))
+        if self.trainer.global_step <= debug_steps:
+            with_grad = [n for n, p in self.model.named_parameters() if p.grad is not None]
+            numel = sum(p.grad.numel() for p in self.model.parameters() if p.grad is not None)
+            logger.warning(
+                f"GRADPRESENCE step {self.trainer.global_step} rank {dist.get_rank()} "
+                f"params_with_grad {len(with_grad)} numel {numel} "
+                f"missing {[n for n, p in self.model.named_parameters() if p.grad is None and p.requires_grad][:40]}"
+            )
         if self._replicate_grad_sync:
             self._all_reduce_grads()
 
