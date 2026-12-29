@@ -475,3 +475,19 @@ def test_aliased_outputs_without_view_replay(
     assert not functorch_config.view_replay_for_aliased_outputs
     for a, b in zip(replayed, run()):
         assert torch.equal(a, b)
+
+
+def test_fast_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR_FAST_EXIT: os._exit(0) after training; off by default."""
+    from olmoearth_pretrain.internal import experiment
+
+    exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    # Not the test session's logging.
+    monkeypatch.setattr(experiment.logging, "shutdown", lambda: None)
+    monkeypatch.delenv("FR_FAST_EXIT", raising=False)
+    experiment._maybe_fast_exit()
+    assert exits == []
+    monkeypatch.setenv("FR_FAST_EXIT", "1")
+    experiment._maybe_fast_exit()
+    assert exits == [0]
