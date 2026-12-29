@@ -117,6 +117,33 @@ def test_mega_cache_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     )
     monkeypatch.setenv("FR_RESERVE_S", "60")
     assert lc.mega_cache_path() == path
+    # Options that change no compiled graph: init-only, sampling-only, LR and warmup.
+    monkeypatch.setenv(
+        "FR_ARGS",
+        "--train_module.optim_config.lr=0.0009 --init_seed=7 "
+        "--train_module.scheduler.warmup=500",
+    )
+    monkeypatch.setenv("FR_MIMETIC_INIT", "1")
+    monkeypatch.setenv("FR_MIMETIC_INIT_SCOPE", "encoder,pooler")
+    monkeypatch.setenv("FR_PATCH_EMBED_INIT", "pca")
+    monkeypatch.setenv("FR_LEAN_CURRICULUM", "coarse_to_fine")
+    monkeypatch.setenv("FR_MUON_LR", "0.001")
+    assert lc.mega_cache_path() == path
+    # Extra rows: the shares are left out, not the sources.
+    monkeypatch.setenv("FR_LEAN_EXTRA_ROWS", "eucrop:0.35,tropics=/d/tp:0.05")
+    with_extra = lc.mega_cache_path()
+    assert with_extra != path
+    monkeypatch.setenv("FR_LEAN_EXTRA_ROWS", "eucrop:0.5, tropics=/d/tp:0.1")
+    assert lc.mega_cache_path() == with_extra
+    parts = json.loads(Path(with_extra).with_suffix(".json").read_text())
+    assert parts["env"]["FR_LEAN_EXTRA_ROWS"] == "eucrop,tropics=/d/tp"
+    monkeypatch.setenv("FR_LEAN_EXTRA_ROWS", "eucrop:0.5")
+    assert lc.mega_cache_path() != with_extra
+    monkeypatch.delenv("FR_LEAN_EXTRA_ROWS")
+    # What changes the graphs stays in the key.
+    monkeypatch.setenv("FR_ARGS", "--data_loader.global_batch_size=128")
+    assert lc.mega_cache_path() != path
+    monkeypatch.delenv("FR_ARGS")
     monkeypatch.setenv("FR_LEAN_BUCKETS", "v13_like")
     assert lc.mega_cache_path() != path
 
@@ -171,6 +198,7 @@ def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
     thread.join()
     with tarfile.open(path) as tar:
         assert compile_cache._ARTIFACTS_MEMBER in tar.getnames()
+    assert path.stat().st_mode & 0o777 == 0o644  # readable by every user
 
     fresh_compile()
     second = MegaCache(path, tmp_path / "local2")
@@ -186,6 +214,31 @@ def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
     assert counters["inductor"]["fxgraph_cache_miss"] == 0
     assert torch.equal(got, expected)
     assert second.save() is None  # every graph was in the file
+    # Kernels tuned again at every start are no reason to rewrite it ...
+    counters["inductor"]["lean_coordesc_tuned"] += 8
+    assert second.save() is None
+    # ... a graph the run compiled is.
+    counters["inductor"]["fxgraph_cache_miss"] += 1
+    thread = second.save()
+    assert thread is not None
+    thread.join()
+
+
+def test_mega_cache_removes_stale_temporary_files(tmp_path: Path) -> None:
+    """A cut-off writer's temporary file older than STALE_TEMP_S goes at the next start."""
+    import time
+
+    stale = tmp_path / ".blob.tar.old123.tmp"
+    fresh = tmp_path / ".blob.tar.new456.tmp"
+    other = tmp_path / ".notes.tmp"
+    for f in (stale, fresh, other):
+        f.write_bytes(b"partial")
+    old = time.time() - compile_cache.STALE_TEMP_S - 60
+    os.utime(stale, (old, old))
+    os.utime(other, (old, old))
+    cache = MegaCache(tmp_path / "blob.tar", tmp_path / "local")
+    assert not cache.start_load()
+    assert not stale.exists() and fresh.exists() and other.exists()
 
 
 def _other_step(x: torch.Tensor) -> torch.Tensor:
@@ -231,7 +284,11 @@ def test_mega_cache_default_local_dir(tmp_path: Path) -> None:
 def test_mega_cache_unreadable_file_falls_back(
     fresh_compile: Any, tmp_path: Path, content: str
 ) -> None:
-    """A corrupt file leaves the cache dir as it was (and the run compiles there)."""
+    """A corrupt file leaves the cache dir as it was (and the run compiles there).
+
+    Triton binaries unpacked before the failure are removed: Triton's directory is
+    empty, as without a file.
+    """
     path = tmp_path / "blob.tar"
     if content == "not a tar":
         path.write_bytes(b"not a tar")
@@ -239,6 +296,9 @@ def test_mega_cache_unreadable_file_falls_back(
         import io
 
         with tarfile.open(path, "w") as tar:
+            binary = tarfile.TarInfo(f"{compile_cache._TRITON_PREFIX}abc/k.cubin")
+            binary.size = 4
+            tar.addfile(binary, io.BytesIO(b"cubi"))
             member = tarfile.TarInfo(compile_cache._ARTIFACTS_MEMBER)
             member.size = 7
             tar.addfile(member, io.BytesIO(b"garbage"))
@@ -247,6 +307,8 @@ def test_mega_cache_unreadable_file_falls_back(
     cache.wait()
     assert not cache.loaded
     assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "inductor")
+    assert os.environ["TRITON_CACHE_DIR"] == str(cache.triton_dir)
+    assert cache.triton_dir.is_dir() and not any(cache.triton_dir.iterdir())
 
 
 class _Scale(torch.autograd.Function):
@@ -372,6 +434,25 @@ def test_background_wandb_init_failure(
     assert not fake.finished
 
 
+def test_hung_background_wandb_init_does_not_hold_the_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An init still running at the end: close/on_error wait END_OF_RUN_WAIT_S, no finish."""
+    import time
+
+    from olmoearth_pretrain.train.callbacks import wandb as wb
+
+    monkeypatch.setattr(wb, "END_OF_RUN_WAIT_S", 0.05)
+    fake = _FakeWandb()  # release never set: init hangs (30 s)
+    callback = _background_callback(monkeypatch, tmp_path, fake)
+    callback.pre_train()
+    start = time.monotonic()
+    callback.on_error(ValueError("boom"))
+    callback.close()
+    assert time.monotonic() - start < 5 and not fake.finished
+    fake.release.set()
+
+
 def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
     """FR_WANDB_BACKGROUND swaps the callbacks; Beaker updates wait for its pre_train."""
     import threading
@@ -409,6 +490,51 @@ def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
     beaker.post_train()
     beaker.post_step()
     assert calls == ["pre", "end", "step"]
+
+
+def test_deferred_beaker_callback_bounded_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Description updates run in their own thread; post_train never waits past the bound."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from olmoearth_pretrain.train.callbacks import wandb as wb
+
+    monkeypatch.setattr(wb, "END_OF_RUN_WAIT_S", 0.2)
+    monkeypatch.setattr(wb, "get_rank", lambda: 0)
+    release = threading.Event()
+    updates: list[str] = []
+
+    def set_description(self: Any) -> None:
+        updates.append(threading.current_thread().name)
+
+    monkeypatch.setattr(wb.BeakerCallback, "_set_description", set_description)
+    # The final update: in its own thread, waited for.
+    beaker = wb.DeferredBeakerCallback(enabled=True)
+    beaker.trainer = SimpleNamespace()
+    beaker.post_train()
+    assert updates == ["beaker-update"]
+    # A hung pre_train (the workload API): post_train gives up, no final update.
+    monkeypatch.setattr(wb.BeakerCallback, "pre_train", lambda self: release.wait(30))
+    beaker = wb.DeferredBeakerCallback(enabled=True)
+    beaker.trainer = SimpleNamespace()
+    beaker.pre_train()
+    start = time.monotonic()
+    beaker.post_train()
+    assert time.monotonic() - start < 5 and updates == ["beaker-update"]
+    release.set()
+    # A hung description update: post_train waits for it at most the bound.
+    hang = threading.Event()
+    monkeypatch.setattr(
+        wb.BeakerCallback, "_set_description", lambda self: hang.wait(30)
+    )
+    beaker = wb.DeferredBeakerCallback(enabled=True)
+    beaker.trainer = SimpleNamespace()
+    start = time.monotonic()
+    beaker.post_train()
+    assert time.monotonic() - start < 5
+    assert beaker._update_thread is not None and beaker._update_thread.is_alive()
+    hang.set()
 
 
 # ------------------------------------------------------------------ cached coordesc configs
@@ -501,6 +627,25 @@ def test_fast_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FR_FAST_EXIT", "1")
     experiment._maybe_fast_exit()
     assert exits == [0]
+
+
+def test_torch_patches_skip_other_torch_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a torch other than 2.9 the patches warn and leave torch as it is."""
+    from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
+    from torch._inductor.runtime import triton_heuristics as th
+
+    def stub_save(key: str, entry: Any, remote: bool) -> None:
+        pass
+
+    monkeypatch.setattr(AOTAutogradCache, "save", staticmethod(stub_save))
+    recheck = th.CachingAutotuner.recheck_autotune_cache
+    monkeypatch.setattr(torch, "__version__", "2.10.0")
+    assert not compile_cache.save_aot_entries_with_symbolic_views()
+    assert AOTAutogradCache.save is stub_save
+    assert not compile_cache.reuse_cached_coordesc_configs()
+    assert th.CachingAutotuner.recheck_autotune_cache is recheck
 
 
 def test_aot_entries_saved_without_symbolic_view_records(

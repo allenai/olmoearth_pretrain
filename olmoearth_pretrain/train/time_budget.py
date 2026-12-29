@@ -28,8 +28,12 @@ step's ``pre_step`` to its ``post_step``), saves the checkpoint of the last fini
 there (the checkpointer callback's synchronous save) and ends the process with exit code
 0, so a job script goes on to its evals. If no step boundary comes (stuck inside a step)
 it exits with :data:`WATCHDOG_EXIT_IN_STEP` without a checkpoint; a save that fails or
-takes over ``watchdog_save_timeout_s`` exits with :data:`WATCHDOG_EXIT_SAVE`. A normal
-stop (or an error) disarms it. It never acts before the deadline, so it changes no step.
+takes over ``watchdog_save_timeout_s`` exits with :data:`WATCHDOG_EXIT_SAVE`. If no
+training step has finished in this process (the start-up's compile and warm-ups ran
+past the deadline), there is nothing worth saving: it exits with
+:data:`WATCHDOG_EXIT_NO_STEP` without a checkpoint, so the job fails instead of handing
+the initial weights to its evals. A normal stop (or an error) disarms it. It never acts
+before the deadline, so it changes no step.
 
 **Progress watchdog** (opt-in, ``TimeBudgetCallback.stall_exit_s`` /
 ``min_steps_per_s``; :class:`ProgressWatchdog`): a bad node can hang inside a step for
@@ -323,9 +327,10 @@ class TimeBudgetWSD(Scheduler):
 
 
 # BudgetWatchdog exit codes: stuck inside a step (no checkpoint); the save failed or
-# took too long.
+# took too long; no step had finished (the start-up overran the budget; no checkpoint).
 WATCHDOG_EXIT_IN_STEP = 75
 WATCHDOG_EXIT_SAVE = 76
+WATCHDOG_EXIT_NO_STEP = 79
 # ProgressWatchdog exit codes (no checkpoint): no step boundary for stall_s (a hung
 # node); fewer than min_steps_per_s steps per second over the window (a slow node).
 WATCHDOG_EXIT_STALL = 77
@@ -347,7 +352,9 @@ class BudgetWatchdog:
     during each step), calls ``save`` holding it (so no step runs meanwhile), and calls
     ``exit_fn(0)``; without the lock ``exit_fn(WATCHDOG_EXIT_IN_STEP)``. A save that
     raises, or is still running ``save_timeout_s`` later (a hung write or GPU), ends
-    with ``exit_fn(WATCHDOG_EXIT_SAVE)``. ``exit_fn`` defaults to ``os._exit`` (the
+    with ``exit_fn(WATCHDOG_EXIT_SAVE)``. With the lock but ``trained()`` False (no
+    step has finished: the start-up overran the deadline), no save:
+    ``exit_fn(WATCHDOG_EXIT_NO_STEP)``. ``exit_fn`` defaults to ``os._exit`` (the
     training thread may be blocked, so a normal exit could wait on it forever).
     """
 
@@ -360,11 +367,13 @@ class BudgetWatchdog:
         save_timeout_s: float = 300.0,
         exit_fn: Callable[[int], object] | None = None,
         clock: Callable[[], float] = time.time,
+        trained: Callable[[], bool] | None = None,
     ) -> None:
-        """Arm (call :meth:`start` to run the thread)."""
+        """Arm (call :meth:`start` to run the thread); ``trained`` None: always True."""
         self.fire_at = fire_at
         self.step_lock = step_lock
         self.save = save
+        self.trained = trained if trained is not None else lambda: True
         self.lock_timeout_s = lock_timeout_s
         self.save_timeout_s = save_timeout_s
         self.exit_fn = exit_fn if exit_fn is not None else os._exit
@@ -428,6 +437,14 @@ class BudgetWatchdog:
         if self._disarmed.is_set():
             # The loop stopped by itself meanwhile (it saves its own checkpoint).
             self.step_lock.release()
+            return
+        if not self.trained():
+            log.error(
+                "time budget watchdog: no training step finished before the deadline "
+                "(the start-up overran the budget): exiting with code %d, no checkpoint",
+                WATCHDOG_EXIT_NO_STEP,
+            )
+            self._exit(WATCHDOG_EXIT_NO_STEP)
             return
         timer = threading.Timer(self.save_timeout_s, self._save_timed_out)
         timer.daemon = True
@@ -815,6 +832,8 @@ class TimeBudgetCallback(Callback):
                 self._watchdog_save,
                 lock_timeout_s=self.watchdog_lock_timeout_s,
                 save_timeout_s=self.watchdog_save_timeout_s,
+                # A step finished in this process (_post_step sets _t0, under the lock).
+                trained=lambda: self._t0 is not None,
             )
             self._watchdog.start()
             log.info(

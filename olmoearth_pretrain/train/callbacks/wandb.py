@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,12 @@ from olmoearth_pretrain.data.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The longest the end of a run waits for a background W&B init (on_error, close) and for
+# the deferred Beaker calls (post_train). These run after the time budget's watchdogs
+# are off, within its reserve (FR_RESERVE_S, as low as 45 s), so a hung network call
+# must not hold the job: past this the wait is logged and skipped.
+END_OF_RUN_WAIT_S = 10.0
 
 
 def get_sample_data_for_histogram(
@@ -107,11 +114,19 @@ class OlmoEarthWandBCallback(WandBCallback):
         if not self._init_ok():
             raise RuntimeError("background W&B init failed") from self._init_error
 
-    def _init_ok(self) -> bool:
-        """Wait for a background init (not from its own thread); False if it failed."""
+    def _init_ok(self, timeout: float | None = None) -> bool:
+        """Wait for a background init (not from its own thread); False if it failed.
+
+        ``timeout`` (None: no limit): also False if the init is still running then.
+        """
         thread = self._init_thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            thread.join(timeout)
+            if thread.is_alive():
+                logger.warning(
+                    f"W&B init still running after {timeout:.0f}s; not finishing the run"
+                )
+                return False
         return self._init_error is None
 
     def pre_train(self) -> None:
@@ -145,12 +160,12 @@ class OlmoEarthWandBCallback(WandBCallback):
 
     def on_error(self, exc: BaseException) -> None:
         """Finish the run as failed (none to finish if a background init failed)."""
-        if self._init_ok():
+        if self._init_ok(END_OF_RUN_WAIT_S):
             super().on_error(exc)
 
     def close(self) -> None:
-        """Finish the run (none to finish if a background init failed)."""
-        if self._init_ok():
+        """Finish the run (none to finish if a background init failed or hangs)."""
+        if self._init_ok(END_OF_RUN_WAIT_S):
             super().close()
 
     def _init_run(self) -> None:
@@ -239,12 +254,16 @@ class DeferredBeakerCallback(BeakerCallback):
     reads the W&B run (the Beaker URL goes into the run's config, the run's URL into the
     Beaker description), so in the trainer's thread it would wait for the background
     init. Here it runs in its own thread (and waits there); the progress updates of
-    ``post_step`` are skipped until it is done, and ``post_train`` waits for it.
+    ``post_step`` are skipped until it is done. The description updates also run in a
+    thread of their own (one at a time), not in the trainer's bookkeeping pool, whose
+    shutdown would wait for a hung call. ``post_train`` waits up to
+    :data:`END_OF_RUN_WAIT_S` in all for pre_train and the final update, then moves on.
     """
 
     def __post_init__(self) -> None:
-        """No pre_train thread yet."""
+        """No pre_train or description-update thread yet."""
         self._pre_train_thread: threading.Thread | None = None
+        self._update_thread: threading.Thread | None = None
 
     def pre_train(self) -> None:
         """Run olmo-core's pre_train in a background thread."""
@@ -266,10 +285,40 @@ class DeferredBeakerCallback(BeakerCallback):
             super().post_step()
 
     def post_train(self) -> None:
-        """Wait for pre_train, then olmo-core's final update."""
-        if self._pre_train_thread is not None:
-            self._pre_train_thread.join()
+        """Wait for pre_train, then olmo-core's final update (bounded, see the class)."""
+        deadline = time.monotonic() + END_OF_RUN_WAIT_S
+
+        def done(thread: threading.Thread | None) -> bool:
+            if thread is not None:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            return thread is None or not thread.is_alive()
+
+        # pre_train (which ends with an update), then any update still running.
+        if not (done(self._pre_train_thread) and done(self._update_thread)):
+            logger.warning(
+                f"Beaker calls still running after {END_OF_RUN_WAIT_S:.0f}s; skipping "
+                "the final description update"
+            )
+            return
         super().post_train()
+        if not done(self._update_thread):
+            logger.warning("Beaker final description update still running; not waiting")
+
+    def _update(self) -> None:
+        """olmo-core's description update, in a daemon thread (skipped while one runs)."""
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return
+        self._update_thread = threading.Thread(
+            target=self._set_description_logged, name="beaker-update", daemon=True
+        )
+        self._update_thread.start()
+        self._last_update = time.monotonic()
+
+    def _set_description_logged(self) -> None:
+        try:
+            self._set_description()
+        except Exception:
+            logger.exception("Beaker description update failed (cosmetic, continuing)")
 
 
 HeliosWandBCallback = _deprecated_class_alias(

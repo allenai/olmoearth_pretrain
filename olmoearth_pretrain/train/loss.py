@@ -872,7 +872,9 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             )
             groups.setdefault(key, []).append(i)
 
-        def group_bound(members: list[int]) -> int | None:
+        # Quoted annotations: unquoted, this def (traced by Dynamo in the compiled glue)
+        # builds a types.UnionType that Dynamo cannot wrap, a graph break per trace.
+        def group_bound(members: "list[int]") -> "int | None":
             if max_decoded_tokens is None:
                 return None
             bounds = [max_decoded_tokens.get(modalities[i]) for i in members]

@@ -793,18 +793,45 @@ def view_settings(
     )
 
 
-# FR_* variables that change no compiled graph and no cache key (run identity, clocks,
-# watchdogs, chained segments, cache and I/O locations, the start-up options; not
-# FR_AOT_CACHE_CUSTOM_AUTOGRAD, which is in every AOTAutograd cache key): left out of
-# the mega-cache key.
+# FR_* variables that change no compiled graph and no cache key, left out of the
+# mega-cache key: run identity, clocks, watchdogs, chained segments, cache and I/O
+# locations, the start-up options (not FR_AOT_CACHE_CUSTOM_AUTOGRAD, which is in every
+# AOTAutograd cache key), and:
+# * the init options (FR_MIMETIC_INIT*, FR_PATCH_EMBED_INIT): they only write weight
+#   values when the model is built (nn.attention.mimetic_init_attention,
+#   nn.patch_whitening.whiten_patch_embeddings: in-place copies, no module, parameter
+#   or buffer added);
+# * FR_LEAN_CURRICULUM*: host-side bucket probabilities only (LeanDataLoader.draw_bucket);
+#   the train module warms up and captures every bucket whatever the mixture;
+# * FR_MUON_LR: a Python float in the optimizer's param groups, as FR_ARGS's LR below.
+# A key that is too coarse costs compile time only (torch's own content keys decide
+# every cache hit), never correctness.
 MEGA_CACHE_KEY_IGNORED = re.compile(
     r"FR_(RUN_NAME|BUDGET_S|BUDGET_WATCHDOG|JOB_START|POST_EVAL|RESERVE_S|"
     r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|CHAIN_.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
     r"AOT_CACHE_SYMBOLIC_VIEWS|CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|"
-    r"NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
+    r"NO_TORCHRUN|WANDB_.*|FAST_EXIT|MIMETIC_INIT.*|PATCH_EMBED_INIT|"
+    r"LEAN_CURRICULUM.*|MUON_LR)"
 )
-# FR_ARGS flags that change no compiled graph (the seeds).
-MEGA_CACHE_KEY_IGNORED_ARGS = re.compile(r"--(init_seed|data_loader\.seed)=\S+")
+# FR_ARGS flags that change no compiled graph: the seeds, the peak LR and the warmup.
+# The LR reaches compiled code only as a tensor (the compiled Muon update's 0-dim
+# device LR; the AdamW groups step eagerly, outside the CUDA graphs, which hold only
+# forward and backward), and the warmup only the host-side scheduler.
+MEGA_CACHE_KEY_IGNORED_ARGS = re.compile(
+    r"--(init_seed|data_loader\.seed|train_module\.optim_config\.lr|"
+    r"train_module\.scheduler\.warmup)=\S+"
+)
+
+
+def _extra_rows_without_shares(value: str) -> str:
+    """``FR_LEAN_EXTRA_ROWS`` for the mega-cache key: its sources, not their shares.
+
+    A share is the probability that a step reads that source's rows instead of its
+    bucket's (``LeanDataLoader.step_source``, host side): the bucket, its shapes and
+    its graph are the same; which sources exist (their side layers) stays in the key.
+    """
+    items = (item.strip() for item in value.split(","))
+    return ",".join(item.rpartition(":")[0] or item for item in items if item)
 
 
 def mega_cache_path() -> str | None:
@@ -813,8 +840,9 @@ def mega_cache_path() -> str | None:
     ``<FR_MEGA_CACHE>/<key>.tar``, the key a digest of what the compiled graphs depend
     on: the torch, Triton and FlashAttention-3 versions, the GPU, the source of
     ``olmoearth_pretrain`` and of these recipe scripts, and the ``FR_*`` environment
-    (without :data:`MEGA_CACHE_KEY_IGNORED`; ``FR_ARGS`` without the seeds). The parts
-    are written next to it as ``<key>.json`` (once).
+    (without :data:`MEGA_CACHE_KEY_IGNORED`; ``FR_ARGS`` without the seeds, the LR and
+    the warmup; ``FR_LEAN_EXTRA_ROWS`` without its shares). The parts are written next
+    to it as ``<key>.json`` (once).
     """
     import torch
 
@@ -838,6 +866,10 @@ def mega_cache_path() -> str | None:
     if "FR_ARGS" in env:
         env["FR_ARGS"] = " ".join(
             MEGA_CACHE_KEY_IGNORED_ARGS.sub("", env["FR_ARGS"]).split()
+        )
+    if "FR_LEAN_EXTRA_ROWS" in env:
+        env["FR_LEAN_EXTRA_ROWS"] = _extra_rows_without_shares(
+            env["FR_LEAN_EXTRA_ROWS"]
         )
     parts = {
         "torch": torch.__version__,

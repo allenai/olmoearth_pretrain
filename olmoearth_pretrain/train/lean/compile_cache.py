@@ -47,6 +47,7 @@ import io
 import logging
 import os
 import pickle
+import shutil
 import tarfile
 import tempfile
 import threading
@@ -63,6 +64,10 @@ logger = logging.getLogger(__name__)
 # The mega-cache file is a tar of the compiled artifacts and the Triton binaries.
 _ARTIFACTS_MEMBER = "artifacts.bin"
 _TRITON_PREFIX = "triton/"
+# A writer's temporary file (``.<file name>.<random>.tmp`` next to the file) older than
+# this is one whose writer was cut off (FR_FAST_EXIT's os._exit, a killed job; a write
+# takes seconds): the next start removes it.
+STALE_TEMP_S = 3600.0
 
 
 def compile_stats(top_breaks: int = 6) -> dict[str, Any]:
@@ -128,7 +133,17 @@ def allow_custom_autograd_in_aot_cache() -> None:
     functorch_config.autograd_cache_allow_custom_autograd_functions = True
 
 
-def save_aot_entries_with_symbolic_views() -> None:
+def _is_torch_2_9(patch: str) -> bool:
+    """Whether this is torch 2.9, which ``patch`` was written against (else: warn)."""
+    if torch.__version__.startswith("2.9."):
+        return True
+    logger.warning(
+        f"{patch}: written for torch 2.9, not {torch.__version__}; not patched"
+    )
+    return False
+
+
+def save_aot_entries_with_symbolic_views() -> bool:
     """Let AOTAutograd entries whose aliased outputs have symbolic views pickle.
 
     AOTAutograd records, for each output that is a view of another tensor, the view
@@ -139,13 +154,16 @@ def save_aot_entries_with_symbolic_views() -> None:
     decoder call, one per bucket). AOTAutograd never replays such a record (it rebuilds
     the output from its base instead, ``gen_alias_from_base``), so the entry is
     pickled without it: the loaded graph rebuilds that output exactly as the traced one
-    does. Idempotent.
+    does. Idempotent; returns False (and patches nothing) on a torch other than 2.9,
+    whose entry layout (``OutputAliasInfo.view_meta_sequence``) this reads.
     """
     from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
 
+    if not _is_torch_2_9("save_aot_entries_with_symbolic_views"):
+        return False
     original = AOTAutogradCache.save
     if getattr(original, "_lean_symbolic_views", False):
-        return
+        return True
 
     def save(key: str, entry: Any, remote: bool) -> Any:
         dropped = []
@@ -167,6 +185,7 @@ def save_aot_entries_with_symbolic_views() -> None:
 
     save._lean_symbolic_views = True  # type: ignore[attr-defined]
     AOTAutogradCache.save = staticmethod(save)  # type: ignore[method-assign, assignment]
+    return True
 
 
 def reuse_cached_coordesc_configs() -> bool:
@@ -177,11 +196,7 @@ def reuse_cached_coordesc_configs() -> bool:
     """
     from torch._inductor.runtime import triton_heuristics as th
 
-    if not torch.__version__.startswith("2.9."):
-        logger.warning(
-            f"reuse_cached_coordesc_configs: written for torch 2.9, not "
-            f"{torch.__version__}; not patched"
-        )
+    if not _is_torch_2_9("reuse_cached_coordesc_configs"):
         return False
     original = th.CachingAutotuner.recheck_autotune_cache
     if getattr(original, "_lean_coordesc", False):
@@ -392,9 +407,11 @@ class MegaCache:
     ``<local_dir>/triton`` and, if the file exists, ``TORCHINDUCTOR_CACHE_DIR`` at
     ``local_dir`` and unpacks the file there in a background thread; :meth:`wait` joins
     it (before the first compile). A file that cannot be read leaves the Inductor cache
-    directory as it was. :meth:`save` (once every graph of the run has compiled): writes
-    the file when it was not loaded or the run compiled a graph it lacked (in a
-    background thread, via a temporary file and an atomic rename).
+    directory as it was, and Triton's an empty one. :meth:`save` (once every graph of
+    the run has compiled): writes the file when it was not loaded or the run compiled a
+    graph it lacked (in a background thread, via a temporary file and an atomic rename;
+    mode 0644). :meth:`start_load` also removes writers' temporary files older than
+    :data:`STALE_TEMP_S`.
     """
 
     def __init__(self, path: str | Path, local_dir: str | Path | None = None) -> None:
@@ -427,6 +444,7 @@ class MegaCache:
             )
         self.triton_dir.mkdir(parents=True, exist_ok=True)
         os.environ["TRITON_CACHE_DIR"] = str(self.triton_dir)
+        self._remove_stale_temps()
         if not self.path.is_file():
             logger.info(
                 f"mega-cache: no {self.path}; compiling from "
@@ -441,6 +459,21 @@ class MegaCache:
         )
         self._thread.start()
         return True
+
+    def _remove_stale_temps(self) -> None:
+        """Remove the temporary files of writers cut off (older than STALE_TEMP_S)."""
+        now = time.time()
+        try:
+            temps = list(self.path.parent.glob(f".*{self.path.suffix}.*.tmp"))
+        except OSError:
+            return
+        for tmp in temps:
+            try:
+                if now - tmp.stat().st_mtime > STALE_TEMP_S:
+                    tmp.unlink()
+                    logger.info(f"mega-cache: removed the stale temporary file {tmp}")
+            except OSError:
+                pass  # removed by another run meanwhile
 
     def _load(self) -> None:
         start = time.monotonic()
@@ -478,9 +511,11 @@ class MegaCache:
                 os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
             else:
                 os.environ["TORCHINDUCTOR_CACHE_DIR"] = self._previous_dir
+            self._discard_partial_unpack()
             logger.warning(
                 f"mega-cache: loading {self.path} failed ({self._error!r}); compiling "
-                f"from {self._previous_dir or '(default)'}"
+                f"from {self._previous_dir or '(default)'}, Triton binaries in "
+                f"{self.triton_dir}"
             )
             return
         self.loaded = True
@@ -491,23 +526,42 @@ class MegaCache:
             f"({self._load_info}; waited {time.monotonic() - start:.1f}s for it)"
         )
 
+    def _discard_partial_unpack(self) -> None:
+        """After a failed load: Triton gets an empty directory, not a partial unpack.
+
+        An unpack cut short (e.g. a full disk) can leave a truncated binary that Triton
+        would load. The local directory is removed and Triton's recreated empty (as
+        when there is no file); if the removal left anything, a new directory is used.
+        """
+        shutil.rmtree(self.local_dir, ignore_errors=True)
+        try:
+            self.triton_dir.mkdir(parents=True)
+        except FileExistsError:
+            self.triton_dir = Path(tempfile.mkdtemp(prefix="lean_mega_triton_"))
+        os.environ["TRITON_CACHE_DIR"] = str(self.triton_dir)
+
     def save(self, force: bool = False) -> threading.Thread | None:
         """Write the file in a background thread if needed; returns the thread or None.
 
-        Needed when the file was not loaded, or the run cached something the file
-        lacked: an Inductor graph it compiled, an AOTAutograd entry it saved, a kernel
-        it tuned. (Graphs whose AOTAutograd entry never saves miss at every start and
-        add nothing.) ``force``: write anyway. Graphs that compile after this call are
-        in no file (the lean step compiles none).
+        Needed when the file was not loaded, or the run cached a graph the file lacked:
+        an Inductor graph it compiled or an AOTAutograd entry it saved. (Graphs whose
+        AOTAutograd entry never saves miss at every start and add nothing; nor do the
+        few coordinate-descent tunings that run at every start, e.g. of kernels the
+        cached-config recheck never sees: the next run tunes them again anyway.)
+        ``force``: write anyway. Graphs that compile after this call are in no file (the
+        lean step compiles none).
         """
         stats = compile_stats()
-        new = (
-            stats["fx_graph_cache"].get("miss", 0)
-            + stats["aot_autograd_cache"].get("saved", 0)
-            + stats["coordesc"].get("tuned", 0)
-        )
-        if self.loaded and not new and not force:
-            logger.info(f"mega-cache: {self.path} had every graph; not rewritten")
+        new = {
+            "fx_graph_misses": stats["fx_graph_cache"].get("miss", 0),
+            "aot_saves": stats["aot_autograd_cache"].get("saved", 0),
+            "retunings": stats["coordesc"].get("tuned", 0),
+        }
+        new_graphs = new["fx_graph_misses"] + new["aot_saves"]
+        if self.loaded and not new_graphs and not force:
+            logger.info(
+                f"mega-cache: {self.path} had every graph; not rewritten ({new})"
+            )
             return None
         result = torch.compiler.save_cache_artifacts()
         if result is None:
@@ -542,8 +596,9 @@ class MegaCache:
                     tar.addfile(member, io.BytesIO(data))
                     for kernel in kernels:
                         tar.add(self.triton_dir / kernel, f"{_TRITON_PREFIX}{kernel}")
+                os.chmod(tmp, 0o644)  # mkstemp's 0600 would hide it from other users
                 os.replace(tmp, self.path)
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001 - the run goes on without a file
                 logger.warning(f"mega-cache: writing {self.path} failed: {exc!r}")
                 if tmp is not None:
                     tmp.unlink(missing_ok=True)
@@ -551,7 +606,8 @@ class MegaCache:
             logger.info(
                 f"mega-cache: wrote {self.path} "
                 f"({self.path.stat().st_size / 2**20:.1f} MiB: {counts}, "
-                f"{len(kernels)} Triton kernels) in {time.monotonic() - start:.1f}s"
+                f"{len(kernels)} Triton kernels; {new}) in "
+                f"{time.monotonic() - start:.1f}s"
             )
 
         thread = threading.Thread(target=write, name="mega-cache-save", daemon=True)

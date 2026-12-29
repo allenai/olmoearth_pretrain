@@ -207,6 +207,16 @@ def test_watchdog_failed_or_hung_save() -> None:
     assert exit_fn.codes[0] == time_budget.WATCHDOG_EXIT_SAVE
 
 
+def test_watchdog_without_a_finished_step_exits_without_saving() -> None:
+    """No step finished (start-up past the deadline): no save, WATCHDOG_EXIT_NO_STEP."""
+    saved: list[int] = []
+    dog, exit_fn = _watchdog(lambda: saved.append(1), trained=lambda: False)
+    dog.start()
+    dog.join(5)
+    assert dog.fired and saved == []
+    assert exit_fn.codes == [time_budget.WATCHDOG_EXIT_NO_STEP]
+
+
 def test_watchdog_disarmed_never_fires() -> None:
     """Disarmed before its time: the thread ends without a save or an exit."""
     import threading
@@ -272,6 +282,18 @@ def test_callback_watchdog_in_a_hung_step(monkeypatch: pytest.MonkeyPatch) -> No
     assert callback._watchdog is not None
     callback._watchdog.join(5)
     assert saved == [] and exit_fn.codes == [time_budget.WATCHDOG_EXIT_IN_STEP]
+
+
+def test_callback_watchdog_during_the_start_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The warm-ups run past the deadline (no step yet): no step-0 save, a non-zero exit."""
+    callback, exit_fn, saved = _callback_with_watchdog(monkeypatch, 0.05, 0.05)
+    callback.trainer.global_step = 0
+    callback.pre_train()  # ... and the train module's pre_train never ends in time
+    assert callback._watchdog is not None
+    callback._watchdog.join(5)
+    assert saved == [] and exit_fn.codes == [time_budget.WATCHDOG_EXIT_NO_STEP]
 
 
 def test_callback_normal_stop_disarms(monkeypatch: pytest.MonkeyPatch) -> None:
