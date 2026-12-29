@@ -80,12 +80,30 @@ CURRENT_H5 = (
 )
 
 
+def _selected_folders(arm: str) -> list[tuple[str, int]]:
+    """Folders with a non-empty filter file for ``arm``, in ``ALL_FOLDERS`` order."""
+    return [
+        (name, n)
+        for name, n in ALL_FOLDERS
+        if Path(f"{ROOT}/arm_filters/{arm}/{name}.npy").exists()
+        and len(np.load(f"{ROOT}/arm_filters/{arm}/{name}.npy")) > 0
+    ]
+
+
 def make_select_arm(
-    arm: str, module_path: str, scale: float = 1.0, with_current: bool = False
+    arm: str,
+    module_path: str,
+    scale: float = 1.0,
+    with_current: bool = False,
+    selection_factor: int = 1,
 ) -> SimpleNamespace:
     """Builders for ``arm``; folders without a filter file, or whose file selects nothing, are left out.
 
     ``with_current`` adds the whole current pool (``CURRENT_H5``) in front of the selection folders.
+
+    ``selection_factor`` (with ``with_current``) samples the selection folders that many times per epoch
+    and the current pool once, via the dataloader's ``sub_dataset_repeat_factors`` (no instance is
+    repeated within a batch).
 
     ``scale`` stretches the schedule like ``strata2_duration_arms`` (the cosine LR reads
     ``trainer.max_steps``; warmup stays 8,000 steps).
@@ -117,11 +135,18 @@ def make_select_arm(
                     training_modalities=training_modalities,
                     filter_idx_file=f"{ROOT}/arm_filters/{arm}/{name}.npy",
                 )
-                for name, n in ALL_FOLDERS
-                if Path(f"{ROOT}/arm_filters/{arm}/{name}.npy").exists()
-                and len(np.load(f"{ROOT}/arm_filters/{arm}/{name}.npy")) > 0
+                for name, n in _selected_folders(arm)
             ]
         )
+
+    def build_dataloader_config(common):
+        config = base.build_dataloader_config(common)
+        if selection_factor > 1:
+            assert with_current, "selection_factor is relative to the current pool"
+            config.sub_dataset_repeat_factors = [1] + [selection_factor] * len(
+                _selected_folders(arm)
+            )
+        return config
 
     def run() -> None:
         strata2_arms.main(
@@ -129,7 +154,7 @@ def make_select_arm(
             model_config_builder=base.build_model_config,
             train_module_config_builder=base.build_train_module_config,
             dataset_config_builder=build_dataset_config,
-            dataloader_config_builder=base.build_dataloader_config,
+            dataloader_config_builder=build_dataloader_config,
             trainer_config_builder=build_trainer_config,
             visualize_config_builder=strata2_arms.build_visualize_config,
         )
@@ -139,7 +164,7 @@ def make_select_arm(
         build_model_config=base.build_model_config,
         build_train_module_config=base.build_train_module_config,
         build_dataset_config=build_dataset_config,
-        build_dataloader_config=base.build_dataloader_config,
+        build_dataloader_config=build_dataloader_config,
         build_trainer_config=build_trainer_config,
         run=run,
     )

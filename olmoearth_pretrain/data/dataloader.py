@@ -60,6 +60,51 @@ def _worker_ignore_sigterm(worker_id: int) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
+def block_oversampled_indices(
+    sub_sizes: list[int],
+    factors: list[int],
+    global_batch_size: int,
+    rng: np.random.Generator | None,
+) -> np.ndarray:
+    """Epoch order that samples sub-dataset ``j`` ``factors[j]`` times without repeating an instance in a batch.
+
+    The epoch is ``F = max(factors)`` blocks. Sub-dataset ``j``'s indices are permuted once, repeated
+    ``factors[j]`` times and split into ``F`` contiguous chunks of near-equal size, one per block; a chunk
+    is never longer than the sub-dataset, so it never holds an index twice. Each block is shuffled and
+    cropped to a whole number of global batches, so no batch spans two blocks and no instance appears
+    twice in a batch. Block sizes depend only on the sizes and factors, not on the shuffle.
+    """
+    assert len(sub_sizes) == len(factors) and all(f >= 1 for f in factors)
+    n_blocks = max(factors)
+    offsets = np.concatenate([[0], np.cumsum(sub_sizes)])
+    chunks: list[list[np.ndarray]] = [[] for _ in range(n_blocks)]
+    for j, (n, f) in enumerate(zip(sub_sizes, factors)):
+        perm = np.arange(offsets[j], offsets[j] + n, dtype=np.uint32)
+        if rng is not None:
+            rng.shuffle(perm)
+        for b, chunk in enumerate(np.array_split(np.tile(perm, f), n_blocks)):
+            chunks[b].append(chunk)
+    blocks = []
+    for b in range(n_blocks):
+        block = np.concatenate(chunks[b])
+        if rng is not None:
+            rng.shuffle(block)
+        blocks.append(block[: (len(block) // global_batch_size) * global_batch_size])
+    return np.concatenate(blocks)
+
+
+def block_oversampled_num_batches(
+    sub_sizes: list[int], factors: list[int], global_batch_size: int
+) -> int:
+    """Number of global batches per epoch for ``block_oversampled_indices`` (shuffle-independent)."""
+    n_blocks = max(factors)
+    block_lens = np.zeros(n_blocks, dtype=np.int64)
+    for n, f in zip(sub_sizes, factors):
+        q, r = divmod(n * f, n_blocks)
+        block_lens += q + (np.arange(n_blocks) < r)  # np.array_split sizes
+    return int((block_lens // global_batch_size).sum())
+
+
 class OlmoEarthDataLoader(DataLoaderBase):
     """OlmoEarth Pretrain dataloader.
 
@@ -94,6 +139,7 @@ class OlmoEarthDataLoader(DataLoaderBase):
         persistent_workers: bool = True,
         multiprocessing_context: str = "spawn",
         num_dataset_repeats_per_epoch: int = 1,
+        sub_dataset_repeat_factors: list[int] | None = None,
         # Dataloader-side masking
         transform: Transform | None = None,
         masking_strategy: MaskingStrategy | None = None,
@@ -158,6 +204,9 @@ class OlmoEarthDataLoader(DataLoaderBase):
             persistent_workers: Whether to keep workers alive between epochs.
             multiprocessing_context: Multiprocessing context ("spawn" or "forkserver").
             num_dataset_repeats_per_epoch: Number of times to repeat the dataset per epoch.
+            sub_dataset_repeat_factors: For a concat dataset, how many times to sample each
+                sub-dataset per epoch (see ``block_oversampled_indices``); no instance repeats
+                within a batch. Mutually exclusive with ``num_dataset_repeats_per_epoch > 1``.
             transform: Optional transform to apply in the dataloader workers.
             masking_strategy: Masking strategy to apply in the dataloader workers.
             masking_strategy_b: Optional second masking strategy for Galileo-style training.
@@ -195,6 +244,17 @@ class OlmoEarthDataLoader(DataLoaderBase):
         self.persistent_workers = persistent_workers
         self.multiprocessing_context = multiprocessing_context
         self.num_dataset_repeats_per_epoch = num_dataset_repeats_per_epoch
+        self.sub_dataset_repeat_factors = sub_dataset_repeat_factors
+        if sub_dataset_repeat_factors is not None:
+            if num_dataset_repeats_per_epoch != 1:
+                raise ValueError(
+                    "sub_dataset_repeat_factors and num_dataset_repeats_per_epoch are mutually exclusive"
+                )
+            if len(sub_dataset_repeat_factors) != len(self._sub_sizes()):
+                raise ValueError(
+                    f"{len(sub_dataset_repeat_factors)} sub_dataset_repeat_factors for "
+                    f"{len(self._sub_sizes())} sub-datasets"
+                )
 
         # Dataloader-side masking configuration
         self.transform = transform
@@ -251,9 +311,22 @@ class OlmoEarthDataLoader(DataLoaderBase):
         """The total number of unique instances in an epoch."""
         return self.total_unique_batches * self.global_batch_size
 
+    def _sub_sizes(self) -> list[int]:
+        """Sizes of the concatenated sub-datasets (a plain dataset counts as one)."""
+        datasets = getattr(self.dataset, "datasets", None)
+        return (
+            [len(d) for d in datasets] if datasets is not None else [len(self.dataset)]
+        )
+
     @property
     def total_batches(self) -> int:
         """The total number of batches in an epoch."""
+        if self.sub_dataset_repeat_factors is not None:
+            return block_oversampled_num_batches(
+                self._sub_sizes(),
+                self.sub_dataset_repeat_factors,
+                self.global_batch_size,
+            )
         return self.total_unique_batches * self.num_dataset_repeats_per_epoch
 
     @property
@@ -284,6 +357,15 @@ class OlmoEarthDataLoader(DataLoaderBase):
         if self.shuffle:
             # Deterministically shuffle based on epoch and seed
             rng = get_rng(self.seed + self.epoch)  # type: ignore
+        if self.sub_dataset_repeat_factors is not None:
+            indices = block_oversampled_indices(
+                self._sub_sizes(),
+                self.sub_dataset_repeat_factors,
+                self.global_batch_size,
+                rng,
+            )
+            assert len(indices) == self.total_size
+            return indices
         indices_list = []
         for _ in range(self.num_dataset_repeats_per_epoch):
             indices = np.arange(len(self.dataset), dtype=np.uint32)
@@ -839,6 +921,7 @@ class OlmoEarthDataLoaderConfig(Config):
     target_device_type: str | None = None
     drop_last: bool = True
     num_dataset_repeats_per_epoch: int = 1
+    sub_dataset_repeat_factors: list[int] | None = None
     # New fields for dataloader-side masking
     transform_config: TransformConfig | None = None
     masking_config: MaskingConfig | None = None
@@ -926,6 +1009,7 @@ class OlmoEarthDataLoaderConfig(Config):
             max_timesteps=self.max_timesteps,
             tile_size=self.tile_size,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
+            sub_dataset_repeat_factors=self.sub_dataset_repeat_factors,
             transform=transform,
             masking_strategy=masking_strategy,
             masking_strategy_b=masking_strategy_b,
