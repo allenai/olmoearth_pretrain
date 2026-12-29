@@ -39,6 +39,26 @@ the one switch between the 2,000-sample pilot and the final H5.
 samples (exactly one labelled ``open_set`` pixel) so the pixel is inside the crop, the
 crop position otherwise uniform; dense-label samples are cropped as before.
 
+Wave 4 (R13-R16, favyen 2026-12-29), each R6 + one change; every new Arm field defaults
+to the earlier arms' value, so their configs are unchanged:
+
+* ``Arm.feature_distill`` (R13): location-token feature distillation on the unmasked
+  imagery to a frozen copy of an ``INIT_WEIGHTS`` model (the release), weight
+  ``feature_distill_weight`` (train module ``feature_distill_*``).
+* ``Arm.head_loss_weight`` / ``softmax_scope`` / ``dataset_balance`` (R14): run O's head
+  (loss weight 0.1, one canonical softmax with O's curated exclusions, every labeled
+  sample equal) instead of the md head (1.0, per-dataset softmax, tau-0.5 dataset
+  temperature). Applied to both heads; the 128-d student head is detached from the
+  encoder, so only the 768-d head changes the backbone (O had no student head).
+* ``Arm.head_projector_hidden`` (R15): a 2-layer MLP projector (768 -> H -> 768, GELU)
+  on the location tokens before the 768-d head's per-pixel decode (student head as is).
+* ``lineage="e"`` (R16): continue from E (``ft_eff_E_mixtgt`` step 667200; FT-best
+  backbone) with E's own architecture and SSL objective: the release model with a
+  4-layer AttentionPooler, plus the EMA target encoder and the decoder's aux output
+  head (mixed target: frozen-projection + EMA-encoder targets, weight 1.0 each, EMA
+  decay 0.999 -> 1.0 over the run), patch-grid MIM targets (no pixel targets), and one
+  location query per token (no location-query budget), as E's own config.
+
 Each arm script (``md_r*.py``) calls :func:`run` with its :class:`Arm`.
 """
 
@@ -146,6 +166,8 @@ INIT_DIR = "/weka/dfive-default/favyen/ftmodel/md_train_init"
 INIT_WEIGHTS = {
     "release": f"{INIT_DIR}/release_v13_step667200/weights.pth",
     "large": f"{INIT_DIR}/large_v13_step667200/weights.pth",
+    # favyen/ft_eff_E_mixtgt/step667200 (EMA target encoder included), same converter.
+    "e": f"{INIT_DIR}/e_mixtgt_step667200/weights.pth",
 }
 NEW_HEAD_PREFIXES = ["open_set_head.", "open_set_student_head."]
 # Large: the student grows from [128, 64] to [768, 128] (new Linear + LayerNorm and new
@@ -163,13 +185,32 @@ STUDENT_HEAD_DIM = 128
 LARGE_RANK_MICROBATCH = 32
 LARGE_SIZE = dict(width=1024, encoder_depth=24, num_heads=16, decoder_depth=4)
 LARGE_STUDENT_DIMS = [768, 128]
+# Run O's head (R14): rc_pixsup_openset.py's SUP_LOSS_WEIGHT and its head defaults.
+O_HEAD = dict(
+    head_loss_weight=O.SUP_LOSS_WEIGHT,
+    softmax_scope="canonical",
+    dataset_balance="sample",
+)
+# R15 projector width.
+PROJECTOR_HIDDEN = 2048
+# R13 feature-distillation weight. At step 0 the student equals the teacher (1 - cos is
+# only the train-mode drop-path / band-dropout gap), so the weight is sized on the drift
+# R6 reaches without distillation: 1 - cos(R6, release) of the 768-d location tokens on
+# the bank-50 pixels is 0.40 at 25k and 0.43 at 150k (S/train_w4/bin/drift_bank50.py),
+# so 10 x 0.4 = 4 is the order of the SSL loss (~5 at step 0). Details: S/train_w4/README.md.
+FEATURE_DISTILL_WEIGHT = 10.0
+# E (R16): mixed_target.py's settings on top of the release model.
+E_POOLER_DEPTH = 4
+E_EMA_TARGET_DECAY = (0.999, 1.0)
+E_EMA_TARGET_LOSS_WEIGHT = 1.0
+E_PEAK_LR = 1e-4
 
 
 @dataclass
 class Arm:
     """One wave-1 arm (see the module docstring)."""
 
-    lineage: str  # "release" (512 location queries) or "m" (M/O: 4096)
+    lineage: str  # "release" (512 location queries), "m" (M/O: 4096) or "e" (E)
     keep_list: str  # "k50" or "kall"
     steps: int
     save_interval: int
@@ -183,6 +224,13 @@ class Arm:
     warmup: int = 8000
     gea17: bool = False  # add the GEA-17 H5 (see the module docstring)
     point_label_crop: bool = False  # crop point-label samples around their pixel
+    # Wave 4 (defaults = the md head and no distillation, as R1-R12).
+    head_loss_weight: float = 1.0
+    softmax_scope: str = "dataset"
+    dataset_balance: str = "dataset_temperature"
+    head_projector_hidden: int | None = None  # 768-d head only
+    feature_distill: str | None = None  # key of INIT_WEIGHTS: the frozen teacher
+    feature_distill_weight: float = FEATURE_DISTILL_WEIGHT
     extra: dict = field(default_factory=dict)
 
 
@@ -241,6 +289,39 @@ ARMS = {
             "point_label_crop": True,
         }
     ),
+    # Wave 4: R6 + feature distillation to the frozen release encoder.
+    "r13": Arm(
+        **{
+            **CONTINUATION,
+            "masked_weight": 1.0,
+            "unmasked_weight": 0.0,
+            "feature_distill": "release",
+        }
+    ),
+    # Wave 4: R6 with run O's head (0.1, one canonical softmax, sample balancing).
+    "r14": Arm(
+        **{**CONTINUATION, "masked_weight": 1.0, "unmasked_weight": 0.0, **O_HEAD}
+    ),
+    # Wave 4: R6 with an MLP projector before the 768-d head.
+    "r15": Arm(
+        **{
+            **CONTINUATION,
+            "masked_weight": 1.0,
+            "unmasked_weight": 0.0,
+            "head_projector_hidden": PROJECTOR_HIDDEN,
+        }
+    ),
+    # Wave 4: the R6 recipe continued from E (E's architecture and mixed target).
+    "r16": Arm(
+        **{
+            **CONTINUATION,
+            "lineage": "e",
+            "masked_weight": 1.0,
+            "unmasked_weight": 0.0,
+            "init": "e",
+            "lr": 0.3 * E_PEAK_LR,
+        }
+    ),
 }
 
 # Imagery the encoder sees (the masked view's encoder inputs): every training modality
@@ -278,7 +359,23 @@ def build_common_components(script, cmd, run_name, cluster, overrides):
     return O.build_common_components(script, cmd, run_name, cluster, overrides)
 
 
-def _head_config(arm: Arm) -> OpenSetPixelHeadConfig:
+def _head_config(arm: Arm, student: bool = False) -> OpenSetPixelHeadConfig:
+    config = _md_head_config(arm)
+    if arm.head_loss_weight != 1.0:
+        config.loss_weight = arm.head_loss_weight
+    if arm.softmax_scope != "dataset" or arm.dataset_balance != "dataset_temperature":
+        config.softmax_scope = arm.softmax_scope
+        config.dataset_balance = arm.dataset_balance
+        if arm.dataset_balance == "sample":
+            # As O: no per-slug counts (balance_temperature stays at its default).
+            config.dataset_counts_path = None
+            config.dataset_counts_sha256 = None
+    if arm.head_projector_hidden is not None and not student:
+        config.projector_hidden_dim = arm.head_projector_hidden
+    return config
+
+
+def _md_head_config(arm: Arm) -> OpenSetPixelHeadConfig:
     counts_path = KEEP_LISTS[arm.keep_list][1]
     if arm.gea17:
         assert arm.keep_list == "k50", "GEA-17 counts are built on top of K50"
@@ -347,14 +444,26 @@ def _resize_large(config: LatentMIMConfig) -> LatentMIMConfig:
     return config
 
 
+def _e_model(config: LatentMIMConfig) -> LatentMIMConfig:
+    """The release model as E (``mixed_target.py``): 4-layer pooler, EMA target + aux head."""
+    pooler = config.encoder_config.attention_pooler_config
+    assert pooler is not None
+    pooler.pooler_depth = E_POOLER_DEPTH
+    config.ema_target_encoder = True
+    config.decoder_config.aux_output_head = True
+    return config
+
+
 def build_model_config(common: CommonComponents) -> LatentMIMConfig:
     """Release model (M's for lineage m; Large-sized for R3) + open-set + student heads."""
     arm = _arm()
     config = _release_build_model_config(O._imagery_common(common))
     if arm.large:
         config = _resize_large(config)
+    if arm.lineage == "e":
+        config = _e_model(config)
     config.open_set_head_config = _head_config(arm)
-    config.open_set_student_head_config = _head_config(arm)
+    config.open_set_student_head_config = _head_config(arm, student=True)
     config.open_set_student_dim = STUDENT_HEAD_DIM
     return config
 
@@ -388,6 +497,18 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
             allow += LARGE_NEW_STUDENT_PREFIXES
             config.init_weights_ignore = list(LARGE_NEW_STUDENT_PREFIXES)
         config.init_weights_allow_missing = allow
+    if arm.lineage == "e":
+        # E's SSL objective: patch-grid targets (the EMA target does not support
+        # pixel targets) + the EMA-encoder target on the encoder input modalities.
+        config.pixel_targets = False
+        config.ema_target_decay = E_EMA_TARGET_DECAY
+        config.ema_target_loss_weight = E_EMA_TARGET_LOSS_WEIGHT
+        config.ema_target_modalities = list(UNMASKED_MODALITIES)
+    if arm.feature_distill is not None:
+        config.feature_distill_checkpoint = str(
+            Path(INIT_WEIGHTS[arm.feature_distill]).parent
+        )
+        config.feature_distill_weight = arm.feature_distill_weight
     for k, v in arm.extra.items():
         setattr(config, k, v)
     return config
@@ -399,8 +520,11 @@ def build_dataloader_config(common: CommonComponents) -> OlmoEarthDataLoaderConf
     if arm.lineage == "m":
         config = rc_pixsup.build_dataloader_config(common)
     else:
-        assert arm.lineage == "release"
+        assert arm.lineage in ("release", "e")
         config = _release_build_dataloader_config(common)
+        if arm.lineage == "e":
+            # E: one location query per token (no budget, no drawn query size).
+            config.max_location_queries = None
     config.masking_config.strategy_config["only_decode_modalities"] = O._only_decode()
     return config
 

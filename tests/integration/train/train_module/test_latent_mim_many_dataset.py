@@ -355,3 +355,118 @@ def test_init_weights_continuation(tmp_path: Path, set_random_seeds: None) -> No
         tm.model.encoder.blocks[0].attn.q.weight,
         old.encoder.blocks[0].attn.q.weight,
     )
+
+
+def _save_teacher(model_config: LatentMIMConfig, model, path: Path) -> str:
+    """A checkpoint dir (config.json + weights.pth) as the converter writes it."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(
+        json.dumps({"model": model_config.as_config_dict()})
+    )
+    torch.save(model.state_dict(), path / "weights.pth")
+    return str(path)
+
+
+def test_feature_distill(tmp_path: Path, set_random_seeds: None) -> None:
+    """R13: 1 - cos to a frozen teacher on the unmasked view; zero at the teacher's weights."""
+    cfg = _model_config(tmp_path)
+    model = cfg.build()
+    teacher_dir = _save_teacher(cfg, model, tmp_path / "teacher")
+    tm = _train_module(
+        model, open_set_masked_weight=1.0, feature_distill_checkpoint=teacher_dir,
+        feature_distill_weight=3.0,
+    )
+    teacher = tm.feature_distill_teacher
+    assert teacher is not None and not teacher.training
+    assert all(not p.requires_grad for p in teacher.parameters())
+    # The teacher is not part of the model (never trained or checkpointed).
+    model_params = {id(p) for p in model.parameters()}
+    assert not any(id(p) in model_params for p in teacher.parameters())
+    assert tm.unmasked_view_active() and not tm.open_set_unmasked_active()
+    model.eval()  # same weights, no dropout: student == teacher
+    batch = _batch()
+    loss, metrics = tm.unmasked_open_set_forward(batch, 2, 1)
+    assert float(loss) == pytest.approx(0.0, abs=1e-5)
+    assert float(metrics["feature_distill/cos"]) == pytest.approx(1.0, abs=1e-5)
+    assert "open_set_unmasked/ce" not in metrics
+    # Move the student away: the loss is 3 x mean(1 - cos) and reaches the encoder.
+    with torch.no_grad():
+        for p in model.encoder.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    model.zero_grad()
+    loss, metrics = tm.unmasked_open_set_forward(batch, 2, 1)
+    x = restrict_modalities(batch.unmask(), MODALITIES)
+    s = model.encoder(x, patch_size=2, location_query_patch_size=1)["location_tokens"]
+    t = teacher(x, patch_size=2, location_query_patch_size=1)["location_tokens"]
+    want = (1 - torch.nn.functional.cosine_similarity(s, t, dim=-1)).mean()
+    torch.testing.assert_close(loss, 3.0 * want)
+    torch.testing.assert_close(metrics["feature_distill/loss"], want.detach())
+    loss.backward()
+    assert _encoder_grad(model) > 0
+    assert all(p.grad is None for p in teacher.parameters())
+
+
+def test_feature_distill_chunked_and_train_batch(
+    tmp_path: Path, set_random_seeds: None
+) -> None:
+    """Chunked == unchunked; train_batch logs the distill metrics next to the head's."""
+    cfg = _model_config(tmp_path)
+    model = cfg.build()
+    teacher_dir = _save_teacher(cfg, model, tmp_path / "teacher")
+    with torch.no_grad():
+        for p in model.encoder.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    model.eval()
+    batch = _batch()
+    results = []
+    for chunk_tokens in (None, 16):
+        tm = _train_module(
+            model,
+            feature_distill_checkpoint=teacher_dir,
+            max_forward_unmasked_spatial_tokens=chunk_tokens,
+        )
+        model.zero_grad()
+        loss, metrics = tm.unmasked_open_set_forward(batch, 2, 1)
+        loss.backward()
+        grad = model.encoder.blocks[0].attn.q.weight.grad.clone()
+        results.append((loss.detach(), grad, float(metrics["feature_distill/chunks"])))
+    assert results[0][2] == 1 and results[1][2] == 4
+    torch.testing.assert_close(results[0][0], results[1][0])
+    torch.testing.assert_close(results[0][1], results[1][1], rtol=1e-4, atol=1e-6)
+    with patch("olmoearth_pretrain.train.train_module.train_module.build_world_mesh"):
+        tm = _train_module(
+            _model_config(tmp_path).build(),
+            open_set_masked_weight=1.0,
+            feature_distill_checkpoint=teacher_dir,
+        )
+        trainer = _attach(tm)
+        tm.train_batch((2, _batch(), 1))
+    m = trainer.metrics
+    assert "feature_distill/loss" in m and "feature_distill/cos" in m
+    assert "open_set/ce" in m and "open_set_unmasked/ce" not in m
+    assert any("+feature_distill" in k for k in m)
+
+
+def test_head_projector(tmp_path: Path, set_random_seeds: None) -> None:
+    """R15: the MLP projector is opt-in; off = the same state dict as before."""
+    plain = _head_config(tmp_path).build(embedding_dim=16, max_patch_size=8)
+    assert plain.projector is None
+    assert not any(k.startswith("projector") for k in plain.state_dict())
+    cfg = _head_config(tmp_path)
+    cfg.projector_hidden_dim = 32
+    head = cfg.build(embedding_dim=16, max_patch_size=8)
+    assert head.projector is not None
+    assert head.projector[0].weight.shape == (32, 16)
+    assert head.projector[2].weight.shape == (16, 32)
+    assert set(head.state_dict()) - set(plain.state_dict()) == {
+        "projector.0.weight",
+        "projector.0.bias",
+        "projector.2.weight",
+        "projector.2.bias",
+    }
+    tokens = torch.randn(4, 4, 4, 16, requires_grad=True)
+    loss, metrics = head(tokens, _batch().unmask())
+    loss.backward()
+    assert head.projector[0].weight.grad.abs().sum() > 0
+    assert tokens.grad is not None and tokens.grad.abs().sum() > 0
+    assert "open_set/ce_sum" in metrics

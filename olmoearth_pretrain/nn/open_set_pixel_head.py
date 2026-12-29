@@ -44,6 +44,12 @@ Many-dataset options (card t-98gx9j, ``favyen/20261224-md-train``), both off by 
   sample-level weighting in the head loss, which emulates drawing datasets with
   probability ``~ n_d ** tau`` for this loss only (the sampler is unchanged).
 
+Projector (``projector_hidden_dim``, off by default; arm R15): a 2-layer MLP
+(``Linear(D, H)`` -> GELU -> ``Linear(H, D)``) applied to every location token before the
+per-pixel decode, so the head reads a learned non-linear map of the tokens instead of the
+tokens themselves (as the projection heads of contrastive SSL). Off = no projector
+parameters at all (existing checkpoints and configs unchanged).
+
 Monitoring (``new_class_min_global_id``, off by default): also log the CE / accuracy
 restricted to targets with global id >= that threshold, e.g. the classes appended for
 the GEA-17 bank extension (arm R10), as ``<prefix>/new_ce`` (unweighted per-sample CE)
@@ -267,6 +273,8 @@ class OpenSetPixelHeadConfig(Config):
         dataset_counts_sha256: Expected sha256 of that file.
         new_class_min_global_id: If set, also log ``new_ce`` / ``new_acc`` over the
             targets with global id >= this (metrics only).
+        projector_hidden_dim: If set, a 2-layer MLP projector (``D -> H -> D``,
+            GELU) on the location tokens before the per-pixel decode.
     """
 
     pixel_embedding_dim: int = 256
@@ -286,6 +294,7 @@ class OpenSetPixelHeadConfig(Config):
     dataset_counts_path: str | None = None
     dataset_counts_sha256: str | None = None
     new_class_min_global_id: int | None = None
+    projector_hidden_dim: int | None = None
 
     def validate(self) -> None:
         """Both curated files or neither; known scope / balance modes."""
@@ -350,6 +359,7 @@ class OpenSetPixelHeadConfig(Config):
             class_balance_weight=class_weight,
             reg_balance_weight=reg_weight,
             new_class_min_global_id=self.new_class_min_global_id,
+            projector_hidden_dim=self.projector_hidden_dim,
         )
 
 
@@ -406,6 +416,7 @@ class OpenSetPixelHead(nn.Module):
         class_balance_weight: Tensor | None = None,
         reg_balance_weight: Tensor | None = None,
         new_class_min_global_id: int | None = None,
+        projector_hidden_dim: int | None = None,
     ) -> None:
         """Initialize the head (see :class:`OpenSetPixelHeadConfig`).
 
@@ -413,9 +424,19 @@ class OpenSetPixelHead(nn.Module):
         ``pooled_groups`` ``[G]``) switches to the per-dataset softmax scope;
         ``class_balance_weight`` (``[num_global]``) / ``reg_balance_weight``
         (``[num_reg]``) to dataset-temperature loss weights;
-        ``new_class_min_global_id`` adds the ``new_ce`` / ``new_acc`` metrics.
+        ``new_class_min_global_id`` adds the ``new_ce`` / ``new_acc`` metrics;
+        ``projector_hidden_dim`` adds the MLP projector on the location tokens.
         """
         super().__init__()
+        # None (no parameters) unless requested: the state dict of a head without
+        # the projector is unchanged.
+        self.projector: nn.Sequential | None = None
+        if projector_hidden_dim is not None:
+            self.projector = nn.Sequential(
+                nn.Linear(embedding_dim, projector_hidden_dim),
+                nn.GELU(),
+                nn.Linear(projector_hidden_dim, embedding_dim),
+            )
         self.new_class_min_global_id = new_class_min_global_id
         self.max_patch_size = max_patch_size
         self.pixel_embedding_dim = pixel_embedding_dim
@@ -700,6 +721,8 @@ class OpenSetPixelHead(nn.Module):
         cls = cls.masked_fill(unusable, -1)
         reg_ds = reg_ds.masked_fill(unusable, -1)
         k_h, k_w = h // n_h, w // n_w
+        if self.projector is not None:
+            location_tokens = self.projector(location_tokens)
         # Embeddings of only the drawn pixels (under the caller's autocast).
         if open_set is not None:
             cls_pix, cls_keep = self.sample_pixels(cls, self.num_canonical)

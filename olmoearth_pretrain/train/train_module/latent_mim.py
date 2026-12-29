@@ -129,6 +129,18 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
         open_set_student_coupled: If True, the student head reads the student applied
             to the NON-detached location tokens, so its gradient reaches the pooler
             and the encoder (the distillation loss still reads the detached student).
+        feature_distill_checkpoint: If set, location-token feature distillation to a
+            FROZEN teacher encoder loaded from this checkpoint directory (config.json +
+            weights.pth or model_and_optim/; e.g. the release model the run starts
+            from). Every step, the online encoder encodes the UNMASKED imagery of
+            ``open_set_unmasked_modalities`` (the unmasked view's forward path, shared
+            with the unmasked open-set head when that is on too) and its location
+            tokens are pulled towards the teacher's tokens of the same input (teacher
+            in eval mode, no grad, same patch size / location-query patch size):
+            loss = mean over tokens of ``1 - cos(student, teacher)``, in fp32. The
+            teacher is kept out of the model (never trained, wrapped or checkpointed;
+            reloaded on resume).
+        feature_distill_weight: Weight on that loss.
     """
 
     loss_config: LossConfig = field(
@@ -167,6 +179,8 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     max_forward_unmasked_tokens: int | None = None
     open_set_student_weight: float = 1.0
     open_set_student_coupled: bool = False
+    feature_distill_checkpoint: str | None = None
+    feature_distill_weight: float = 1.0
 
     def build(
         self,
@@ -320,6 +334,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         max_forward_unmasked_tokens: int | None = None,
         open_set_student_weight: float = 1.0,
         open_set_student_coupled: bool = False,
+        feature_distill_checkpoint: str | None = None,
+        feature_distill_weight: float = 1.0,
         init_weights_path: str | None = None,
         init_weights_allow_missing: list[str] | None = None,
         init_weights_ignore: list[str] | None = None,
@@ -380,6 +396,9 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             max_forward_unmasked_tokens: Unmasked-view chunking rule (encoder tokens).
             open_set_student_weight: Relative weight of the student open-set head.
             open_set_student_coupled: Student head gradient reaches the encoder.
+            feature_distill_checkpoint: Frozen teacher for location-token feature
+                distillation on the unmasked view (see the config).
+            feature_distill_weight: Weight on the feature-distillation loss.
             init_weights_path: Optional ``weights.pth`` to initialize the model from.
             init_weights_allow_missing: Prefixes that may be absent from it.
             init_weights_ignore: Prefixes of it that are not loaded.
@@ -452,6 +471,21 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             getattr(self.model, "open_set_student_head", None) is None
         ):
             raise ValueError("open_set_student_coupled needs open_set_student_head")
+        # Feature distillation (plain attribute, like the fine-patch teacher below).
+        self.feature_distill_teacher: torch.nn.Module | None = None
+        self.feature_distill_weight = feature_distill_weight
+        if feature_distill_checkpoint is not None:
+            if not open_set_unmasked_modalities:
+                raise ValueError(
+                    "feature distillation needs open_set_unmasked_modalities"
+                )
+            self.feature_distill_teacher = load_frozen_teacher_encoder(
+                feature_distill_checkpoint, self.device
+            )
+            logger.info(
+                f"Loaded feature-distillation teacher from {feature_distill_checkpoint}"
+            )
+            self.total_loss_name = f"{self.total_loss_name}+feature_distill"
         if self.model.location_token_distillation_head is not None:
             self.total_loss_name = f"{self.total_loss_name}+student"
         self.pixel_targets = pixel_targets
@@ -581,7 +615,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 )
                 masked_batch = microbatch_masked.to_device(self.device)
 
-                if self.open_set_unmasked_active():
+                if self.unmasked_view_active():
                     # Its own forward + backward first: the unmasked graph is freed
                     # before the masked forward builds its own (peak = max, not sum).
                     unmasked_loss, unmasked_metrics = self.unmasked_open_set_forward(
@@ -868,6 +902,50 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         step = trainer.global_step if trainer is not None else 0
         return step >= self.open_set_unmasked_start_step
 
+    def unmasked_view_active(self) -> bool:
+        """Whether this step runs the unmasked view (open-set head and/or distill)."""
+        return (
+            self.open_set_unmasked_active() or self.feature_distill_teacher is not None
+        )
+
+    def feature_distill_teacher_forward(
+        self,
+        chunks: list[MaskedOlmoEarthSample],
+        patch_size: int,
+        location_query_patch_size: int | None,
+    ) -> torch.Tensor:
+        """The frozen teacher's location tokens of the unmasked view (no grad).
+
+        Run chunk by chunk (the student's chunks), concatenated along the batch.
+        """
+        teacher = self.feature_distill_teacher
+        assert teacher is not None
+        outs = []
+        with torch.no_grad():
+            for x in chunks:
+                out = teacher(
+                    x,
+                    patch_size=patch_size,
+                    location_query_patch_size=location_query_patch_size,
+                )
+                outs.append(out["location_tokens"])
+        return torch.cat(outs, dim=0)
+
+    @staticmethod
+    def feature_distill_loss(
+        student: torch.Tensor, teacher: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mean over tokens of ``1 - cos`` (fp32) and the mean cosine (detached)."""
+        if student.shape != teacher.shape:
+            raise ValueError(
+                f"student tokens {tuple(student.shape)} != teacher "
+                f"{tuple(teacher.shape)}"
+            )
+        cos = torch.nn.functional.cosine_similarity(
+            student.float(), teacher.float(), dim=-1
+        )
+        return (1.0 - cos).mean(), cos.mean().detach()
+
     def open_set_losses(
         self,
         tokens: torch.Tensor,
@@ -934,15 +1012,18 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         patch_size: int,
         location_query_patch_size: int | None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Weighted open-set loss(es) on an online encoder forward of the unmasked imagery.
+        """Weighted unmasked-view loss(es) on an online encoder forward of the unmasked imagery.
 
         The encoder sees every non-missing token of ``open_set_unmasked_modalities``
         (no masking, same crop / patch size / location-query patch size as the masked
-        view); its location tokens (and student) feed the open-set head(s). The SSL
-        losses never see this view. Large microbatches run in chunks (activation
-        recompute, as the masked view).
+        view); its location tokens (and student) feed the open-set head(s) when the
+        unmasked open-set view is active, and the feature-distillation loss when a
+        teacher is set. The SSL losses never see this view. Large microbatches run in
+        chunks (activation recompute, as the masked view).
         """
         assert self.open_set_unmasked_modalities is not None
+        open_set_on = self.open_set_unmasked_active()
+        distill_on = self.feature_distill_teacher is not None
         unmasked = batch.unmask()
         encoder_input = restrict_modalities(unmasked, self.open_set_unmasked_modalities)
         encoder = self.model.encoder
@@ -959,11 +1040,20 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             num_chunks = self.num_unmasked_forward_chunks(
                 encoder_input, patch_size, location_query_patch_size
             )
+            chunks = [encoder_input]
+            if num_chunks > 1:
+                chunk_size = -(-batch.batch_size // num_chunks)
+                chunks = split_masked_batch(encoder_input, chunk_size)
+            # The teacher runs first, so its activations are freed before the
+            # student's graph is built.
+            teacher_tokens = None
+            if distill_on:
+                teacher_tokens = self.feature_distill_teacher_forward(
+                    chunks, patch_size, location_query_patch_size
+                )
             if num_chunks == 1:
                 tokens, student_tokens = run(encoder_input)
             else:
-                chunk_size = -(-batch.batch_size // num_chunks)
-                chunks = split_masked_batch(encoder_input, chunk_size)
                 logger.info(
                     f"Chunked unmasked forward: {len(chunks)} chunks of <= {chunk_size}"
                 )
@@ -975,21 +1065,35 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         self.weight_caster.collect_grads if self.weight_caster else None
                     ),
                 )
-            # Labels (and the change-sample rule) come from the unmasked sample.
-            loss, metrics = self.open_set_losses(
-                tokens,
-                student_tokens,
-                unmasked,
-                self.open_set_unmasked_weight,
-                "open_set_unmasked",
+            metrics: dict[str, Any] = {}
+            loss = torch.zeros((), device=tokens.device)
+            if open_set_on:
+                # Labels (and the change-sample rule) come from the unmasked sample.
+                loss, metrics = self.open_set_losses(
+                    tokens,
+                    student_tokens,
+                    unmasked,
+                    self.open_set_unmasked_weight,
+                    "open_set_unmasked",
+                )
+            if teacher_tokens is not None:
+                with torch.autocast(torch.device(self.device).type, enabled=False):
+                    fd_loss, fd_cos = self.feature_distill_loss(tokens, teacher_tokens)
+                    loss = loss + self.feature_distill_weight * fd_loss
+                metrics["feature_distill/loss"] = fd_loss.detach()
+                metrics["feature_distill/cos"] = fd_cos
+        if open_set_on:
+            metrics["open_set_unmasked/chunks"] = torch.tensor(
+                float(num_chunks), device=self.device
             )
-        metrics["open_set_unmasked/chunks"] = torch.tensor(
-            float(num_chunks), device=self.device
-        )
-        metrics["open_set_unmasked/tokens"] = torch.tensor(
-            float(unmasked_encoder_tokens(encoder_input, patch_size)),
-            device=self.device,
-        )
+            metrics["open_set_unmasked/tokens"] = torch.tensor(
+                float(unmasked_encoder_tokens(encoder_input, patch_size)),
+                device=self.device,
+            )
+        if distill_on:
+            metrics["feature_distill/chunks"] = torch.tensor(
+                float(num_chunks), device=self.device
+            )
         return loss, metrics
 
     def model_forward(
