@@ -12,6 +12,9 @@ are left out (the compact sets hold no ``MISSING_VALUE`` pixel inside a present
 timestep, so every accumulated pixel-month is valid). Writes
 :func:`olmoearth_pretrain.nn.patch_whitening.save_stats` output.
 
+``FR_LEAN_EXTRA_ROWS`` (as in training): the steps read those sets' rows at the
+training shares (``lean_common.build_dataloader_config``; recorded in the metadata).
+
 ``--no-band-dropout``: skip the band dropout, i.e. the statistics of the inputs as the
 frozen target projection sees them (it runs in eval mode, so never drops bands). Use
 these for target whitening (``FR_PATCH_WHITEN=target``): statistics built with the
@@ -177,6 +180,7 @@ def main() -> None:
         "compact_dir": lc.COMPACT_DIR,
         "compact_dir_wide": lc.COMPACT_DIR_WIDE,
         "preset": a.preset,
+        "extra_rows": os.environ.get("FR_LEAN_EXTRA_ROWS", ""),
         "steps": a.steps,
         "batch": a.batch,
         "seed": a.seed,

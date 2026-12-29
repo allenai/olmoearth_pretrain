@@ -2,7 +2,7 @@
 
 import logging
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -17,6 +17,7 @@ from torch.distributed.fsdp import (
 
 from olmoearth_pretrain.config import Config
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
+from olmoearth_pretrain.nn.attention import mimetic_init, resolve_zero_init_proj
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.location_token_distillation_head import (
     LocationTokenDistillationHead,
@@ -29,6 +30,9 @@ from olmoearth_pretrain.nn.supervision_head import (
 from olmoearth_pretrain.nn.utils import DistributedMixins, unpack_encoder_output
 
 logger = logging.getLogger(__name__)
+
+# LatentMIMConfig.mimetic_init_scope values.
+MIMETIC_SCOPES = ("encoder", "pooler", "decoder")
 
 
 class FrozenTargetProjection(nn.Module):
@@ -558,6 +562,26 @@ class LatentMIMConfig(Config):
     patch_whiten_target_mode: str = "patch"
     # Scale of the default init kept on top of the whitening map (both encoders).
     patch_whiten_rest_scale: float = 0.1
+    # PCA patch-whitening init of the online encoder's patch embeddings with statistics
+    # and settings of its own (nn/patch_whitening.py patch map; the statistics .npz,
+    # None = off), so it combines with target whitening (patch_whiten_target with
+    # patch_whiten_online False), which keeps the patch_whiten_* settings. Applied after
+    # the target copies the encoder. Init only, like the patch_whiten_* fields.
+    patch_embed_init_stats: str | None = None
+    # Its patch principal directions per band set, eigenvalue regularization (relative
+    # to the mean eigenvalue) and scale of the default init kept on top.
+    patch_embed_init_k: int = 128
+    patch_embed_init_eps: float = 0.1
+    patch_embed_init_rest_scale: float = 0.1
+    # Mimetic attention init (nn/attention.py mimetic_init; Trockman & Kolter 2023):
+    # (alpha1, beta1, alpha2, beta2), None = off. Applied to mimetic_init_scope's
+    # attention modules right after the encoder and decoder are built (before the target
+    # copies the encoder), from a forked RNG: the rest of the model's init is unchanged.
+    # Init only: no parameter or buffer, and a checkpoint load overwrites it.
+    mimetic_init: list[float] | None = None
+    # Any of MIMETIC_SCOPES: "encoder" (its transformer blocks), "pooler" (the
+    # encoder's AttentionPooler), "decoder".
+    mimetic_init_scope: list[str] = field(default_factory=lambda: ["encoder"])
     # Output width of a head on the decoder's predictions for a second target
     # (``LatentMIM.aux_target_head``; the lean self-snapshot target sets it to the
     # encoder's output width). None: no head.
@@ -613,6 +637,42 @@ class LatentMIMConfig(Config):
                 "patch_whiten_target_mode only applies with patch_whiten_stats and "
                 "patch_whiten_target"
             )
+        if (
+            self.patch_embed_init_stats is not None
+            and self.patch_whiten_stats is not None
+            and self.patch_whiten_online
+        ):
+            raise ValueError(
+                "patch_embed_init_stats and patch_whiten_online both initialize the "
+                "online encoder's patch embeddings: set patch_whiten_online False"
+            )
+        if self.mimetic_init is not None:
+            if len(self.mimetic_init) != 4:
+                raise ValueError(
+                    "mimetic_init is (alpha1, beta1, alpha2, beta2), got "
+                    f"{self.mimetic_init!r}"
+                )
+            scope = self.mimetic_init_scope
+            if (
+                not scope
+                or not set(scope) <= set(MIMETIC_SCOPES)
+                or (len(set(scope)) != len(scope))
+            ):
+                raise ValueError(
+                    f"mimetic_init_scope must list distinct values of {MIMETIC_SCOPES}, "
+                    f"got {scope!r}"
+                )
+            # It sets the self-attention output projections that zero_init_proj zeroes
+            # (in both modes; the decoder has only cross-attention, whose projections
+            # neither touches).
+            zero_init = getattr(self.encoder_config, "zero_init_proj", "none")
+            if {"encoder", "pooler"} & set(self.mimetic_init_scope) and (
+                resolve_zero_init_proj(zero_init) != "none"
+            ):
+                raise ValueError(
+                    "mimetic_init sets the encoder's self-attention output projections "
+                    f"that zero_init_proj={zero_init!r} zeroes: use one of the two"
+                )
         if (
             self.encoder_config.supported_modalities
             != self.decoder_config.supported_modalities
@@ -730,6 +790,8 @@ class LatentMIMConfig(Config):
         self.validate()
         encoder = self.encoder_config.build()
         decoder = self.decoder_config.build()
+        if self.mimetic_init is not None:
+            self._apply_mimetic_init(encoder, decoder)
         reconstructor = (
             self.reconstructor_config.build()
             if self.reconstructor_config is not None
@@ -856,4 +918,39 @@ class LatentMIMConfig(Config):
                     rest_scale=self.patch_whiten_rest_scale,
                     mode=mode,
                 )
+        if self.patch_embed_init_stats is not None:
+            from olmoearth_pretrain.nn.patch_whitening import whiten_patch_embeddings
+
+            whiten_patch_embeddings(
+                model.encoder.patch_embeddings,
+                self.patch_embed_init_stats,
+                k=self.patch_embed_init_k,
+                eps=self.patch_embed_init_eps,
+                rest_scale=self.patch_embed_init_rest_scale,
+            )
         return model
+
+    def _apply_mimetic_init(self, encoder: nn.Module, decoder: nn.Module) -> None:
+        """Mimetic init of the attention modules in ``mimetic_init_scope``.
+
+        Drawn from a forked RNG: the draws follow the caller's seed, and the RNG state
+        that every module built afterwards starts from is that of the model without it.
+        """
+        assert self.mimetic_init is not None
+        scopes: dict[str, nn.Module | None] = {
+            "encoder": getattr(encoder, "blocks", None),
+            "pooler": getattr(encoder, "attention_pooler", None),
+            "decoder": decoder,
+        }
+        counts: dict[str, int] = {}
+        with torch.random.fork_rng(devices=[]):
+            for scope in self.mimetic_init_scope:
+                module = scopes[scope]
+                if module is None:
+                    raise ValueError(
+                        f"mimetic_init_scope {scope!r}: the model has none"
+                    )
+                counts[scope] = mimetic_init(module, self.mimetic_init)
+        logger.info(
+            "mimetic init %s of the attention modules: %s", self.mimetic_init, counts
+        )

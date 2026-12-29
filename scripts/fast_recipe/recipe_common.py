@@ -80,7 +80,9 @@ when the config is built (they override the module's choice):
 Opt-in model options (all off by default; :func:`apply_model_options`, applied by
 :func:`build_v13_sized_model_config`): ``FR_QK_NORM=1``, ``FR_ZERO_INIT_PROJ=1`` (or
 ``all``), ``FR_MLP_ACT=relu2``, ``FR_PATCH_WHITEN=1`` (or ``both``, ``target``),
-``FR_POOLER_CONTENT_Q=1`` (+ ``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
+``FR_PATCH_EMBED_INIT=pca[:<npz>][:k=..][:eps=..][:rest=..]``, ``FR_MIMETIC_INIT=1`` (or
+``<a1>,<b1>,<a2>,<b2>``; + ``FR_MIMETIC_INIT_SCOPE``), ``FR_POOLER_CONTENT_Q=1`` (+
+``FR_POOLER_CONTENT_Q_HIDDEN``, ``FR_POOLER_CONTENT_Q_DROP``),
 ``FR_SUP_CLASS_BALANCE=<power>``
 (class-balanced CDL supervision loss, :func:`apply_sup_class_balance`), ``FR_PHENO_TARGET=1`` (+
 ``FR_PHENO_HIDDEN``; the head for the lean path's phenology target, ``lean_common`` reads
@@ -117,7 +119,11 @@ from olmoearth_pretrain.data.constants import Modality  # noqa: E402
 from olmoearth_pretrain.data.normalize import normalize_class_codes  # noqa: E402
 from olmoearth_pretrain.data.row_weights import RARE_STATS_NAME  # noqa: E402
 from olmoearth_pretrain.internal.experiment import CommonComponents  # noqa: E402
-from olmoearth_pretrain.nn.latent_mim import LatentMIMConfig  # noqa: E402
+from olmoearth_pretrain.nn.attention import MIMETIC_DEFAULTS  # noqa: E402
+from olmoearth_pretrain.nn.latent_mim import (  # noqa: E402
+    MIMETIC_SCOPES,
+    LatentMIMConfig,
+)
 from olmoearth_pretrain.nn.location_token_distillation_head import (  # noqa: E402
     LocationTokenDistillationHeadConfig,
 )
@@ -152,6 +158,13 @@ PATCH_WHITEN_STATS = f"{COMPACT_C32}/stats/patch_whiten.npz"
 # --no-band-dropout): the inputs as the frozen target sees them, for FR_PATCH_WHITEN=target
 # (FR_PATCH_WHITEN_STATS=<this>). Not the default, so earlier runs keep their targets.
 PATCH_WHITEN_STATS_NODROP = f"{COMPACT_C32}/stats/patch_whiten_nodrop.npz"
+# The online encoder's inputs as the final recipe trains them (FR_PATCH_EMBED_INIT=pca;
+# patch_whiten_stats.py --preset v13_like_wide2 --steps 400 with the recipe's
+# FR_LEAN_EXTRA_ROWS, band dropout on).
+PATCH_EMBED_INIT_STATS = (
+    "/weka/dfive-default/josiah/fast_short/datasets/fr_c32/stats/"
+    "patch_whiten_wide2_extra.npz"
+)
 # Per-feature statistics of the phenology targets on the lean training data
 # (FR_PHENO_TARGET; built by pheno_stats.py).
 PHENO_STATS = f"{COMPACT_C32}/stats/pheno_stats.npz"
@@ -256,6 +269,22 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     whitening; its eps is relative to the C pixel eigenvalues (use ~0.001-0.003, not
     0.1). ``FR_PATCH_WHITEN_REST`` (0.1): the scale of the default init kept on top of
     the whitening map.
+    ``FR_PATCH_EMBED_INIT=pca[:<npz>][:k=<n>][:eps=<x>][:rest=<x>]``
+    (:func:`patch_embed_init_options`): PCA patch-whitening init of the online
+    encoder's S2/S1/Landsat patch embeddings with settings of its own
+    (``LatentMIMConfig.patch_embed_init_*``), so it stacks on ``FR_PATCH_WHITEN=target``
+    (whose ``FR_PATCH_WHITEN_*`` settings stay the target's): statistics ``<npz>``
+    (default :data:`PATCH_EMBED_INIT_STATS`, the online encoder's inputs, band dropout
+    included), ``k`` (128) patch directions per band set, ``eps`` (0.1 x the mean
+    eigenvalue), ``rest`` (0.1) the scale of the default init kept on top. Refused with
+    ``FR_PATCH_WHITEN=1`` or ``both`` (which whiten the online encoder already).
+    ``FR_MIMETIC_INIT=1`` (or ``<alpha1>,<beta1>,<alpha2>,<beta2>``; ``1`` = the paper's
+    0.7,0.7,0.4,0.4; :func:`mimetic_init_options`): mimetic attention init
+    (``LatentMIMConfig.mimetic_init``, ``nn.attention.mimetic_init_attention``): per
+    head ``Wq^T Wk ~ alpha1 Z + beta1 I`` and, in self-attention,
+    ``Wo Wv ~ alpha2 Z - beta2 I``. ``FR_MIMETIC_INIT_SCOPE``: comma-separated
+    ``encoder`` (default), ``pooler``, ``decoder``, or ``all``. Refused with
+    ``FR_ZERO_INIT_PROJ`` when the scope includes the encoder or the pooler.
     ``FR_POOLER_CONTENT_Q=1``: content-conditioned AttentionPooler location queries
     (``AttentionPoolerConfig.content_query``): a zero-initialized MLP of each query
     cell's encoder-visible S2/S1/Landsat values in 12 calendar-month slots is added to
@@ -274,7 +303,9 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     ``FR_POOLER_CONTENT_Q_HIDDEN`` was set; the dropout is training-only). The
     checkpoint load would ignore the content-query weights of a model rebuilt without
     them, so ``checkpoint_sweep_evals`` refuses that mismatch (from the step's
-    ``config.json``). The two init options need nothing.
+    ``config.json``). The init options (``FR_ZERO_INIT_PROJ``, ``FR_PATCH_WHITEN``,
+    ``FR_PATCH_EMBED_INIT``, ``FR_MIMETIC_INIT``) add no parameter or buffer and need
+    nothing.
     ``FR_SUP_CLASS_BALANCE=<power>`` (:func:`apply_sup_class_balance`): class-balanced
     weights in the CDL supervision head's cross-entropy. Training only (a loss
     weighting; no parameter or checkpoint key changes).
@@ -351,6 +382,21 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
                 "target or both"
             )
         config.patch_whiten_target_mode = mode
+    embed_init = patch_embed_init_options()
+    if embed_init is not None:
+        if config.patch_whiten_stats is not None and config.patch_whiten_online:
+            raise ValueError(
+                "FR_PATCH_EMBED_INIT and FR_PATCH_WHITEN=1/both both initialize the "
+                "online encoder's patch embeddings: drop one, or whiten only the target "
+                "(FR_PATCH_WHITEN=target)"
+            )
+        config.patch_embed_init_stats = embed_init["stats"]
+        config.patch_embed_init_k = embed_init["k"]
+        config.patch_embed_init_eps = embed_init["eps"]
+        config.patch_embed_init_rest_scale = embed_init["rest"]
+    mimetic = mimetic_init_options()
+    if mimetic is not None:
+        config.mimetic_init, config.mimetic_init_scope = mimetic
     warn_removed_options()
     if pheno_target_on():
         from olmoearth_pretrain.train.lean.phenology import PHENO_DIM
@@ -400,6 +446,69 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
     for path, value in _model_set_overrides():
         _set_dotted(config, path, value)
     return config
+
+
+def patch_embed_init_options() -> dict[str, Any] | None:
+    """``FR_PATCH_EMBED_INIT=pca[:<npz>][:k=<n>][:eps=<x>][:rest=<x>]`` (off: None).
+
+    ``{"stats", "k", "eps", "rest"}`` for ``LatentMIMConfig.patch_embed_init_*``; the
+    statistics default to :data:`PATCH_EMBED_INIT_STATS`.
+    """
+    raw = os.environ.get("FR_PATCH_EMBED_INIT", "")
+    if env_is_off(raw):
+        return None
+    method, *items = raw.strip().split(":")
+    if method != "pca":
+        raise ValueError(f"FR_PATCH_EMBED_INIT must start with pca, got {raw!r}")
+    out: dict[str, Any] = {
+        "stats": PATCH_EMBED_INIT_STATS,
+        "k": 128,
+        "eps": 0.1,
+        "rest": 0.1,
+    }
+    if items and "=" not in items[0]:
+        out["stats"] = items.pop(0)
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or key not in ("k", "eps", "rest"):
+            raise ValueError(
+                f"FR_PATCH_EMBED_INIT item {item!r}: expected k=, eps= or rest="
+            )
+        out[key] = int(value) if key == "k" else float(value)
+    if not os.path.isfile(out["stats"]):
+        raise ValueError(f"FR_PATCH_EMBED_INIT: no statistics file {out['stats']!r}")
+    return out
+
+
+def mimetic_init_options() -> tuple[list[float], list[str]] | None:
+    """``FR_MIMETIC_INIT`` and ``FR_MIMETIC_INIT_SCOPE``: ``(params, scope)`` (off: None).
+
+    ``FR_MIMETIC_INIT=1``: the paper's (alpha1, beta1, alpha2, beta2)
+    (``nn.attention.MIMETIC_DEFAULTS``), or four comma-separated values.
+    ``FR_MIMETIC_INIT_SCOPE``: comma-separated ``encoder`` (default), ``pooler``,
+    ``decoder`` (``nn.latent_mim.MIMETIC_SCOPES``), or ``all``.
+    """
+    raw = os.environ.get("FR_MIMETIC_INIT", "")
+    scope_raw = os.environ.get("FR_MIMETIC_INIT_SCOPE", "").strip()
+    if env_is_off(raw):
+        if scope_raw:
+            raise ValueError("FR_MIMETIC_INIT_SCOPE is set without FR_MIMETIC_INIT")
+        return None
+    raw = raw.strip()
+    try:
+        params = (
+            list(MIMETIC_DEFAULTS) if raw == "1" else [float(v) for v in raw.split(",")]
+        )
+    except ValueError:
+        params = []
+    if len(params) != 4:
+        raise ValueError(
+            f"FR_MIMETIC_INIT must be 1 or <alpha1>,<beta1>,<alpha2>,<beta2>, got {raw!r}"
+        )
+    if scope_raw == "all":
+        return params, list(MIMETIC_SCOPES)
+    # LatentMIMConfig.validate refuses unknown scopes.
+    return params, [v.strip() for v in (scope_raw or "encoder").split(",")]
 
 
 def _env_dims(name: str) -> tuple[bool, int | None]:

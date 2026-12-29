@@ -1,5 +1,6 @@
 """Attention Components for OlmoEarth Pretrain."""
 
+from collections.abc import Sequence
 from functools import partial
 from logging import getLogger
 from typing import Any
@@ -793,6 +794,105 @@ def zero_init_residual_branches(module: nn.Module, mode: str | bool = "all") -> 
         block.zero_init_residual_branches(attn=attn)
         count += 2 if attn else 1
     return count
+
+
+# The ViT values of (alpha1, beta1, alpha2, beta2) in Trockman & Kolter 2023 (see
+# :func:`mimetic_init_attention`).
+MIMETIC_DEFAULTS = (0.7, 0.7, 0.4, 0.4)
+
+
+def _mimetic_factors(
+    alpha: float,
+    beta: float,
+    rank: int,
+    dim: int,
+    generator: torch.Generator | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Factors ``(L [dim, rank], R [rank, dim])`` of ``alpha Z + beta I``, float64.
+
+    ``L R`` is its best rank-``rank`` approximation (``Z`` a fresh ``N(0, 1/dim)``
+    ``dim x dim`` matrix), with the square roots of the singular values on each side.
+    """
+    z = torch.randn(dim, dim, generator=generator, dtype=torch.float64) / dim**0.5
+    u, s, vh = torch.linalg.svd(alpha * z + beta * torch.eye(dim, dtype=torch.float64))
+    root = s[:rank].sqrt()
+    return u[:, :rank] * root, root[:, None] * vh[:rank]
+
+
+@torch.no_grad()
+def mimetic_init_attention(
+    attn: Attention,
+    alpha1: float = MIMETIC_DEFAULTS[0],
+    beta1: float = MIMETIC_DEFAULTS[1],
+    alpha2: float = MIMETIC_DEFAULTS[2],
+    beta2: float = MIMETIC_DEFAULTS[3],
+    generator: torch.Generator | None = None,
+) -> None:
+    """Mimetic init of one attention module (Trockman & Kolter 2023, arXiv 2305.09828).
+
+    Trained ViTs' heads have a query-key product near a positive multiple of the
+    identity and a value-output product near a negative one; starting there speeds up
+    early training. Per head ``h`` the logits' bilinear form ``Wq_h^T Wk_h``
+    (``q_h . k_h = x^T Wq_h^T Wk_h y``) is set to the best rank-``head_dim``
+    approximation of ``alpha1 Z_h + beta1 I`` (``Z_h`` drawn afresh per head), so a
+    token attends to tokens like itself; with RoPE on q/k, identical content at two
+    positions is rotated apart, so its logit falls with their distance (a locality
+    prior, the paper's role for sinusoidal position embeddings). A self-attention
+    module also gets the value-output map ``Wo Wv`` (all heads together) set to the
+    best rank-``attn_dim`` approximation of ``alpha2 Z - beta2 I``. A cross-attention
+    module keeps its value and output projections: its stream (the decoder's mask
+    tokens, the pooler's queries) starts without the sample's content and reads it
+    through them (as :func:`zero_init_residual_branches` keeps them).
+
+    Each product is factored by an SVD with the square roots of the singular values
+    on each side (the paper's construction); ``Z`` is ``N(0, 1/d)`` (``d`` the input
+    width), drawn from ``generator`` (None: the global RNG). Biases and norms are left
+    as they are. Init only: no parameter or buffer is added.
+    """
+    dim = attn.q.in_features
+    if attn.k.in_features != dim:
+        raise ValueError(
+            f"mimetic init needs queries and keys of one width, got {dim} and "
+            f"{attn.k.in_features}"
+        )
+    hd = attn.head_dim
+    wq = torch.empty(attn.q.weight.shape, dtype=torch.float64)
+    wk = torch.empty(attn.k.weight.shape, dtype=torch.float64)
+    for h in range(attn.num_heads):
+        left, right = _mimetic_factors(alpha1, beta1, hd, dim, generator)
+        wq[h * hd : (h + 1) * hd] = left.T
+        wk[h * hd : (h + 1) * hd] = right
+    attn.q.weight.copy_(wq)
+    attn.k.weight.copy_(wk)
+    if attn.cross_attn:
+        return
+    out_dim = attn.proj.out_features
+    if attn.v.in_features != out_dim:
+        raise ValueError(
+            f"mimetic init needs values read from and written to one width, got "
+            f"{attn.v.in_features} and {out_dim}"
+        )
+    left, right = _mimetic_factors(
+        alpha2, -beta2, attn.v.out_features, out_dim, generator
+    )
+    attn.proj.weight.copy_(left)
+    attn.v.weight.copy_(right)
+
+
+def mimetic_init(
+    module: nn.Module,
+    params: Sequence[float] = MIMETIC_DEFAULTS,
+    generator: torch.Generator | None = None,
+) -> int:
+    """:func:`mimetic_init_attention` on every :class:`Attention` in ``module``.
+
+    ``params``: ``(alpha1, beta1, alpha2, beta2)``. Returns the number of modules.
+    """
+    alpha1, beta1, alpha2, beta2 = (float(v) for v in params)
+    attns = [m for m in module.modules() if isinstance(m, Attention)]
+    for attn in attns:
+        mimetic_init_attention(attn, alpha1, beta1, alpha2, beta2, generator)
+    return len(attns)
 
 
 class DropPath(nn.Module):
