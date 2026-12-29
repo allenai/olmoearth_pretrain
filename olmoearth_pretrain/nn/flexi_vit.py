@@ -694,6 +694,55 @@ def fixed_input_fine_factors(tokens_dict: dict[str, Tensor]) -> dict[str, int]:
     }
 
 
+def merge_fine_tokens(
+    tokens: Tensor, mask: Tensor, fine_factor: int
+) -> tuple[Tensor, Tensor]:
+    """Merge each ``m x m`` cell of a fine token grid into one coarse token.
+
+    ``tokens`` is ``[B, H, W, ..., D]`` and ``mask`` ``[B, H, W, ...]`` with ``H`` and
+    ``W`` multiples of ``m = fine_factor``. The coarse token is the mean of the cell's
+    ONLINE_ENCODER fine tokens (the mean of all of them when none is visible); masking
+    is per base cell, but the visible-token caps and MISSING can leave a cell partly
+    visible. The coarse mask is ONLINE_ENCODER when any fine token of the cell is,
+    else the cell's lowest mask value. ``m = 1`` returns the inputs unchanged.
+    """
+    if fine_factor == 1:
+        return tokens, mask
+    m = fine_factor
+    b, h, w = tokens.shape[:3]
+    if h % m or w % m:
+        raise ValueError(f"fine grid {h}x{w} is not a multiple of fine factor {m}")
+    cells = tokens.reshape(b, h // m, m, w // m, m, *tokens.shape[3:])
+    cell_mask = mask.reshape(b, h // m, m, w // m, m, *mask.shape[3:])
+    visible = cell_mask == MaskValue.ONLINE_ENCODER.value
+    any_visible = visible.any(dim=4, keepdim=True).any(dim=2, keepdim=True)
+    weights = torch.where(any_visible, visible, torch.ones_like(visible)).to(
+        tokens.dtype
+    )
+    weights = weights / weights.sum(dim=(2, 4), keepdim=True)
+    coarse = (cells * weights.unsqueeze(-1)).sum(dim=(2, 4))
+    coarse_mask = cell_mask.amin(dim=(2, 4))
+    return coarse, coarse_mask
+
+
+def expand_coarse_update(
+    fine_tokens: Tensor, coarse_in: Tensor, coarse_out: Tensor, fine_factor: int
+) -> Tensor:
+    """Bring a coarse stage's output back to the fine grid.
+
+    Every fine token gets its cell's coarse-stage update ``coarse_out - coarse_in``
+    added to its own embedding, so the fine detail the merge averaged away comes
+    back as a residual. ``m = 1`` returns ``coarse_out`` (the stage was a no-op merge).
+    """
+    if fine_factor == 1:
+        return coarse_out
+    m = fine_factor
+    delta = coarse_out - coarse_in
+    b, h, w = delta.shape[:3]
+    delta = delta[:, :, None, :, None].expand(b, h, m, w, m, *delta.shape[3:])
+    return fine_tokens + delta.reshape(fine_tokens.shape)
+
+
 # Frequencies of the token-size encoding (applied to log2 of the token size).
 TOKEN_SIZE_FREQS = (0.25, 0.5, 1.0, 2.0)
 
@@ -1177,8 +1226,13 @@ class FlexiVitBase(nn.Module):
         input_res: int,
         timestamps: Tensor | None = None,
         query_pixel_shift: Tensor | None = None,
+        fine_factors: dict[str, int] | None = None,
     ) -> Tensor | None:
         """Build per-token coordinates for RoPE.
+
+        ``fine_factors`` overrides the fixed-input fine factors read off the grids
+        (modalities left out get 1); the coarse stage of a coarse-to-fine encoder
+        passes ``{}`` for its merged (base-grid) tokens.
 
         Returns ``[B, N, 2]`` ``(row, col)`` for 2D RoPE modes and
         ``[B, N, 3]`` ``(t, row, col)`` for 3D RoPE modes. ``None`` for any
@@ -1228,9 +1282,10 @@ class FlexiVitBase(nn.Module):
                 self.rope_temporal_coordinate_scale
             )
 
-        fine_factors = fixed_input_fine_factors(
-            {name: tokens_only_dict[name] for name in modalities_to_process}
-        )
+        if fine_factors is None:
+            fine_factors = fixed_input_fine_factors(
+                {name: tokens_only_dict[name] for name in modalities_to_process}
+            )
         position_dict = {}
         for modality_name in modalities_to_process:
             tokens = tokens_only_dict[modality_name]
@@ -2088,6 +2143,7 @@ class Encoder(FlexiVitBase):
         rope_temporal_coordinate_scale: float = 1.0,
         spatial_pos_encoding: str | None = None,
         attention_pooler_config: AttentionPoolerConfig | None = None,
+        coarse_blocks: int | None = None,
     ):
         """Initialize the encoder.
 
@@ -2149,6 +2205,13 @@ class Encoder(FlexiVitBase):
             attention_pooler_config: If set, add an AttentionPooler: a dense spatial attention-pooling
                 bottleneck (and optionally its detached student readout); see
                 :class:`AttentionPoolerConfig`. Requires a RoPE position encoding.
+            coarse_blocks: Coarse-to-fine encoder. If set, whenever a fixed-input
+                modality sits on a fine grid (fine factor ``m > 1``), the first
+                ``coarse_blocks`` blocks run on a coarse sequence where each ``m x m``
+                cell of fine tokens is merged into one token (see
+                :func:`merge_fine_tokens`), and the remaining blocks on the fine
+                sequence (see :func:`expand_coarse_update`). None = every block on
+                the fine sequence.
         """
         self.tokenization_config = tokenization_config or TokenizationConfig()
         super().__init__(
@@ -2218,6 +2281,12 @@ class Encoder(FlexiVitBase):
         else:
             final_embedding_size = self.embedding_size
         self.norm = nn.LayerNorm(self.embedding_size)
+
+        if coarse_blocks is not None and not 0 < coarse_blocks < depth:
+            raise ValueError(
+                f"coarse_blocks must be in (0, depth={depth}), got {coarse_blocks}"
+            )
+        self.coarse_blocks = coarse_blocks
 
         self.attention_pooler_config = attention_pooler_config
         self.use_attention_pooler = attention_pooler_config is not None
@@ -2518,6 +2587,113 @@ class Encoder(FlexiVitBase):
             tokens, _ = self.add_removed_tokens(tokens, indices, mask)
         return tokens
 
+    def _coarse_to_fine_factors(
+        self,
+        tokens_only_dict: dict[str, Tensor],
+        searchlight: "SearchlightSettings | None",
+        exit_ids_seq: Tensor | None,
+    ) -> dict[str, int]:
+        """Fine factors ``m > 1`` the coarse stage merges; empty = no coarse stage.
+
+        Resolves ``fixed_input_fine_factors`` at call time, so a caller that patches
+        it (e.g. to force ``m`` at eval) gets the same merge as the encodings.
+        """
+        if not self.coarse_blocks:
+            return {}
+        factors = {
+            name: m
+            for name, m in fixed_input_fine_factors(tokens_only_dict).items()
+            if m > 1
+        }
+        if factors and (searchlight is not None or exit_ids_seq is not None):
+            raise NotImplementedError(
+                "coarse_blocks does not support searchlight or token exits"
+            )
+        return factors
+
+    def _apply_coarse_blocks(
+        self,
+        tokens_dict: dict[str, Tensor],
+        original_masks_dict: dict[str, Tensor],
+        fine_factors: dict[str, int],
+        timestamps: Tensor,
+        patch_size: int,
+        input_res: int,
+        fast_pass: bool,
+    ) -> tuple[dict[str, Tensor], Tensor | None]:
+        """Coarse stage of a coarse-to-fine encoder.
+
+        Merges each ``m x m`` cell of the fine modalities in ``tokens_dict`` (encoded
+        tokens, no masks) into one token, runs the first ``coarse_blocks`` blocks on
+        that sequence (all modalities, base-grid RoPE positions), and returns the
+        fine-grid input for the remaining blocks plus the processed register tokens.
+        """
+        coarse_dict: dict[str, Tensor] = {}
+        coarse_masks: dict[str, Tensor] = {}
+        for modality, modality_tokens in tokens_dict.items():
+            mask_name = MaskedOlmoEarthSample.get_masked_modality_name(modality)
+            coarse_dict[modality], coarse_masks[mask_name] = merge_fine_tokens(
+                modality_tokens,
+                original_masks_dict[mask_name],
+                fine_factors.get(modality, 1),
+            )
+        positions = self.build_rope_positions(
+            coarse_dict,
+            coarse_masks,
+            patch_size,
+            input_res,
+            timestamps=timestamps,
+            fine_factors={},
+        )
+        coarse_dims = {modality: t.shape for modality, t in coarse_dict.items()}
+        tokens, mask = self.collapse_and_combine_hwtc({**coarse_dict, **coarse_masks})
+        tokens, indices, new_mask, seq_lengths, max_seqlen, bool_mask = (
+            self._maybe_remove_masked_tokens(tokens, mask, fast_pass)
+        )
+        if positions is not None and bool_mask is not None:
+            positions, _, _, _, _ = self.remove_masked_tokens(positions, bool_mask)
+        if self.use_flash_attn:
+            cu_seqlens = get_cumulative_sequence_lengths(seq_lengths)
+            og_shape = tokens.shape
+            tokens = self.pack_tokens(tokens, new_mask)
+            if positions is not None:
+                positions = self.pack_tokens(positions, new_mask)
+        else:
+            cu_seqlens = None
+        attn_mask = self._maybe_get_attn_mask(new_mask, fast_pass=fast_pass)
+        if self.has_register_tokens:
+            tokens, attn_mask = self.add_register_tokens_and_masks(tokens, attn_mask)
+            if positions is not None:
+                positions = self.add_register_positions(positions)
+
+        for blk in self.blocks[: self.coarse_blocks]:
+            tokens = blk(
+                x=tokens,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                attn_mask=attn_mask,
+                rope_positions=positions,
+            )
+
+        register_tokens = None
+        if self.has_register_tokens:
+            tokens, register_tokens = self.pop_register_tokens(tokens)
+        if self.use_flash_attn:
+            tokens = self.unpack_tokens(tokens, new_mask, og_shape)
+        # Masked coarse tokens come back as zeros; their fine tokens are masked too.
+        tokens = self._maybe_add_removed_tokens(tokens, indices, new_mask, fast_pass)
+        coarse_out = self.split_and_expand_per_modality(tokens, coarse_dims)
+        fine_dict = {
+            modality: expand_coarse_update(
+                tokens_dict[modality],
+                coarse_dict[modality],
+                coarse_out[modality],
+                fine_factors.get(modality, 1),
+            )
+            for modality in tokens_dict
+        }
+        return fine_dict, register_tokens
+
     def apply_attn(
         self,
         x: dict[str, Tensor],
@@ -2575,6 +2751,25 @@ class Encoder(FlexiVitBase):
             self.position_encoding
         ):
             pooler_kv_positions = pooler_kv_positions[..., 1:]
+
+        # Coarse-to-fine: the first coarse_blocks blocks run on merged fine cells,
+        # the rest (below) on the fine sequence.
+        fine_blocks = self.blocks
+        processed_register_tokens = None
+        c2f_factors = self._coarse_to_fine_factors(
+            tokens_only_dict, searchlight, exit_ids_seq
+        )
+        if c2f_factors:
+            tokens_dict, processed_register_tokens = self._apply_coarse_blocks(
+                tokens_dict,
+                original_masks_dict,
+                c2f_factors,
+                timestamps,
+                patch_size,
+                input_res,
+                fast_pass,
+            )
+            fine_blocks = self.blocks[self.coarse_blocks :]
 
         tokens_dict.update(original_masks_dict)
 
@@ -2638,12 +2833,14 @@ class Encoder(FlexiVitBase):
         )
 
         if self.has_register_tokens:
-            tokens, attn_mask = self.add_register_tokens_and_masks(tokens, attn_mask)
+            tokens, attn_mask = self.add_register_tokens_and_masks(
+                tokens, attn_mask, processed_register_tokens
+            )
             if positions is not None:
                 positions = self.add_register_positions(positions)
 
         # Apply attn with varying encoder depths
-        for i_blk, blk in enumerate(self.blocks):
+        for i_blk, blk in enumerate(fine_blocks):
             # Skip the zeroth block because we want to use the exited tokens that don't have encodings as this allows trivial solution of predicting the shared encodings
             if (exit_ids_seq is not None) and (i_blk > 0):
                 # this should only ever be called by the target encoder,
@@ -3420,6 +3617,9 @@ class EncoderConfig(Config):
     spatial_pos_encoding: str | None = None
     # Dense spatial attention pooler (see AttentionPoolerConfig); None -> plain encoder.
     attention_pooler_config: AttentionPoolerConfig | None = None
+    # Coarse-to-fine: blocks run on merged fine cells before the fine sequence
+    # (see Encoder); None -> every block on the fine sequence.
+    coarse_blocks: int | None = None
 
     def __post_init__(self) -> None:
         """Coerce raw dicts to nested configs for old checkpoint compatibility."""
@@ -3467,6 +3667,11 @@ class EncoderConfig(Config):
         if self.rope_coordinate_scale <= 0:
             raise ValueError(
                 f"rope_coordinate_scale must be positive, got {self.rope_coordinate_scale}"
+            )
+        if self.coarse_blocks is not None and not 0 < self.coarse_blocks < self.depth:
+            raise ValueError(
+                f"coarse_blocks must be in (0, depth={self.depth}), got "
+                f"{self.coarse_blocks}"
             )
         if self.attention_pooler_config is not None:
             self.attention_pooler_config.validate(
