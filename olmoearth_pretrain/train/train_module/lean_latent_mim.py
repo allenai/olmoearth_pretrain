@@ -591,20 +591,21 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             included, so a hit is the code a re-trace compiles to.
         reuse_coordesc_configs: Start-up (default off): with ``block_compile_mode``
             ``"cdt"``, a kernel loaded from the Inductor cache runs the
-            coordinate-descent config a previous run's tuning found (cached next to
-            the kernel) instead of being tuned again at every start, which torch 2.9
-            does for single-config kernels
-            (``compile_cache.reuse_cached_coordesc_configs``). Same kernels; the
-            config is the cached tuning's choice instead of this start's (each a
-            benchmark's pick, so a tuning at every start may pick differently).
+            coordinate-descent config a previous run's tuning saved (next to the
+            kernel) instead of being tuned again at every start, which torch 2.9 does
+            for every such kernel (``compile_cache.reuse_cached_coordesc_configs``).
+            Same kernels; the config is the latest saved tuning's pick instead of this
+            start's. Tunings are benchmarks and may pick differently at each start
+            (a reduction's block size changes its summation order), so this makes
+            restarts reproducible.
         mega_cache: Start-up (default None, off): the path of a one-file compile cache
             (``compile_cache.MegaCache``): if it exists, it is unpacked into a cache
             directory on local disk (``mega_cache_local_dir``) in the background from
             the lean loader's attach, and every compile reads from there instead of
             ``TORCHINDUCTOR_CACHE_DIR``; else the run compiles as without it and writes
-            the file after its first optimizer step (also when the file lacked a graph
-            the run compiled). Triton's cache is ``<mega_cache_local_dir>/triton``
-            either way. Turns on ``reuse_coordesc_configs`` (the file carries the
+            the file after its first optimizer step (a loaded file is rewritten when
+            the run cached something it lacked). Triton's cache is under
+            ``mega_cache_local_dir`` either way. Turns on ``reuse_coordesc_configs`` (the file carries the
             tuned configs, not the binaries of every configuration a tuning tries).
         mega_cache_local_dir: The local directory for ``mega_cache`` (default: a
             ``lean_mega_cache`` directory under the system's temporary directory).
