@@ -1,0 +1,242 @@
+"""Start-up options: the compile caches of ``lean.compile_cache`` and the recipes' reserve.
+
+None of them may change what a compiled graph computes: a mega-cache file only moves
+where the Inductor and AOTAutograd cache entries are read from, and the custom-autograd
+AOTAutograd cache returns the graph a re-trace compiles. CPU Inductor stands in for the
+GPU here; the coordinate-descent patch needs Triton (checked in the GPU jobs, see
+``research/startup.md`` of fast_short).
+"""
+
+import json
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from torch._dynamo.utils import counters
+
+from olmoearth_pretrain.train.lean import compile_cache
+from olmoearth_pretrain.train.lean.compile_cache import MegaCache
+from tests.unit.train.test_lean_accum import FAST_RECIPE
+
+
+def _recipe() -> tuple[Any, Any]:
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_common as lc
+    import recipe_common as rc
+
+    return lc, rc
+
+
+# ------------------------------------------------------------------ reserve, step 0
+
+
+def test_reserve_and_watchdog_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR_RESERVE_S: default 240 with the 60/30/150 s watchdog; smaller scales down."""
+    _, rc = _recipe()
+    monkeypatch.delenv("FR_RESERVE_S", raising=False)
+    assert rc.reserve_s() == rc.RESERVE_S == 240
+    assert rc.watchdog_timeouts(240.0) == {
+        "watchdog_grace_s": rc.WATCHDOG_GRACE_S,
+        "watchdog_lock_timeout_s": rc.WATCHDOG_LOCK_TIMEOUT_S,
+        "watchdog_save_timeout_s": 240.0 - 60.0 - 30.0,
+    }
+    monkeypatch.setenv("FR_RESERVE_S", "60")
+    assert rc.reserve_s() == 60.0
+    assert rc.watchdog_timeouts(60.0) == {
+        "watchdog_grace_s": 15.0,
+        "watchdog_lock_timeout_s": 7.5,
+        "watchdog_save_timeout_s": 37.5,
+    }
+    for bad in ("0", "-5"):
+        monkeypatch.setenv("FR_RESERVE_S", bad)
+        with pytest.raises(ValueError, match="FR_RESERVE_S"):
+            rc.reserve_s()
+
+
+def test_trainer_reserve_and_step0_save(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The budget callback takes FR_RESERVE_S; FR_SKIP_STEP0_SAVE drops the step-0 save."""
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+
+    lc, rc = _recipe()
+    for name in (
+        "FR_RESERVE_S",
+        "FR_SKIP_STEP0_SAVE",
+        "FR_BUDGET_WATCHDOG",
+        "FR_CHAIN_TOTAL_S",
+        "FR_EMA",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FR_BUDGET_S", "1800")
+    common = lean_bench.common_components("t")
+    module = "scripts/fast_recipe/lean_v13_small.py"
+    config = lc.build_trainer_config(common, module)
+    assert config.callbacks["time_budget"].reserve_s == 240.0
+    assert config.callbacks["checkpointer"].pre_train_checkpoint is None
+    monkeypatch.setenv("FR_RESERVE_S", "60")
+    monkeypatch.setenv("FR_SKIP_STEP0_SAVE", "1")
+    config = lc.build_trainer_config(common, module)
+    callback = config.callbacks["time_budget"]
+    assert (callback.budget_s, callback.reserve_s) == (1800.0, 60.0)
+    assert (
+        callback.watchdog_grace_s,
+        callback.watchdog_lock_timeout_s,
+        callback.watchdog_save_timeout_s,
+    ) == (15.0, 7.5, 37.5)
+    assert config.callbacks["checkpointer"].pre_train_checkpoint is False
+    monkeypatch.setenv("FR_BUDGET_WATCHDOG", "0")
+    config = lc.build_trainer_config(common, module)
+    assert config.callbacks["time_budget"].watchdog_grace_s is None
+
+
+# ------------------------------------------------------------------ mega-cache key
+
+
+def test_mega_cache_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Off by default; the key ignores seeds and run identity, not the recipe's env."""
+    lc, _ = _recipe()
+    monkeypatch.delenv("FR_MEGA_CACHE", raising=False)
+    assert lc.mega_cache_path() is None
+    monkeypatch.setenv("FR_MEGA_CACHE", str(tmp_path))
+    monkeypatch.setenv("FR_ARGS", "--train_module.optim_config.lr=0.0003")
+    monkeypatch.setenv("FR_RUN_NAME", "a")
+    path = lc.mega_cache_path()
+    assert path is not None and Path(path).parent == tmp_path
+    assert path.endswith(".tar")
+    parts = json.loads(Path(path).with_suffix(".json").read_text())
+    assert parts["torch"] == torch.__version__
+    assert "FR_RUN_NAME" not in parts["env"] and "FR_MEGA_CACHE" not in parts["env"]
+    monkeypatch.setenv("FR_RUN_NAME", "b")
+    monkeypatch.setenv(
+        "FR_ARGS",
+        "--train_module.optim_config.lr=0.0003 --init_seed=7 --data_loader.seed=7",
+    )
+    monkeypatch.setenv("FR_RESERVE_S", "60")
+    assert lc.mega_cache_path() == path
+    monkeypatch.setenv("FR_LEAN_BUCKETS", "v13_like")
+    assert lc.mega_cache_path() != path
+
+
+# ------------------------------------------------------------------ compiled caches
+
+
+@pytest.fixture
+def fresh_compile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+    """An empty Inductor cache dir, no in-memory compile state, counters at zero."""
+    from torch._inductor.utils import clear_caches
+    from torch.compiler._cache import CacheArtifactManager
+
+    def reset() -> None:
+        torch._dynamo.reset()
+        clear_caches()
+        CacheArtifactManager.clear()
+        counters.clear()
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.setattr(torch._inductor.config, "fx_graph_cache", True)
+    monkeypatch.setattr(torch._functorch.config, "enable_autograd_cache", True)
+    reset()
+    yield reset
+    reset()
+
+
+def _train_step(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    return (torch.tanh(x @ w) * 2.0).square().mean()
+
+
+def _compiled_grad(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    w = w.detach().requires_grad_()
+    torch.compile(_train_step, dynamic=False)(x, w).backward()
+    assert w.grad is not None
+    return w.grad
+
+
+def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
+    """A run without the file writes it; the next loads it and hits on local disk."""
+    x, w = torch.randn(8, 4), torch.randn(4, 3)
+    path = tmp_path / "blob.tar"
+    first = MegaCache(path, tmp_path / "local1")
+    assert not first.start_load()
+    first.wait()
+    expected = _compiled_grad(x, w)
+    assert counters["inductor"]["fxgraph_cache_miss"] > 0
+    thread = first.save()
+    assert thread is not None
+    thread.join()
+    with tarfile.open(path) as tar:
+        assert compile_cache._ARTIFACTS_MEMBER in tar.getnames()
+
+    fresh_compile()
+    second = MegaCache(path, tmp_path / "local2")
+    assert second.start_load()
+    second.wait()
+    assert second.loaded
+    assert Path(torch._inductor.runtime.cache_dir_utils.cache_dir()) == (
+        tmp_path / "local2"
+    )
+    got = _compiled_grad(x, w)
+    assert counters["aot_autograd"]["autograd_cache_hit"] > 0
+    assert counters["inductor"]["fxgraph_cache_miss"] == 0
+    assert torch.equal(got, expected)
+    assert second.save() is None  # every graph was in the file
+
+
+def test_mega_cache_unreadable_file_falls_back(
+    fresh_compile: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corrupt file leaves the cache dir as it was (and the run compiles there)."""
+    path = tmp_path / "blob.tar"
+    path.write_bytes(b"not a tar")
+    before = str(tmp_path / "inductor")
+    cache = MegaCache(path, tmp_path / "local")
+    assert cache.start_load()
+    cache.wait()
+    assert not cache.loaded
+    import os
+
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == before
+
+
+class _Scale(torch.autograd.Function):
+    """A custom autograd function (as the flash-attention wrappers are)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+        return x * 3.0
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> torch.Tensor:
+        return grad * 3.0
+
+
+def _custom_step(x: torch.Tensor) -> torch.Tensor:
+    return _Scale.apply(torch.sin(x)).sum()
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_custom_autograd_aot_cache(
+    fresh_compile: Any, monkeypatch: pytest.MonkeyPatch, allow: bool
+) -> None:
+    """Custom autograd graphs bypass the AOTAutograd cache unless allowed; same grads."""
+    monkeypatch.setattr(
+        torch._functorch.config, "autograd_cache_allow_custom_autograd_functions", False
+    )
+    if allow:
+        compile_cache.allow_custom_autograd_in_aot_cache()
+    grads = []
+    for _ in range(2):
+        x = torch.linspace(-1.0, 1.0, 16).requires_grad_()
+        torch.compile(_custom_step, dynamic=False)(x).backward()
+        assert x.grad is not None
+        grads.append(x.grad)
+        torch._dynamo.reset()
+    aot = counters["aot_autograd"]
+    if allow:
+        assert aot["autograd_cache_bypass"] == 0 and aot["autograd_cache_hit"] == 1
+    else:
+        assert aot["autograd_cache_bypass"] == 2 and aot["autograd_cache_hit"] == 0
+    assert torch.equal(grads[0], grads[1])

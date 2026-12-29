@@ -8,7 +8,10 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   time, so a recipe needs no step count; a watchdog thread saves and exits if the loop
   hangs across that deadline (``FR_BUDGET_WATCHDOG=0``: off). ``FR_JOB_START`` is epoch
   seconds (the job scripts' start), or ``container`` for the container's start (the
-  budget then also counts the container setup before the script);
+  budget then also counts the container setup before the script). The reserve, for the
+  final save and the shutdown, is ``FR_RESERVE_S`` (default :data:`RESERVE_S`, 240 s;
+  :func:`reserve_s`, the watchdog's timeouts scale with it, :func:`watchdog_timeouts`);
+  ``FR_SKIP_STEP0_SAVE=1`` skips the checkpoint of the initial weights;
 * bad-node exits (opt-in, off by default; :func:`progress_watchdog_options`, the
   budget callback's progress watchdog, armed at the end of the first step and off once
   the loop stops, so never during start-up or the final save): ``FR_STALL_EXIT_S=<s>``
@@ -167,13 +170,15 @@ EXTRA_ROW_SETS = {
 # Total wall-clock budget measured from the job script's start (FR_JOB_START), leaving
 # ~7 min of the 4 h for Beaker/gantry setup before the script starts.
 DEFAULT_BUDGET_S = 4 * 3600 - 420
-# Kept back at the end for the final (synchronous) checkpoint save and shutdown.
+# Kept back at the end for the final (synchronous) checkpoint save and shutdown
+# (FR_RESERVE_S overrides it; see reserve_s).
 RESERVE_S = 240
 # The budget watchdog (TimeBudgetCallback.watchdog_*; FR_BUDGET_WATCHDOG=0 turns it
 # off): if the loop is still running WATCHDOG_GRACE_S after the deadline (a step or a
 # batch read hung across it), it waits up to WATCHDOG_LOCK_TIMEOUT_S for a step
 # boundary, saves the last finished step there and exits; the save may take the rest
-# of RESERVE_S, so the process ends by the budget's end (FR_JOB_START + FR_BUDGET_S).
+# of the reserve, so the process ends by the budget's end (FR_JOB_START + FR_BUDGET_S).
+# With a smaller reserve both shrink in proportion (watchdog_timeouts).
 WATCHDOG_GRACE_S = 60.0
 WATCHDOG_LOCK_TIMEOUT_S = 30.0
 # The progress watchdog's defaults (TimeBudgetCallback.min_steps_per_s_*; off unless
@@ -850,6 +855,33 @@ def _env_float(name: str, default: float, minimum: float, strict: bool) -> float
     return value
 
 
+def reserve_s() -> float:
+    """The seconds kept back before the budget's end: ``FR_RESERVE_S``, else RESERVE_S.
+
+    Training stops this long before ``FR_JOB_START + FR_BUDGET_S``; the final checkpoint
+    save and the shutdown (W&B finish, process exit) must fit in it. For a ViT-S run
+    they take ~30 s (``research/startup.md`` of fast_short), so short budgets can set less
+    than the default 240.
+    """
+    return _env_float("FR_RESERVE_S", float(RESERVE_S), 0.0, strict=True)
+
+
+def watchdog_timeouts(reserve: float) -> dict[str, float]:
+    """The budget watchdog's grace, lock and save timeouts for a reserve of ``reserve`` s.
+
+    :data:`WATCHDOG_GRACE_S` and :data:`WATCHDOG_LOCK_TIMEOUT_S` at the default reserve
+    (scaled down in proportion below it: 1/4 and 1/8 of the reserve), and the save gets
+    the rest, so the three add up to the reserve.
+    """
+    grace = min(WATCHDOG_GRACE_S, reserve / 4)
+    lock = min(WATCHDOG_LOCK_TIMEOUT_S, reserve / 8)
+    return {
+        "watchdog_grace_s": grace,
+        "watchdog_lock_timeout_s": lock,
+        "watchdog_save_timeout_s": reserve - grace - lock,
+    }
+
+
 def progress_watchdog_options() -> dict[str, float | None]:
     """The progress watchdog's ``TimeBudgetCallback`` fields from the environment.
 
@@ -945,9 +977,9 @@ def chain_options() -> dict[str, Any]:
 
     segment = optional("FR_CHAIN_SEGMENT_S")
     if os.environ.get("FR_BUDGET_S", "").strip():
-        budget = _env_float("FR_BUDGET_S", 0.0, float(RESERVE_S), strict=True)
+        budget = _env_float("FR_BUDGET_S", 0.0, reserve_s(), strict=True)
     elif segment is not None:
-        budget = segment + RESERVE_S + CHAIN_STARTUP_ALLOWANCE_S
+        budget = segment + reserve_s() + CHAIN_STARTUP_ALLOWANCE_S
     else:
         budget = float(DEFAULT_BUDGET_S)
     run = os.environ.get("FR_CHAIN_RUN", "").strip()
@@ -1081,13 +1113,15 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
             "chain_resume": chain["resume"],
             "chain_save_every_s": chain["save_every_s"],
         }
+    reserve = reserve_s()
+    timeouts: dict[str, Any] = watchdog_timeouts(reserve)
+    if not watchdog:
+        timeouts["watchdog_grace_s"] = None  # off
     trainer_config.callbacks["time_budget"] = TimeBudgetCallback(
         budget_s=budget,
-        reserve_s=RESERVE_S,
+        reserve_s=reserve,
         student_tail_s=student_tail_s(),
-        watchdog_grace_s=WATCHDOG_GRACE_S if watchdog else None,
-        watchdog_lock_timeout_s=WATCHDOG_LOCK_TIMEOUT_S,
-        watchdog_save_timeout_s=RESERVE_S - WATCHDOG_GRACE_S - WATCHDOG_LOCK_TIMEOUT_S,
+        **timeouts,
         **progress_watchdog_options(),
         **chain_fields,
     )
@@ -1096,6 +1130,10 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
     ckpt = trainer_config.callbacks["checkpointer"]
     ckpt.save_interval = 100_000_000
     ckpt.ephemeral_save_interval = None
+    if env_bool("FR_SKIP_STEP0_SAVE") and not chain:
+        # No checkpoint of the initial weights (nothing reads it): one Weka write less
+        # at the start. A chained run keeps it (a segment rerun may resume from it).
+        ckpt.pre_train_checkpoint = False
     ema_callback = weight_ema_callback(ema)
     if ema_callback is not None:
         if chain:
