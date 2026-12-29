@@ -92,25 +92,27 @@ class OlmoEarthWandBCallback(WandBCallback):
     background_init: bool = False
 
     def __post_init__(self) -> None:
-        """No background init yet."""
+        """No background init yet (its thread and error are not config fields)."""
         self._init_thread: threading.Thread | None = None
         self._init_error: BaseException | None = None
 
     @property
     def run(self) -> Any:
-        """The W&B run (after a background init has finished)."""
+        """The W&B run (once a background init has finished)."""
         self.wait_for_init()
         return super().run
 
     def wait_for_init(self) -> None:
-        """Wait for a background ``wandb.init``; raise if it failed (no-op otherwise)."""
-        thread = self._init_thread
-        if thread is None:
-            return
-        thread.join()
-        self._init_thread = None
-        if self._init_error is not None:
+        """Wait for a background ``wandb.init``; raise, at every call, if it failed."""
+        if not self._init_ok():
             raise RuntimeError("background W&B init failed") from self._init_error
+
+    def _init_ok(self) -> bool:
+        """Wait for a background init (not from its own thread); False if it failed."""
+        thread = self._init_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        return self._init_error is None
 
     def pre_train(self) -> None:
         """Init the W&B run (in a background thread with ``background_init``)."""
@@ -140,6 +142,16 @@ class OlmoEarthWandBCallback(WandBCallback):
         """The cancel check (after a background init)."""
         self.wait_for_init()
         super().post_step()
+
+    def on_error(self, exc: BaseException) -> None:
+        """Finish the run as failed (none to finish if a background init failed)."""
+        if self._init_ok():
+            super().on_error(exc)
+
+    def close(self) -> None:
+        """Finish the run (none to finish if a background init failed)."""
+        if self._init_ok():
+            super().close()
 
     def _init_run(self) -> None:
         """``wandb.init`` (resuming this run's id) and the optional pre-train uploads."""

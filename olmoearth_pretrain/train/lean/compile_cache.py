@@ -11,12 +11,12 @@ work a previous run did, none changing which code a graph compiles to:
   cache like any other graph (the function's forward and backward are traced into the
   graph as subgraphs, so the cache key covers them).
 * :func:`reuse_cached_coordesc_configs`: with coordinate-descent tuning
-  (``FR_BLOCK_COMPILE=cdt``) every start re-tunes every kernel that has a single
-  heuristic config, because torch 2.9's cache load of statically launched kernels
-  (``CachingAutotuner.recheck_autotune_cache``) only applies a cached best config when
-  the kernel had several. The patch applies it for single-config kernels too (as the
-  cold-compile path does): the kernel runs the config a previous run's tuning found
-  (saved next to the kernel, ``*.best_config``) instead of a fresh tuning's.
+  (``FR_BLOCK_COMPILE=cdt``) torch 2.9 tunes ~160 kernels again at every start: a
+  statically launched kernel loaded from the FX graph cache keeps a cached best config
+  (``CachingAutotuner.recheck_autotune_cache``) only when it had several, and then
+  without its found-by-coordesc mark, so ``run`` tunes it anew. The patch gives every
+  such kernel the config a previous run's tuning saved (``*.best_config``), as the
+  cold-compile path does, instead of a fresh tuning's.
 * :class:`MegaCache`: a cache directory on a network file system is read file by file
   (thousands of small reads per start, slow when many jobs read it at once). The mega
   cache keeps what one run configuration needs in ONE file: the compiled artifacts
@@ -41,6 +41,7 @@ import io
 import logging
 import os
 import tarfile
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -133,6 +134,7 @@ def reuse_cached_coordesc_configs() -> bool:
     def recheck_autotune_cache(
         self: Any, reload_kernel_from_src: Callable[[], Any]
     ) -> None:
+        _reroot_autotune_paths(self)
         original(self, reload_kernel_from_src)
         _apply_cached_coordesc(self, reload_kernel_from_src)
 
@@ -159,6 +161,27 @@ def _count(outcome: str) -> None:
     counters["inductor"][f"lean_coordesc_{outcome}"] += 1
 
 
+def _reroot_autotune_paths(autotuner: Any) -> None:
+    """Point a cache-loaded kernel's autotune paths into this run's cache directory.
+
+    A statically launched kernel loaded from the FX graph cache keeps the paths of the
+    run that compiled it (its source file, its ``*.best_config``), possibly in another
+    cache directory; its entries live at the same ``<xx>/<name>`` under every cache
+    directory (``AutotuneCacheArtifact`` keys them so), so read and write them here.
+    """
+    from torch._inductor.runtime.cache_dir_utils import cache_dir
+
+    def here(path: str) -> str:
+        return os.path.join(cache_dir(), *path.split(os.sep)[-2:])
+
+    if autotuner.filename is not None:
+        autotuner.filename = here(autotuner.filename)
+    cache = getattr(autotuner.save_cache_hook, "__self__", None)
+    local = getattr(cache, "local_cache", None)
+    if local is not None:
+        cache.local_cache = (local[0], here(local[1]))
+
+
 def _apply_cached_coordesc(
     autotuner: Any, reload_kernel_from_src: Callable[[], Any]
 ) -> None:
@@ -167,20 +190,15 @@ def _apply_cached_coordesc(
     After ``recheck_autotune_cache``, a kernel compiled with one config, or one whose
     cached best config was among its several, has one config left, not marked as
     found by coordesc, so ``run`` would tune it again. The kernel's own autotune cache
-    (the one its tuning saves to, ``save_cache_hook``; read from the current Inductor
-    cache directory) tells whether a tuning was saved: if so, the kernel gets that
-    config (marked, or compiled when it is another one), as the cold-compile path
-    does. The entry is recorded as a compile artifact (a :class:`MegaCache` file
-    carries it).
+    (the one its tuning saves to, ``save_cache_hook``, re-rooted by
+    :func:`_reroot_autotune_paths`) tells whether a tuning was saved: if so, the kernel
+    gets that config (marked, or compiled when it is another one), as the cold-compile
+    path does. The read records the entry as a compile artifact (``LocalAutotuneCache``
+    does on a hit), so a :class:`MegaCache` file carries it.
     """
     from torch._dynamo.utils import dynamo_timed
-    from torch._inductor.runtime.autotune_cache import (
-        AutotuneCacheArtifact,
-        _load_cached_autotuning,
-    )
-    from torch._inductor.runtime.cache_dir_utils import cache_dir
+    from torch._inductor.runtime.autotune_cache import _load_cached_autotuning
     from torch._inductor.runtime.runtime_utils import triton_config_to_hashable
-    from torch.compiler._cache import CacheArtifactManager
 
     meta = autotuner.inductor_meta
 
@@ -202,11 +220,13 @@ def _apply_cached_coordesc(
     if local is None or meta.get("force_disable_caches", False):
         outcome("no_cache")
         return
-    backend, saved_path = local
-    # The entry's path relative to the cache directory (as AutotuneCacheArtifact
-    # keys it): the kernel was compiled, and its path pickled, in another directory.
-    key = os.path.join(*saved_path.split(os.sep)[-2:])
-    data = backend.get(os.path.join(cache_dir(), key))
+    backend, path = local
+    try:
+        data = backend.get(path)
+    except Exception:  # noqa: BLE001 - an unreadable entry: tune as without the patch
+        logger.warning(f"reuse_cached_coordesc_configs: cannot read {path}")
+        outcome("unreadable")
+        return
     if not isinstance(data, dict):
         outcome("no_entry")
         return
@@ -214,7 +234,6 @@ def _apply_cached_coordesc(
     if best is None or not getattr(best, "found_by_coordesc", False):
         outcome("entry_not_coordesc")
         return
-    CacheArtifactManager.record_artifact(AutotuneCacheArtifact.type(), key, data)
     if triton_config_to_hashable(best) == triton_config_to_hashable(config):
         config.found_by_coordesc = True
         outcome("applied")
@@ -268,8 +287,10 @@ class MegaCache:
     def __init__(self, path: str | Path, local_dir: str | Path) -> None:
         """Set the file and the local directory; nothing is read yet."""
         self.path = Path(path)
-        self.local_dir = Path(local_dir)
+        # One directory per file: runs of other keys on the same disk do not mix in.
+        self.local_dir = Path(local_dir) / self.path.stem
         self.triton_dir = self.local_dir / "triton"
+        self.started = False
         self.loaded = False
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
@@ -278,6 +299,12 @@ class MegaCache:
 
     def start_load(self) -> bool:
         """Start unpacking the file into ``local_dir``; False if there is none."""
+        self.started = True
+        # The caches' modules, imported here rather than by both threads at once.
+        import torch._functorch._aot_autograd.autograd_cache  # noqa: F401
+        import torch._inductor.codecache  # noqa: F401
+        import torch._inductor.runtime.autotune_cache  # noqa: F401
+
         _track_bundled_kernels()
         if "TRITON_CACHE_DIR" in os.environ:
             logger.warning(
@@ -313,11 +340,13 @@ class MegaCache:
                 data = extracted.read()
             read_s = time.monotonic() - start
             info = torch.compiler.load_cache_artifacts(data)
+            if info is None:  # torch logs and swallows a deserialization error
+                raise ValueError(f"no compile artifacts in {self.path}")
             self._load_info = {
                 "mib": round(self.path.stat().st_size / 2**20, 1),
                 "read_s": round(read_s, 1),
                 "unpack_s": round(time.monotonic() - start - read_s, 1),
-                "artifacts": {} if info is None else _artifact_counts(info),
+                "artifacts": _artifact_counts(info),
                 "triton_files": sum(m.isfile() for m in triton),
             }
         except BaseException as exc:  # noqa: BLE001 - reported (and undone) in wait()
@@ -350,12 +379,15 @@ class MegaCache:
         """Write the file in a background thread if needed; returns the thread or None.
 
         Needed when the file was not loaded, or the run missed the cache for a graph
-        (the file lacked it). ``force``: write anyway.
+        or tuned a kernel (the file lacked it). ``force``: write anyway. Graphs that
+        compile after this call are in no file (the lean step compiles none).
         """
         stats = compile_stats()
-        misses = stats["fx_graph_cache"].get("miss", 0) + stats[
-            "aot_autograd_cache"
-        ].get("miss", 0)
+        misses = (
+            stats["fx_graph_cache"].get("miss", 0)
+            + stats["aot_autograd_cache"].get("miss", 0)
+            + stats["coordesc"].get("tuned", 0)
+        )
         if self.loaded and not misses and not force:
             logger.info(f"mega-cache: {self.path} had every graph; not rewritten")
             return None
@@ -377,9 +409,15 @@ class MegaCache:
 
         def write() -> None:
             start = time.monotonic()
-            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+            tmp: Path | None = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                # A unique name: several first runs of a key may write at once.
+                fd, name = tempfile.mkstemp(
+                    prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+                )
+                os.close(fd)
+                tmp = Path(name)
                 with tarfile.open(tmp, "w") as tar:
                     member = tarfile.TarInfo(_ARTIFACTS_MEMBER)
                     member.size = len(data)
@@ -389,7 +427,8 @@ class MegaCache:
                 os.replace(tmp, self.path)
             except OSError as exc:
                 logger.warning(f"mega-cache: writing {self.path} failed: {exc!r}")
-                tmp.unlink(missing_ok=True)
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
                 return
             logger.info(
                 f"mega-cache: wrote {self.path} "

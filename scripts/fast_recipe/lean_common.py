@@ -793,13 +793,14 @@ def view_settings(
     )
 
 
-# FR_* variables that change no compiled graph (run identity, clocks, watchdogs, cache
-# and I/O locations, the start-up options themselves): left out of the mega-cache key.
+# FR_* variables that change no compiled graph and no cache key (run identity, clocks,
+# watchdogs, chained segments, cache and I/O locations, the start-up options; not
+# FR_AOT_CACHE_CUSTOM_AUTOGRAD, which is in every AOTAutograd cache key): left out of
+# the mega-cache key.
 MEGA_CACHE_KEY_IGNORED = re.compile(
     r"FR_(RUN_NAME|BUDGET_S|BUDGET_WATCHDOG|JOB_START|POST_EVAL|RESERVE_S|"
-    r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
-    r"AOT_CACHE_CUSTOM_AUTOGRAD|CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|"
-    r"NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
+    r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|CHAIN_.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
+    r"CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
 )
 # FR_ARGS flags that change no compiled graph (the seeds).
 MEGA_CACHE_KEY_IGNORED_ARGS = re.compile(r"--(init_seed|data_loader\.seed)=\S+")

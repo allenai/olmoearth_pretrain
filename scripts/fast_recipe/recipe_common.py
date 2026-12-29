@@ -38,7 +38,7 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   and compiles are left out); ``FR_CHAIN_SEGMENT_S=<s>``: this job's share, the most
   training seconds it trains (the job then lasts about its start-up + ``s`` + the
   final save); ``FR_BUDGET_S`` stays the job's wall-clock cap from ``FR_JOB_START``
-  (default with a share: the share + :data:`RESERVE_S` +
+  (default with a share: the share + the reserve (:func:`reserve_s`) +
   :data:`CHAIN_STARTUP_ALLOWANCE_S`; set it to guarantee a job length, e.g. under 8 h);
   ``FR_CHAIN_RESUME=1``: a later segment, which must load the save folder's latest
   checkpoint (model, optimizer with Muon's state, step, data position, the training
@@ -965,7 +965,7 @@ def chain_options() -> dict[str, Any]:
     seconds); ``segment_s`` (``FR_CHAIN_SEGMENT_S``: this job's training seconds at
     most, None: no share, until the wall-clock budget); ``budget_s`` (the job's
     wall-clock budget from ``FR_JOB_START``: ``FR_BUDGET_S``, else ``segment_s`` +
-    :data:`RESERVE_S` + :data:`CHAIN_STARTUP_ALLOWANCE_S`, else
+    the reserve (:func:`reserve_s`) + :data:`CHAIN_STARTUP_ALLOWANCE_S`, else
     :data:`DEFAULT_BUDGET_S`); ``resume`` (``FR_CHAIN_RESUME``), ``save_every_s``
     (``FR_CHAIN_SAVE_EVERY_S``, None: off) and ``run`` (``FR_CHAIN_RUN``, None: this
     run's checkpoint folder).

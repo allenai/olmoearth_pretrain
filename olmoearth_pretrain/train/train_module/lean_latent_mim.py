@@ -600,7 +600,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
         mega_cache: Start-up (default None, off): the path of a one-file compile cache
             (``compile_cache.MegaCache``): if it exists, it is unpacked into a cache
             directory on local disk (``mega_cache_local_dir``) in the background from
-            the module's construction, and every compile reads from there instead of
+            the lean loader's attach, and every compile reads from there instead of
             ``TORCHINDUCTOR_CACHE_DIR``; else the run compiles as without it and writes
             the file after its first optimizer step (also when the file lacked a graph
             the run compiled). Triton's cache is ``<mega_cache_local_dir>/triton``
@@ -924,7 +924,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 "the lean train module does not use cast_linear_weights_once (the "
                 "autocast casts run inside the CUDA graph)"
             )
-        # First, so the file loads while the rest of the start-up runs.
+        # Loaded from attach_lean_loader on (training only; not for an eval's build).
         self._mega_cache: MegaCache | None = None
         if mega_cache:
             self._mega_cache = MegaCache(
@@ -932,7 +932,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 mega_cache_local_dir
                 or os.path.join(tempfile.gettempdir(), "lean_mega_cache"),
             )
-            self._mega_cache.start_load()
             reuse_coordesc_configs = True
         self._compile_stats_logged = False
         if aot_cache_custom_autograd:
@@ -1814,6 +1813,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
 
     def attach_lean_loader(self, loader: LeanDataLoader) -> None:
         """Build the GPU batch assembler and the per-bucket token bounds."""
+        if self._mega_cache is not None and not self._mega_cache.started:
+            # Unpacks in the background while the trainer starts (waited for by the
+            # first warm-up).
+            self._mega_cache.start_load()
         self._set_grad_accum_steps(loader)
         strategy = self.masking_strategy
         assert isinstance(strategy, RandomTimeWithDecodeMaskingStrategy)

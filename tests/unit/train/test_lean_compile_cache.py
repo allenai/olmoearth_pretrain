@@ -176,8 +176,9 @@ def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
     assert second.start_load()
     second.wait()
     assert second.loaded
+    # One local directory per file (its stem).
     assert Path(torch._inductor.runtime.cache_dir_utils.cache_dir()) == (
-        tmp_path / "local2"
+        tmp_path / "local2" / "blob"
     )
     got = _compiled_grad(x, w)
     assert counters["aot_autograd"]["autograd_cache_hit"] > 0
@@ -186,18 +187,26 @@ def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
     assert second.save() is None  # every graph was in the file
 
 
+@pytest.mark.parametrize("content", ["not a tar", "garbage artifacts"])
 def test_mega_cache_unreadable_file_falls_back(
-    fresh_compile: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fresh_compile: Any, tmp_path: Path, content: str
 ) -> None:
     """A corrupt file leaves the cache dir as it was (and the run compiles there)."""
     path = tmp_path / "blob.tar"
-    path.write_bytes(b"not a tar")
-    before = str(tmp_path / "inductor")
+    if content == "not a tar":
+        path.write_bytes(b"not a tar")
+    else:
+        import io
+
+        with tarfile.open(path, "w") as tar:
+            member = tarfile.TarInfo(compile_cache._ARTIFACTS_MEMBER)
+            member.size = 7
+            tar.addfile(member, io.BytesIO(b"garbage"))
     cache = MegaCache(path, tmp_path / "local")
     assert cache.start_load()
     cache.wait()
     assert not cache.loaded
-    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == before
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "inductor")
 
 
 class _Scale(torch.autograd.Function):
@@ -244,41 +253,83 @@ def test_custom_autograd_aot_cache(
 # ------------------------------------------------------------------ W&B in the background
 
 
-def test_background_wandb_init(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pre_train returns at once; every use of the run waits for the init; errors raise."""
-    import threading
+class _FakeWandb:
+    """The wandb calls the callback makes; ``init`` waits for ``release``."""
+
+    def __init__(self, fail: bool = False) -> None:
+        import threading
+        from types import SimpleNamespace
+
+        self.release = threading.Event()
+        self.fail = fail
+        self.run: Any = None
+        self.logged: list[int] = []
+        self.finished = False
+        self.Settings = lambda **kwargs: kwargs
+        self._run = SimpleNamespace(id="abc123", path="eai/p/abc123")
+
+    def init(self, **kwargs: Any) -> Any:
+        self.release.wait(timeout=30)
+        if self.fail:
+            raise OSError("no network")
+        self.run = self._run
+        return self.run
+
+    def log(self, metrics: dict[str, float], step: int) -> None:
+        self.logged.append(step)
+
+    def finish(self, exit_code: int = 0, quiet: bool = False) -> None:
+        self.finished = True
+
+
+def _background_callback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake: _FakeWandb
+) -> Any:
+    from types import SimpleNamespace
 
     from olmoearth_pretrain.train.callbacks import wandb as wb
 
-    release = threading.Event()
-    calls: list[str] = []
-
-    def slow_init(self: Any) -> None:
-        release.wait(timeout=30)
-        calls.append("init")
-
-    monkeypatch.setattr(wb.OlmoEarthWandBCallback, "_init_run", slow_init)
     monkeypatch.setattr(wb, "get_rank", lambda: 0)
-    monkeypatch.setattr(
-        wb.WandBCallback,
-        "log_metrics",
-        lambda self, step, metrics: calls.append(f"log {step}"),
+    monkeypatch.setenv(wb.WANDB_API_KEY_ENV_VAR, "x")
+    callback = wb.OlmoEarthWandBCallback(
+        enabled=True,
+        background_init=True,
+        upload_dataset_distribution_pre_train=False,
     )
-    callback = wb.OlmoEarthWandBCallback(enabled=True, background_init=True)
+    callback._wandb = fake
+    callback.trainer = SimpleNamespace(save_folder=str(tmp_path))
+    return callback
+
+
+def test_background_wandb_init(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """pre_train returns at once; the run's uses wait for the real init (run id saved)."""
+    fake = _FakeWandb()
+    callback = _background_callback(monkeypatch, tmp_path, fake)
     callback.pre_train()
-    assert calls == []  # not waited for
-    release.set()
+    assert fake.run is None  # still initializing, not waited for
+    fake.release.set()
     callback.log_metrics(1, {"x": 1.0})
-    assert calls == ["init", "log 1"]
+    assert fake.logged == [1]
+    assert callback.run is fake.run and callback.run_path == "eai/p/abc123"
+    assert (tmp_path / "wandb" / "wandb_runid.txt").read_text() == "abc123"
+    callback.close()
+    assert fake.finished
 
-    def failing_init(self: Any) -> None:
-        raise OSError("no network")
 
-    monkeypatch.setattr(wb.OlmoEarthWandBCallback, "_init_run", failing_init)
-    callback = wb.OlmoEarthWandBCallback(enabled=True, background_init=True)
+def test_background_wandb_init_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed background init raises at every use of the run, not in on_error/close."""
+    fake = _FakeWandb(fail=True)
+    fake.release.set()
+    callback = _background_callback(monkeypatch, tmp_path, fake)
     callback.pre_train()
-    with pytest.raises(RuntimeError, match="background W&B init failed"):
-        callback.wait_for_init()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="background W&B init failed"):
+            callback.log_metrics(1, {"x": 1.0})
+    callback.on_error(ValueError("boom"))
+    callback.close()
+    assert not fake.finished
 
 
 def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,10 +377,11 @@ def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
 class _Kernel:
     """The CachingAutotuner attributes the coordesc recheck reads (no Triton launch)."""
 
-    def __init__(self, configs: list[Any], hook: Any) -> None:
+    def __init__(self, configs: list[Any], hook: Any, filename: str) -> None:
         from types import SimpleNamespace
 
         self.inductor_meta = {"coordinate_descent_tuning": True}
+        self.filename = filename
         self.compile_results = [SimpleNamespace(config=c) for c in configs]
         self.save_cache_hook = hook
         self.fn = SimpleNamespace(fn=object())
@@ -375,7 +427,8 @@ def test_cached_coordesc_config_is_applied(
             entry = Path(cache.local_cache[1])
             entry.rename(tmp_path / "inductor" / "ab" / entry.name)
     # recheck_autotune_cache left the cached best's own config (or the only one).
-    kernel = _Kernel([configs[0]], cache.save)
+    kernel = _Kernel([configs[0]], cache.save, str(source))
+    compile_cache._reroot_autotune_paths(kernel)  # as the patched recheck does
     compile_cache._apply_cached_coordesc(kernel, lambda: None)
     outcome = {"same": "applied", "missing": "no_entry"}.get(case, "applied_recompiled")
     assert kernel._lean_coordesc == outcome
@@ -391,3 +444,4 @@ def test_cached_coordesc_config_is_applied(
     assert [a.key for a in recorded] == [
         os.path.join("ab", Path(cache.local_cache[1]).name)
     ]
+    assert Path(cache.local_cache[1]).parent == tmp_path / "inductor" / "ab"

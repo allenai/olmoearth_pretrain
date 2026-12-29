@@ -340,7 +340,12 @@ def _maybe_fast_exit() -> None:
     """
     import os
 
-    if os.environ.get("FR_FAST_EXIT", "").strip().lower() not in ("1", "true", "on"):
+    if os.environ.get("FR_FAST_EXIT", "").strip().lower() not in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    ):
         return
     logger.info("FR_FAST_EXIT: exiting without the interpreter's teardown")
     logging.shutdown()
@@ -578,6 +583,7 @@ class SubCmd(StrEnum):
                 config.train_module.dp_config = None
             try:
                 train(config)
+                _maybe_fast_exit()
             finally:
                 teardown_training_environment()
         elif self == SubCmd.prep:
