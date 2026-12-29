@@ -135,6 +135,7 @@ def fresh_compile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         clear_caches()
         CacheArtifactManager.clear()
         counters.clear()
+        compile_cache._FALLBACK_DIR = None
 
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
@@ -185,6 +186,36 @@ def test_mega_cache_roundtrip(fresh_compile: Any, tmp_path: Path) -> None:
     assert counters["inductor"]["fxgraph_cache_miss"] == 0
     assert torch.equal(got, expected)
     assert second.save() is None  # every graph was in the file
+
+
+def _other_step(x: torch.Tensor) -> torch.Tensor:
+    return (torch.cos(x) + 1.0).sum()
+
+
+def test_mega_cache_falls_back_to_the_shared_dir(
+    fresh_compile: Any, tmp_path: Path
+) -> None:
+    """A graph the file lacks is read from the directory the file replaces, not compiled."""
+    x, w = torch.randn(8, 4), torch.randn(4, 3)
+    path = tmp_path / "blob.tar"
+    first = MegaCache(path, tmp_path / "local1")
+    assert not first.start_load()
+    _compiled_grad(x, w)
+    thread = first.save()
+    assert thread is not None
+    thread.join()
+    # Another graph, compiled into the shared directory only (not in the file).
+    fresh_compile()
+    expected = torch.compile(_other_step, dynamic=False)(x)
+    fresh_compile()
+    second = MegaCache(path, tmp_path / "local2")
+    assert second.start_load()
+    second.wait()
+    got = torch.compile(_other_step, dynamic=False)(x)
+    assert torch.equal(got, expected)
+    stats = compile_cache.compile_stats()
+    assert stats["fx_graph_cache"].get("miss", 0) == 0
+    assert stats["fallback_hits"] > 0
 
 
 @pytest.mark.parametrize("content", ["not a tar", "garbage artifacts"])

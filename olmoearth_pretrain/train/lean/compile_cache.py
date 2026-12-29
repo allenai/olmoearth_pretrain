@@ -25,9 +25,10 @@ previous run cached instead of redoing it at every start:
   reads it in one go, unpacks it into cache directories on local disk (in a background
   thread while the rest of the start-up runs) and compiles from there; a run that does
   not compiles from the cache directory it was given (``TORCHINDUCTOR_CACHE_DIR``, Triton
-  binaries on local disk) and writes the file after its first optimizer step. A file
-  that lacks an entry (a code change since it was written) only means that graph
-  compiles locally; the run then writes a new file with every entry it used.
+  binaries on local disk) and writes the file after its first optimizer step. An FX
+  graph or AOTAutograd entry the file lacks is looked up in that directory too (a few
+  graphs trace to another key at every start); one in neither compiles locally, and
+  the run then writes a new file with every entry it used.
 
 :func:`compile_stats` summarizes ``torch._dynamo``'s counters (cache hits, misses and
 bypasses of the AOTAutograd and FX graph caches, frames, graph breaks) and
@@ -40,12 +41,13 @@ import hashlib
 import io
 import logging
 import os
+import pickle
 import tarfile
 import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +76,7 @@ def compile_stats(top_breaks: int = 6) -> dict[str, Any]:
         "aot_autograd_cache": prefixed("aot_autograd", "autograd_cache_"),
         "fx_graph_cache": prefixed("inductor", "fxgraph_cache_"),
         "coordesc": prefixed("inductor", "lean_coordesc_"),
+        "fallback_hits": counters["inductor"]["lean_mega_fallback_hit"],
         "frames": dict(counters["frames"]),
         "unique_graphs": counters["stats"]["unique_graphs"],
         "graph_breaks": sum(breaks.values()),
@@ -268,6 +271,62 @@ def _track_bundled_kernels() -> None:
     TritonBundler.read_and_emit = staticmethod(read_and_emit)  # type: ignore[method-assign]
 
 
+# The cache directory a loaded MegaCache falls back to (None: no fallback).
+_FALLBACK_DIR: str | None = None
+
+
+def _fall_back_to(directory: str | None) -> None:
+    """Look up FX graph / AOTAutograd entries the local directory lacks in ``directory``.
+
+    A few graphs trace to another FX graph (another key) at every start (Dynamo's
+    output for them is not deterministic), so a file written by one run lacks the
+    entries the next run looks up; the shared cache directory holds every variant
+    seen so far. With a fallback the lookup reads the entry there (counted as
+    ``lean_mega_fallback_hit``) instead of compiling the graph cold. Idempotent.
+    """
+    global _FALLBACK_DIR
+    from torch._inductor.codecache import GuardedCache
+
+    _FALLBACK_DIR = directory
+    original = GuardedCache.iterate_over_candidates
+    if getattr(original, "_lean_fallback", False):
+        return
+    iterate = original.__func__  # type: ignore[attr-defined]
+
+    def iterate_over_candidates(
+        cls: Any, local: bool, remote_cache: Any, key: str
+    ) -> Iterator[tuple[Any, bytes]]:
+        found = False
+        for item in iterate(cls, local, remote_cache, key):
+            found = True
+            yield item
+        fallback = _FALLBACK_DIR
+        if found or not local or fallback is None:
+            return
+        from torch._dynamo.utils import counters
+        from torch._inductor.runtime.cache_dir_utils import cache_dir
+
+        here = cls._get_tmp_dir_for_key(key)
+        root = cache_dir()
+        if os.path.commonpath([here, root]) != root:
+            return
+        there = os.path.join(fallback, os.path.relpath(here, root))
+        if not os.path.isdir(there):
+            return
+        for name in sorted(os.listdir(there)):
+            try:
+                content = Path(there, name).read_bytes()
+                entry = pickle.loads(content)
+            except Exception:  # noqa: BLE001 - as torch's local read: skip the entry
+                logger.warning(f"mega-cache: unreadable fallback entry {there}/{name}")
+                continue
+            counters["inductor"]["lean_mega_fallback_hit"] += 1
+            yield entry, content
+
+    iterate_over_candidates._lean_fallback = True  # type: ignore[attr-defined]
+    GuardedCache.iterate_over_candidates = classmethod(iterate_over_candidates)  # type: ignore[method-assign, assignment]
+
+
 class MegaCache:
     """One file with the compiled code of one run configuration (see the module doc).
 
@@ -372,6 +431,8 @@ class MegaCache:
             )
             return
         self.loaded = True
+        # Entries the file lacks come from the directory it replaces.
+        _fall_back_to(self._previous_dir)
         logger.info(
             f"mega-cache: {self.path} unpacked into {self.local_dir} "
             f"({self._load_info}; waited {time.monotonic() - start:.1f}s for it)"
