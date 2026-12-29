@@ -153,6 +153,19 @@ class LinearWeightCaster:
         """Disable the bf16 path (call after the last :meth:`collect_grads`)."""
         self.active = False
 
+    def grad_buffer(self) -> tuple[Tensor, list[tuple[nn.Parameter, Tensor]]] | None:
+        """The fp32 gradient buffer and its per-master views, if this step filled it.
+
+        Masters whose gradient is its view can be reduced in the buffer itself.
+        Positions of masters that got no gradient hold zeros (the stand-ins of
+        :meth:`collect_grads`).
+        """
+        if not self._grad32_in_use:
+            return None
+        return self._grad32, list(
+            zip(self._grad_params, self._grad32_views, strict=True)
+        )
+
     @torch.no_grad()
     def collect_grads(self) -> None:
         """Move the bf16 weight gradients onto the fp32 masters.
