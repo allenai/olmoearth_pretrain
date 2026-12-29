@@ -18,7 +18,10 @@ import torch
 from olmoearth_pretrain.data.constants import MISSING_VALUE, Modality
 from olmoearth_pretrain.datatypes import OlmoEarthSample
 from olmoearth_pretrain.internal.experiment import SubCmd
-from olmoearth_pretrain.nn.flexi_vit import fixed_input_fine_factors
+from olmoearth_pretrain.nn.flexi_vit import (
+    fixed_input_fine_factors,
+    get_modalities_to_process,
+)
 from olmoearth_pretrain.nn.latent_mim import LatentMIM
 from olmoearth_pretrain.nn.supervision_head import (
     SupervisionModalityConfig,
@@ -262,7 +265,8 @@ def test_fine_rope_positions() -> None:
     positions = enc.build_rope_positions(tokens, masks, patch_size, 10, timestamps)
     assert positions is not None
     n_s2 = g * g
-    order = [name for name in enc.supported_modality_names if name in tokens]
+    # Tokens are concatenated in get_modalities_to_process order (a set: hash-seed dependent).
+    order = get_modalities_to_process(list(tokens), enc.supported_modality_names)
     start = 0 if order[0] == S2 else (g * fine) ** 2
     s2_pos = positions[0, start : start + n_s2, -2:].reshape(g, g, 2)
     hr_start = n_s2 if order[0] == S2 else 0

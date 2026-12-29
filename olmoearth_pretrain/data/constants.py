@@ -256,11 +256,12 @@ class Modality:
     # satellites, NAIP, ...) stored at 0.625 m/pixel (16x the 10 m grid) as 8-bit display
     # RGB, at up to max_present_timesteps of the sample's monthly timesteps. NIR is a
     # separate modality since only some sources have it. Each token is embedded from a
-    # fixed 8x8 input (see token_pixels). The tokens sit on their own grid nested in the
-    # base grid: a base token holds m x m highres tokens (m = the batch's fine factor,
-    # read off the tensor shapes), each covering patch_size * 10 / m metres. Native
-    # resolution (0.625 m/pixel) is m = 2 * patch_size; coarser tokens are averaged down
-    # and finer ones interpolated up.
+    # fixed 16x16 input (see token_pixels; 8x8 on favyen/20261223-highres-fine, 16 on
+    # favyen/20261229-highres-large for the ViT-L 16 px run). The tokens sit on their own
+    # grid nested in the base grid: a base token holds m x m highres tokens (m = the
+    # batch's fine factor, read off the tensor shapes), each covering patch_size * 10 / m
+    # metres. Native resolution (0.625 m/pixel) is m = patch_size; coarser tokens are
+    # averaged down and finer ones interpolated up.
     HIGHRES = ModalitySpec(
         name="highres",
         tile_resolution_factor=16,
@@ -268,7 +269,7 @@ class Modality:
         is_multitemporal=True,
         ignore_when_parsing=True,
         image_tile_size_factor=16,
-        token_pixels=8,
+        token_pixels=16,
         max_present_timesteps=3,
     )
 
@@ -279,7 +280,7 @@ class Modality:
         is_multitemporal=True,
         ignore_when_parsing=True,
         image_tile_size_factor=16,
-        token_pixels=8,
+        token_pixels=16,
         max_present_timesteps=3,
     )
 
