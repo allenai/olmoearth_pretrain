@@ -242,6 +242,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import tempfile
 import time
 import types
 from collections.abc import Callable
@@ -264,6 +266,14 @@ from olmoearth_pretrain.train.lean.buckets import (
     LeanBucket,
     TokenBounds,
     token_bounds,
+)
+from olmoearth_pretrain.train.lean.compile_cache import (
+    MegaCache,
+    allow_custom_autograd_in_aot_cache,
+    compile_stats,
+    compile_time_summary,
+    reuse_cached_coordesc_configs,
+    save_aot_entries_with_symbolic_views,
 )
 from olmoearth_pretrain.train.lean.envctx import (
     DEFAULT_BETA as ENVCTX_DEFAULT_BETA,
@@ -574,6 +584,37 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             (:func:`~olmoearth_pretrain.nn.flexi_patch_embed.separable_resize`) instead
             of torch's antialias kernel, which is slow on many small images (the
             encoder's and the target projection's resizes, ~4 ms per step).
+        aot_cache_custom_autograd: Start-up (default off): graphs that trace a custom
+            ``torch.autograd.Function`` (the flash-attention wrappers) use the
+            AOTAutograd cache instead of re-tracing and partitioning their joint graph
+            at every start (``compile_cache.allow_custom_autograd_in_aot_cache``).
+            The cache key is the traced graph, the function's forward and backward
+            included, so a hit is the code a re-trace compiles to.
+        aot_cache_symbolic_views: Start-up (default off): graphs that return a view
+            built with a symbolic size (the 31 per-bucket graphs after the decoder
+            call) are saved to the AOTAutograd cache too, without the view-replay
+            record that does not pickle and that AOTAutograd never uses for such views
+            (``compile_cache.save_aot_entries_with_symbolic_views``).
+        reuse_coordesc_configs: Start-up (default off): with ``block_compile_mode``
+            ``"cdt"``, a kernel loaded from the Inductor cache runs the
+            coordinate-descent config a previous run's tuning saved (next to the
+            kernel) instead of being tuned again at every start, which torch 2.9 does
+            for every such kernel (``compile_cache.reuse_cached_coordesc_configs``).
+            Same kernels; the config is the latest saved tuning's pick instead of this
+            start's. Tunings are benchmarks and may pick differently at each start
+            (a reduction's block size changes its summation order), so this makes
+            restarts reproducible.
+        mega_cache: Start-up (default None, off): the path of a one-file compile cache
+            (``compile_cache.MegaCache``): if it exists, it is unpacked into a cache
+            directory on local disk (``mega_cache_local_dir``) in the background from
+            the lean loader's attach, and every compile reads from there instead of
+            ``TORCHINDUCTOR_CACHE_DIR``; else the run compiles as without it and writes
+            the file after its first optimizer step (a loaded file is rewritten when
+            the run cached something it lacked). Triton's cache is under
+            ``mega_cache_local_dir`` either way. Turns on ``reuse_coordesc_configs`` (the file carries the
+            tuned configs, not the binaries of every configuration a tuning tries).
+        mega_cache_local_dir: The local directory for ``mega_cache`` (default: a
+            ``lean_mega_cache`` directory under the system's temporary directory).
         residual_bf16: Changes the numerics (default off): the residual stream of the
             encoder's, the pooler's and the decoder's block stacks runs in bf16 (cast at
             each stack's entry, back to the input dtype at its exit) instead of fp32,
@@ -730,6 +771,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     block_compile_mode: str | None = None
     compile_pooler: bool = False
     fast_resize: bool = False
+    aot_cache_custom_autograd: bool = False
+    aot_cache_symbolic_views: bool = False
+    reuse_coordesc_configs: bool = False
+    mega_cache: str | None = None
+    mega_cache_local_dir: str | None = None
     residual_bf16: bool = False
     s2_only_prob: float = 0.0
     time_block: int = 0
@@ -844,6 +890,11 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         block_compile_mode: str | None = None,
         compile_pooler: bool = False,
         fast_resize: bool = False,
+        aot_cache_custom_autograd: bool = False,
+        aot_cache_symbolic_views: bool = False,
+        reuse_coordesc_configs: bool = False,
+        mega_cache: str | None = None,
+        mega_cache_local_dir: str | None = None,
         residual_bf16: bool = False,
         s2_only_prob: float = 0.0,
         time_block: int = 0,
@@ -882,6 +933,22 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
                 "the lean train module does not use cast_linear_weights_once (the "
                 "autocast casts run inside the CUDA graph)"
             )
+        # Loaded from attach_lean_loader on (training only; not for an eval's build).
+        self._mega_cache: MegaCache | None = None
+        if mega_cache:
+            self._mega_cache = MegaCache(
+                mega_cache,
+                mega_cache_local_dir
+                or os.path.join(tempfile.gettempdir(), "lean_mega_cache"),
+            )
+            reuse_coordesc_configs = True
+        self._compile_stats_logged = False
+        if aot_cache_custom_autograd:
+            allow_custom_autograd_in_aot_cache()
+        if aot_cache_symbolic_views:
+            save_aot_entries_with_symbolic_views()
+        if reuse_coordesc_configs:
+            reuse_cached_coordesc_configs()
         super().__init__(*args, **kwargs)
         if self.is_fsdp:
             raise ValueError("the lean train module is single-GPU (no FSDP)")
@@ -1757,6 +1824,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
 
     def attach_lean_loader(self, loader: LeanDataLoader) -> None:
         """Build the GPU batch assembler and the per-bucket token bounds."""
+        if self._mega_cache is not None and not self._mega_cache.started:
+            # Unpacks in the background while the trainer starts (waited for by the
+            # first warm-up).
+            self._mega_cache.start_load()
         self._set_grad_accum_steps(loader)
         strategy = self.masking_strategy
         assert isinstance(strategy, RandomTimeWithDecodeMaskingStrategy)
@@ -2015,6 +2086,10 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         for i in pending:
             self._states[i] = self._warm_up(i)
         warmed = time.monotonic()
+        logger.info(
+            f"lean: compile after the warm-ups: {compile_stats()}; phases (calls, "
+            f"s): {compile_time_summary()}"
+        )
         all_states = list(self._states.values())
         if self.cuda_graphs:
             torch.cuda.empty_cache()
@@ -2056,6 +2131,9 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
     def _warm_up(self, bucket_index: int) -> _BucketState:
         """Static inputs, bounds and eager warm-up steps (compiling) of one bucket."""
         assert self._loader is not None
+        if self._mega_cache is not None:
+            # Before the first compile (a no-op after it).
+            self._mega_cache.wait()
         bucket = self._loader.buckets[bucket_index]
         mock_start = time.monotonic()
         template = self._loader.get_mock_batch(bucket_index)
@@ -3033,6 +3111,22 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             self.trainer.record_metric(
                 "lean/all_sensors", float(data.bucket.all_sensors)
             )
+
+    def optim_step(self) -> None:
+        """The base class's step; after the first, the compile log and mega-cache file.
+
+        The first optimizer step is the run's last compile (the compiled Muon update).
+        """
+        super().optim_step()
+        if self._compile_stats_logged:
+            return
+        self._compile_stats_logged = True
+        logger.info(
+            f"lean: compile after the first optimizer step: {compile_stats()}; "
+            f"phases (calls, s): {compile_time_summary()}"
+        )
+        if self._mega_cache is not None:
+            self._mega_cache.save()
 
     def zero_grads(self) -> None:
         """No-op once the gradient buffers are fixed: each step zeroes them itself."""

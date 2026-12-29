@@ -78,6 +78,20 @@ Throughput options (default off; ``research/throughput_v2.md``): ``FR_LEAN_FA3=1
 eagerly, and the direct supervision heads traced into the compiled glue);
 ``FR_BF16_RESIDUAL=1`` changes the numerics (bf16 residual streams in the block stacks).
 
+Start-up options (default off; ``research/startup.md`` of fast_short;
+:mod:`olmoearth_pretrain.train.lean.compile_cache`), each reusing compile work a
+previous run cached, none changing the compiled code: ``FR_AOT_CACHE_CUSTOM_AUTOGRAD=1``
+(graphs with custom autograd functions, i.e. flash-attention, use the AOTAutograd cache
+instead of re-tracing their joint graph at every start), ``FR_AOT_CACHE_SYMBOLIC_VIEWS=1``
+(graphs returning a view built with a symbolic size are saved there too, without the
+view-replay record that does not pickle), ``FR_CDT_CACHE=1`` (with
+``FR_BLOCK_COMPILE=cdt``: kernels run the cached coordinate-descent config instead of
+being tuned again at every start), ``FR_MEGA_CACHE=<dir>`` (the compiled code one run
+configuration needs in ONE file, ``<dir>/<key>.tar``, unpacked to local disk at start
+instead of reading ``FR_INDUCTOR_CACHE`` file by file; the first run of a key writes it;
+:func:`mega_cache_path`; implies ``FR_CDT_CACHE``), ``FR_MEGA_CACHE_LOCAL=<dir>`` (its
+local directory, default ``$TMPDIR/lean_mega_cache``).
+
 Shape mixture (default: the preset's fixed weights; ``research/buckets.md``):
 ``FR_LEAN_CURRICULUM=<name>`` (``coarse_to_fine`` | ``fine_late`` | ``eval_late``; see
 :mod:`olmoearth_pretrain.train.lean.curriculum`) makes the bucket probabilities a function
@@ -303,7 +317,11 @@ setting it alone turns 2 views on), ``FR_LEAN_CONTRAST_WEIGHT`` (0.05),
 (1 for teacher, 0 for student), ``FR_LEAN_DENSE_SAME_SAMPLE_NEG`` (1).
 """
 
+import hashlib
+import importlib.metadata
+import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -331,6 +349,7 @@ from olmoearth_pretrain.train.lean.buckets import (  # noqa: E402
     WIDE_SOURCE,
     LeanBucket,
 )
+from olmoearth_pretrain.train.lean.compile_cache import source_digest  # noqa: E402
 from olmoearth_pretrain.train.lean.envctx import ENVCTX, KOPPEN  # noqa: E402
 from olmoearth_pretrain.train.lean.eucrop import EUCROP  # noqa: E402
 from olmoearth_pretrain.train.lean.eval_mask import (  # noqa: E402
@@ -634,7 +653,9 @@ def kept_buckets(preset: str) -> list[LeanBucket] | None:
         return None
     kept = [b for b in BUCKET_PRESETS[preset] if re.search(pattern, str(b))]
     if not kept:
-        raise ValueError(f"FR_LEAN_BUCKET_KEEP={pattern!r} keeps no bucket of {preset!r}")
+        raise ValueError(
+            f"FR_LEAN_BUCKET_KEEP={pattern!r} keeps no bucket of {preset!r}"
+        )
     return kept
 
 
@@ -774,6 +795,74 @@ def view_settings(
     )
 
 
+# FR_* variables that change no compiled graph and no cache key (run identity, clocks,
+# watchdogs, chained segments, cache and I/O locations, the start-up options; not
+# FR_AOT_CACHE_CUSTOM_AUTOGRAD, which is in every AOTAutograd cache key): left out of
+# the mega-cache key.
+MEGA_CACHE_KEY_IGNORED = re.compile(
+    r"FR_(RUN_NAME|BUDGET_S|BUDGET_WATCHDOG|JOB_START|POST_EVAL|RESERVE_S|"
+    r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|CHAIN_.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
+    r"AOT_CACHE_SYMBOLIC_VIEWS|CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|"
+    r"NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
+)
+# FR_ARGS flags that change no compiled graph (the seeds).
+MEGA_CACHE_KEY_IGNORED_ARGS = re.compile(r"--(init_seed|data_loader\.seed)=\S+")
+
+
+def mega_cache_path() -> str | None:
+    """``FR_MEGA_CACHE``'s file for this run's configuration, or None (off).
+
+    ``<FR_MEGA_CACHE>/<key>.tar``, the key a digest of what the compiled graphs depend
+    on: the torch, Triton and FlashAttention-3 versions, the GPU, the source of
+    ``olmoearth_pretrain`` and of these recipe scripts, and the ``FR_*`` environment
+    (without :data:`MEGA_CACHE_KEY_IGNORED`; ``FR_ARGS`` without the seeds). The parts
+    are written next to it as ``<key>.json`` (once).
+    """
+    import torch
+
+    import olmoearth_pretrain
+
+    directory = os.environ.get("FR_MEGA_CACHE", "").strip()
+    if rc.env_is_off(directory):
+        return None
+
+    def version(dist: str) -> str | None:
+        try:
+            return importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    env = {
+        k: v
+        for k, v in sorted(os.environ.items())
+        if k.startswith("FR_") and not MEGA_CACHE_KEY_IGNORED.fullmatch(k)
+    }
+    if "FR_ARGS" in env:
+        env["FR_ARGS"] = " ".join(
+            MEGA_CACHE_KEY_IGNORED_ARGS.sub("", env["FR_ARGS"]).split()
+        )
+    parts = {
+        "torch": torch.__version__,
+        "triton": version("triton"),
+        "flash_attn_3": version("flash_attn_3"),
+        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+        "code": source_digest(
+            [Path(olmoearth_pretrain.__file__).parent, Path(__file__).resolve().parent]
+        ),
+        "env": env,
+    }
+    blob = json.dumps(parts, sort_keys=True)
+    key = hashlib.sha256(blob.encode()).hexdigest()[:24]
+    sidecar = Path(directory) / f"{key}.json"
+    if not sidecar.exists():
+        try:
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(json.dumps(parts, indent=1, sort_keys=True))
+        except OSError:
+            pass  # only a description of the key
+    return str(Path(directory) / f"{key}.tar")
+
+
 def build_train_module_config(
     common: CommonComponents,
     batch_size: int,
@@ -822,6 +911,11 @@ def build_train_module_config(
         block_compile_mode=os.environ.get("FR_BLOCK_COMPILE") or None,
         compile_pooler=_env_flag("FR_LEAN_COMPILE_POOLER", False),
         fast_resize=_env_flag("FR_LEAN_FAST_RESIZE", False),
+        aot_cache_custom_autograd=_env_flag("FR_AOT_CACHE_CUSTOM_AUTOGRAD", False),
+        aot_cache_symbolic_views=_env_flag("FR_AOT_CACHE_SYMBOLIC_VIEWS", False),
+        reuse_coordesc_configs=_env_flag("FR_CDT_CACHE", False),
+        mega_cache=mega_cache_path(),
+        mega_cache_local_dir=os.environ.get("FR_MEGA_CACHE_LOCAL") or None,
         residual_bf16=_env_flag("FR_BF16_RESIDUAL", False),
         s2_only_prob=float(os.environ.get("FR_LEAN_S2ONLY_P") or 0.0),
         time_block=int(os.environ.get("FR_LEAN_TIME_BLOCK") or 0),
