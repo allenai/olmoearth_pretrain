@@ -946,6 +946,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
             allow_custom_autograd_in_aot_cache()
         if aot_cache_aliased_outputs:
             cache_graphs_with_aliased_outputs()
+        if os.environ.get("FR_AOT_CACHE_DEBUG"):
+            _debug_aot_cache_pickling()
         if reuse_coordesc_configs:
             reuse_cached_coordesc_configs()
         super().__init__(*args, **kwargs)
@@ -3217,3 +3219,57 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if total is not None:
             total.div_(data.num_microbatches)
         return state, total
+
+
+def _debug_aot_cache_pickling() -> None:
+    """Diagnosis only: log where an AOTAutograd cache entry fails to pickle."""
+    import pickle as _pickle
+
+    from torch._functorch._aot_autograd import autograd_cache
+
+    def find(obj: Any, path: str, depth: int, seen: set[int]) -> str | None:
+        try:
+            _pickle.dumps(obj)
+            return None
+        except Exception:  # noqa: BLE001
+            pass
+        if id(obj) in seen or depth > 14:
+            return f"{path} <{type(obj).__module__}.{type(obj).__qualname__}>"
+        seen.add(id(obj))
+        children: list[tuple[str, Any]] = []
+        if isinstance(obj, dict):
+            children = [(f"{path}[{k!r}]", v) for k, v in obj.items()]
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            children = [(f"{path}[{i}]", v) for i, v in enumerate(obj)]
+        else:
+            state: Any = None
+            try:
+                state = obj.__getstate__()
+            except Exception:  # noqa: BLE001
+                state = getattr(obj, "__dict__", None)
+            if isinstance(state, tuple):
+                state = {f"state{i}": s for i, s in enumerate(state)}
+            if isinstance(state, dict):
+                children = [(f"{path}.{k}", v) for k, v in state.items()]
+        for child_path, child in children:
+            found = find(child, child_path, depth + 1, seen)
+            if found is not None:
+                return found
+        return f"{path} <{type(obj).__module__}.{type(obj).__qualname__}>"
+
+    class _Shim:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(_pickle, name)
+
+        @staticmethod
+        def dumps(obj: Any, *args: Any, **kwargs: Any) -> bytes:
+            try:
+                return _pickle.dumps(obj, *args, **kwargs)
+            except Exception as exc:
+                logger.warning(
+                    f"AOT cache pickling failed ({exc!r}) at "
+                    f"{find(obj, 'entry', 0, set())}"
+                )
+                raise
+
+    autograd_cache.pickle = _Shim()  # type: ignore[assignment]
