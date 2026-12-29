@@ -620,6 +620,24 @@ def grad_accum_steps() -> int:
     return k
 
 
+def kept_buckets(preset: str) -> list[LeanBucket] | None:
+    """The preset's buckets whose name matches ``FR_LEAN_BUCKET_KEEP`` (a regex), None if unset.
+
+    E.g. ``FR_LEAN_BUCKET_KEEP='^ps(1|2|4|8)_|@wide'`` keeps the ps1/2/4/8 and wide buckets
+    (fewer shapes to compile: a shorter start-up). The kept buckets keep their relative
+    weights. Names are ``LeanBucket.__str__`` (``ps2_g8_t12_q1``, ``..._f0.25@wide``).
+    """
+    import re
+
+    pattern = os.environ.get("FR_LEAN_BUCKET_KEEP", "").strip()
+    if not pattern:
+        return None
+    kept = [b for b in BUCKET_PRESETS[preset] if re.search(pattern, str(b))]
+    if not kept:
+        raise ValueError(f"FR_LEAN_BUCKET_KEEP={pattern!r} keeps no bucket of {preset!r}")
+    return kept
+
+
 def build_dataloader_config(
     common: CommonComponents, batch_size: int
 ) -> LeanDataLoaderConfig:
@@ -630,7 +648,8 @@ def build_dataloader_config(
     base = v13.build_dataloader_config(common)
     preset = os.environ.get("FR_LEAN_BUCKETS", "v13_like")
     accum = grad_accum_steps()
-    extra_sources = build_extra_sources(common, BUCKET_PRESETS[preset])
+    kept = kept_buckets(preset)
+    extra_sources = build_extra_sources(common, kept or BUCKET_PRESETS[preset])
     row_sources, extra_rows = build_extra_row_sources(common)
     if row_sources:
         extra_sources = {**(extra_sources or {}), **row_sources}
@@ -646,6 +665,7 @@ def build_dataloader_config(
         masking_config=base.masking_config,
         tokenization_config=base.tokenization_config,
         bucket_preset=preset,
+        buckets=kept,
         num_io_threads=int(os.environ.get("FR_LEAN_IO_THREADS", 16)),
         bucket_max_location_queries=(
             int(os.environ["FR_LEAN_MAX_QUERIES"])
