@@ -8,6 +8,7 @@ GPU here; the coordinate-descent patch needs Triton (checked in the GPU jobs, se
 """
 
 import json
+import os
 import sys
 import tarfile
 from pathlib import Path
@@ -196,8 +197,6 @@ def test_mega_cache_unreadable_file_falls_back(
     assert cache.start_load()
     cache.wait()
     assert not cache.loaded
-    import os
-
     assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == before
 
 
@@ -319,3 +318,76 @@ def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
     beaker.post_train()
     beaker.post_step()
     assert calls == ["pre", "end", "step"]
+
+
+# ------------------------------------------------------------------ cached coordesc configs
+
+
+class _Kernel:
+    """The CachingAutotuner attributes the coordesc recheck reads (no Triton launch)."""
+
+    def __init__(self, configs: list[Any], hook: Any) -> None:
+        from types import SimpleNamespace
+
+        self.inductor_meta = {"coordinate_descent_tuning": True}
+        self.compile_results = [SimpleNamespace(config=c) for c in configs]
+        self.save_cache_hook = hook
+        self.fn = SimpleNamespace(fn=object())
+        self.precompiled: list[Any] = []
+
+    def _precompile_config(self, config: Any) -> Any:
+        from types import SimpleNamespace
+
+        self.precompiled.append(config)
+        return SimpleNamespace(config=config)
+
+
+@pytest.mark.parametrize("case", ["same", "other", "missing", "moved"])
+def test_cached_coordesc_config_is_applied(
+    fresh_compile: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A kernel with one config left gets its saved tuning, wherever it was compiled."""
+    pytest.importorskip("triton")
+    from torch._inductor.runtime import triton_heuristics as th
+    from torch._inductor.runtime.autotune_cache import AutotuneCache
+    from torch._inductor.runtime.triton_compat import Config
+    from torch.compiler._cache import CacheArtifactManager
+
+    configs = [
+        Config({"XBLOCK": 64}, num_warps=4),
+        Config({"XBLOCK": 128}, num_warps=4),
+    ]
+    compiled_in = tmp_path / ("elsewhere" if case == "moved" else "inductor")
+    source = compiled_in / "ab" / "cabcdef.py"
+    source.parent.mkdir(parents=True)
+    meta = {"coordinate_descent_tuning": True, "autotune_local_cache": True}
+    cache = AutotuneCache.create(meta, str(source), th.hash_configs(configs))
+    assert cache is not None
+    best = configs[0] if case == "same" else Config({"XBLOCK": 256}, num_warps=8)
+    if case != "missing":
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(compiled_in))
+        cache.save(best, 1_000_000, found_by_coordesc=True)
+        CacheArtifactManager.clear()
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+        if case == "moved":
+            # The entry reached this run's cache dir (e.g. from a mega-cache file).
+            (tmp_path / "inductor" / "ab").mkdir(parents=True)
+            entry = Path(cache.local_cache[1])
+            entry.rename(tmp_path / "inductor" / "ab" / entry.name)
+    # recheck_autotune_cache left the cached best's own config (or the only one).
+    kernel = _Kernel([configs[0]], cache.save)
+    compile_cache._apply_cached_coordesc(kernel, lambda: None)
+    outcome = {"same": "applied", "missing": "no_entry"}.get(case, "applied_recompiled")
+    assert kernel._lean_coordesc == outcome
+    config = kernel.compile_results[0].config
+    if case == "missing":
+        assert not getattr(config, "found_by_coordesc", False)
+        assert not kernel.precompiled
+        return
+    assert config.found_by_coordesc
+    assert (config.kwargs, config.num_warps) == (best.kwargs, best.num_warps)
+    assert kernel.precompiled == ([] if case == "same" else [config])
+    recorded = CacheArtifactManager._new_cache_artifacts["autotune"]
+    assert [a.key for a in recorded] == [
+        os.path.join("ab", Path(cache.local_cache[1]).name)
+    ]
