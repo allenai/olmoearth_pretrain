@@ -36,7 +36,8 @@ previous run cached instead of redoing it at every start:
 
 :func:`compile_stats` summarizes ``torch._dynamo``'s counters (cache hits, misses and
 bypasses of the AOTAutograd and FX graph caches, frames, graph breaks) and
-:func:`compile_time_summary` its compile-phase timers, for the start-up log.
+:func:`compile_time_summary` its compile-phase timers; :func:`compile_report` puts both
+in the start-up log.
 """
 
 from __future__ import annotations
@@ -103,6 +104,11 @@ def compile_time_summary(top: int = 16) -> dict[str, list[float]]:
         for name, values in compilation_time_metrics.items()
     }
     return dict(sorted(totals.items(), key=lambda kv: -kv[1][1])[:top])
+
+
+def compile_report() -> str:
+    """:func:`compile_stats` and :func:`compile_time_summary`, for one log line."""
+    return f"{compile_stats()}; phases (calls, s): {compile_time_summary()}"
 
 
 def source_digest(roots: Iterable[Path]) -> str:
@@ -379,7 +385,8 @@ class MegaCache:
     Triton versions, the code, the compile options; Inductor's own keys still decide
     every hit, so a stale file costs compile time, never correctness). ``local_dir``:
     the local-disk directory it is unpacked into (the Inductor cache when the file is
-    loaded; its ``triton`` subdirectory is Triton's cache either way).
+    loaded; its ``triton`` subdirectory is Triton's cache either way; default
+    ``lean_mega_cache`` under the system's temporary directory).
 
     :meth:`start_load` (before anything compiles): points ``TRITON_CACHE_DIR`` at
     ``<local_dir>/triton`` and, if the file exists, ``TORCHINDUCTOR_CACHE_DIR`` at
@@ -390,9 +397,10 @@ class MegaCache:
     background thread, via a temporary file and an atomic rename).
     """
 
-    def __init__(self, path: str | Path, local_dir: str | Path) -> None:
+    def __init__(self, path: str | Path, local_dir: str | Path | None = None) -> None:
         """Set the file and the local directory; nothing is read yet."""
         self.path = Path(path)
+        local_dir = local_dir or os.path.join(tempfile.gettempdir(), "lean_mega_cache")
         # One directory per file: runs of other keys on the same disk do not mix in.
         self.local_dir = Path(local_dir) / self.path.stem
         self.triton_dir = self.local_dir / "triton"
@@ -532,8 +540,8 @@ class MegaCache:
                     member = tarfile.TarInfo(_ARTIFACTS_MEMBER)
                     member.size = len(data)
                     tar.addfile(member, io.BytesIO(data))
-                    for name in kernels:
-                        tar.add(self.triton_dir / name, f"{_TRITON_PREFIX}{name}")
+                    for kernel in kernels:
+                        tar.add(self.triton_dir / kernel, f"{_TRITON_PREFIX}{kernel}")
                 os.replace(tmp, self.path)
             except OSError as exc:
                 logger.warning(f"mega-cache: writing {self.path} failed: {exc!r}")

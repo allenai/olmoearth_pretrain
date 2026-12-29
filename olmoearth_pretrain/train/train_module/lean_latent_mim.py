@@ -242,8 +242,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
-import tempfile
 import time
 import types
 from collections.abc import Callable
@@ -270,8 +268,7 @@ from olmoearth_pretrain.train.lean.buckets import (
 from olmoearth_pretrain.train.lean.compile_cache import (
     MegaCache,
     allow_custom_autograd_in_aot_cache,
-    compile_stats,
-    compile_time_summary,
+    compile_report,
     reuse_cached_coordesc_configs,
     save_aot_entries_with_symbolic_views,
 )
@@ -611,10 +608,12 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             ``TORCHINDUCTOR_CACHE_DIR``; else the run compiles as without it and writes
             the file after its first optimizer step (a loaded file is rewritten when
             the run cached something it lacked). Triton's cache is under
-            ``mega_cache_local_dir`` either way. Turns on ``reuse_coordesc_configs`` (the file carries the
-            tuned configs, not the binaries of every configuration a tuning tries).
-        mega_cache_local_dir: The local directory for ``mega_cache`` (default: a
-            ``lean_mega_cache`` directory under the system's temporary directory).
+            ``mega_cache_local_dir`` either way. Turns on ``reuse_coordesc_configs``
+            (the file carries the tuned configs, not the binaries of every
+            configuration a tuning tries).
+        mega_cache_local_dir: The local directory for ``mega_cache`` (default:
+            ``compile_cache.MegaCache``'s, a ``lean_mega_cache`` directory under the
+            system's temporary directory).
         residual_bf16: Changes the numerics (default off): the residual stream of the
             encoder's, the pooler's and the decoder's block stacks runs in bf16 (cast at
             each stack's entry, back to the input dtype at its exit) instead of fp32,
@@ -936,11 +935,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         # Loaded from attach_lean_loader on (training only; not for an eval's build).
         self._mega_cache: MegaCache | None = None
         if mega_cache:
-            self._mega_cache = MegaCache(
-                mega_cache,
-                mega_cache_local_dir
-                or os.path.join(tempfile.gettempdir(), "lean_mega_cache"),
-            )
+            self._mega_cache = MegaCache(mega_cache, mega_cache_local_dir)
             reuse_coordesc_configs = True
         self._compile_stats_logged = False
         if aot_cache_custom_autograd:
@@ -2086,10 +2081,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         for i in pending:
             self._states[i] = self._warm_up(i)
         warmed = time.monotonic()
-        logger.info(
-            f"lean: compile after the warm-ups: {compile_stats()}; phases (calls, "
-            f"s): {compile_time_summary()}"
-        )
+        logger.info(f"lean: compile after the warm-ups: {compile_report()}")
         all_states = list(self._states.values())
         if self.cuda_graphs:
             torch.cuda.empty_cache()
@@ -3121,10 +3113,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         if self._compile_stats_logged:
             return
         self._compile_stats_logged = True
-        logger.info(
-            f"lean: compile after the first optimizer step: {compile_stats()}; "
-            f"phases (calls, s): {compile_time_summary()}"
-        )
+        logger.info(f"lean: compile after the first optimizer step: {compile_report()}")
         if self._mega_cache is not None:
             self._mega_cache.save()
 

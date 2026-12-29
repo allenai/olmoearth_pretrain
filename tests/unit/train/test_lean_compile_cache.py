@@ -218,6 +218,15 @@ def test_mega_cache_falls_back_to_the_shared_dir(
     assert stats["fallback_hits"] > 0
 
 
+def test_mega_cache_default_local_dir(tmp_path: Path) -> None:
+    """Without a local directory: ``lean_mega_cache/<stem>`` in the temporary directory."""
+    import tempfile
+
+    cache = MegaCache(tmp_path / "blob.tar")
+    assert cache.local_dir == Path(tempfile.gettempdir()) / "lean_mega_cache" / "blob"
+    assert not cache.started  # nothing read or created yet
+
+
 @pytest.mark.parametrize("content", ["not a tar", "garbage artifacts"])
 def test_mega_cache_unreadable_file_falls_back(
     fresh_compile: Any, tmp_path: Path, content: str
