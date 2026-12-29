@@ -72,6 +72,7 @@ def compile_stats(top_breaks: int = 6) -> dict[str, Any]:
     return {
         "aot_autograd_cache": prefixed("aot_autograd", "autograd_cache_"),
         "fx_graph_cache": prefixed("inductor", "fxgraph_cache_"),
+        "coordesc": prefixed("inductor", "lean_coordesc_"),
         "frames": dict(counters["frames"]),
         "unique_graphs": counters["stats"]["unique_graphs"],
         "graph_breaks": sum(breaks.values()),
@@ -137,7 +138,30 @@ def reuse_cached_coordesc_configs() -> bool:
 
     recheck_autotune_cache._lean_coordesc = True  # type: ignore[attr-defined]
     th.CachingAutotuner.recheck_autotune_cache = recheck_autotune_cache  # type: ignore[method-assign]
+
+    tune = th.CachingAutotuner.coordinate_descent_tuning
+
+    def coordinate_descent_tuning(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Why a kernel is still tuned (counters, see compile_stats).
+        hook = getattr(self, "save_cache_hook", None)
+        cache = getattr(hook, "__self__", None)
+        local = getattr(cache, "local_cache", None)
+        _count("tuned")
+        _count(f"tuned_after_{getattr(self, '_lean_coordesc', 'no_recheck')}")
+        if hook is None:
+            _count("tuned_without_save_hook")
+        elif local is not None and os.path.exists(local[1]):
+            _count("tuned_with_saved_entry")
+        return tune(self, *args, **kwargs)
+
+    th.CachingAutotuner.coordinate_descent_tuning = coordinate_descent_tuning  # type: ignore[method-assign]
     return True
+
+
+def _count(outcome: str) -> None:
+    from torch._dynamo.utils import counters
+
+    counters["inductor"][f"lean_coordesc_{outcome}"] += 1
 
 
 def _apply_cached_coordesc(
@@ -161,36 +185,41 @@ def _apply_cached_coordesc(
     from torch.compiler._cache import CacheArtifactManager
 
     meta = autotuner.inductor_meta
-    if (
-        len(autotuner.compile_results) != 1
-        or not meta.get("coordinate_descent_tuning")
-        or autotuner.filename is None
-        or meta.get("force_disable_caches", False)
-    ):
+
+    def outcome(name: str) -> None:
+        autotuner._lean_coordesc = name
+        _count(f"recheck_{name}")
+
+    if not meta.get("coordinate_descent_tuning"):
         return
+    if len(autotuner.compile_results) != 1:
+        return outcome("several_configs")
+    if autotuner.filename is None or meta.get("force_disable_caches", False):
+        return outcome("no_cache")
     config = autotuner.compile_results[0].config
     if getattr(config, "found_by_coordesc", False):
-        return
+        return outcome("already_tuned")
     cache = AutotuneCache.create(meta, autotuner.filename, th.hash_configs([config]))
     if cache is None or cache.local_cache is None:
-        return
+        return outcome("no_cache")
     local, key = cache.local_cache
     data = local.get(key)
     if not isinstance(data, dict):
-        return
+        return outcome("no_entry")
     best = _load_cached_autotuning(dict(data), cache.configs_hash, [config], meta)
     if best is None or not getattr(best, "found_by_coordesc", False):
-        return
+        return outcome("entry_not_coordesc")
     CacheArtifactManager.record_artifact(
         AutotuneCacheArtifact.type(), os.path.join(*key.split(os.sep)[-2:]), data
     )
     if triton_config_to_hashable(best) == triton_config_to_hashable(config):
         config.found_by_coordesc = True
-        return
+        return outcome("applied")
     with dynamo_timed("CachingAutotuner.slow_precompile_config"):
         if autotuner.fn.fn is None:
             autotuner.fn = reload_kernel_from_src().fn
         autotuner.compile_results = [autotuner._precompile_config(best)]
+    outcome("applied_recompiled")
 
 
 # Kernel hashes whose Triton binaries came out of a compiled artifact's bundle
