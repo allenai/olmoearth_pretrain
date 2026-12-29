@@ -10,10 +10,6 @@ previous run cached instead of redoing it at every start:
   so every start re-traces their joint graph and partitions it. With it they hit the
   cache like any other graph (the function's forward and backward are traced into the
   graph as subgraphs, so the cache key covers them).
-* :func:`cache_graphs_with_aliased_outputs`: graphs that return a view of an input
-  (e.g. a ``rearrange`` of the location tokens) cannot be saved to the AOTAutograd
-  cache with torch's view replay; rebuilding those outputs with ``as_strided`` lets
-  them be cached.
 * :func:`reuse_cached_coordesc_configs`: with coordinate-descent tuning
   (``FR_BLOCK_COMPILE=cdt``) torch 2.9 tunes ~160 kernels again at every start: a
   statically launched kernel loaded from the FX graph cache keeps a cached best config
@@ -117,21 +113,6 @@ def allow_custom_autograd_in_aot_cache() -> None:
     import torch._functorch.config as functorch_config
 
     functorch_config.autograd_cache_allow_custom_autograd_functions = True
-
-
-def cache_graphs_with_aliased_outputs() -> None:
-    """Let graphs that return views of their inputs use the AOTAutograd cache.
-
-    By default AOTAutograd rebuilds such an output by replaying its view ops, from
-    metadata that holds a FunctionalTensor, which does not pickle ("view replay is
-    currently not compatible with AOTAutogradCache", torch 2.9's functorch config):
-    the graph is traced and partitioned again at every start. Without view replay the
-    output is rebuilt with ``as_strided`` on the same storage (the same values; its
-    backward copies the gradient into place, also the same values).
-    """
-    import torch._functorch.config as functorch_config
-
-    functorch_config.view_replay_for_aliased_outputs = False
 
 
 def reuse_cached_coordesc_configs() -> bool:
@@ -399,17 +380,19 @@ class MegaCache:
     def save(self, force: bool = False) -> threading.Thread | None:
         """Write the file in a background thread if needed; returns the thread or None.
 
-        Needed when the file was not loaded, or the run missed the cache for a graph
-        or tuned a kernel (the file lacked it). ``force``: write anyway. Graphs that
-        compile after this call are in no file (the lean step compiles none).
+        Needed when the file was not loaded, or the run cached something the file
+        lacked: an Inductor graph it compiled, an AOTAutograd entry it saved, a kernel
+        it tuned. (Graphs whose AOTAutograd entry never saves miss at every start and
+        add nothing.) ``force``: write anyway. Graphs that compile after this call are
+        in no file (the lean step compiles none).
         """
         stats = compile_stats()
-        misses = (
+        new = (
             stats["fx_graph_cache"].get("miss", 0)
-            + stats["aot_autograd_cache"].get("miss", 0)
+            + stats["aot_autograd_cache"].get("saved", 0)
             + stats["coordesc"].get("tuned", 0)
         )
-        if self.loaded and not misses and not force:
+        if self.loaded and not new and not force:
             logger.info(f"mega-cache: {self.path} had every graph; not rewritten")
             return None
         result = torch.compiler.save_cache_artifacts()

@@ -270,7 +270,6 @@ from olmoearth_pretrain.train.lean.buckets import (
 from olmoearth_pretrain.train.lean.compile_cache import (
     MegaCache,
     allow_custom_autograd_in_aot_cache,
-    cache_graphs_with_aliased_outputs,
     compile_stats,
     compile_time_summary,
     reuse_cached_coordesc_configs,
@@ -590,11 +589,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             at every start (``compile_cache.allow_custom_autograd_in_aot_cache``).
             The cache key is the traced graph, the function's forward and backward
             included, so a hit is the code a re-trace compiles to.
-        aot_cache_aliased_outputs: Start-up (default off): graphs that return a view
-            of an input use the AOTAutograd cache too: such outputs are rebuilt with
-            ``as_strided`` instead of torch's view replay, whose metadata does not
-            pickle (``compile_cache.cache_graphs_with_aliased_outputs``). The same
-            values and gradients (the view's backward is a copy either way).
         reuse_coordesc_configs: Start-up (default off): with ``block_compile_mode``
             ``"cdt"``, a kernel loaded from the Inductor cache runs the
             coordinate-descent config a previous run's tuning found (cached next to
@@ -771,7 +765,6 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     compile_pooler: bool = False
     fast_resize: bool = False
     aot_cache_custom_autograd: bool = False
-    aot_cache_aliased_outputs: bool = False
     reuse_coordesc_configs: bool = False
     mega_cache: str | None = None
     mega_cache_local_dir: str | None = None
@@ -890,7 +883,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         compile_pooler: bool = False,
         fast_resize: bool = False,
         aot_cache_custom_autograd: bool = False,
-        aot_cache_aliased_outputs: bool = False,
         reuse_coordesc_configs: bool = False,
         mega_cache: str | None = None,
         mega_cache_local_dir: str | None = None,
@@ -944,8 +936,6 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._compile_stats_logged = False
         if aot_cache_custom_autograd:
             allow_custom_autograd_in_aot_cache()
-        if aot_cache_aliased_outputs:
-            cache_graphs_with_aliased_outputs()
         if reuse_coordesc_configs:
             reuse_cached_coordesc_configs()
         super().__init__(*args, **kwargs)
