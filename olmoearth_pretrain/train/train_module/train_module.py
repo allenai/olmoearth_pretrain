@@ -3,6 +3,7 @@
 import contextlib
 import itertools
 import json
+import os
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from logging import getLogger
@@ -452,6 +453,18 @@ class OlmoEarthTrainModule(TrainModule):
         # so clipping and the optimizer step see the same gradients DDP/FSDP would.
         if self._replicate_grad_sync:
             self._all_reduce_grads()
+
+        # Debug (c2f grad-norm check): per-parameter grad norms of the first N steps.
+        debug_steps = int(os.environ.get("OLMOEARTH_DEBUG_GRAD_NORMS", "0"))
+        if self.trainer.global_step <= debug_steps and dist.get_rank() == 0:
+            norms = {
+                n: get_local_tensor(p.grad).float().norm().item()
+                for n, p in self.model.named_parameters()
+                if p.grad is not None
+            }
+            top = sorted(norms.items(), key=lambda kv: -kv[1])[:15]
+            total = sum(v * v for v in norms.values()) ** 0.5
+            logger.info(f"GRADDBG step {self.trainer.global_step} total {total:.4g} top {top}")
 
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
