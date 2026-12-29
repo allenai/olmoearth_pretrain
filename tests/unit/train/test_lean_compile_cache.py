@@ -240,3 +240,82 @@ def test_custom_autograd_aot_cache(
     else:
         assert aot["autograd_cache_bypass"] == 2 and aot["autograd_cache_hit"] == 0
     assert torch.equal(grads[0], grads[1])
+
+
+# ------------------------------------------------------------------ W&B in the background
+
+
+def test_background_wandb_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pre_train returns at once; every use of the run waits for the init; errors raise."""
+    import threading
+
+    from olmoearth_pretrain.train.callbacks import wandb as wb
+
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_init(self: Any) -> None:
+        release.wait(timeout=30)
+        calls.append("init")
+
+    monkeypatch.setattr(wb.OlmoEarthWandBCallback, "_init_run", slow_init)
+    monkeypatch.setattr(wb, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        wb.WandBCallback,
+        "log_metrics",
+        lambda self, step, metrics: calls.append(f"log {step}"),
+    )
+    callback = wb.OlmoEarthWandBCallback(enabled=True, background_init=True)
+    callback.pre_train()
+    assert calls == []  # not waited for
+    release.set()
+    callback.log_metrics(1, {"x": 1.0})
+    assert calls == ["init", "log 1"]
+
+    def failing_init(self: Any) -> None:
+        raise OSError("no network")
+
+    monkeypatch.setattr(wb.OlmoEarthWandBCallback, "_init_run", failing_init)
+    callback = wb.OlmoEarthWandBCallback(enabled=True, background_init=True)
+    callback.pre_train()
+    with pytest.raises(RuntimeError, match="background W&B init failed"):
+        callback.wait_for_init()
+
+
+def test_deferred_beaker_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR_WANDB_BACKGROUND swaps the callbacks; Beaker updates wait for its pre_train."""
+    import threading
+
+    from olmoearth_pretrain.train.callbacks import wandb as wb
+
+    sys.path.insert(0, str(FAST_RECIPE))
+    import lean_bench
+
+    lc, _ = _recipe()
+    monkeypatch.setenv("FR_WANDB_BACKGROUND", "1")
+    monkeypatch.setenv("FR_BUDGET_S", "1800")
+    common = lean_bench.common_components("t")
+    config = lc.build_trainer_config(common, "scripts/fast_recipe/lean_v13_small.py")
+    assert config.callbacks["wandb"].background_init
+    beaker = config.callbacks["beaker"]
+    assert isinstance(beaker, wb.DeferredBeakerCallback)
+
+    release = threading.Event()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        wb.BeakerCallback,
+        "pre_train",
+        lambda self: (release.wait(30), calls.append("pre")),
+    )
+    monkeypatch.setattr(
+        wb.BeakerCallback, "post_step", lambda self: calls.append("step")
+    )
+    monkeypatch.setattr(
+        wb.BeakerCallback, "post_train", lambda self: calls.append("end")
+    )
+    beaker.pre_train()
+    beaker.post_step()  # skipped: pre_train still running
+    release.set()
+    beaker.post_train()
+    beaker.post_step()
+    assert calls == ["pre", "end", "step"]

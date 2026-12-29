@@ -328,6 +328,27 @@ def _drop_async_checkpoint_duration_metric() -> None:
     Trainer.record_metric = record_metric  # type: ignore[method-assign]
 
 
+def _maybe_fast_exit() -> None:
+    """``FR_FAST_EXIT=1``: end the process right after a successful training run.
+
+    Training has saved its final checkpoint and finished its W&B run by then; what is
+    left is tearing down the process groups and the interpreter (garbage collection of
+    the CUDA graphs and buffers, joining idle loader threads), ~16 s for the lean ViT-S
+    runs, which a wall-clock budget pays for. ``os._exit(0)`` skips both (after
+    flushing the logs); one process per GPU has nothing to coordinate there. Off by
+    default.
+    """
+    import os
+
+    if os.environ.get("FR_FAST_EXIT", "").strip().lower() not in ("1", "true", "on"):
+        return
+    logger.info("FR_FAST_EXIT: exiting without the interpreter's teardown")
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 class _StartupPhases:
     """Logs how long each build step of :func:`train` takes (startup profiling)."""
 
@@ -524,6 +545,7 @@ class SubCmd(StrEnum):
         elif self == SubCmd.train:
             try:
                 train(config)
+                _maybe_fast_exit()
             finally:
                 teardown_training_environment()
         elif self == SubCmd.evaluate:

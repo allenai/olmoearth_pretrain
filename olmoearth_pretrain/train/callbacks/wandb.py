@@ -3,6 +3,7 @@
 import logging
 import os
 import random
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import matplotlib.pyplot as plt
 from olmo_core.distributed.utils import get_rank
 from olmo_core.exceptions import OLMoEnvironmentError
+from olmo_core.train.callbacks.beaker import BeakerCallback
 from olmo_core.train.callbacks.wandb import WANDB_API_KEY_ENV_VAR, WandBCallback
 from tqdm import tqdm
 
@@ -82,9 +84,65 @@ class OlmoEarthWandBCallback(WandBCallback):
     # separate jobs (e.g. the in-loop beaker eval jobs) share one wandb run id so
     # their metrics consolidate into a single run instead of one run per job.
     runid_path: str | None = None
+    # Start-up (default off): wandb.init runs in a background thread from pre_train,
+    # overlapping the train module's pre_train (the lean path's compile warm-ups)
+    # instead of blocking for its ~20 s; every later use of the run waits for it.
+    # Pair it with DeferredBeakerCallback (the Beaker callback reads the run in its
+    # pre_train).
+    background_init: bool = False
+
+    def __post_init__(self) -> None:
+        """No background init yet."""
+        self._init_thread: threading.Thread | None = None
+        self._init_error: BaseException | None = None
+
+    @property
+    def run(self) -> Any:
+        """The W&B run (after a background init has finished)."""
+        self.wait_for_init()
+        return super().run
+
+    def wait_for_init(self) -> None:
+        """Wait for a background ``wandb.init``; raise if it failed (no-op otherwise)."""
+        thread = self._init_thread
+        if thread is None:
+            return
+        thread.join()
+        self._init_thread = None
+        if self._init_error is not None:
+            raise RuntimeError("background W&B init failed") from self._init_error
 
     def pre_train(self) -> None:
-        """Pre-train callback for the wandb callback."""
+        """Init the W&B run (in a background thread with ``background_init``)."""
+        if not (self.enabled and get_rank() == 0):
+            return
+        if not self.background_init:
+            self._init_run()
+            return
+
+        def init() -> None:
+            try:
+                self._init_run()
+            except BaseException as exc:  # noqa: BLE001 - raised by wait_for_init
+                self._init_error = exc
+
+        self._init_thread = threading.Thread(
+            target=init, name="wandb-init", daemon=True
+        )
+        self._init_thread.start()
+
+    def log_metrics(self, step: int, metrics: dict[str, float]) -> None:
+        """Log (after a background init)."""
+        self.wait_for_init()
+        super().log_metrics(step, metrics)
+
+    def post_step(self) -> None:
+        """The cancel check (after a background init)."""
+        self.wait_for_init()
+        super().post_step()
+
+    def _init_run(self) -> None:
+        """``wandb.init`` (resuming this run's id) and the optional pre-train uploads."""
         if self.enabled and get_rank() == 0:
             self.wandb
             if WANDB_API_KEY_ENV_VAR not in os.environ:
@@ -159,6 +217,47 @@ class OlmoEarthWandBCallback(WandBCallback):
                             }
                         )
                         plt.close(fig)
+
+
+@dataclass
+class DeferredBeakerCallback(BeakerCallback):
+    """olmo-core's Beaker callback with its pre_train in a background thread.
+
+    For :attr:`OlmoEarthWandBCallback.background_init`: the Beaker callback's pre_train
+    reads the W&B run (the Beaker URL goes into the run's config, the run's URL into the
+    Beaker description), so in the trainer's thread it would wait for the background
+    init. Here it runs in its own thread (and waits there); the progress updates of
+    ``post_step`` are skipped until it is done, and ``post_train`` waits for it.
+    """
+
+    def __post_init__(self) -> None:
+        """No pre_train thread yet."""
+        self._pre_train_thread: threading.Thread | None = None
+
+    def pre_train(self) -> None:
+        """Run olmo-core's pre_train in a background thread."""
+        self._pre_train_thread = threading.Thread(
+            target=self._pre_train, name="beaker-pre-train", daemon=True
+        )
+        self._pre_train_thread.start()
+
+    def _pre_train(self) -> None:
+        try:
+            super().pre_train()
+        except Exception:
+            logger.exception("Beaker callback pre_train failed (cosmetic, continuing)")
+
+    def post_step(self) -> None:
+        """olmo-core's progress update, once pre_train is done."""
+        thread = self._pre_train_thread
+        if thread is None or not thread.is_alive():
+            super().post_step()
+
+    def post_train(self) -> None:
+        """Wait for pre_train, then olmo-core's final update."""
+        if self._pre_train_thread is not None:
+            self._pre_train_thread.join()
+        super().post_train()
 
 
 HeliosWandBCallback = _deprecated_class_alias(

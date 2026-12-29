@@ -11,7 +11,10 @@ Every recipe here is the v1.3 stack (``scripts/official/v1_3/base.py``) with:
   budget then also counts the container setup before the script). The reserve, for the
   final save and the shutdown, is ``FR_RESERVE_S`` (default :data:`RESERVE_S`, 240 s;
   :func:`reserve_s`, the watchdog's timeouts scale with it, :func:`watchdog_timeouts`);
-  ``FR_SKIP_STEP0_SAVE=1`` skips the checkpoint of the initial weights;
+  ``FR_SKIP_STEP0_SAVE=1`` skips the checkpoint of the initial weights,
+  ``FR_WANDB_BACKGROUND=1`` runs the W&B init in the background while the train module
+  compiles (:func:`apply_background_wandb_init`) and ``FR_FAST_EXIT=1`` ends the process
+  right after training (``internal.experiment``), skipping the interpreter's teardown;
 * bad-node exits (opt-in, off by default; :func:`progress_watchdog_options`, the
   budget callback's progress watchdog, armed at the end of the first step and off once
   the loop stops, so never during start-up or the final save): ``FR_STALL_EXIT_S=<s>``
@@ -101,6 +104,7 @@ QK-norm, the activation, the content queries and the student's input width chang
 model, so final-eval jobs need them too (see :func:`apply_model_options`).
 """
 
+import dataclasses
 import json
 import logging
 import os
@@ -125,6 +129,10 @@ from olmoearth_pretrain.nn.location_token_distillation_head import (  # noqa: E4
     LocationTokenDistillationHeadConfig,
 )
 from olmoearth_pretrain.nn.supervision_head import class_balance_weights  # noqa: E402
+from olmoearth_pretrain.train.callbacks.wandb import (  # noqa: E402
+    DeferredBeakerCallback,
+    OlmoEarthWandBCallback,
+)
 from olmoearth_pretrain.train.muon import MuonAdamWConfig  # noqa: E402
 from olmoearth_pretrain.train.time_budget import (  # noqa: E402
     TimeBudgetCallback,
@@ -1134,6 +1142,8 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
         # No checkpoint of the initial weights (nothing reads it): one Weka write less
         # at the start. A chained run keeps it (a segment rerun may resume from it).
         ckpt.pre_train_checkpoint = False
+    if env_bool("FR_WANDB_BACKGROUND"):
+        apply_background_wandb_init(trainer_config)
     ema_callback = weight_ema_callback(ema)
     if ema_callback is not None:
         if chain:
@@ -1142,6 +1152,26 @@ def apply_fast_trainer(trainer_config, module_path: str, ema: str | None = None)
             raise ValueError("FR_EMA does not work with chained segments")
         trainer_config.callbacks["weight_ema"] = ema_callback
     return apply_chain(trainer_config, chain)
+
+
+def apply_background_wandb_init(trainer_config):
+    """``FR_WANDB_BACKGROUND=1``: W&B init in the background, overlapping the warm-ups.
+
+    The W&B callback's ``background_init`` (``OlmoEarthWandBCallback``), and the Beaker
+    callback, whose pre_train reads the W&B run, as a ``DeferredBeakerCallback``.
+    """
+    wandb = trainer_config.callbacks.get("wandb")
+    if not isinstance(wandb, OlmoEarthWandBCallback):
+        raise ValueError(
+            f"FR_WANDB_BACKGROUND needs an OlmoEarthWandBCallback, got {type(wandb)}"
+        )
+    wandb.background_init = True
+    beaker = trainer_config.callbacks.get("beaker")
+    if beaker is not None and not isinstance(beaker, DeferredBeakerCallback):
+        trainer_config.callbacks["beaker"] = DeferredBeakerCallback(
+            **{f.name: getattr(beaker, f.name) for f in dataclasses.fields(beaker)}
+        )
+    return trainer_config
 
 
 def build_dataset_config(common: CommonComponents):
