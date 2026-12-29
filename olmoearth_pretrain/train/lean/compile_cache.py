@@ -142,16 +142,11 @@ def reuse_cached_coordesc_configs() -> bool:
     tune = th.CachingAutotuner.coordinate_descent_tuning
 
     def coordinate_descent_tuning(self: Any, *args: Any, **kwargs: Any) -> Any:
-        # Why a kernel is still tuned (counters, see compile_stats).
-        hook = getattr(self, "save_cache_hook", None)
-        cache = getattr(hook, "__self__", None)
-        local = getattr(cache, "local_cache", None)
+        # The tunings that still run, by the recheck's outcome (compile_stats).
         _count("tuned")
         _count(f"tuned_after_{getattr(self, '_lean_coordesc', 'no_recheck')}")
-        if hook is None:
+        if getattr(self, "save_cache_hook", None) is None:
             _count("tuned_without_save_hook")
-        elif local is not None and os.path.exists(local[1]):
-            _count("tuned_with_saved_entry")
         return tune(self, *args, **kwargs)
 
     th.CachingAutotuner.coordinate_descent_tuning = coordinate_descent_tuning  # type: ignore[method-assign]
@@ -167,20 +162,23 @@ def _count(outcome: str) -> None:
 def _apply_cached_coordesc(
     autotuner: Any, reload_kernel_from_src: Callable[[], Any]
 ) -> None:
-    """Give a single-config static kernel its cached coordesc config, if there is one.
+    """Give a static kernel with one config left its cached coordesc config, if any.
 
-    Mirrors what ``recheck_autotune_cache`` does for several configs: the cached config
-    if it is the compiled one (marked as found by coordesc, so ``run`` does not tune
-    it), else a compile of the cached config. The cache entry read is recorded as a
-    compile artifact (so a :class:`MegaCache` file carries it).
+    After ``recheck_autotune_cache``, a kernel compiled with one config, or one whose
+    cached best config was among its several, has one config left, not marked as
+    found by coordesc, so ``run`` would tune it again. The kernel's own autotune cache
+    (the one its tuning saves to, ``save_cache_hook``; read from the current Inductor
+    cache directory) tells whether a tuning was saved: if so, the kernel gets that
+    config (marked, or compiled when it is another one), as the cold-compile path
+    does. The entry is recorded as a compile artifact (a :class:`MegaCache` file
+    carries it).
     """
     from torch._dynamo.utils import dynamo_timed
-    from torch._inductor.runtime import triton_heuristics as th
     from torch._inductor.runtime.autotune_cache import (
-        AutotuneCache,
         AutotuneCacheArtifact,
         _load_cached_autotuning,
     )
+    from torch._inductor.runtime.cache_dir_utils import cache_dir
     from torch._inductor.runtime.runtime_utils import triton_config_to_hashable
     from torch.compiler._cache import CacheArtifactManager
 
@@ -193,28 +191,34 @@ def _apply_cached_coordesc(
     if not meta.get("coordinate_descent_tuning"):
         return
     if len(autotuner.compile_results) != 1:
-        return outcome("several_configs")
-    if autotuner.filename is None or meta.get("force_disable_caches", False):
-        return outcome("no_cache")
+        outcome("several_configs")
+        return
     config = autotuner.compile_results[0].config
     if getattr(config, "found_by_coordesc", False):
-        return outcome("already_tuned")
-    cache = AutotuneCache.create(meta, autotuner.filename, th.hash_configs([config]))
-    if cache is None or cache.local_cache is None:
-        return outcome("no_cache")
-    local, key = cache.local_cache
-    data = local.get(key)
+        outcome("already_tuned")
+        return
+    cache = getattr(autotuner.save_cache_hook, "__self__", None)
+    local = getattr(cache, "local_cache", None)
+    if local is None or meta.get("force_disable_caches", False):
+        outcome("no_cache")
+        return
+    backend, saved_path = local
+    # The entry's path relative to the cache directory (as AutotuneCacheArtifact
+    # keys it): the kernel was compiled, and its path pickled, in another directory.
+    key = os.path.join(*saved_path.split(os.sep)[-2:])
+    data = backend.get(os.path.join(cache_dir(), key))
     if not isinstance(data, dict):
-        return outcome("no_entry")
+        outcome("no_entry")
+        return
     best = _load_cached_autotuning(dict(data), cache.configs_hash, [config], meta)
     if best is None or not getattr(best, "found_by_coordesc", False):
-        return outcome("entry_not_coordesc")
-    CacheArtifactManager.record_artifact(
-        AutotuneCacheArtifact.type(), os.path.join(*key.split(os.sep)[-2:]), data
-    )
+        outcome("entry_not_coordesc")
+        return
+    CacheArtifactManager.record_artifact(AutotuneCacheArtifact.type(), key, data)
     if triton_config_to_hashable(best) == triton_config_to_hashable(config):
         config.found_by_coordesc = True
-        return outcome("applied")
+        outcome("applied")
+        return
     with dynamo_timed("CachingAutotuner.slow_precompile_config"):
         if autotuner.fn.fn is None:
             autotuner.fn = reload_kernel_from_src().fn
