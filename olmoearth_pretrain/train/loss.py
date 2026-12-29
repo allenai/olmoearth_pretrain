@@ -669,15 +669,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
         max_counts: list[int | None] = [None] * len(modality_masks)
         if self.truncate_to_decoder and modality_masks:
             # One sync for all modalities.
-            max_counts = (
-                torch.stack(
-                    [
-                        (m == MaskValue.DECODER.value).sum(dim=-1).max()
-                        for m in modality_masks
-                    ]
-                )
-                .tolist()
-            )
+            max_counts = torch.stack(
+                [
+                    (m == MaskValue.DECODER.value).sum(dim=-1).max()
+                    for m in modality_masks
+                ]
+            ).tolist()
         total_loss = 0
         for all_preds, all_masks, all_targets, modality, max_count in zip(
             modality_preds,
@@ -686,6 +683,12 @@ class ModalityPatchDiscriminationMaskedNegativesVec(Loss):
             targets.modalities,
             max_counts,
         ):
+            if (
+                self.modality_weights is not None
+                and self.modality_weights.get(modality, 1.0) == 0
+            ):
+                # Weight 0: the modality is not a target of this loss at all.
+                continue
             loss = self._compute_modality_loss_parallel(
                 all_preds, all_masks, all_targets, modality, max_count
             )

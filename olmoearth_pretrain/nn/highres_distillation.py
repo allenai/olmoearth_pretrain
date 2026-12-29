@@ -11,13 +11,16 @@ patch (8 vs 16) the teacher reads the window upsampled (bilinear) by
 The highres tokens may sit on a fine grid (``m x m`` per base token): the window and
 both terms are in highres tokens.
 
-Two cosine terms, both only on ``highres`` tokens of that timestep and window:
+Two cosine terms (three with ``global_weight > 0``), all only on ``highres`` tokens of
+that timestep and window:
 
 * encoder: every visible (ONLINE_ENCODER) token's encoder output is mapped by one
   ``nn.Linear`` to its ``k x k`` teacher patch features;
 * decoder: every predicted (DECODER) token's decoder output is mapped by one
   ``nn.Linear`` to the teacher feature map bilinearly sampled at the token's query
-  position (the token center, or with pixel targets the center of the drawn pixel).
+  position (the token center, or with pixel targets the center of the drawn pixel);
+* global (optional): the mean encoder output of the sample's visible tokens is mapped by
+  one ``nn.Linear`` to the teacher's CLS token of the whole window.
 
 The teacher is not a submodule: the train module builds it (``build_teacher``) and
 keeps it out of the model's state dict. Only the two linear heads live here.
@@ -48,12 +51,14 @@ class TeacherTargets(NamedTuple):
     samples: ``[n]`` their batch indices.
     timesteps: ``[n]`` the chosen timestep of each.
     window: ``(i0, j0, wh, ww)`` the token window the teacher saw.
+    cls: ``[n, C]`` float32 teacher CLS token of each window (None = not needed).
     """
 
     features: Tensor
     samples: Tensor
     timesteps: Tensor
     window: tuple[int, int, int, int]
+    cls: Tensor | None = None
 
 
 @dataclass
@@ -68,6 +73,8 @@ class HighresDistillationHeadConfig(Config):
         teacher_patch_size: Patch size of the teacher.
         teacher_mean, teacher_std: The teacher's input normalization (of RGB in [0, 1]).
         encoder_weight, decoder_weight: Weights of the two cosine terms in the total.
+        global_weight: Weight of the global term (pooled visible tokens -> teacher CLS);
+            0 = no global head and no term.
         max_window_tokens: Side (in student tokens) of the largest window the teacher
             sees; larger grids are randomly cropped to it.
     """
@@ -82,6 +89,7 @@ class HighresDistillationHeadConfig(Config):
     teacher_std: list[float] = field(default_factory=lambda: [0.213, 0.156, 0.143])
     encoder_weight: float = 1.0
     decoder_weight: float = 1.0
+    global_weight: float = 0.0
     max_window_tokens: int = 10
 
     def __post_init__(self) -> None:
@@ -101,6 +109,8 @@ class HighresDistillationHeadConfig(Config):
             )
         if self.max_window_tokens < 1:
             raise ValueError("max_window_tokens must be >= 1")
+        if self.global_weight < 0:
+            raise ValueError("global_weight must be >= 0")
 
     def build(self, encoder_dim: int, decoder_dim: int) -> HighresDistillationHead:
         """Build the heads on encoder / decoder outputs of the given widths."""
@@ -121,6 +131,7 @@ class HighresDistillationHead(nn.Module):
         self.modality = config.modality
         self.encoder_weight = config.encoder_weight
         self.decoder_weight = config.decoder_weight
+        self.global_weight = config.global_weight
         spec = Modality.get(config.modality)
         assert spec.token_pixels is not None
         self.token_pixels: int = spec.token_pixels
@@ -132,6 +143,11 @@ class HighresDistillationHead(nn.Module):
         k = self.patches_per_token
         self.encoder_head = nn.Linear(encoder_dim, k * k * config.teacher_dim)
         self.decoder_head = nn.Linear(decoder_dim, config.teacher_dim)
+        self.global_head = (
+            nn.Linear(encoder_dim, config.teacher_dim)
+            if config.global_weight > 0
+            else None
+        )
         # The batch holds (x - lo) / (hi - lo) of 8-bit values; the teacher wants
         # (x / 255 - mean) / std.
         lo, hi = Normalizer(Strategy.COMPUTED).min_max(spec)
@@ -215,10 +231,12 @@ class HighresDistillationHead(nn.Module):
                 mode="bilinear",
                 align_corners=False,
             )
-        features = teacher.forward_features(image)[:, teacher.num_prefix_tokens :]
+        out = teacher.forward_features(image)
+        features = out[:, teacher.num_prefix_tokens :]
         k = self.patches_per_token
         features = features.float().reshape(len(samples), wh * k, ww * k, -1)
-        return TeacherTargets(features, samples, timesteps, (i0, j0, wh, ww))
+        cls = out[:, 0].float() if self.global_head is not None else None
+        return TeacherTargets(features, samples, timesteps, (i0, j0, wh, ww), cls)
 
     def forward(
         self,
@@ -227,8 +245,11 @@ class HighresDistillationHead(nn.Module):
         targets: TeacherTargets | None,
         pixel_offsets: Tensor | None,
         patch_size: int,
-    ) -> tuple[Tensor, Tensor]:
-        """The unweighted (encoder, decoder) cosine distances, each a token mean.
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """The unweighted (encoder, decoder, global) cosine distances.
+
+        Encoder and decoder are token means; global is a mean over the samples with a
+        visible token in the window (0 without a global head).
 
         Args:
             latent: The encoder output (its masks mark the visible tokens).
@@ -244,8 +265,8 @@ class HighresDistillationHead(nn.Module):
         # the set of parameters with a gradient does not vary.
         zero = sum(p.sum() for p in self.parameters()) * 0.0
         if targets is None:
-            return zero, zero
-        features, samples, timesteps, (i0, j0, wh, ww) = targets
+            return zero, zero, zero
+        features, samples, timesteps, (i0, j0, wh, ww), cls = targets
         n, k = len(samples), self.patches_per_token
         mask_name = latent.get_masked_modality_name(self.modality)
 
@@ -264,6 +285,19 @@ class HighresDistillationHead(nn.Module):
             target = features.reshape(n, wh, k, ww, k, -1).permute(0, 1, 3, 2, 4, 5)
             target = target[visible].reshape(pred.shape)
             encoder_loss = (1 - F.cosine_similarity(pred, target, dim=-1)).mean() + zero
+
+        # Global: mean of each sample's visible tokens -> the teacher's CLS token.
+        global_loss = zero
+        if self.global_head is not None and cls is not None and visible.any():
+            tokens = window(getattr(latent, self.modality)).float()
+            weights = visible.unsqueeze(-1).float()
+            count = weights.sum(dim=(1, 2))  # [n, 1]
+            has = count[:, 0] > 0
+            pooled = (tokens * weights).sum(dim=(1, 2))[has] / count[has]
+            pred = self.global_head(pooled)
+            global_loss = (
+                1 - F.cosine_similarity(pred, cls[has], dim=-1)
+            ).mean() + zero
 
         # Decoder: each predicted token -> the teacher map at its query position.
         predicted = window(getattr(decoded, mask_name)) == MaskValue.DECODER.value
@@ -293,4 +327,4 @@ class HighresDistillationHead(nn.Module):
                 window(getattr(decoded, self.modality))[predicted].float()
             )
             decoder_loss = (1 - F.cosine_similarity(pred, target, dim=-1)).mean() + zero
-        return encoder_loss, decoder_loss
+        return encoder_loss, decoder_loss, global_loss

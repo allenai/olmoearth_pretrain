@@ -458,7 +458,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 if distill_head is not None:
                     # Cosine distillation of the teacher into the highres tokens;
                     # all terms are also logged unweighted.
-                    distill_enc, distill_dec = distill_head(
+                    distill_enc, distill_dec, distill_global = distill_head(
                         latent, decoded, teacher_targets, pixel_offsets, patch_size
                     )
                     if extra_metrics is None:
@@ -471,6 +471,11 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                         + distill_head.encoder_weight * distill_enc
                         + distill_head.decoder_weight * distill_dec
                     )
+                    if distill_head.global_head is not None:
+                        extra_metrics["loss_terms/hr_distill_global"] = (
+                            distill_global.detach()
+                        )
+                        loss = loss + distill_head.global_weight * distill_global
                 if self.mae_loss is not None:
                     loss += self.mae_loss.compute(reconstructed, batch)
 
