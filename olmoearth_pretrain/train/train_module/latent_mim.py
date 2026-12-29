@@ -18,6 +18,7 @@ from olmo_core.train.common import ReduceType
 
 from olmoearth_pretrain.data.collate import count_seq_lengths
 from olmoearth_pretrain.data.constants import Modality
+from olmoearth_pretrain.data.device_normalize import DeviceNormalizer
 from olmoearth_pretrain.datatypes import MaskedOlmoEarthSample
 from olmoearth_pretrain.nn.flexi_vit import TokensAndMasks
 from olmoearth_pretrain.nn.latent_mim import FrozenTargetProjection, LatentMIM
@@ -92,6 +93,10 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             buffer in place instead of copying every gradient into a new buffer,
             average inside the collective, and take the gradient norm and clip on
             the flat buffers. Same gradients up to float rounding.
+        normalize_on_device: Normalize each batch's modalities on the GPU after the
+            copy (see ``olmoearth_pretrain.data.device_normalize``), for a dataset
+            built with ``defer_normalization=True``: bit-identical inputs, less work
+            in the data workers.
             With a full target encoder (``projection_only_target=False``, a
             ``token_exit_cfg`` depth above 0, no flash attention), the first batches
             with a missing token still compile graphs mid-run: the eval-mode target
@@ -117,6 +122,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     cast_linear_weights_once: bool = False
     compile_model_forward: bool = False
     in_place_grad_sync: bool = False
+    normalize_on_device: bool = False
 
     def build(
         self,
@@ -191,6 +197,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         cast_linear_weights_once: bool = False,
         compile_model_forward: bool = False,
         in_place_grad_sync: bool = False,
+        normalize_on_device: bool = False,
     ):
         """Initialize the training module.
 
@@ -226,6 +233,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 dynamic shapes.
             in_place_grad_sync: Reduce the cast-once gradient buffer in place (see
                 the config).
+            normalize_on_device: Normalize batches on the GPU (see the config).
         """
         super().__init__(
             model=model,
@@ -289,6 +297,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 self.model, dtype=self.autocast_precision
             )
         self.in_place_grad_sync = in_place_grad_sync
+        self.normalize_on_device = normalize_on_device
+        self._device_normalizer = DeviceNormalizer() if normalize_on_device else None
 
         self._subpatch_offset_loss = subpatch_offset_loss
         self.compile_model_forward = compile_model_forward
@@ -515,6 +525,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                     f"with batch size {microbatch_masked.batch_size} on rank {get_local_rank()}"
                 )
                 masked_batch = microbatch_masked.to_device(self.device)
+                if self._device_normalizer is not None:
+                    masked_batch = self._device_normalizer(masked_batch)
                 max_length_of_unmasked_tokens, max_length_of_decoded_tokens = (
                     max_lengths[microbatch_idx]
                 )

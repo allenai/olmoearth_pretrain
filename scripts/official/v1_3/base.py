@@ -49,7 +49,8 @@ timesteps drawn independently of the grid, biased toward the full year, a token 
 uniform patch sizes 1..8, and the decode-only maps excluded from the encoder token
 budget. Each training H5 file is copied to the node's local disk on first read
 (``H5_CACHE_DIR``), and only each sample's crop is read from it (``read_crop_only``).
-The dataloader workers carry on across epoch boundaries (``prefetch_across_epochs``).
+The dataloader workers carry on across epoch boundaries (``prefetch_across_epochs``)
+and leave the normalization to the GPU (``defer_normalization``).
 
 **In-loop evals** run as separate Beaker jobs (``run_as_beaker_job=True``) that
 rebuild this module from ``MODULE_PATH``, so the architecture is baked in here and
@@ -406,6 +407,10 @@ def build_dataset_config(common: CommonComponents) -> OlmoEarthDatasetConfig:
     # files, ~2x on 16x16-chunked ones (olmoearth_pretrain/dataset/rechunk_h5.py). It
     # falls back to the full read with CutMix or without a token budget.
     config.read_crop_only = True
+    # Speed only: the workers cast to float32 but leave the normalization arithmetic to
+    # the train module, which does it on the GPU (normalize_on_device, set below; the
+    # two go together). Bit-identical inputs; 20-40% less worker time per batch.
+    config.defer_normalization = True
     return config
 
 
@@ -469,6 +474,8 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     # every gradient into a new buffer), average inside the collective, and take the
     # gradient norm and clip on the flat buffers. Same gradients up to float rounding.
     config.in_place_grad_sync = True
+    # Speed only: normalize the batch on the GPU (see build_dataset_config).
+    config.normalize_on_device = True
     # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
     # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
     # 5 min of compiling per job start (about 30 min with an empty compile cache; both

@@ -355,6 +355,15 @@ def train(config: OlmoEarthExperimentConfig) -> None:
     model = config.model.build()
     device = get_default_device()
     model = model.to(device)
+    deferred = getattr(config.dataset, "normalize", False) and getattr(
+        config.dataset, "defer_normalization", False
+    )
+    if deferred != getattr(config.train_module, "normalize_on_device", False):
+        raise ValueError(
+            "dataset.defer_normalization (with dataset.normalize) and "
+            "train_module.normalize_on_device go together: otherwise the model gets "
+            "unnormalized inputs, or inputs normalized twice"
+        )
     train_module = config.train_module.build(model)
     dataset = config.dataset.build()
     data_loader = config.data_loader.build(

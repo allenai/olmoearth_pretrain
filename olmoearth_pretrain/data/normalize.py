@@ -73,6 +73,46 @@ class Normalizer:
         else:
             raise ValueError(f"Invalid strategy: {self.strategy}")
 
+    def bounds(self, modality: ModalitySpec) -> tuple[np.ndarray, np.ndarray]:
+        """Per-band ``(min, max)`` (float64) that :meth:`normalize` maps to 0 and 1.
+
+        Raises like :meth:`normalize` when the config has no entry for the modality.
+        """
+        if self.strategy == Strategy.PREDEFINED:
+            return self._bounds_predefined(modality)
+        elif self.strategy == Strategy.COMPUTED:
+            return self._bounds_computed(modality)
+        else:
+            raise ValueError(f"Invalid strategy: {self.strategy}")
+
+    def _bounds_predefined(
+        self, modality: ModalitySpec
+    ) -> tuple[np.ndarray, np.ndarray]:
+        modality_bands = modality.band_order
+        modality_norm_values = self.norm_config[modality.name]
+        min_vals = []
+        max_vals = []
+        for band in modality_bands:
+            if band not in modality_norm_values:
+                raise ValueError(f"Band {band} not found in config")
+            min_vals.append(modality_norm_values[band]["min"])
+            max_vals.append(modality_norm_values[band]["max"])
+        return np.array(min_vals), np.array(max_vals)
+
+    def _bounds_computed(self, modality: ModalitySpec) -> tuple[np.ndarray, np.ndarray]:
+        modality_bands = modality.band_order
+        modality_norm_values = self.norm_config[modality.name]
+        mean_vals = []
+        std_vals = []
+        for band in modality_bands:
+            if band not in modality_norm_values:
+                raise ValueError(f"Band {band} not found in config")
+            mean_vals.append(modality_norm_values[band]["mean"])
+            std_vals.append(modality_norm_values[band]["std"])
+        min_vals = np.array(mean_vals) - self.std_multiplier * np.array(std_vals)
+        max_vals = np.array(mean_vals) + self.std_multiplier * np.array(std_vals)
+        return min_vals, max_vals
+
     def _normalize_predefined(
         self, modality: ModalitySpec, data: np.ndarray
     ) -> np.ndarray:
