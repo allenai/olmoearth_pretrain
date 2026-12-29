@@ -273,6 +273,7 @@ from olmoearth_pretrain.train.lean.compile_cache import (
     compile_stats,
     compile_time_summary,
     reuse_cached_coordesc_configs,
+    save_aot_entries_with_symbolic_views,
 )
 from olmoearth_pretrain.train.lean.envctx import (
     DEFAULT_BETA as ENVCTX_DEFAULT_BETA,
@@ -589,6 +590,11 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
             at every start (``compile_cache.allow_custom_autograd_in_aot_cache``).
             The cache key is the traced graph, the function's forward and backward
             included, so a hit is the code a re-trace compiles to.
+        aot_cache_symbolic_views: Start-up (default off): graphs that return a view
+            built with a symbolic size (the 31 per-bucket graphs after the decoder
+            call) are saved to the AOTAutograd cache too, without the view-replay
+            record that does not pickle and that AOTAutograd never uses for such views
+            (``compile_cache.save_aot_entries_with_symbolic_views``).
         reuse_coordesc_configs: Start-up (default off): with ``block_compile_mode``
             ``"cdt"``, a kernel loaded from the Inductor cache runs the
             coordinate-descent config a previous run's tuning saved (next to the
@@ -766,6 +772,7 @@ class LeanLatentMIMTrainModuleConfig(LatentMIMTrainModuleConfig):
     compile_pooler: bool = False
     fast_resize: bool = False
     aot_cache_custom_autograd: bool = False
+    aot_cache_symbolic_views: bool = False
     reuse_coordesc_configs: bool = False
     mega_cache: str | None = None
     mega_cache_local_dir: str | None = None
@@ -884,6 +891,7 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         compile_pooler: bool = False,
         fast_resize: bool = False,
         aot_cache_custom_autograd: bool = False,
+        aot_cache_symbolic_views: bool = False,
         reuse_coordesc_configs: bool = False,
         mega_cache: str | None = None,
         mega_cache_local_dir: str | None = None,
@@ -937,6 +945,8 @@ class LeanLatentMIMTrainModule(LatentMIMTrainModule):
         self._compile_stats_logged = False
         if aot_cache_custom_autograd:
             allow_custom_autograd_in_aot_cache()
+        if aot_cache_symbolic_views:
+            save_aot_entries_with_symbolic_views()
         if reuse_coordesc_configs:
             reuse_cached_coordesc_configs()
         super().__init__(*args, **kwargs)

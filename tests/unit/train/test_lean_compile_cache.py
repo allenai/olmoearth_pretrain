@@ -492,3 +492,45 @@ def test_fast_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FR_FAST_EXIT", "1")
     experiment._maybe_fast_exit()
     assert exits == [0]
+
+
+def test_aot_entries_saved_without_symbolic_view_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pickled without a symbolic view-replay record; the live entry keeps it."""
+    from types import SimpleNamespace
+
+    from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
+    from torch._functorch._aot_autograd.schemas import OutputAliasInfo, OutputType
+
+    seen: list[list[Any]] = []
+
+    def stub_save(key: str, entry: Any, remote: bool) -> None:
+        seen.append([i.view_meta_sequence for i in entry.runtime_metadata.output_info])
+
+    monkeypatch.setattr(AOTAutogradCache, "save", staticmethod(stub_save))
+    compile_cache.save_aot_entries_with_symbolic_views()
+
+    def info(symbolic: bool | None) -> OutputAliasInfo:
+        views = (
+            None
+            if symbolic is None
+            else SimpleNamespace(
+                sequence=[SimpleNamespace(has_symbolic_inputs=symbolic)]
+            )
+        )
+        return OutputAliasInfo(
+            output_type=OutputType.alias_of_intermediate,
+            raw_type=torch.Tensor,
+            base_idx=0,
+            dynamic_dims=None,
+            requires_grad=True,
+            view_meta_sequence=views,  # type: ignore[arg-type]
+        )
+
+    outputs = [info(True), info(False), info(None)]
+    before = [o.view_meta_sequence for o in outputs]
+    entry = SimpleNamespace(runtime_metadata=SimpleNamespace(output_info=outputs))
+    AOTAutogradCache.save("k", entry, False)
+    assert seen == [[None, before[1], None]]
+    assert [o.view_meta_sequence for o in outputs] == before

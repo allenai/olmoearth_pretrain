@@ -82,7 +82,9 @@ Start-up options (default off; ``research/startup.md`` of fast_short;
 :mod:`olmoearth_pretrain.train.lean.compile_cache`), each reusing compile work a
 previous run cached, none changing the compiled code: ``FR_AOT_CACHE_CUSTOM_AUTOGRAD=1``
 (graphs with custom autograd functions, i.e. flash-attention, use the AOTAutograd cache
-instead of re-tracing their joint graph at every start), ``FR_CDT_CACHE=1`` (with
+instead of re-tracing their joint graph at every start), ``FR_AOT_CACHE_SYMBOLIC_VIEWS=1``
+(graphs returning a view built with a symbolic size are saved there too, without the
+view-replay record that does not pickle), ``FR_CDT_CACHE=1`` (with
 ``FR_BLOCK_COMPILE=cdt``: kernels run the cached coordinate-descent config instead of
 being tuned again at every start), ``FR_MEGA_CACHE=<dir>`` (the compiled code one run
 configuration needs in ONE file, ``<dir>/<key>.tar``, unpacked to local disk at start
@@ -800,7 +802,8 @@ def view_settings(
 MEGA_CACHE_KEY_IGNORED = re.compile(
     r"FR_(RUN_NAME|BUDGET_S|BUDGET_WATCHDOG|JOB_START|POST_EVAL|RESERVE_S|"
     r"SKIP_STEP0_SAVE|STALL_.*|MIN_SPS.*|CHAIN_.*|INDUCTOR_CACHE|MEGA_CACHE.*|"
-    r"CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
+    r"AOT_CACHE_SYMBOLIC_VIEWS|CDT_CACHE|LEAN_LOCAL_.*|LEAN_IO_THREADS|NGPU|"
+    r"NO_TORCHRUN|WANDB_.*|FAST_EXIT)"
 )
 # FR_ARGS flags that change no compiled graph (the seeds).
 MEGA_CACHE_KEY_IGNORED_ARGS = re.compile(r"--(init_seed|data_loader\.seed)=\S+")
@@ -909,6 +912,7 @@ def build_train_module_config(
         compile_pooler=_env_flag("FR_LEAN_COMPILE_POOLER", False),
         fast_resize=_env_flag("FR_LEAN_FAST_RESIZE", False),
         aot_cache_custom_autograd=_env_flag("FR_AOT_CACHE_CUSTOM_AUTOGRAD", False),
+        aot_cache_symbolic_views=_env_flag("FR_AOT_CACHE_SYMBOLIC_VIEWS", False),
         reuse_coordesc_configs=_env_flag("FR_CDT_CACHE", False),
         mega_cache=mega_cache_path(),
         mega_cache_local_dir=os.environ.get("FR_MEGA_CACHE_LOCAL") or None,

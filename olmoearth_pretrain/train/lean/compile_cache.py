@@ -10,6 +10,10 @@ previous run cached instead of redoing it at every start:
   so every start re-traces their joint graph and partitions it. With it they hit the
   cache like any other graph (the function's forward and backward are traced into the
   graph as subgraphs, so the cache key covers them).
+* :func:`save_aot_entries_with_symbolic_views`: the AOTAutograd entry of a graph that
+  returns a view built with a symbolic size does not pickle (its unused view-replay
+  record holds the ShapeEnv), so such graphs are traced again at every start; the
+  patch saves them without that record.
 * :func:`reuse_cached_coordesc_configs`: with coordinate-descent tuning
   (``FR_BLOCK_COMPILE=cdt``) torch 2.9 tunes ~160 kernels again at every start: a
   statically launched kernel loaded from the FX graph cache keeps a cached best config
@@ -116,6 +120,47 @@ def allow_custom_autograd_in_aot_cache() -> None:
     import torch._functorch.config as functorch_config
 
     functorch_config.autograd_cache_allow_custom_autograd_functions = True
+
+
+def save_aot_entries_with_symbolic_views() -> None:
+    """Let AOTAutograd entries whose aliased outputs have symbolic views pickle.
+
+    AOTAutograd records, for each output that is a view of another tensor, the view
+    ops that rebuild it (``OutputAliasInfo.view_meta_sequence``). When a view op took
+    a symbolic size, the record holds a SymInt, whose ShapeEnv does not pickle
+    ("Can't get local object 'WeakValueDictionary...'"), so the whole entry is not
+    saved and the graph is traced again at every start (the 31 graphs after the
+    decoder call, one per bucket). AOTAutograd never replays such a record (it rebuilds
+    the output from its base instead, ``gen_alias_from_base``), so the entry is
+    pickled without it: the loaded graph rebuilds that output exactly as the traced one
+    does. Idempotent.
+    """
+    from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
+
+    original = AOTAutogradCache.save
+    if getattr(original, "_lean_symbolic_views", False):
+        return
+
+    def save(key: str, entry: Any, remote: bool) -> Any:
+        dropped = []
+        meta = getattr(entry, "runtime_metadata", None)
+        for info in getattr(meta, "output_info", ()):
+            views = info.view_meta_sequence
+            if views is not None and any(
+                vm.has_symbolic_inputs for vm in views.sequence
+            ):
+                dropped.append((info, views))
+                # OutputAliasInfo is frozen; put back below (the running graph's
+                # wrappers hold their own reference anyway).
+                object.__setattr__(info, "view_meta_sequence", None)
+        try:
+            return original(key, entry, remote)
+        finally:
+            for info, views in dropped:
+                object.__setattr__(info, "view_meta_sequence", views)
+
+    save._lean_symbolic_views = True  # type: ignore[attr-defined]
+    AOTAutogradCache.save = staticmethod(save)  # type: ignore[method-assign, assignment]
 
 
 def reuse_cached_coordesc_configs() -> bool:
