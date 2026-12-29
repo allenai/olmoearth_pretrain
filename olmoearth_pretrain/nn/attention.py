@@ -856,6 +856,14 @@ def mimetic_init_attention(
             f"{attn.k.in_features}"
         )
     hd = attn.head_dim
+    if hd > dim or (
+        not attn.cross_attn and attn.v.out_features > attn.proj.out_features
+    ):
+        raise ValueError(
+            "mimetic init needs the heads (and, in self-attention, the attention width) "
+            f"no wider than the input: head_dim {hd}, attention width "
+            f"{attn.v.out_features}, input {dim}"
+        )
     wq = torch.empty(attn.q.weight.shape, dtype=torch.float64)
     wk = torch.empty(attn.k.weight.shape, dtype=torch.float64)
     for h in range(attn.num_heads):

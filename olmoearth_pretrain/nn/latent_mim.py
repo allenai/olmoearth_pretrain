@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 # LatentMIMConfig.mimetic_init_scope values.
 MIMETIC_SCOPES = ("encoder", "pooler", "decoder")
+# Seed of the online patch-embedding init's random frames (patch_embed_init_stats). Not
+# patch_whitening.DEFAULT_SEED, the target whitening's: frames from one seed are slices
+# of one orthonormal basis, so the target's S2, S1 and Landsat frames would be the first
+# columns of the online S2 frame (an accidental, partial alignment).
+PATCH_EMBED_INIT_SEED = 1
 
 
 class FrozenTargetProjection(nn.Module):
@@ -637,15 +642,22 @@ class LatentMIMConfig(Config):
                 "patch_whiten_target_mode only applies with patch_whiten_stats and "
                 "patch_whiten_target"
             )
-        if (
-            self.patch_embed_init_stats is not None
-            and self.patch_whiten_stats is not None
-            and self.patch_whiten_online
-        ):
-            raise ValueError(
-                "patch_embed_init_stats and patch_whiten_online both initialize the "
-                "online encoder's patch embeddings: set patch_whiten_online False"
-            )
+        if self.patch_embed_init_stats is not None:
+            if self.patch_whiten_stats is not None and self.patch_whiten_online:
+                raise ValueError(
+                    "patch_embed_init_stats and patch_whiten_online both initialize the "
+                    "online encoder's patch embeddings: set patch_whiten_online False "
+                    "(FR_PATCH_WHITEN=target with FR_PATCH_EMBED_INIT)"
+                )
+            if (
+                self.patch_embed_init_k <= 0
+                or min(self.patch_embed_init_eps, self.patch_embed_init_rest_scale) < 0
+            ):
+                raise ValueError(
+                    "patch_embed_init needs k > 0, eps >= 0 and rest_scale >= 0, got "
+                    f"{self.patch_embed_init_k}, {self.patch_embed_init_eps}, "
+                    f"{self.patch_embed_init_rest_scale}"
+                )
         if self.mimetic_init is not None:
             if len(self.mimetic_init) != 4:
                 raise ValueError(
@@ -663,8 +675,8 @@ class LatentMIMConfig(Config):
                     f"got {scope!r}"
                 )
             # It sets the self-attention output projections that zero_init_proj zeroes
-            # (in both modes; the decoder has only cross-attention, whose projections
-            # neither touches).
+            # (in both modes). The decoder has only cross-attention, whose projections
+            # the mimetic init keeps.
             zero_init = getattr(self.encoder_config, "zero_init_proj", "none")
             if {"encoder", "pooler"} & set(self.mimetic_init_scope) and (
                 resolve_zero_init_proj(zero_init) != "none"
@@ -927,6 +939,7 @@ class LatentMIMConfig(Config):
                 k=self.patch_embed_init_k,
                 eps=self.patch_embed_init_eps,
                 rest_scale=self.patch_embed_init_rest_scale,
+                seed=PATCH_EMBED_INIT_SEED,
             )
         return model
 

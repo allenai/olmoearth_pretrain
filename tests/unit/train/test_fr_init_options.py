@@ -21,7 +21,11 @@ from olmoearth_pretrain.nn.attention import (
     Attention,
     mimetic_init_attention,
 )
-from olmoearth_pretrain.nn.patch_whitening import random_frames
+from olmoearth_pretrain.nn.latent_mim import PATCH_EMBED_INIT_SEED
+from olmoearth_pretrain.nn.patch_whitening import (
+    random_frames,
+    whiten_patch_embeddings,
+)
 from olmoearth_pretrain.train.lean.buckets import LeanBucket
 from tests.unit.train.test_fr_model_options import (
     FAST_RECIPE,
@@ -96,7 +100,11 @@ def assert_same_layout(a: nn.Module, b: nn.Module) -> None:
 def test_off_leaves_the_init_unchanged(
     monkeypatch: pytest.MonkeyPatch, off: str
 ) -> None:
-    """Off words: default fields and the same init bit for bit."""
+    """Off words parse as off: default fields and the init of the unset options.
+
+    (Bit for bit the init of the code before the options: checked across commits on the
+    tiny and ViT-S recipe models when they were added.)
+    """
     default = build_tiny()
     monkeypatch.setenv("FR_MIMETIC_INIT", off)
     monkeypatch.setenv("FR_PATCH_EMBED_INIT", off)
@@ -177,6 +185,13 @@ def test_mimetic_heads_attend_to_themselves() -> None:
     assert (plain_self.mean(1).abs() < self_logit.mean(1) / 10).all()
 
 
+def test_mimetic_refuses_wide_attention() -> None:
+    """Heads or a self-attention width wider than the input: a clear error."""
+    attn = Attention(32, num_heads=4, attn_dim=64)
+    with pytest.raises(ValueError, match="no wider than the input"):
+        mimetic_init_attention(attn)
+
+
 def scope_modules(model: nn.Module, scope: list[str]) -> dict[str, Attention]:
     """The attention modules of the scopes, by state-dict prefix."""
     prefixes = {
@@ -251,7 +266,7 @@ def test_mimetic_option_values_and_refusals(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("FR_ZERO_INIT_PROJ", "1")
     with pytest.raises(ValueError, match="zero_init_proj"):
         build_tiny()
-    # The decoder's attention is cross-attention: its projections are untouched.
+    # The decoder's attention is cross-attention: its projections are kept.
     monkeypatch.setenv("FR_MIMETIC_INIT_SCOPE", "decoder")
     build_tiny()
     monkeypatch.setenv("FR_MIMETIC_INIT", "0")
@@ -268,8 +283,9 @@ def test_patch_embed_init_whitens_the_online_patches(
     """Only the online S2/S1/Landsat embeddings change, to a whitening of their patches.
 
     With ``eps=0:rest=0`` the S2 embedding of the patches the statistics came from has
-    zero mean and identity covariance in its frame; the values are those of
-    ``FR_PATCH_WHITEN=1`` with the same statistics (the patch map of the online encoder).
+    zero mean and identity covariance in its frame; the values are those of the patch
+    map (``whiten_patch_embeddings``, as ``FR_PATCH_WHITEN=1`` uses it) with this
+    option's frame seed.
     """
     stats = str(fake_stats_file(tmp_path / "s.npz"))
     default = build_tiny()
@@ -287,7 +303,8 @@ def test_patch_embed_init_whitens_the_online_patches(
     images = correlated_images(64, 16, module.pixel_proj[0].in_features, seed=10)
     with torch.no_grad():
         out = module(images).reshape(-1, dim).double()  # base patch size: no resize
-    frame = random_frames(dim, [48] * 3, torch.Generator().manual_seed(0))[0]
+    seed = torch.Generator().manual_seed(PATCH_EMBED_INIT_SEED)
+    frame = random_frames(dim, [48] * 3, seed)[0]
     coords = out @ frame
     torch.testing.assert_close(
         coords.mean(0), torch.zeros(48).double(), atol=1e-3, rtol=0
@@ -295,15 +312,15 @@ def test_patch_embed_init_whitens_the_online_patches(
     torch.testing.assert_close(
         torch.cov(coords.T), torch.eye(48).double(), atol=5e-3, rtol=0
     )
-    monkeypatch.delenv("FR_PATCH_EMBED_INIT")
-    monkeypatch.setenv("FR_PATCH_WHITEN", "1")
-    monkeypatch.setenv("FR_PATCH_WHITEN_STATS", stats)
-    monkeypatch.setenv("FR_PATCH_WHITEN_K", "48")
-    monkeypatch.setenv("FR_PATCH_WHITEN_EPS", "0")
-    monkeypatch.setenv("FR_PATCH_WHITEN_REST", "0")
-    online = build_tiny().state_dict()
-    state = model.state_dict()
-    assert all(torch.equal(state[n], online[n]) for n in ONLINE_EMBEDS)
+    whiten_patch_embeddings(
+        default.encoder.patch_embeddings,
+        stats,
+        k=48,
+        eps=0.0,
+        rest_scale=0.0,
+        seed=PATCH_EMBED_INIT_SEED,
+    )
+    assert differing(default, model) == set()
 
 
 def test_patch_embed_init_stacks_on_target_whitening(
@@ -332,19 +349,29 @@ def test_patch_embed_init_stacks_on_target_whitening(
     monkeypatch.delenv("FR_PATCH_WHITEN_MODE")
     for whiten in ("1", "both"):
         monkeypatch.setenv("FR_PATCH_WHITEN", whiten)
-        with pytest.raises(ValueError, match="FR_PATCH_EMBED_INIT"):
-            config()
+        with pytest.raises(ValueError, match="patch_whiten_online"):
+            build_tiny()
 
 
 def test_patch_embed_init_spec_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A method other than pca, an unknown item or a missing file raises."""
+    """A method other than pca, a bad item, a missing file or a bad value raises."""
     stats = fake_stats_file(tmp_path / "s.npz")
-    for bad in ("zca", f"pca:{stats}:q=1", f"pca:{stats}:k", f"pca:{tmp_path}/x.npz"):
+    for bad in (
+        "zca",
+        f"pca:{stats}:q=1",
+        f"pca:{stats}:k",
+        f"pca:{stats}:k=abc",
+        f"pca:{tmp_path}/x.npz",
+    ):
         monkeypatch.setenv("FR_PATCH_EMBED_INIT", bad)
         with pytest.raises(ValueError, match="FR_PATCH_EMBED_INIT"):
             config()
+    for bad in ("k=0", "eps=-0.1", "rest=-1"):
+        monkeypatch.setenv("FR_PATCH_EMBED_INIT", f"pca:{stats}:{bad}")
+        with pytest.raises(ValueError, match="patch_embed_init needs"):
+            build_tiny()
 
 
 def test_patch_embed_init_default_stats_whiten_the_small_model(
@@ -394,8 +421,12 @@ def test_lean_steps_with_both_init_options(
     monkeypatch.setenv("FR_PATCH_WHITEN_STATS", stats)
     loader = accum_loader(compact_dir, [LeanBucket(2, 2, 4, 1)], batch=4, accum=1)
     module = tiny_module(loader, microbatch=4, max_grad_norm=1.0, muon=True)
-    q = module.model.encoder.blocks[0].attn.q.weight
+    attn = module.model.encoder.blocks[0].attn
+    q = attn.q.weight
     start = q.detach().clone()
+    # The lean module trains from the mimetic weights (nothing re-initializes them).
+    vo = attn.proj.weight.double() @ attn.v.weight.double()
+    assert abs(vo.diagonal().mean().item() + 0.4) < 0.01
     batches = iter(loader)
     for _ in range(3):
         loss = module.run_lean_step(next(batches))

@@ -384,12 +384,7 @@ def apply_model_options(config: LatentMIMConfig) -> LatentMIMConfig:
         config.patch_whiten_target_mode = mode
     embed_init = patch_embed_init_options()
     if embed_init is not None:
-        if config.patch_whiten_stats is not None and config.patch_whiten_online:
-            raise ValueError(
-                "FR_PATCH_EMBED_INIT and FR_PATCH_WHITEN=1/both both initialize the "
-                "online encoder's patch embeddings: drop one, or whiten only the target "
-                "(FR_PATCH_WHITEN=target)"
-            )
+        # LatentMIMConfig.validate refuses it with FR_PATCH_WHITEN=1 or both.
         config.patch_embed_init_stats = embed_init["stats"]
         config.patch_embed_init_k = embed_init["k"]
         config.patch_embed_init_eps = embed_init["eps"]
@@ -470,11 +465,15 @@ def patch_embed_init_options() -> dict[str, Any] | None:
         out["stats"] = items.pop(0)
     for item in items:
         key, sep, value = item.partition("=")
-        if not sep or key not in ("k", "eps", "rest"):
+        try:
+            if not sep or key not in ("k", "eps", "rest"):
+                raise ValueError
+            out[key] = int(value) if key == "k" else float(value)
+        except ValueError:
             raise ValueError(
-                f"FR_PATCH_EMBED_INIT item {item!r}: expected k=, eps= or rest="
-            )
-        out[key] = int(value) if key == "k" else float(value)
+                f"FR_PATCH_EMBED_INIT item {item!r}: expected k=<int>, eps=<float> or "
+                "rest=<float>"
+            ) from None
     if not os.path.isfile(out["stats"]):
         raise ValueError(f"FR_PATCH_EMBED_INIT: no statistics file {out['stats']!r}")
     return out
