@@ -46,6 +46,17 @@ Two optional losses on pixel samples (both off by default):
   plus a background text ("none of the listed classes"). Random subsets of the classes
   are kept, and some leave the true class out, which makes the background the target.
 
+A third optional loss on pixel samples (off by default):
+
+* ``--set_sigmoid_weight``: a dataset-conditioned label set loss (the family-B "set loss",
+  ``olmoearth_pretrain.nn.text_alignment.label_set_alignment_loss``). Each pixel sample is
+  scored against every training class of its own legend (its (pixel file, dataset)
+  pair), with a per-pair sigmoid on ``scale * cos + b`` and a learned bias ``b``: the
+  positive term softplus(-z_pos) plus the mean of softplus(z_neg) over the other
+  classes. No background text, no random subsets. Texts nearly identical to the
+  positive's and classes the same location carries in the same dataset (co-labels) are
+  not negatives.
+
 ``--contrastive_weight 0`` trains with only those losses.
 
 Evaluation:
@@ -1224,6 +1235,32 @@ def main() -> None:
         help="cap on the texts per (dataset, category) at each set level",
     )
     parser.add_argument(
+        "--set_sigmoid_weight",
+        type=float,
+        default=0.0,
+        help="weight of the dataset-conditioned label set loss: each pixel sample against "
+        "all training classes of its own (file, dataset) legend, per-pair sigmoid with a "
+        "learned bias (0 = off, the old behaviour)",
+    )
+    parser.add_argument(
+        "--set_sigmoid_init_bias",
+        type=float,
+        default=0.0,
+        help="starting value of the set sigmoid's learned bias",
+    )
+    parser.add_argument(
+        "--set_sigmoid_same_text",
+        type=float,
+        default=0.95,
+        help="candidates whose frozen text embedding is at least this similar to the "
+        "positive's are not negatives",
+    )
+    parser.add_argument(
+        "--set_sigmoid_no_colabels",
+        action="store_true",
+        help="keep co-labels (other classes of the same location in the same dataset) as negatives",
+    )
+    parser.add_argument(
         "--set_eval",
         action="store_true",
         help="log within-dataset set metrics (on by default with --set_loss_weight or --closed_set)",
@@ -1247,11 +1284,14 @@ def main() -> None:
     if args.context and not args.native:
         parser.error("--context needs --native")
     use_set = args.set_loss_weight > 0
-    if (args.closed_set or use_set) and not args.pixels:
-        parser.error("--closed_set and --set_loss_weight need --pixels")
-    if not (args.contrastive_weight > 0 or args.closed_set or use_set):
-        parser.error("--contrastive_weight 0 needs --closed_set or --set_loss_weight")
-    set_eval = args.set_eval or args.closed_set or use_set
+    use_sig = args.set_sigmoid_weight > 0
+    if (args.closed_set or use_set or use_sig) and not args.pixels:
+        parser.error("--closed_set, --set_loss_weight and --set_sigmoid_weight need --pixels")
+    if not (args.contrastive_weight > 0 or args.closed_set or use_set or use_sig):
+        parser.error(
+            "--contrastive_weight 0 needs --closed_set, --set_loss_weight or --set_sigmoid_weight"
+        )
+    set_eval = args.set_eval or args.closed_set or use_set or use_sig
     bg_texts = [t for t in args.set_background_texts.split("|") if t.strip()]
     if set_eval and not bg_texts:
         parser.error("--set_background_texts is empty")
@@ -1417,6 +1457,8 @@ def main() -> None:
     pixel_meta: list[tuple[int, np.ndarray, np.ndarray]] = []
     ds_key: dict[tuple[int, str], int] = {}
     cat_key: dict[str, int] = {}
+    # For --set_sigmoid_weight's co-labels: (first sample index, lat, lon) per --pixels file.
+    pixel_locs: list[tuple[int, np.ndarray, np.ndarray]] = []
     if pixel_files:
         pixel_text_files = args.pixel_texts.split(",")
         if len(pixel_text_files) != len(pixel_files):
@@ -1500,6 +1542,8 @@ def main() -> None:
             pixel_meta.append(
                 (first_sample, ds_ids[inverse], cat_ids[pixels["category"]])
             )
+            if use_sig:
+                pixel_locs.append((first_sample, pixels["lat"], pixels["lon"]))
             origin += [file_index] * n
             pixel_names.append(os.path.basename(pixels_path).removesuffix(".npz"))
             logger.info(f"pixel samples: {n} from {pixels_path}")
@@ -1787,6 +1831,78 @@ def main() -> None:
                 f"{held_cat.sum()} held/empty names and {no_train} names without "
                 "training samples left out"
             )
+        if use_sig:
+            # Legends: a dataset's classes with drawable training samples (draw weight > 0,
+            # so datasets zeroed by --pixel_dataset_weights have no legend and never a row).
+            drawable = pair_rows & (weight_a[: len(sample_pair)] > 0) & (sample_pair >= 0)
+            pair_drawable = (
+                np.bincount(sample_pair[drawable], minlength=len(pair_codes)) > 0
+            )
+            pair_drawable_t = torch.from_numpy(pair_drawable).to(device)
+            sample_sig = np.where(drawable, sample_pair, -1)
+            sample_sig_t = torch.from_numpy(sample_sig).to(device)
+            pair_count = np.bincount(sample_pair[drawable], minlength=len(pair_codes))
+            ds_name = {v: k for k, v in ds_key.items()}
+            legends_out = {}
+            for d in range(n_ds):
+                members = [p for p in range(ds_start[d], ds_start[d] + ds_count[d]) if pair_drawable[p]]
+                if not members:
+                    continue
+                file_index, dname = ds_name[d]
+                legends_out[f"{pixel_names[file_index]}::{dname}"] = {
+                    cat_names[pair_cat[p]]: int(pair_count[p]) for p in members
+                }
+            with open(os.path.join(args.out_dir, "set_sigmoid_legends.json"), "w") as f:
+                json.dump(legends_out, f, indent=1, sort_keys=True)
+            sizes = np.array([len(v) for v in legends_out.values()])
+            logger.info(
+                f"set sigmoid legends: {len(legends_out)} (file, dataset) legends with drawable "
+                f"training samples, {int(pair_drawable.sum())} classes, size median "
+                f"{np.median(sizes) if len(sizes) else 0:.0f} max {sizes.max() if len(sizes) else 0}, "
+                f"{int((sizes == 1).sum())} single-class (no negatives); "
+                f"{int(drawable.sum())} drawable samples"
+            )
+            # Co-labels: other classes of the same location (rounded to 1e-6 degrees) in the
+            # same dataset, e.g. a multi-label GEA point or another year's label. Not negatives.
+            colabels: dict[int, np.ndarray] = {}
+            if not args.set_sigmoid_no_colabels:
+                for first, lat, lon in pixel_locs:
+                    idx = first + np.arange(len(lat))
+                    ok = sample_pair[idx] >= 0
+                    idx, la, lo = idx[ok], lat[ok], lon[ok]
+                    key = np.stack(
+                        [
+                            sample_ds[idx].astype(np.int64),
+                            np.round(la * 1e6).astype(np.int64),
+                            np.round(lo * 1e6).astype(np.int64),
+                        ],
+                        1,
+                    )
+                    _, loc = np.unique(key, axis=0, return_inverse=True)
+                    loc = loc.ravel()
+                    lp = np.unique(np.stack([loc, sample_pair[idx]], 1), axis=0)
+                    n_pairs = np.bincount(lp[:, 0], minlength=loc.max() + 1 if len(loc) else 0)
+                    multi = n_pairs > 1
+                    start = np.searchsorted(lp[:, 0], np.arange(len(n_pairs)))
+                    for i in np.flatnonzero(multi[loc]):
+                        l_ = loc[i]
+                        co = lp[start[l_] : start[l_] + n_pairs[l_], 1]
+                        colabels[int(idx[i])] = co[co != sample_pair[idx[i]]]
+                logger.info(
+                    f"set sigmoid co-labels: {len(colabels)} samples share a location with "
+                    "another class of their dataset"
+                )
+            has_colabel = np.zeros(len(sample_pair), bool)
+            has_colabel[list(colabels)] = True
+            sig_bias = nn.ParameterDict(
+                {
+                    str(dims or 0): nn.Parameter(
+                        torch.tensor(float(args.set_sigmoid_init_bias), device=device)
+                    )
+                    for dims in prefixes
+                }
+            )
+            extra_modules["set_sigmoid_bias"] = sig_bias
         logger.info(
             f"losses: contrastive x{args.contrastive_weight}"
             + (f", closed set x{args.closed_set_weight}" if args.closed_set else "")
@@ -1797,13 +1913,38 @@ def main() -> None:
                 if use_set
                 else ""
             )
+            + (
+                f", set sigmoid x{args.set_sigmoid_weight} (levels {set_levels}, init bias "
+                f"{args.set_sigmoid_init_bias}, same text >= {args.set_sigmoid_same_text}, "
+                f"co-labels {'kept' if args.set_sigmoid_no_colabels else 'excluded'})"
+                if use_sig
+                else ""
+            )
         )
 
-    optimizer = torch.optim.AdamW(
-        list(model.parameters()) + list(extra_modules.parameters()),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+    if use_sig:
+        # The set sigmoid's biases take no weight decay (a calibration offset, not a weight).
+        sig_ids = {id(p) for p in extra_modules["set_sigmoid_bias"].parameters()}
+        optimizer = torch.optim.AdamW(
+            [
+                {
+                    "params": list(model.parameters())
+                    + [p for p in extra_modules.parameters() if id(p) not in sig_ids]
+                },
+                {
+                    "params": list(extra_modules["set_sigmoid_bias"].parameters()),
+                    "weight_decay": 0.0,
+                },
+            ],
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            list(model.parameters()) + list(extra_modules.parameters()),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
     schedule = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=args.lr, total_steps=args.steps, pct_start=0.05
     )
@@ -2124,6 +2265,87 @@ def main() -> None:
                 out.append(F.cross_entropy(logits, target[ok]))
         return sum(out) / len(out) if out else torch.zeros((), device=device)
 
+    sig_stats: dict = {}
+
+    def set_sigmoid_loss(batch: np.ndarray) -> Tensor:
+        """Dataset-conditioned label set loss (``--set_sigmoid_weight``).
+
+        Each drawable pixel sample against all drawable training classes of its own
+        (file, dataset) legend: z = scale * sim + b (a learned bias per prefix width),
+        softplus(-z_pos) + mean over the negatives of softplus(z_neg). Negatives leave out
+        the true class, candidates whose text (this step's pick, one per class as
+        ``level_texts`` picks one per group) is nearly identical to the positive's in the
+        frozen text space, and the sample's co-labels. Rows without a negative add nothing.
+        """
+        rows = batch[sample_sig[batch] >= 0]
+        if not len(rows):
+            return torch.zeros((), device=device)
+        rows_t = torch.from_numpy(rows).to(device)
+        true_pair = sample_sig_t[rows_t]
+        cands = cand_table_t[sample_ds_t[rows_t]]
+        keep = (cands >= 0) & pair_drawable_t[cands.clamp(min=0)]
+        is_true = cands == true_pair[:, None]
+        co_rows = np.flatnonzero(has_colabel[rows])
+        if len(co_rows):
+            cands_np = cands.cpu().numpy()
+            drop = np.zeros(cands_np.shape, bool)
+            for r in co_rows:
+                drop[r] = np.isin(cands_np[r], colabels[int(rows[r])])
+            keep &= ~torch.from_numpy(drop).to(device)
+        cands = cands.clamp(min=0)
+        scale = model.logit_scale.exp().clamp(max=100)
+        out = []
+        stats = []
+        for lv in set_levels:
+            used = torch.unique(torch.cat([cands[keep], true_pair]))
+            n_text = pair_ntext_t[lv][used]
+            pick = (torch.rand(len(used), device=device) * n_text).long()
+            tid = pair_text_t[lv][used, pick.clamp(max=pair_text_t[lv].shape[1] - 1)]
+            tid = tid.masked_fill(n_text == 0, -1)
+            texts_u, text_of_used = torch.unique(tid.clamp(min=0), return_inverse=True)
+            loc = torch.searchsorted(used, cands).clamp(max=len(used) - 1)
+            true_loc = torch.searchsorted(used, true_pair)
+            cand_text = text_of_used[loc]
+            true_text = text_of_used[true_loc]
+            frozen = view_emb[texts_u]
+            same = (frozen @ frozen.T)[true_text[:, None], cand_text] >= args.set_sigmoid_same_text
+            k = keep & (used[loc] == cands) & (tid[loc] >= 0)
+            negative = k & ~is_true & ~same
+            ok = (tid[true_loc] >= 0) & negative.any(1)
+            if not ok.any():
+                continue
+            negative = negative[ok]
+            for dims in prefixes:
+                sim = scale * model.similarity(
+                    project(dims, rows_t[ok]), model.embed_text(view_emb[texts_u], dims)
+                )
+                z = sim + sig_bias[str(dims or 0)]
+                z_pos = z.gather(1, true_text[ok][:, None]).squeeze(1)
+                z_cand = z.gather(1, cand_text[ok])
+                per_row = F.softplus(-z_pos) + (F.softplus(z_cand) * negative).sum(
+                    1
+                ) / negative.sum(1)
+                out.append(per_row.mean())
+                with torch.no_grad():
+                    best_neg = z_cand.masked_fill(~negative, float("-inf")).max(1).values
+                    stats.append(
+                        (
+                            float(per_row.mean()),
+                            float((z_pos > best_neg).float().mean()),
+                            int(ok.sum()),
+                            float((negative.sum(1) + 1).float().mean()),
+                        )
+                    )
+        if stats:
+            sig_stats.update(
+                loss=float(np.mean([x[0] for x in stats])),
+                top1=float(np.mean([x[1] for x in stats])),
+                rows=float(np.mean([x[2] for x in stats])),
+                candidates=float(np.mean([x[3] for x in stats])),
+                bias={k: float(v.detach()) for k, v in sig_bias.items()},
+            )
+        return sum(out) / len(out) if out else torch.zeros((), device=device)
+
     def set_metrics(image: Tensor, rows: np.ndarray, dims: int | None) -> dict:
         """Each row against its dataset's training classes plus the best background text.
 
@@ -2260,6 +2482,8 @@ def main() -> None:
             loss = loss + args.closed_set_weight * closed_loss(batch)
         if use_set:
             loss = loss + args.set_loss_weight * set_loss(batch)
+        if use_sig:
+            loss = loss + args.set_sigmoid_weight * set_sigmoid_loss(batch)
         if rd_emb is not None:
             pick = torch.randint(len(rd_emb), (args.rd_batch,), device=device)
             raw = rd_emb[pick]
@@ -2274,7 +2498,14 @@ def main() -> None:
         schedule.step()
         if step % args.eval_every == 0 or step == args.steps:
             metrics = run_eval()
-            history.append({"step": step, "loss": float(loss), **metrics})
+            history.append(
+                {
+                    "step": step,
+                    "loss": float(loss),
+                    **metrics,
+                    **({"set_sigmoid": dict(sig_stats)} if use_sig else {}),
+                }
+            )
             logger.info(json.dumps(history[-1]))
         if args.save_every and step % args.save_every == 0 and step < args.steps:
             torch.save(
@@ -2307,6 +2538,11 @@ def main() -> None:
             }
         if use_set:
             out["set_loss"] = {"background_texts": bg_texts}
+        if use_sig:
+            out["set_sigmoid"] = {
+                "weight": args.set_sigmoid_weight,
+                "bias": {k: float(v.detach()) for k, v in sig_bias.items()},
+            }
         return out
 
     torch.save(
