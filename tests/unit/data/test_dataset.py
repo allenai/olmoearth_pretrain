@@ -1,8 +1,13 @@
 """Unit tests for the dataset module."""
 
 import importlib
+import os
+import threading
+import time
 from logging import getLogger
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import h5py
 import hdf5plugin
@@ -496,6 +501,42 @@ class TestOlmoEarthDataset:
         assert len(dataset2.sample_indices) == 14
 
         assert not np.array_equal(dataset1.sample_indices, dataset2.sample_indices)
+
+
+def test_concurrent_cache_copies_of_one_file(tmp_path: Path) -> None:
+    """Writers caching the same file at once each finish, and the copy is whole."""
+    src_dir = UPath(tmp_path / "src")
+    src_dir.mkdir()
+    payload = os.urandom(1 << 20)
+    (src_dir / "sample_0.h5").write_bytes(payload)
+    dataset = OlmoEarthDataset.__new__(OlmoEarthDataset)
+    dataset.cache_dir = UPath(tmp_path / "cache")
+    dataset.cache_dir.mkdir()
+    dataset._apply_throttling = lambda: None  # type: ignore[method-assign]
+
+    def slow_copy(src: Any, dst: Any, length: int = 0) -> None:
+        # Small chunks with pauses, so the writers' copies overlap.
+        while chunk := src.read(64 << 10):
+            dst.write(chunk)
+            time.sleep(0.002)
+
+    errors: list[BaseException] = []
+
+    def cache() -> None:
+        try:
+            dataset._cached_h5_path(src_dir / "sample_0.h5")
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    with patch("olmoearth_pretrain.data.dataset.shutil.copyfileobj", slow_copy):
+        threads = [threading.Thread(target=cache) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert not errors
+    assert (dataset.cache_dir / "sample_0.h5").read_bytes() == payload
+    assert not list(dataset.cache_dir.glob("*.tmp"))
 
 
 class TestComputeNDVI:

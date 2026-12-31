@@ -1004,6 +1004,8 @@ def _build_two_worker_loader(
     *,
     persistent: bool,
     strategy_config: dict[str, Any],
+    global_batch_size: int = 8,
+    **loader_kwargs: Any,
 ) -> OlmoEarthDataLoader:
     """Build a 2-worker loader over 100 samples: 12 global batches of 8 per epoch."""
     dataset = OlmoEarthDataset(
@@ -1019,7 +1021,7 @@ def _build_two_worker_loader(
     return OlmoEarthDataLoader(
         dataset=dataset,
         work_dir=work_dir,
-        global_batch_size=8,
+        global_batch_size=global_batch_size,
         dp_world_size=1,
         dp_rank=0,
         fs_local_rank=0,
@@ -1035,6 +1037,7 @@ def _build_two_worker_loader(
         sampled_hw_p_list=[2, 4, 6],
         masking_strategy=masking_strategy,
         num_masked_views=1,
+        **loader_kwargs,
     )
 
 
@@ -1513,3 +1516,140 @@ def test_fresh_loader_after_reused_workers(
     dl.reshuffle(2, in_memory=True)
     assert len(list(dl)) == 12
     assert dl._persistent_loader is None
+
+
+def _epochs_of(dl: OlmoEarthDataLoader, epochs: list[int]) -> tuple[list, list]:
+    """Iterate whole epochs the way the trainer does: batches and worker PIDs per epoch."""
+    torch.manual_seed(1234)  # worker base seeds come from the main CPU generator
+    batches, pids = [], []
+    for epoch in epochs:
+        dl.reshuffle(epoch)
+        batches.append(list(dl))
+        pids.append(_persistent_worker_pids(dl))
+        dl.reset()
+    return batches, pids
+
+
+def test_prefetch_across_epochs_yields_the_same_batches(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """Workers that run across epoch boundaries give the batches of stopping workers.
+
+    Exactly the batches of workers that stop at each boundary, in the same order, from
+    the same processes.
+
+    Global batches of 9 make 11 batches an epoch, so one of the 2 workers has a batch
+    more than the other: it reaches the next epoch first, and its batches must wait
+    until the epoch they belong to.
+    """
+
+    def build(work_dir: Path, prefetch_across_epochs: bool) -> OlmoEarthDataLoader:
+        return _build_two_worker_loader(
+            work_dir,
+            setup_h5py_dir_100_samples,
+            persistent=True,
+            strategy_config={"type": "random"},
+            global_batch_size=9,
+            prefetch_across_epochs=prefetch_across_epochs,
+        )
+
+    stop = build(tmp_path / "stop", prefetch_across_epochs=False)
+    reference, _ = _epochs_of(stop, [1, 2, 3])
+    stop._drop_persistent_loader()
+
+    run = build(tmp_path / "run", prefetch_across_epochs=True)
+    batches, pids = _epochs_of(run, [1, 2, 3])
+    assert [len(e) for e in batches] == [11, 11, 11]
+    for epoch_ref, epoch in zip(reference, batches, strict=True):
+        for batch_ref, batch in zip(epoch_ref, epoch, strict=True):
+            _assert_batches_equal(batch_ref, batch)
+    assert len(pids[0]) == 2 and pids[0] == pids[1] == pids[2]
+    run._drop_persistent_loader()
+
+
+def test_prefetch_across_epochs_resumes_and_restarts(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """A resumed epoch carries on into the next; an abandoned one restarts.
+
+    A resume part-way through an epoch carries on into the next epoch on the same
+    workers; an epoch abandoned part-way gets new workers when iterated again.
+    """
+    dl = _build_two_worker_loader(
+        tmp_path / "run",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        strategy_config={"type": "random"},
+        prefetch_across_epochs=True,
+    )
+    dl.load_state_dict({**dl.state_dict(), "epoch": 2, "batches_processed": 5})
+    dl.reshuffle(2)
+    resumed = list(dl)
+    resumed_pids = _persistent_worker_pids(dl)
+    dl.reset()
+    dl.reshuffle(3)
+    third = list(dl)
+    assert len(resumed) == 7 and len(third) == 12
+    assert _persistent_worker_pids(dl) == resumed_pids
+    dl.reset()
+
+    # Epoch 4 abandoned after 3 batches and iterated again from where it stopped:
+    # new workers yield the rest of it (their shape generators restart, as on any
+    # resume), then carry on into epoch 5.
+    dl.reshuffle(4)
+    iterator = iter(dl)
+    first_three = [next(iterator) for _ in range(3)]
+    iterator.close()
+    rest = list(dl)
+    restarted_pids = _persistent_worker_pids(dl)
+    dl.reset()
+    dl.reshuffle(5)
+    fifth = list(dl)
+    assert len(first_three) == 3 and len(rest) == 9 and len(fifth) == 12
+    assert not set(restarted_pids) & set(resumed_pids)
+    assert _persistent_worker_pids(dl) == restarted_pids
+    dl._drop_persistent_loader()
+
+    # Whole epochs have the shapes of a loader that stops its workers each epoch.
+    fresh = _build_two_worker_loader(
+        tmp_path / "fresh",
+        setup_h5py_dir_100_samples,
+        persistent=False,
+        strategy_config={"type": "random"},
+    )
+    for epoch, batches in ((3, third), (5, fifth)):
+        fresh.reshuffle(epoch)
+        assert [_batch_shape(b) for b in batches] == [_batch_shape(b) for b in fresh]
+        fresh.reset()
+
+
+def test_independent_shape_seeds(
+    tmp_path: Path, setup_h5py_dir_100_samples: Path
+) -> None:
+    """Independent seeds give every (epoch, worker) its own shape sequence.
+
+    With summed seeds, worker i of epoch e repeats worker i + 1 of epoch e - 1.
+    """
+
+    def draws(dl: OlmoEarthDataLoader, epoch: int) -> list[list[int]]:
+        dl.reshuffle(epoch)
+        rngs = _IterableDatasetWrapper(dl)._build_shape_rngs()
+        return [rng.integers(0, 1 << 30, size=8).tolist() for rng in rngs]
+
+    summed = _build_two_worker_loader(
+        tmp_path / "summed",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        strategy_config={"type": "random"},
+    )
+    assert draws(summed, 2)[0] == draws(summed, 1)[1]
+
+    independent = _build_two_worker_loader(
+        tmp_path / "independent",
+        setup_h5py_dir_100_samples,
+        persistent=True,
+        strategy_config={"type": "random"},
+        independent_shape_seeds=True,
+    )
+    seqs = [tuple(d) for epoch in (1, 2, 3) for d in draws(independent, epoch)]
+    assert len(set(seqs)) == len(seqs)

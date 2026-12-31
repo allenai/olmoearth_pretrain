@@ -124,6 +124,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
         tile_size: int = 128,
         max_location_queries: int | None = None,
         shared_batch_shapes: bool = True,
+        prefetch_across_epochs: bool = False,
+        independent_shape_seeds: bool = False,
         dp_world_size: int = 1,
         dp_rank: int = 0,
         fs_local_rank: int = 0,
@@ -202,6 +204,18 @@ class OlmoEarthDataLoader(DataLoaderBase):
                 the shapes it drew before); only the cross-rank independence goes
                 away, which changes training. If False, each rank draws its own shapes
                 from a rank-seeded generator. Defaults to True.
+            prefetch_across_epochs: With persistent workers, keep the workers going from
+                one epoch into the next instead of stopping them at the end of an epoch:
+                each worker computes the next epoch's order itself and starts on its
+                batches while the trainer finishes the epoch, so an epoch does not start
+                with an empty prefetch queue. The batches and their order are the same
+                as without it. Defaults to False.
+            independent_shape_seeds: Seed each worker's shape generator from (seed,
+                epoch, rank offset, worker) instead of their sum. With the sum, worker
+                ``i`` in epoch ``e`` draws the shapes worker ``i + 1`` drew in epoch
+                ``e - 1``, so each epoch repeats the previous epoch's shape sequences
+                one batch earlier. Changes the shapes drawn (not their distribution).
+                Defaults to False.
             dp_world_size: Data parallel world size.
             dp_rank: Data parallel rank.
             fs_local_rank: File system local rank.
@@ -247,6 +261,8 @@ class OlmoEarthDataLoader(DataLoaderBase):
             )
         self.max_location_queries = max_location_queries
         self.shared_batch_shapes = shared_batch_shapes
+        self.prefetch_across_epochs = prefetch_across_epochs
+        self.independent_shape_seeds = independent_shape_seeds
         self.collator = collator
         self.seed = seed
         self.shuffle = shuffle
@@ -263,6 +279,11 @@ class OlmoEarthDataLoader(DataLoaderBase):
         # their next epoch from, or None when that is not known.
         self._persistent_loader: torch.utils.data.DataLoader | None = None
         self._persistent_workers_at: tuple[int, int] | None = None
+        # With prefetch_across_epochs: the reused loader's one iterator, which runs
+        # across epochs, and the batches it delivered ahead of their turn, by
+        # (epoch, batch index in the epoch).
+        self._continuous_iterator: Iterator[tuple[int, int, Any]] | None = None
+        self._continuous_buffer: dict[tuple[int, int], Any] = {}
 
         # Dataloader-side masking configuration
         self.transform = transform
@@ -444,9 +465,17 @@ class OlmoEarthDataLoader(DataLoaderBase):
         if not self._uses_persistent_loader():
             # Stop the reused loader's workers, if any: its live iterator cannot be
             # pickled into the new loader's workers along with this loader.
-            self._persistent_loader = None
+            self._drop_persistent_loader()
             return self._build_torch_loader(_IterableDatasetWrapper(self))
+        if self.prefetch_across_epochs:
+            return self._iter_continuous_loader()
         return self._iter_persistent_loader()
+
+    def _drop_persistent_loader(self) -> None:
+        """Forget the reused loader, which stops its workers."""
+        self._persistent_loader = None
+        self._continuous_iterator = None
+        self._continuous_buffer = {}
 
     def _iter_persistent_loader(self) -> Iterator[OlmoEarthSample]:
         """Iterate one epoch on the torch DataLoader reused across epochs.
@@ -462,11 +491,49 @@ class OlmoEarthDataLoader(DataLoaderBase):
             epoch,
             self.batches_processed,
         ):
+            self._drop_persistent_loader()
             self._persistent_loader = self._build_torch_loader(
                 _IterableDatasetWrapper(self)
             )
         self._persistent_workers_at = None
         yield from self._persistent_loader
+        self._persistent_workers_at = (epoch + 1, 0)
+
+    def _iter_continuous_loader(self) -> Iterator[OlmoEarthSample]:
+        """Iterate one epoch on a reused torch DataLoader that runs across epochs.
+
+        The workers never stop at the end of an epoch (see
+        :meth:`_IterableDatasetWrapper.__iter__`): they go straight on to the next
+        epoch's batches, which then wait in the prefetch queue while the trainer
+        finishes this epoch. Each batch comes tagged with its epoch and its index in
+        the epoch. The DataLoader hands them out worker by worker, so at an epoch
+        boundary a worker with fewer batches in the epoch delivers its first batch of
+        the next epoch before the others' last ones: those are held here until their
+        turn, and every epoch yields exactly its own batches in order.
+
+        As with :meth:`_iter_persistent_loader`, the workers are reused only if the
+        previous epoch was read to its end and this one follows it; otherwise new
+        workers are started from this loader's current state.
+        """
+        epoch = self.epoch
+        start = self.batches_processed
+        if self._continuous_iterator is None or self._persistent_workers_at != (
+            epoch,
+            start,
+        ):
+            self._drop_persistent_loader()
+            self._persistent_loader = self._build_torch_loader(
+                _IterableDatasetWrapper(self, continuous=True)
+            )
+            self._continuous_iterator = iter(self._persistent_loader)
+        self._persistent_workers_at = None
+        iterator, buffer = self._continuous_iterator, self._continuous_buffer
+        assert iterator is not None
+        for index in range(start, self.total_batches):
+            while (epoch, index) not in buffer:
+                item_epoch, item_index, batch = next(iterator)
+                buffer[(item_epoch, item_index)] = batch
+            yield buffer.pop((epoch, index))
         self._persistent_workers_at = (epoch + 1, 0)
 
     def _build_torch_loader(
@@ -794,9 +861,17 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
     This is a modified version of olmo_core.data.data_loader._IterableDatasetWrapper
     """
 
-    def __init__(self, data_loader: OlmoEarthDataLoader):
-        """Initialize the IterableDatasetWrapper."""
+    def __init__(self, data_loader: OlmoEarthDataLoader, continuous: bool = False):
+        """Initialize the IterableDatasetWrapper.
+
+        Args:
+            data_loader: The loader whose batches to build.
+            continuous: Run from epoch to epoch without stopping, each batch tagged
+                with its epoch and index (see
+                :meth:`OlmoEarthDataLoader._iter_continuous_loader`).
+        """
         self.data_loader = data_loader
+        self.continuous = continuous
         # The collator's masking strategy can count the batches it has masked
         # (RandomIncreasingMaskingStrategy), so a reused worker restarts each epoch
         # from this unused copy, as a freshly spawned worker would.
@@ -819,6 +894,11 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         dl = self.data_loader
         workers = dl.num_workers or 1
         rank_offset = 0 if dl.shared_batch_shapes else dl.dp_rank
+        if dl.independent_shape_seeds:
+            return [
+                np.random.default_rng([dl.seed, dl.epoch, rank_offset, i])
+                for i in range(workers)
+            ]
         return [
             get_rng(dl.seed + dl.epoch + rank_offset * workers + i)
             for i in range(workers)
@@ -1018,8 +1098,36 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
         loader has a ``max_location_queries`` budget, and is None otherwise.
 
         Transform and masking are applied in the batched collator for better vectorization.
+
+        With ``continuous`` the iterator does not end: after an epoch's last batch it
+        starts the next epoch, and every batch is yielded as ``(epoch, index in the
+        epoch, batch)``.
         """
-        global_indices = self.data_loader.get_global_indices()
+        if not self.continuous:
+            yield from self._iter_epoch()
+            # Reached only when the epoch was yielded to its end.
+            self._start_next_epoch()
+            return
+        while True:
+            dl = self.data_loader
+            epoch, first = dl.epoch, dl.batches_processed
+            worker_id = self.worker_info.id if self.worker_info is not None else 0
+            workers = (
+                self.worker_info.num_workers if self.worker_info is not None else 1
+            )
+            for j, batch in enumerate(self._iter_epoch()):
+                yield (epoch, first + worker_id + j * workers, batch)
+            self._start_next_epoch()
+
+    def _iter_epoch(self) -> Iterator[Any]:
+        """This worker's batches of the loader's current epoch."""
+        if self.continuous:
+            # The main process writes an epoch's order to a file only when the trainer
+            # reaches that epoch, which can be after this worker starts on it; the
+            # order is a pure function of the seed and epoch, so build it here.
+            global_indices = self.data_loader._build_global_indices()
+        else:
+            global_indices = self.data_loader.get_global_indices()
         indices = self.data_loader._get_local_instance_indices(global_indices)
 
         # Create iterator that fetches samples from the dataset, each carrying the
@@ -1052,8 +1160,6 @@ class _IterableDatasetWrapper(torch.utils.data.IterableDataset[OlmoEarthSample])
                 self.data_loader.drop_last,
             )
         )
-        # Reached only when the epoch was yielded to its end.
-        self._start_next_epoch()
 
 
 @dataclass
@@ -1092,6 +1198,11 @@ class OlmoEarthDataLoaderConfig(Config):
     # gradient all-reduce for one that drew a much larger shape. False gives each
     # rank its own shapes, which changes training; see OlmoEarthDataLoader.
     shared_batch_shapes: bool = True
+    # See OlmoEarthDataLoader: keep persistent workers going across epoch boundaries
+    # (same batches), and seed the shape generators independently per worker and epoch
+    # (changes the shapes drawn).
+    prefetch_across_epochs: bool = False
+    independent_shape_seeds: bool = False
 
     def validate(self) -> None:
         """Validate the configuration."""
@@ -1174,6 +1285,8 @@ class OlmoEarthDataLoaderConfig(Config):
             tile_size=self.tile_size,
             max_location_queries=self.max_location_queries,
             shared_batch_shapes=self.shared_batch_shapes,
+            prefetch_across_epochs=self.prefetch_across_epochs,
+            independent_shape_seeds=self.independent_shape_seeds,
             num_dataset_repeats_per_epoch=self.num_dataset_repeats_per_epoch,
             transform=transform,
             masking_strategy=masking_strategy,
