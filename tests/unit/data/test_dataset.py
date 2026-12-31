@@ -28,6 +28,7 @@ from olmoearth_pretrain.data.dataset import (
     get_valid_start_ts,
     subset_sample_default,
 )
+from olmoearth_pretrain.data.device_normalize import DeviceNormalizer
 from olmoearth_pretrain.data.precomputed import PrecomputedModalityConfig
 from olmoearth_pretrain.dataset.convert_to_h5py import ConvertToH5py
 from olmoearth_pretrain.dataset.rechunk_h5 import rechunk_h5_file
@@ -375,6 +376,56 @@ class TestOlmoEarthDataset:
                         assert value is not None and actual_value is not None
                         assert actual_value.dtype == value.dtype
                         assert np.array_equal(actual_value, value)
+
+    @pytest.mark.parametrize("read_crop_only", [False, True])
+    def test_device_normalization_matches_worker_normalization(
+        self, tmp_h5py_dir: UPath, read_crop_only: bool
+    ) -> None:
+        """Deferred normalization on the device matches the workers' bit for bit.
+
+        defer_normalization plus DeviceNormalizer gives the worker-normalized sample,
+        MISSING_VALUE entries (missing timesteps) included.
+        """
+        num_samples = _write_samples_with_missing_timesteps(tmp_h5py_dir)
+        modalities = [
+            Modality.SENTINEL2_L2A.name,
+            Modality.SENTINEL1.name,
+            Modality.LANDSAT.name,
+            Modality.WORLDCOVER.name,
+        ]
+        datasets = {
+            normalize_here: OlmoEarthDataset(
+                h5py_dir=tmp_h5py_dir,
+                training_modalities=modalities,
+                dtype=np.float32,
+                read_crop_only=read_crop_only,
+                defer_normalization=not normalize_here,
+            )
+            for normalize_here in (True, False)
+        }
+        device_normalizer = DeviceNormalizer()
+        saw_missing = False
+        for idx in range(num_samples):
+            for patch_size, sampled_hw_p, token_budget in ((2, 4, 600), (1, 6, 800)):
+                args = GetItemArgs(idx, patch_size, sampled_hw_p, token_budget)
+                np.random.seed(idx)
+                expected = datasets[True][args][1]
+                np.random.seed(idx)
+                raw = datasets[False][args][1]
+                raw_tensors = OlmoEarthSample(
+                    **{k: torch.as_tensor(v) for k, v in raw.as_dict().items()}
+                )
+                actual = device_normalizer(raw_tensors)
+                for name in expected.modalities:
+                    want = torch.as_tensor(getattr(expected, name))
+                    got = getattr(actual, name)
+                    assert got.dtype == want.dtype == torch.float32, name
+                    assert torch.equal(got, want), name
+                    saw_missing |= bool((want == MISSING_VALUE).any())
+                    assert not torch.equal(got, getattr(raw_tensors, name)) or bool(
+                        (want == MISSING_VALUE).all()
+                    ), name
+        assert saw_missing  # the comparison covers MISSING_VALUE entries
 
     @pytest.mark.parametrize("chunk_px", [None, 8])
     def test_read_crop_only_matches_full_read(

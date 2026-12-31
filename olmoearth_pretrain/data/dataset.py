@@ -525,6 +525,7 @@ class OlmoEarthDataset(Dataset):
         filter_idx_file: str | None = None,
         precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None,
         read_crop_only: bool = False,
+        defer_normalization: bool = False,
     ):
         """Initialize the dataset.
 
@@ -557,6 +558,11 @@ class OlmoEarthDataset(Dataset):
                 spatial array. Same samples as reading whole arrays; faster when the
                 H5 files are chunked in space (see
                 olmoearth_pretrain.dataset.rechunk_h5).
+            defer_normalization: With ``normalize``, leave the normalization to the
+                train module (``normalize_on_device``, see
+                olmoearth_pretrain.data.device_normalize): modalities are cast to
+                ``dtype`` as the normalization would, without its arithmetic. Less
+                work in the data workers; the train module's inputs are bit-identical.
 
         Returns:
             None
@@ -589,6 +595,7 @@ class OlmoEarthDataset(Dataset):
         self.latlon_distribution: np.ndarray | None = None
         self.apply_cutmix = apply_cutmix
         self.read_crop_only = read_crop_only
+        self.defer_normalization = defer_normalization
         self.filter_idx_file = filter_idx_file
         if filter_idx_file is not None:
             self.indices_to_filter: np.ndarray | None = np.load(filter_idx_file)
@@ -1261,7 +1268,18 @@ class OlmoEarthDataset(Dataset):
                 sample_dict["sentinel2_l2a"], missing_modalities
             )
 
-        if self.normalize:
+        if self.normalize and self.defer_normalization:
+            # The train module normalizes on the GPU (DeviceNormalizer); cast as the
+            # normalization below would. Always a copy, as the normalization makes
+            # one: the crops are views of the whole arrays read from the file, and a
+            # worker holds a batch's samples until it collates them, so views would
+            # keep about 4x the batch's memory alive for large crops.
+            for modality_name in sample_dict.keys():
+                if modality_name != "timestamps":
+                    sample_dict[modality_name] = sample_dict[modality_name].astype(
+                        self.dtype
+                    )
+        elif self.normalize:
             for modality_name in sample_dict.keys():
                 if modality_name == "timestamps":
                     continue
@@ -1302,6 +1320,8 @@ class OlmoEarthDatasetConfig(Config):
     precomputed_modalities: dict[str, PrecomputedModalityConfig] | None = None
     # See OlmoEarthDataset: read only each sample's crop (same samples).
     read_crop_only: bool = False
+    # See OlmoEarthDataset: the train module normalizes (normalize_on_device).
+    defer_normalization: bool = False
 
     def get_numpy_dtype(self) -> np.dtype:
         """Get the numpy dtype."""
