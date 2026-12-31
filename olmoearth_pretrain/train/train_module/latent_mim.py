@@ -87,6 +87,11 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
             cache filled by a 1-GPU job serves only rank 0 of an 8-GPU job, and
             the other ranks' cold compiles then outlast the 15-minute collective
             timeout.
+        in_place_grad_sync: With replicated data parallelism and
+            ``cast_linear_weights_once``, all-reduce the cast-once fp32 gradient
+            buffer in place instead of copying every gradient into a new buffer,
+            average inside the collective, and take the gradient norm and clip on
+            the flat buffers. Same gradients up to float rounding.
             With a full target encoder (``projection_only_target=False``, a
             ``token_exit_cfg`` depth above 0, no flash attention), the first batches
             with a missing token still compile graphs mid-run: the eval-mode target
@@ -111,6 +116,7 @@ class LatentMIMTrainModuleConfig(OlmoEarthTrainModuleConfig):
     subpatch_offset_loss_weight: float = 0.0
     cast_linear_weights_once: bool = False
     compile_model_forward: bool = False
+    in_place_grad_sync: bool = False
 
     def build(
         self,
@@ -184,6 +190,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
         subpatch_offset_loss_weight: float = 0.0,
         cast_linear_weights_once: bool = False,
         compile_model_forward: bool = False,
+        in_place_grad_sync: bool = False,
     ):
         """Initialize the training module.
 
@@ -217,6 +224,8 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
                 per train step (see ``olmoearth_pretrain.train.cast_once``).
             compile_model_forward: Compile ``model_forward`` as one function with
                 dynamic shapes.
+            in_place_grad_sync: Reduce the cast-once gradient buffer in place (see
+                the config).
         """
         super().__init__(
             model=model,
@@ -279,6 +288,7 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
             self.weight_caster = LinearWeightCaster(
                 self.model, dtype=self.autocast_precision
             )
+        self.in_place_grad_sync = in_place_grad_sync
 
         self._subpatch_offset_loss = subpatch_offset_loss
         self.compile_model_forward = compile_model_forward
@@ -420,6 +430,15 @@ class LatentMIMTrainModule(OlmoEarthTrainModule):
     def loss_fn(self, pred: Any, targets: Any) -> torch.Tensor:
         """Compute the loss between the predicted and target tensors."""
         return self.base_loss.compute(pred, targets)
+
+    def _grad_sync_buffers(
+        self,
+    ) -> list[tuple[torch.Tensor, list[tuple[torch.nn.Parameter, torch.Tensor]]]]:
+        """The cast-once fp32 gradient buffer, when this step filled it."""
+        if self.weight_caster is None:
+            return []
+        buffer = self.weight_caster.grad_buffer()
+        return [] if buffer is None else [buffer]
 
     def train_batch(
         self,

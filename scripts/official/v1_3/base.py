@@ -465,6 +465,10 @@ def build_train_module_config(common: CommonComponents) -> LatentMIMTrainModuleC
     # Speed only: same loss and gradients as plain bf16 autocast (see
     # olmoearth_pretrain/train/cast_once.py); ~3% faster step in a same-run A/B.
     config.cast_linear_weights_once = True
+    # Speed only: all-reduce the cast-once fp32 gradient buffer in place (no copy of
+    # every gradient into a new buffer), average inside the collective, and take the
+    # gradient norm and clip on the flat buffers. Same gradients up to float rounding.
+    config.in_place_grad_sync = True
     # Speed only: per-block compile, about 4 min to step 1 with COMPILE_CACHE_DIR warm.
     # Whole-forward compile (compile_model_forward, PR #693) is left off: it adds about
     # 5 min of compiling per job start (about 30 min with an empty compile cache; both

@@ -443,9 +443,40 @@ class OlmoEarthTrainModule(TrainModule):
         )
         gc_cuda()
 
+    # Reduce gradients in place in the flat buffers that ``_grad_sync_buffers`` names
+    # (subclasses set it; see ``_all_reduce_grads``).
+    in_place_grad_sync: bool = False
+    # This step's reduced flat gradient buffers, when ``in_place_grad_sync`` made them:
+    # every gradient is a view of one of them.
+    _grad_flats: list[torch.Tensor] | None = None
+
     def zero_grads(self) -> None:
         """Zero the gradients."""
         self.optimizer.zero_grad(set_to_none=True)
+        self._grad_flats = None
+
+    def _clip_grads(self, max_norm: float, grad_norm: torch.Tensor) -> None:
+        """Scale the gradients so their total norm is at most ``max_norm``."""
+        if self._grad_flats is None:
+            nn.utils.clip_grads_with_norm_(self._params, max_norm, grad_norm)
+            return
+        # torch's clip_grads_with_norm_, on the flat buffers.
+        clip_coef = max_norm / (grad_norm + 1e-6)
+        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+        for flat in self._grad_flats:
+            flat.mul_(clip_coef_clamped)
+
+    def _grad_sync_buffers(
+        self,
+    ) -> list[tuple[torch.Tensor, list[tuple[nn.Parameter, torch.Tensor]]]]:
+        """Flat buffers that already hold gradients, with the views they hold.
+
+        Each entry is ``(buffer, [(param, view), ...])``: for every param whose
+        ``.grad`` is that view, the buffer is reduced in place instead of copied into
+        a new one. Positions of the buffer that are no param's current gradient
+        must hold zeros, so that they add nothing to the norm.
+        """
+        return []
 
     def optim_step(self) -> None:
         """Optimize the model."""
@@ -477,7 +508,7 @@ class OlmoEarthTrainModule(TrainModule):
 
         # Maybe clip gradients.
         if self.max_grad_norm is not None:
-            nn.utils.clip_grads_with_norm_(self._params, self.max_grad_norm, grad_norm)
+            self._clip_grads(self.max_grad_norm, grad_norm)
             # NOTE: grad norm is already reduced over ranks, so we set `reduce_type` to `None`.
             self.trainer.record_metric(
                 "total grad norm", grad_norm, reduce_type=None, namespace="optim"
@@ -532,6 +563,9 @@ class OlmoEarthTrainModule(TrainModule):
         world_size = get_world_size(group)
         if world_size == 1:
             return
+        if self.in_place_grad_sync:
+            self._all_reduce_grads_in_place(group, world_size)
+            return
         grads_by_dtype: dict[torch.dtype, list[tuple[torch.Tensor, torch.Tensor]]] = {}
         for p in self._params:
             if p.grad is not None:
@@ -547,6 +581,51 @@ class OlmoEarthTrainModule(TrainModule):
             views = _unflatten_dense_tensors(flat, tensors)
             for (p, _), view in zip(grads, views, strict=True):
                 p.grad = view
+
+    def _all_reduce_grads_in_place(
+        self, group: dist.ProcessGroup | None, world_size: int
+    ) -> None:
+        """Mean-reduce gradients without copying those already in a flat buffer.
+
+        Buffers from :meth:`_grad_sync_buffers` (the cast-once fp32 gradient buffer)
+        are reduced where they are; only the other gradients are concatenated. NCCL
+        averages inside the collective (exactly the sum divided by a power-of-two
+        world size); other backends sum and divide. The reduced buffers are kept for
+        the norm and the clip, which then take a few large kernels instead of one per
+        parameter. Same gradients as :meth:`_all_reduce_grads` up to float rounding
+        (a different buffer layout can change the order of the sums).
+        """
+        flats: list[torch.Tensor] = []
+        in_buffer: set[int] = set()
+        for flat, views in self._grad_sync_buffers():
+            flats.append(flat)
+            for p, view in views:
+                grad = p.grad
+                if (
+                    grad is not None
+                    and grad.data_ptr() == view.data_ptr()
+                    and grad.shape == view.shape
+                ):
+                    in_buffer.add(id(p))
+        rest_by_dtype: dict[torch.dtype, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        for p in self._params:
+            if p.grad is not None and id(p) not in in_buffer:
+                rest_by_dtype.setdefault(p.grad.dtype, []).append((p, p.grad))
+        rest = []
+        for grads in rest_by_dtype.values():
+            rest.append((grads, _flatten_dense_tensors([g for _, g in grads])))
+            flats.append(rest[-1][1])
+        average = dist.get_backend(group) == dist.Backend.NCCL
+        op = dist.ReduceOp.AVG if average else dist.ReduceOp.SUM
+        for flat in flats:
+            dist.all_reduce(flat, op=op, group=group)
+            if not average:
+                flat.div_(world_size)
+        for grads, flat in rest:
+            views = _unflatten_dense_tensors(flat, [g for _, g in grads])
+            for (p, _), view in zip(grads, views, strict=True):
+                p.grad = view
+        self._grad_flats = flats
 
     @contextlib.contextmanager
     def _train_microbatch_context(
@@ -615,6 +694,10 @@ class OlmoEarthTrainModule(TrainModule):
 
     def _total_grad_norm(self) -> torch.Tensor:
         """Get the norm of all gradients, reduced over ranks."""
+        if self._grad_flats is not None:
+            # As get_total_norm, over the flat buffers instead of each gradient.
+            norms = [torch.linalg.vector_norm(flat) for flat in self._grad_flats]
+            return torch.linalg.vector_norm(torch.stack(norms))
         grads = [p.grad for p in self._params if p.grad is not None]
         total_norm = nn.utils.get_total_norm(grads, error_if_nonfinite=False)
 
