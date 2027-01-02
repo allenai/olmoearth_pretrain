@@ -145,6 +145,25 @@ def test_heads_student() -> None:
         assert extra["heads_r"] == r and extra["heads_rank"] == len(sv)
     with pytest.raises(ValueError, match="span 24 directions"):
         rs.fit_heads(student, teacher, current, basis, sv, blocks, 25, "rms")
+    # heads<r>m: the same directions, each head row scaled so its output std equals the
+    # mean std of the PC rows' outputs (the PC rows unchanged up to the common gain).
+    plain, _ = rs.fit_heads(student, teacher, current, basis, sv, blocks, 8, "rms")
+    matched, extra_m = rs.fit_heads(
+        student, teacher, current, basis, sv, blocks, 8, "rms", match_scale=True
+    )
+    wp = plain[0].weight.detach().double()
+    wm = matched[0].weight.detach().double()
+    cov_t = centred.T @ centred / (len(t) - 1)
+    row_std = ((wm @ cov_t) * wm).sum(1).sqrt()
+    assert torch.allclose(row_std[:8], row_std[8:].mean().expand(8), rtol=1e-4)
+    # Same directions as the plain mode's rows; the PC rows are identical.
+    unit = wm[:8] / wm[:8].norm(dim=1, keepdim=True)
+    assert torch.allclose(unit, wp[:8], atol=1e-5)
+    assert torch.allclose(wm[8:], wp[8:], atol=1e-6)
+    assert (
+        extra_m["heads_match_scale"] is not None
+        and len(extra_m["heads_match_scale"]) == 8
+    )
     # logit_std: each block scaled by 1 / its logits' std (RMS over classes).
     _, _, blocks_l, info_l = rs.head_basis(state, modules, teacher, "logit_std")
     for name, module in modules.items():

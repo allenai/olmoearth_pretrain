@@ -37,7 +37,9 @@ Modes (each writes ``OUT_ROOT/<mode>/step<STEP>/``):
   ``c`` and zero bias, ``c`` set so the output RMS over all dims matches the current
   student's on the same tokens (``pca_rms``); ``--pca-gain-mode clip`` instead matches the
   current student's int8 clip fraction (``pca_clip``);
-* ``heads<r>`` (e.g. ``heads32``, ``heads64``; supervised): ``student.0`` rows = ``r``
+* ``heads<r>`` / ``heads<r>m`` (e.g. ``heads32``, ``heads32m``; supervised; ``m``: each
+  head row scaled so its output std matches the PC rows' mean, see :func:`fit_heads`):
+  ``student.0`` rows = ``r``
   directions that span the trained label heads' class directions, then the top ``128 - r``
   principal directions of the centred teacher tokens projected off those ``r``, so the
   Matryoshka prefix holds the head directions first, then PCs; bias, LayerNorm and gain as
@@ -649,8 +651,15 @@ def fit_heads(
     blocks: dict[str, torch.Tensor],
     r: int,
     gain_mode: str,
+    match_scale: bool = False,
 ) -> tuple[torch.nn.Module, dict[str, Any]]:
-    """``r`` head directions, then the top ``128 - r`` PCs off them (see the module doc)."""
+    """``r`` head directions, then the top ``128 - r`` PCs off them (see the module doc).
+
+    ``match_scale`` (modes ``heads<r>m``): each head row is scaled so its output's std on
+    the teacher tokens equals the mean std of the PC rows' outputs. Unit-norm head rows
+    carry little token variance, so after the output LayerNorm they would be small next to
+    the PC dims and barely count for kNN; scaled, every output dim has about the same size.
+    """
     dim = student[0].out_features
     rank = int((sv > sv[0] * 1e-6).sum())
     if not 0 < r <= min(rank, dim):
@@ -669,9 +678,16 @@ def fit_heads(
     ev, vec = torch.linalg.eigh(comp @ cov @ comp.T)
     order = ev.argsort(descending=True)
     rows = torch.cat([u, vec[:, order[: dim - r]].T @ comp])  # [128, D]
+    head_scale = None
+    if match_scale:
+        row_std = ((rows @ cov) * rows).sum(1).clamp_min(0).sqrt()
+        target = row_std[r:].mean()
+        head_scale = (target / row_std[:r].clamp_min(1e-12)).to(rows.dtype)
+        rows = torch.cat([rows[:r] * head_scale[:, None], rows[r:]])
     new, gain = projection_student(student, rows, mu, teacher, current_out, gain_mode)
     total = float(cov.diagonal().sum())
-    row_var = ((rows @ cov) * rows).sum(1)
+    unit = rows / rows.norm(dim=1, keepdim=True)
+    row_var = ((unit @ cov) * unit).sum(1)
     ev_all = torch.linalg.eigvalsh(cov).flip(0)
     info: dict[str, Any] = {
         "heads_r": r,
@@ -684,9 +700,12 @@ def fit_heads(
         "heads_var_frac_64": float(row_var[:64].sum()) / total,
         "heads_var_frac_128": float(row_var.sum()) / total,
         "heads_max_row_gram_err": float(
-            (rows @ rows.T - torch.eye(dim, dtype=rows.dtype, device=rows.device))
+            (unit @ unit.T - torch.eye(dim, dtype=rows.dtype, device=rows.device))
             .abs()
             .max()
+        ),
+        "heads_match_scale": (
+            None if head_scale is None else [float(x) for x in head_scale]
         ),
     }
     u_cpu = u.cpu()
@@ -838,7 +857,11 @@ def main() -> int:
         if (
             m not in ("identity", "pca", "pca_clip", "v13", "v13_masked")
             and not (m.startswith("scale") and float(m[5:]) > 0)
-            and not (m.startswith("heads") and m[5:].isdigit() and int(m[5:]) > 0)
+            and not (
+                m.startswith("heads")
+                and m[5:].removesuffix("m").isdigit()
+                and int(m[5:].removesuffix("m")) > 0
+            )
         ):
             raise ValueError(f"unknown mode {m!r}")
     heads_modes = [m for m in modes if m.startswith("heads")]
@@ -1035,8 +1058,9 @@ def main() -> int:
                 basis,
                 sv,
                 blocks,
-                int(m[5:]),
+                int(m[5:].removesuffix("m")),
                 a.pca_gain_mode,
+                match_scale=m.endswith("m"),
             )
             extra["pca_gain_mode"] = a.pca_gain_mode
             head_after = None  # as pca
